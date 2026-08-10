@@ -6,6 +6,7 @@ callers that need to pass receipts to k.rerun().
 
 from .errors import KernelError, UnknownVerbError
 from .kernel import VERBS, Kernel, connect
+from .plugins import PluginManager
 from .receipts import CommandReceipt
 from .responses import Provenance, Response
 
@@ -14,6 +15,7 @@ __all__ = [
     "connect",
     "Kernel",
     "VERBS",
+    "PluginManager",
     "Response",
     "Provenance",
     "CommandReceipt",

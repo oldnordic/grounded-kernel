@@ -20,6 +20,7 @@ import re
 from pathlib import Path
 
 from .errors import KernelError, UnknownVerbError
+from .plugins import PluginManager
 from .receipts import CommandReceipt, parse_tool_json, run_command
 from .responses import Response, make_response
 
@@ -153,6 +154,7 @@ class Kernel:
         self._git_head = (
             head.stdout.strip() if head.returncode == 0 else None
         )
+        self.plugins = PluginManager(self)
 
     # -- introspection ----------------------------------------------------
 
@@ -167,6 +169,14 @@ class Kernel:
     @property
     def verbs(self) -> dict:
         return dict(VERBS)
+
+    def plugin(self, name: str, **config):
+        """Get a plugin handle (lazy: manifest only until first verb call).
+
+        k.plugins.listing() advertises one line per registered plugin;
+        config (e.g. addr= for envoy) is passed to every verb via ctx.config.
+        """
+        return self.plugins.plugin(name, **config)
 
     def __getattr__(self, name: str):
         # Errors teach: unknown attributes list the valid verbs with usage.

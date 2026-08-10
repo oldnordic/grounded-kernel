@@ -1,0 +1,257 @@
+"""Real end-to-end tests for the Grounded Kernel Harness.
+
+No mocks: every test drives the real magellan/atheneum CLIs against the real
+unified databases (AGENTS.md: the CLIs are real and local, so tests call them).
+Run from the project root:
+
+    PYTHONPATH=src /home/feanor/Projects/.venv/bin/python -m unittest discover -s tests -v
+"""
+
+from __future__ import annotations
+
+import os
+import tempfile
+import unittest
+from pathlib import Path
+
+from grounded_kernel import (
+    CommandReceipt,
+    KernelError,
+    Provenance,
+    Response,
+    UnknownVerbError,
+    connect,
+)
+from grounded_kernel.kernel import parse_diff
+
+MAGELLAN_DB = Path("/home/feanor/.magellan/magellan/magellan.db")
+MAGELLAN_REPO = "/home/feanor/Projects/magellan"
+ATHENEUM_DB = Path("/home/feanor/.atheneum/atheneum.db")
+
+needs_magellan_db = unittest.skipUnless(
+    MAGELLAN_DB.exists(), f"unified magellan DB missing at {MAGELLAN_DB}"
+)
+needs_atheneum_db = unittest.skipUnless(
+    ATHENEUM_DB.exists(), f"atheneum DB missing at {ATHENEUM_DB}"
+)
+
+
+@needs_magellan_db
+class TestConnect(unittest.TestCase):
+    def test_resolves_project_name(self):
+        k = connect("magellan", cwd=MAGELLAN_REPO)
+        self.assertEqual(k.db, MAGELLAN_DB)
+        self.assertEqual(k.project, "magellan")
+
+    def test_resolves_explicit_db_path(self):
+        k = connect(str(MAGELLAN_DB), cwd=MAGELLAN_REPO)
+        self.assertEqual(k.db, MAGELLAN_DB)
+
+    def test_unknown_project_error_lists_available(self):
+        with self.assertRaises(KernelError) as ctx:
+            connect("definitely-not-a-project-xyz")
+        msg = str(ctx.exception)
+        self.assertIn("definitely-not-a-project-xyz", msg)
+        self.assertIn("magellan", msg)  # available projects are listed
+
+    def test_missing_explicit_path_errors(self):
+        with self.assertRaises(KernelError):
+            connect("/nonexistent/path/to.db")
+
+
+@needs_magellan_db
+class TestInvestigate(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.k = connect("magellan", cwd=MAGELLAN_REPO)
+
+    def test_real_symbol_packet_with_provenance(self):
+        r = self.k.investigate("run_watcher")
+        self.assertTrue(r["found"])
+        self.assertFalse(r["ambiguous"])
+        self.assertIn("watcher", r["file"])
+        # non-empty graph neighborhood
+        self.assertTrue(r["callers"] or r["callees"])
+        self.assertGreater(r["caller_count"] + r["callee_count"], 0)
+        # provenance: find + refs in + refs out = 3 real receipts
+        self.assertEqual(len(r.provenance.commands), 3)
+        for c in r.provenance.commands:
+            self.assertEqual(c.argv[0], "magellan")
+            self.assertEqual(c.returncode, 0)
+        self.assertEqual(r.provenance.dbs["magellan"], str(MAGELLAN_DB))
+        self.assertTrue(r.provenance.timestamp)
+        self.assertGreater(r.token_estimate, 0)
+        self.assertIn("estimate", r.estimate_method)
+
+    def test_ambiguous_symbol_returns_candidates(self):
+        r = self.k.investigate("parse")
+        self.assertTrue(r["found"])
+        self.assertTrue(r["ambiguous"])
+        self.assertGreaterEqual(len(r["candidates"]), 2)
+        self.assertIn("guidance", r)
+
+    def test_unknown_symbol_is_honest_not_found(self):
+        r = self.k.investigate("no_such_symbol_gkh_test")
+        self.assertFalse(r["found"])
+        self.assertIn("guidance", r)
+
+
+@needs_magellan_db
+class TestImpactAndBudget(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.k = connect("magellan", cwd=MAGELLAN_REPO)
+
+    def test_impact_records(self):
+        r = self.k.impact("run_watcher", depth=3)
+        self.assertGreater(r["impact_count"] + r["affected_count"], 0)
+        self.assertTrue(r["files_touched"])
+        self.assertEqual(len(r.provenance.commands), 2)
+
+    def test_budget_truncation_fires_with_marker(self):
+        full = self.k.impact("run_watcher", depth=3, budget=100_000)
+        tiny = self.k.impact("run_watcher", depth=3, budget=40)
+        self.assertFalse(full.truncated)
+        self.assertTrue(tiny.truncated)
+        self.assertTrue(tiny.payload["truncated"])
+        self.assertIn("truncation_note", tiny.payload)
+        self.assertLess(tiny.token_estimate, full.token_estimate)
+
+
+@needs_magellan_db
+class TestReviewChanges(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.k = connect("magellan", cwd=MAGELLAN_REPO)
+
+    def test_parse_diff_pure(self):
+        diff = (
+            "diff --git a/src/foo.rs b/src/foo.rs\n"
+            "--- a/src/foo.rs\n"
+            "+++ b/src/foo.rs\n"
+            "@@ -10,0 +11,3 @@\n"
+            "+a\n+b\n+c\n"
+            "diff --git a/src/gone.rs b/src/gone.rs\n"
+            "--- a/src/gone.rs\n"
+            "+++ /dev/null\n"
+            "@@ -1,2 +0,0 @@\n"
+            "-x\n-y\n"
+        )
+        self.assertEqual(parse_diff(diff), {"src/foo.rs": [(11, 13)]})
+
+    def test_map_hunks_real_symbols(self):
+        # Lines 353-446 are run_watcher's span in the indexed magellan source.
+        r = self.k.map_hunks({"src/watcher/mod.rs": [(353, 360)]}, repo=MAGELLAN_REPO)
+        names = [s["symbol"] for s in r["changed_symbols"]]
+        self.assertIn("run_watcher", names)
+        self.assertTrue(r["read_only_these_files"])
+        self.assertTrue(r.provenance.commands)
+
+    def test_review_changes_clean_or_dirty_but_honest(self):
+        r = self.k.review_changes(repo=MAGELLAN_REPO)
+        if r["status"] == "no_changes":
+            self.assertIn("nothing to review", r["note"])
+        else:
+            self.assertEqual(r["status"], "ok")
+            self.assertIn("changed_symbols", r.payload)
+
+
+class TestVerify(unittest.TestCase):
+    def test_no_cargo_repo_reports_no_gate_honestly(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            k = connect(
+                str(MAGELLAN_DB) if MAGELLAN_DB.exists() else "magellan",
+                cwd=tmp,
+            )
+            r = k.verify(repo=tmp)
+        self.assertFalse(r["gate_applicable"])
+        self.assertEqual(r["verdict"], "no_gate")
+        self.assertIn("No success is claimed", r["reason"])
+        self.assertEqual(r["results"], [])
+
+
+@needs_magellan_db
+class TestRerun(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.k = connect("magellan", cwd=MAGELLAN_REPO)
+
+    def test_rerun_read_only_command_is_identical(self):
+        r = self.k.investigate("run_watcher")
+        receipt = r.provenance.commands[0]  # magellan find — read-only
+        rr = self.k.rerun(receipt)
+        self.assertTrue(
+            rr["identical"],
+            f"read-only command did not reproduce: {rr.payload}",
+        )
+        self.assertIn("volatile", rr["comparison"])
+
+    def test_rerun_accepts_receipt_dict(self):
+        r = self.k.investigate("run_watcher")
+        rr = self.k.rerun(r.provenance.commands[0].to_dict())
+        self.assertTrue(rr["identical"])
+
+    def test_rerun_detects_difference(self):
+        fake = CommandReceipt(
+            argv=("git", "rev-parse", "HEAD"),
+            cwd=MAGELLAN_REPO,
+            returncode=0,
+            stdout="0000000000000000000000000000000000000000\n",
+            stderr="",
+            started_at="2026-01-01T00:00:00+00:00",
+            duration_ms=1,
+        )
+        rr = self.k.rerun(fake)
+        self.assertFalse(rr["identical"])
+        self.assertIn("diff_excerpt", rr.payload)
+
+
+@needs_magellan_db
+@needs_atheneum_db
+class TestRecall(unittest.TestCase):
+    def test_recall_returns_real_results_with_provenance(self):
+        k = connect("magellan", cwd=MAGELLAN_REPO)
+        r = k.recall("pathseeker h_t", budget=300)
+        self.assertTrue(r["available"])
+        self.assertTrue(r["results"], "expected atheneum search hits")
+        tools = [c.argv[0] for c in r.provenance.commands]
+        self.assertEqual(tools, ["atheneum", "atheneum"])
+        self.assertEqual(r.provenance.dbs["atheneum"], str(ATHENEUM_DB))
+
+
+@needs_magellan_db
+class TestErrorsTeach(unittest.TestCase):
+    def test_unknown_verb_lists_verbs_and_suggests(self):
+        k = connect("magellan", cwd=MAGELLAN_REPO)
+        with self.assertRaises(UnknownVerbError) as ctx:
+            k.investigt("run_watcher")
+        msg = str(ctx.exception)
+        self.assertIn("investigate", msg)  # closest-verb suggestion
+        self.assertIn("k.verify", msg)  # usage lines present
+
+    def test_completely_unknown_attribute_still_teaches(self):
+        k = connect("magellan", cwd=MAGELLAN_REPO)
+        with self.assertRaises(UnknownVerbError) as ctx:
+            k.frobnicate
+        self.assertIn("Valid verbs", str(ctx.exception))
+
+
+class TestHonestyStructural(unittest.TestCase):
+    def test_response_without_provenance_is_unconstructable(self):
+        with self.assertRaises(TypeError):
+            Response(  # noqa: F841 — provenance omitted on purpose
+                verb="x", payload={}, token_estimate=0, budget=1, truncated=False
+            )
+
+    def test_provenance_rejects_non_receipt_commands(self):
+        with self.assertRaises(KernelError):
+            Provenance(
+                commands=[{"argv": ["fake"]}],
+                timestamp="2026-01-01T00:00:00+00:00",
+                dbs={},
+                git_head=None,
+            )
+
+
+if __name__ == "__main__":
+    unittest.main()

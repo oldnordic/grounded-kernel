@@ -1,0 +1,587 @@
+"""Grounded Kernel Harness (GKH) v0 — the narrow waist.
+
+The model writes Python against ~6 verbs; the kernel executes real local CLIs
+(magellan, atheneum, git, cargo) via subprocess with timeouts. Verbs come
+from the AGENTS.md workflows (investigate / impact / review_changes / verify /
+recall / rerun), NOT from CLI flag lists. Defaults are policy: unified DB
+paths, depth limits, gate order.
+
+v0 scope (per dispatch): connect + investigate / impact / review_changes /
+verify / recall / rerun. NOT in v0 (v0.2+, room left in the architecture):
+auditor subagents, k.learn_skill, k.record, k.audit, ledger hash-chaining.
+"""
+
+from __future__ import annotations
+
+import difflib
+import json
+import os
+import re
+from pathlib import Path
+
+from .errors import KernelError, UnknownVerbError
+from .receipts import CommandReceipt, parse_tool_json, run_command
+from .responses import Response, make_response
+
+UNIFIED_DB_ROOT = Path.home() / ".magellan"
+DEFAULT_ATHENEUM_DB = Path.home() / ".atheneum" / "atheneum.db"
+
+# magellan stamps every JSON envelope with these per-run values; they differ
+# on every invocation even when the underlying answer is identical.
+VOLATILE_JSON_KEYS = frozenset({"execution_id", "timestamp"})
+
+VERBS = {
+    "investigate": "k.investigate(symbol, budget=400) — definition + callers + callees in one packet",
+    "impact": "k.impact(symbol, depth=3, budget=400) — blast radius: impact + affected records",
+    "review_changes": "k.review_changes(repo=None, depth=2) — git diff -> changed symbols -> blast radius -> minimal read set",
+    "verify": "k.verify(scope='narrow', repo=None) — run the repo's gate (cargo fmt/check/test); raw outputs in receipts",
+    "recall": "k.recall(topic, budget=300) — atheneum search + decision-thread walk, with provenance",
+    "rerun": "k.rerun(receipt) — re-execute a recorded command and diff the result (subagent-check protocol)",
+}
+
+
+def connect(
+    project_or_db: str,
+    *,
+    cwd: str | None = None,
+    atheneum_db: str | None = None,
+    timeout: int = 60,
+    gate_timeout: int = 900,
+) -> "Kernel":
+    """Resolve a project name or explicit DB path into a Kernel.
+
+    Project names resolve via the unified registry convention:
+    ~/.magellan/<project>/<project>.db
+    """
+    raw = str(project_or_db)
+    candidate = Path(raw).expanduser()
+    if candidate.suffix == ".db" or os.sep in raw or candidate.is_absolute():
+        if not candidate.exists():
+            raise KernelError(
+                f"no database at {candidate}. Build one: "
+                f"magellan watch --root ./src --db {candidate} --scan-initial"
+            )
+        db, project = candidate, candidate.stem
+    else:
+        db = UNIFIED_DB_ROOT / raw / f"{raw}.db"
+        if not db.exists():
+            available = sorted(
+                p.parent.name for p in UNIFIED_DB_ROOT.glob("*/*.db")
+            )
+            raise KernelError(
+                f"no unified code-index DB for project {raw!r} at {db}.\n"
+                f"Available projects: {', '.join(available) or '(none)'}\n"
+                f"Build one: magellan watch --root ./src --db {db} --scan-initial"
+            )
+        project = raw
+    adb = Path(atheneum_db).expanduser() if atheneum_db else DEFAULT_ATHENEUM_DB
+    return Kernel(
+        db=db,
+        project=project,
+        cwd=cwd or os.getcwd(),
+        atheneum_db=adb,
+        timeout=timeout,
+        gate_timeout=gate_timeout,
+    )
+
+
+_HUNK = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
+
+
+def parse_diff(text: str) -> dict:
+    """git diff --unified=0 -> {path: [(start_line, end_line), ...]}.
+
+    Ported from ~/Projects/scripts/magellan-diff (same logic, kept in-package
+    so every magellan call below gets its own receipt).
+    """
+    files: dict[str, list] = {}
+    current = None
+    for line in text.splitlines():
+        if line.startswith("+++ b/"):
+            current = line[6:]
+            files.setdefault(current, [])
+        elif line.startswith("+++ /dev/null"):
+            current = None  # deleted file
+        elif line.startswith("@@") and current is not None:
+            m = _HUNK.match(line)
+            if m:
+                start = int(m.group(1))
+                count = int(m.group(2) or "1")
+                if count > 0:
+                    files[current].append((start, start + count - 1))
+    return {f: ranges for f, ranges in files.items() if ranges}
+
+
+def _strip_volatile(node):
+    if isinstance(node, dict):
+        return {
+            k: _strip_volatile(v)
+            for k, v in node.items()
+            if k not in VOLATILE_JSON_KEYS
+        }
+    if isinstance(node, list):
+        return [_strip_volatile(v) for v in node]
+    return node
+
+
+def _tail(text: str, limit: int = 2000) -> tuple[str, bool]:
+    if len(text) <= limit:
+        return text, False
+    return f"[...{len(text) - limit} chars elided...]\n" + text[-limit:], True
+
+
+class Kernel:
+    """The connector. Construct via connect(), not directly."""
+
+    def __init__(
+        self,
+        *,
+        db: Path,
+        project: str,
+        cwd: str,
+        atheneum_db: Path,
+        timeout: int,
+        gate_timeout: int,
+    ):
+        self._db = Path(db)
+        self._project = project
+        self._cwd = str(cwd)
+        self._atheneum_db = Path(atheneum_db)
+        self._timeout = timeout
+        self._gate_timeout = gate_timeout
+        head = run_command(["git", "rev-parse", "HEAD"], self._cwd, 10)
+        self._git_head = (
+            head.stdout.strip() if head.returncode == 0 else None
+        )
+
+    # -- introspection ----------------------------------------------------
+
+    @property
+    def db(self) -> Path:
+        return self._db
+
+    @property
+    def project(self) -> str:
+        return self._project
+
+    @property
+    def verbs(self) -> dict:
+        return dict(VERBS)
+
+    def __getattr__(self, name: str):
+        # Errors teach: unknown attributes list the valid verbs with usage.
+        if name.startswith("_"):
+            raise AttributeError(name)
+        close = difflib.get_close_matches(name, VERBS, n=1)
+        hint = f" Did you mean '{close[0]}'?" if close else ""
+        usage = "\n".join(f"  {line}" for line in VERBS.values())
+        raise UnknownVerbError(
+            f"Unknown verb {name!r}.{hint}\nValid verbs:\n{usage}"
+        )
+
+    def __repr__(self) -> str:
+        return f"<Kernel project={self._project!r} db={self._db}>"
+
+    # -- plumbing ---------------------------------------------------------
+
+    def _dbs(self) -> dict:
+        return {"magellan": str(self._db), "atheneum": str(self._atheneum_db)}
+
+    def _run(self, argv: list[str], receipts: list, cwd=None, timeout=None) -> CommandReceipt:
+        receipt = run_command(argv, cwd or self._cwd, timeout or self._timeout)
+        receipts.append(receipt)
+        return receipt
+
+    def _magellan(self, args: list[str], receipts: list, cwd=None) -> tuple[dict | None, CommandReceipt]:
+        receipt = self._run(
+            ["magellan", *args, "--db", str(self._db), "--output", "json"],
+            receipts,
+            cwd=cwd,
+        )
+        return parse_tool_json(receipt.stdout), receipt
+
+    # -- verbs ------------------------------------------------------------
+
+    def investigate(self, symbol: str, budget: int = 400, path: str | None = None) -> Response:
+        """One call -> definition + callers + callees packet."""
+        receipts: list = []
+        find_args = ["find", "--name", symbol]
+        if path:
+            find_args += ["--path", path]
+        found, receipt = self._magellan(find_args, receipts)
+        matches = (found or {}).get("data", {}).get("matches", [])
+
+        if found is None or receipt.returncode != 0:
+            payload = {
+                "symbol": symbol,
+                "found": False,
+                "error": "magellan find failed",
+                "stderr_tail": _tail(receipt.stderr, 400)[0],
+            }
+        elif not matches:
+            payload = {
+                "symbol": symbol,
+                "found": False,
+                "guidance": "no symbol with this name in the index. Try a "
+                "different spelling, or k.recall(topic) for prior knowledge.",
+            }
+        elif len(matches) > 1 and not path:
+            payload = {
+                "symbol": symbol,
+                "found": True,
+                "ambiguous": True,
+                "candidates": [
+                    {
+                        "name": m["name"],
+                        "kind": m.get("kind"),
+                        "file": m.get("span", {}).get("file_path"),
+                        "line": m.get("span", {}).get("start_line"),
+                        "symbol_id": m.get("symbol_id"),
+                    }
+                    for m in matches
+                ],
+                "guidance": "ambiguous name. Re-call k.investigate(symbol, "
+                "path=<file from candidates>) to pick one.",
+            }
+        else:
+            m = matches[0]
+            span = m.get("span", {})
+            file_path = span.get("file_path")
+            refs = {}
+            for direction, label in (("in", "callers"), ("out", "callees")):
+                data, _ = self._magellan(
+                    [
+                        "refs",
+                        "--name", symbol,
+                        "--symbol-id", m["symbol_id"],
+                        "--path", file_path,
+                        "--direction", direction,
+                    ],
+                    receipts,
+                )
+                refs[label] = [
+                    {
+                        "name": r.get("referenced_symbol"),
+                        "kind": r.get("reference_kind"),
+                        "file": r.get("span", {}).get("file_path"),
+                        "line": r.get("span", {}).get("start_line"),
+                    }
+                    for r in (data or {}).get("data", {}).get("references", [])
+                ]
+            payload = {
+                "symbol": symbol,
+                "found": True,
+                "ambiguous": False,
+                "symbol_id": m.get("symbol_id"),
+                "kind": m.get("kind"),
+                "file": file_path,
+                "lines": [span.get("start_line"), span.get("end_line")],
+                "callers": refs["callers"],
+                "callees": refs["callees"],
+                "caller_count": len(refs["callers"]),
+                "callee_count": len(refs["callees"]),
+            }
+        return make_response(
+            "investigate", payload, receipts, self._dbs(), self._git_head, budget
+        )
+
+    def impact(self, symbol: str, depth: int = 3, budget: int = 400) -> Response:
+        """Blast radius: who breaks if this symbol changes (impact) and what
+        this symbol touches (affected)."""
+        receipts: list = []
+        sections = {}
+        for sub in ("impact", "affected"):
+            data, receipt = self._magellan(
+                ["context", sub, "--name", symbol, "--depth", str(depth)],
+                receipts,
+            )
+            records = (data or {}).get("data", {}).get("records", [])
+            sections[sub] = [
+                {
+                    "depth": r.get("depth"),
+                    "name": r.get("name"),
+                    "file": r.get("file"),
+                    "line": r.get("line"),
+                }
+                for r in records
+            ]
+            if data is None:
+                sections[f"{sub}_error"] = _tail(receipt.stderr, 300)[0]
+        payload = {
+            "symbol": symbol,
+            "depth": depth,
+            "impact": sections["impact"],
+            "affected": sections["affected"],
+            "impact_count": len(sections["impact"]),
+            "affected_count": len(sections["affected"]),
+            "files_touched": sorted(
+                {r["file"] for r in sections["impact"] + sections["affected"] if r["file"]}
+            ),
+        }
+        if "impact_error" in sections:
+            payload["impact_error"] = sections["impact_error"]
+        return make_response(
+            "impact", payload, receipts, self._dbs(), self._git_head, budget
+        )
+
+    def map_hunks(self, hunks: dict, repo: str | None = None, depth: int = 2, budget: int = 600) -> Response:
+        """Changed-line ranges -> changed symbols -> blast radius -> read set.
+
+        Public so the mapping stage is testable without manufacturing git
+        state; review_changes composes git diff with this.
+        """
+        repo = repo or self._cwd
+        receipts: list = []
+        changed: dict[tuple, dict] = {}
+        nonsymbol_files = []
+        for path, ranges in sorted(hunks.items()):
+            data, _ = self._magellan(["query", "--file", path], receipts, cwd=repo)
+            symbols = (data or {}).get("data", {}).get("symbols", [])
+            hit = False
+            for lo, hi in ranges:
+                for s in symbols:
+                    span = s.get("span", {})
+                    if span.get("start_line", 0) <= hi and span.get("end_line", 0) >= lo:
+                        changed[(path, s["name"])] = {
+                            "file": path,
+                            "symbol": s["name"],
+                            "kind": s.get("kind", "?"),
+                            "line": span.get("start_line"),
+                        }
+                        hit = True
+            if not hit:
+                nonsymbol_files.append(path)
+
+        blast: dict[str, set] = {}
+        for entry in changed.values():
+            data, _ = self._magellan(
+                ["context", "impact", "--name", entry["symbol"], "--depth", str(depth)],
+                receipts,
+                cwd=repo,
+            )
+            for rec in (data or {}).get("data", {}).get("records", []):
+                blast.setdefault(rec["file"], set()).add(
+                    f"{rec['name']}:{rec['line']} (depth {rec['depth']})"
+                )
+        read_set = sorted(set(blast) | {e["file"] for e in changed.values()})
+        payload = {
+            "repo": repo,
+            "changed_symbols": list(changed.values()),
+            "non_symbol_changes": nonsymbol_files,
+            "blast_radius": {f: sorted(v) for f, v in sorted(blast.items())},
+            "read_only_these_files": read_set,
+            "note": "everything outside read_only_these_files is unaffected "
+            "by this change; do not read it.",
+        }
+        return make_response(
+            "map_hunks", payload, receipts, self._dbs(), self._git_head, budget
+        )
+
+    def review_changes(
+        self,
+        repo: str | None = None,
+        depth: int = 2,
+        staged: bool = False,
+        budget: int = 600,
+    ) -> Response:
+        """git diff of the working tree -> changed symbols -> blast radius."""
+        repo = repo or self._cwd
+        receipts: list = []
+        argv = ["git", "diff", "--unified=0"] + (["--staged"] if staged else [])
+        diff = self._run(argv, receipts, cwd=repo)
+        if diff.returncode != 0:
+            payload = {
+                "status": "error",
+                "error": "git diff failed (no commits yet? not a git repo?)",
+                "stderr_tail": _tail(diff.stderr, 400)[0],
+            }
+            return make_response(
+                "review_changes", payload, receipts, self._dbs(), self._git_head, budget
+            )
+        hunks = parse_diff(diff.stdout)
+        if not hunks:
+            payload = {
+                "status": "no_changes",
+                "note": "no added/modified lines in git diff; nothing to "
+                "review. This is an observation about the working tree, not "
+                "a skipped check.",
+            }
+            return make_response(
+                "review_changes", payload, receipts, self._dbs(), self._git_head, budget
+            )
+        mapped = self.map_hunks(hunks, repo=repo, depth=depth, budget=budget)
+        mapped.payload["status"] = "ok"
+        mapped.payload["diff_receipt_index"] = 0
+        return make_response(
+            "review_changes",
+            mapped.payload,
+            receipts + mapped.provenance.commands,
+            self._dbs(),
+            self._git_head,
+            budget,
+        )
+
+    def verify(self, scope: str = "narrow", repo: str | None = None, budget: int = 2000) -> Response:
+        """The only path to 'done'. Runs the standard gate and returns a
+        verdict backed by receipts. Full raw output lives in
+        response.provenance.commands; the payload carries tails only."""
+        repo = str(repo or self._cwd)
+        receipts: list = []
+        if not (Path(repo) / "Cargo.toml").exists():
+            payload = {
+                "gate_applicable": False,
+                "verdict": "no_gate",
+                "reason": f"no Cargo.toml in {repo}; the standard gate "
+                "(cargo fmt --check / cargo check / cargo test --lib) does "
+                "not apply. No success is claimed.",
+                "results": [],
+            }
+            return make_response(
+                "verify", payload, receipts, self._dbs(), self._git_head, budget
+            )
+        steps = [
+            ("fmt", ["cargo", "fmt", "--all", "--", "--check"]),
+            ("check", ["cargo", "check", "--all-targets"]),
+            (
+                "test",
+                ["cargo", "test", "--lib"]
+                if scope == "narrow"
+                else ["cargo", "test", "--all-targets"],
+            ),
+        ]
+        results = []
+        for name, argv in steps:
+            r = self._run(argv, receipts, cwd=repo, timeout=self._gate_timeout)
+            out_tail, out_cut = _tail(r.stdout)
+            err_tail, err_cut = _tail(r.stderr)
+            results.append(
+                {
+                    "step": name,
+                    "argv": list(r.argv),
+                    "returncode": r.returncode,
+                    "ok": r.returncode == 0,
+                    "timed_out": r.timed_out,
+                    "stdout_tail": out_tail,
+                    "stderr_tail": err_tail,
+                    "output_truncated": out_cut or err_cut,
+                    "raw_output": "see provenance.commands for this step",
+                }
+            )
+        payload = {
+            "gate_applicable": True,
+            "scope": scope,
+            "repo": repo,
+            "verdict": "pass" if all(r["ok"] for r in results) else "fail",
+            "results": results,
+        }
+        return make_response(
+            "verify", payload, receipts, self._dbs(), self._git_head, budget
+        )
+
+    def recall(self, topic: str, budget: int = 300) -> Response:
+        """atheneum first: prior discoveries and decision threads are cheaper
+        than re-derivation."""
+        receipts: list = []
+        if not self._atheneum_db.exists():
+            payload = {
+                "topic": topic,
+                "available": False,
+                "reason": f"no atheneum DB at {self._atheneum_db}; memory "
+                "recall is unavailable. Nothing was recalled — do not treat "
+                "this as 'no prior knowledge exists'.",
+            }
+            return make_response(
+                "recall", payload, receipts, self._dbs(), self._git_head, budget
+            )
+        search = self._run(
+            ["atheneum", "search", str(self._atheneum_db), topic,
+             "--k", "8", "--max-tokens", str(budget)],
+            receipts,
+        )
+        parsed = parse_tool_json(search.stdout)
+        results = [
+            {
+                "id": r.get("id"),
+                "kind": r.get("kind"),
+                "name": r.get("name"),
+                "score": r.get("score"),
+            }
+            for r in (parsed or {}).get("results", [])
+        ]
+        thread = self._run(
+            ["atheneum", "thread", str(self._atheneum_db), topic,
+             "--tokens", str(budget)],
+            receipts,
+        )
+        payload = {
+            "topic": topic,
+            "available": True,
+            "results": results,
+            "thread": thread.stdout if thread.returncode == 0 else "",
+            "thread_note": "decision-chain walk (markdown)"
+            if thread.returncode == 0
+            else f"thread walk failed: {_tail(thread.stderr, 200)[0]}",
+        }
+        return make_response(
+            "recall", payload, receipts, self._dbs(), self._git_head, budget
+        )
+
+    def rerun(self, receipt, budget: int = 400) -> Response:
+        """Re-execute a recorded command and diff against the original.
+
+        Accepts a CommandReceipt or a dict with argv/cwd/stdout/returncode
+        (e.g. receipt.to_dict() or an entry from provenance.commands).
+        Comparison is structural JSON when both outputs parse, with
+        per-run volatile keys (execution_id, timestamp) stripped — that
+        normalization is declared, not hidden.
+        """
+        if isinstance(receipt, CommandReceipt):
+            argv, cwd = list(receipt.argv), receipt.cwd
+            orig_stdout, orig_rc = receipt.stdout, receipt.returncode
+        elif isinstance(receipt, dict):
+            argv = list(receipt["argv"])
+            cwd = receipt.get("cwd") or self._cwd
+            orig_stdout = receipt.get("stdout", "")
+            orig_rc = receipt.get("returncode")
+        else:
+            raise KernelError(
+                "rerun expects a CommandReceipt or a dict with argv/cwd/"
+                "stdout/returncode; got " + type(receipt).__name__
+            )
+        receipts: list = []
+        new = self._run(argv, receipts, cwd=cwd)
+
+        old_json, new_json = parse_tool_json(orig_stdout), parse_tool_json(new.stdout)
+        if old_json is not None and new_json is not None:
+            identical = _strip_volatile(old_json) == _strip_volatile(new_json)
+            method = (
+                "json-structural (volatile per-run keys stripped: "
+                + ", ".join(sorted(VOLATILE_JSON_KEYS)) + ")"
+            )
+            old_cmp = json.dumps(_strip_volatile(old_json), indent=1, sort_keys=True)
+            new_cmp = json.dumps(_strip_volatile(new_json), indent=1, sort_keys=True)
+        else:
+            identical = orig_stdout == new.stdout
+            method = "byte-exact (outputs were not JSON)"
+            old_cmp, new_cmp = orig_stdout, new.stdout
+
+        payload = {
+            "argv": argv,
+            "identical": identical and orig_rc == new.returncode,
+            "comparison": method,
+            "returncode": {"original": orig_rc, "rerun": new.returncode},
+        }
+        if not payload["identical"]:
+            diff = "\n".join(
+                difflib.unified_diff(
+                    old_cmp.splitlines(), new_cmp.splitlines(), lineterm="", n=1
+                )
+            )
+            payload["diff_excerpt"] = diff[:1500]
+            payload["note"] = (
+                "outputs differ; do not accept the original "
+                "claim without investigating the difference."
+            )
+        return make_response(
+            "rerun", payload, receipts, self._dbs(), self._git_head, budget
+        )

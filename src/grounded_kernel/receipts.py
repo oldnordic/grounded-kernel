@@ -1,0 +1,108 @@
+"""Command execution and receipts.
+
+Every external command the kernel runs produces a CommandReceipt: exact argv,
+cwd, return code, full raw stdout/stderr, timestamp, duration. Receipts are
+the anchor of the honesty pillar — a verdict is only as good as the receipt
+behind it, and `Kernel.rerun` re-executes them.
+"""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import time
+from dataclasses import dataclass
+from datetime import datetime, timezone
+
+from .errors import KernelError
+
+
+@dataclass(frozen=True)
+class CommandReceipt:
+    """Immutable record of one executed external command."""
+
+    argv: tuple[str, ...]
+    cwd: str
+    returncode: int
+    stdout: str
+    stderr: str
+    started_at: str  # ISO-8601 UTC
+    duration_ms: int
+    timed_out: bool = False
+
+    def to_dict(self) -> dict:
+        return {
+            "argv": list(self.argv),
+            "cwd": self.cwd,
+            "returncode": self.returncode,
+            "stdout": self.stdout,
+            "stderr": self.stderr,
+            "started_at": self.started_at,
+            "duration_ms": self.duration_ms,
+            "timed_out": self.timed_out,
+        }
+
+
+def _as_text(value) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, bytes):
+        return value.decode("utf-8", errors="replace")
+    return value
+
+
+def run_command(argv: list[str], cwd: str, timeout: int) -> CommandReceipt:
+    """Run argv with a hard timeout. Never raises for a non-zero exit.
+
+    Raises KernelError only when the executable itself is missing, because
+    that is a harness/environment bug the caller must fix, not a result.
+    A timeout is a *result*, recorded honestly on the receipt.
+    """
+    started = datetime.now(timezone.utc)
+    t0 = time.monotonic()
+    try:
+        proc = subprocess.run(
+            argv, cwd=cwd, capture_output=True, text=True, timeout=timeout
+        )
+        return CommandReceipt(
+            argv=tuple(argv),
+            cwd=str(cwd),
+            returncode=proc.returncode,
+            stdout=proc.stdout,
+            stderr=proc.stderr,
+            started_at=started.isoformat(),
+            duration_ms=int((time.monotonic() - t0) * 1000),
+        )
+    except subprocess.TimeoutExpired as exc:
+        return CommandReceipt(
+            argv=tuple(argv),
+            cwd=str(cwd),
+            returncode=-1,
+            stdout=_as_text(exc.stdout),
+            stderr=_as_text(exc.stderr)
+            + f"\n[grounded-kernel] TIMEOUT after {timeout}s; output above is partial.",
+            started_at=started.isoformat(),
+            duration_ms=int((time.monotonic() - t0) * 1000),
+            timed_out=True,
+        )
+    except FileNotFoundError as exc:
+        raise KernelError(
+            f"required CLI not found on PATH: {argv[0]!r} ({exc}). "
+            "The kernel orchestrates real local CLIs; install it or fix PATH."
+        ) from exc
+
+
+def parse_tool_json(stdout: str):
+    """Parse JSON out of a tool's stdout, tolerating banner lines.
+
+    magellan prints a `Using SQLite backend: ...` banner before its JSON
+    envelope; atheneum may print pretty-printed JSON. Returns the parsed
+    object, or None if no JSON value is present.
+    """
+    for i, ch in enumerate(stdout):
+        if ch in "{[":
+            try:
+                return json.JSONDecoder().raw_decode(stdout[i:])[0]
+            except json.JSONDecodeError:
+                continue
+    return None

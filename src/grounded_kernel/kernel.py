@@ -7,9 +7,10 @@ recall / rerun), NOT from CLI flag lists. Defaults are policy: unified DB
 paths, depth limits, gate order.
 
 v0 scope (per dispatch): connect + investigate / impact / review_changes /
-verify / recall / rerun / audit_deliverables (the auditor's deterministic
-floor). NOT in v0 (v0.2+, room left in the architecture): LLM auditor
-subagents, k.learn_skill, k.record, ledger hash-chaining.
+verify / recall / rerun / audit_deliverables + audit_security (the auditor
+pair's deterministic floor). NOT in v0 (v0.2+, room left in the
+architecture): LLM auditor subagents, k.learn_skill, k.record, ledger
+hash-chaining.
 """
 
 from __future__ import annotations
@@ -40,6 +41,7 @@ VERBS = {
     "recall": "k.recall(topic, budget=300) — atheneum search + decision-thread walk, with provenance",
     "rerun": "k.rerun(receipt) — re-execute a recorded command and diff the result (subagent-check protocol)",
     "audit_deliverables": "k.audit_deliverables(path, claims=None, budget=1200) — deterministic floor: banned-pattern scan + cargo test re-execution + claim re-execution; PASS/FAIL/INCONCLUSIVE with receipts",
+    "audit_security": "k.audit_security(path, budget=1200) — deterministic floor of the security auditor: secret scan (masked, never raw values) + dangerous-call scan + dependency-manifest deltas; PASS/FAIL/INCONCLUSIVE with receipts",
 }
 
 
@@ -611,3 +613,13 @@ class Kernel:
         from .audit import audit_deliverables as _audit
 
         return _audit(self, path, claims=claims, budget=budget)
+
+    def audit_security(self, path: str, budget: int = 1200) -> Response:
+        """Deterministic floor of the security auditor: secret scan
+        (gitleaks-class regexes, values masked), dangerous-call scan
+        (WARNING-level), dependency-manifest deltas (WARNING-level).
+        Verdicts PASS / FAIL / INCONCLUSIVE, each check backed by receipts.
+        See audit_security.py."""
+        from .audit_security import audit_security as _audit
+
+        return _audit(self, path, budget=budget)

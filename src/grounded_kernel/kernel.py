@@ -44,6 +44,10 @@ VERBS = {
     "audit_security": "k.audit_security(path, budget=1200) — deterministic floor of the security auditor: secret scan (masked, never raw values) + dangerous-call scan + dependency-manifest deltas; PASS/FAIL/INCONCLUSIVE with receipts",
     "ledger_append": "k.ledger_append(session_id, kind, verdict, payload, receipts, budget=400) — append entry to the hash-chained verdict ledger",
     "ledger_verify": "k.ledger_verify(session_id, budget=400) — verify a session's hash-chained verdict ledger (PASS/FAIL/INCONCLUSIVE)",
+    "learn_skill": "k.learn_skill(name, recipe, receipts, budget=400) — capture a novel command sequence as a new callable skill",
+    "verify_skill": "k.verify_skill(name, budget=400) — runs the skill's recipe end-to-end against the real kernel",
+    "list_skills": "k.list_skills(budget=400) — typed payload listing skills with status/confidence/last_verified",
+    "run_skill": "k.run_skill(name, budget=400) — runs verified skills step-by-step through the kernel",
 }
 
 
@@ -643,3 +647,23 @@ class Kernel:
         """Verify the hash chain of a session's verdict ledger."""
         from .ledger import ledger_verify as _verify
         return _verify(self, session_id, budget=budget)
+
+    def learn_skill(self, name: str, recipe: list[dict], receipts: list, budget: int = 400) -> Response:
+        """Capture a novel command sequence as a new callable skill."""
+        from .skills import learn_skill as _learn
+        return _learn(self, name, recipe, receipts, budget=budget)
+
+    def verify_skill(self, name: str, budget: int = 400) -> Response:
+        """Run the skill's recipe end-to-end to verify it."""
+        from .skills import verify_skill as _verify
+        return _verify(self, name, budget=budget)
+
+    def list_skills(self, budget: int = 400) -> Response:
+        """List learned skills."""
+        from .skills import list_skills as _list
+        return _list(self, budget=budget)
+
+    def run_skill(self, name: str, budget: int = 400) -> Response:
+        """Run a verified skill step-by-step."""
+        from .skills import run_skill as _run
+        return _run(self, name, budget=budget)

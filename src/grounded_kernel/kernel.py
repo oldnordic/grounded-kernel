@@ -48,6 +48,9 @@ VERBS = {
     "verify_skill": "k.verify_skill(name, budget=400) — runs the skill's recipe end-to-end against the real kernel",
     "list_skills": "k.list_skills(budget=400) — typed payload listing skills with status/confidence/last_verified",
     "run_skill": "k.run_skill(name, budget=400) — runs verified skills step-by-step through the kernel",
+    "audit_pair": "k.audit_pair(path, task_statement, claims=None, budget=1200) — LLM auditor pair (adversarial, evolving over floor)",
+    "record_review": "k.record_review(audit_id, reviewer, verdict, reasoning, budget=400) — Records an LLM auditor review",
+    "record_cheat": "k.record_cheat(description, signature, evidence_receipts, budget=400) — Adds a detection signature to the library",
 }
 
 
@@ -667,3 +670,37 @@ class Kernel:
         """Run a verified skill step-by-step."""
         from .skills import run_skill as _run
         return _run(self, name, budget=budget)
+
+    def audit_pair(
+        self,
+        path: str,
+        task_statement: str,
+        claims: list[dict] | None = None,
+        budget: int = 1200,
+    ) -> Response:
+        """Run the adversarial LLM auditor pair with a cheat signature scan."""
+        from .auditor_pair import audit_pair as _audit
+        return _audit(self, path, task_statement, claims=claims, budget=budget)
+
+    def record_review(
+        self,
+        audit_id: str,
+        reviewer: str,
+        verdict: str,
+        reasoning: str,
+        budget: int = 400,
+    ) -> Response:
+        """Record an LLM auditor's review and enforce the acceptance rule."""
+        from .auditor_pair import record_review as _record
+        return _record(self, audit_id, reviewer, verdict, reasoning, budget=budget)
+
+    def record_cheat(
+        self,
+        description: str,
+        signature: str,
+        evidence_receipts: list[str],
+        budget: int = 400,
+    ) -> Response:
+        """Add a detection signature to the evolving cheat library."""
+        from .auditor_pair import record_cheat as _record
+        return _record(self, description, signature, evidence_receipts, budget=budget)

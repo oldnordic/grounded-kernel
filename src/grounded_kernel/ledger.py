@@ -1,0 +1,280 @@
+"""Verdict ledger. Append-only, hash-chained."""
+
+from __future__ import annotations
+
+import json
+import hashlib
+from datetime import datetime, timezone
+from typing import TYPE_CHECKING
+
+from .receipts import CommandReceipt, parse_tool_json
+from .responses import make_response
+
+if TYPE_CHECKING:
+    from .kernel import Kernel
+
+
+def _hash_receipt(receipt: CommandReceipt | dict) -> str:
+    """Compute a deterministic hash for a command receipt."""
+    if isinstance(receipt, CommandReceipt):
+        d = receipt.to_dict()
+    else:
+        d = receipt
+
+    # Use sort_keys=True and compact separators to ensure a canonical JSON representation
+    canonical = json.dumps(d, separators=(",", ":"), sort_keys=True)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _compute_entry_hash(entry_dict: dict) -> str:
+    """Compute the entry_hash over all fields except entry_hash itself."""
+    d = {k: v for k, v in entry_dict.items() if k != "entry_hash"}
+    canonical = json.dumps(d, separators=(",", ":"), sort_keys=True)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _ledger_key(session_id: str) -> str:
+    return f"ledger_{session_id}"
+
+
+def _fetch_chain(
+    kernel: Kernel, session_id: str
+) -> tuple[list[dict], CommandReceipt | None]:
+    """Fetch the ledger chain for a session. Returns (chain, receipt)."""
+    if not kernel._atheneum_db.exists():
+        return [], None
+
+    receipts: list = []
+    receipt = kernel._run(
+        [
+            "atheneum",
+            "memory-get",
+            str(kernel._atheneum_db),
+            _ledger_key(session_id),
+            "--scope",
+            "session",
+        ],
+        receipts,
+    )
+
+    if receipt.returncode != 0:
+        return [], receipt
+
+    parsed = parse_tool_json(receipt.stdout)
+    if not parsed:
+        return [], receipt
+
+    items = parsed.get("items", [])
+    if not items:
+        return [], receipt
+
+    content_str = items[0].get("data", {}).get("content")
+    if not content_str:
+        return [], receipt
+
+    try:
+        chain = json.loads(content_str)
+        if isinstance(chain, list):
+            return chain, receipt
+    except json.JSONDecodeError:
+        pass
+
+    return [], receipt
+
+
+def ledger_append(
+    kernel: Kernel,
+    session_id: str,
+    kind: str,
+    verdict: str | None,
+    payload: dict,
+    receipts: list,
+    budget: int = 400,
+):
+    """Append a new entry to the hash-chained ledger for a session."""
+    chain, fetch_receipt = _fetch_chain(kernel, session_id)
+    out_receipts = [fetch_receipt] if fetch_receipt else []
+
+    if not chain:
+        seq = 0
+        prev_hash = "0" * 64
+    else:
+        last = chain[-1]
+        seq = last["sequence"] + 1
+        prev_hash = last["entry_hash"]
+
+    receipt_hashes = [_hash_receipt(r) for r in receipts]
+
+    entry = {
+        "session_id": session_id,
+        "sequence": seq,
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "kind": kind,
+        "verdict": verdict,
+        "payload": payload,
+        "receipt_hashes": receipt_hashes,
+        "prev_hash": prev_hash,
+    }
+    entry["entry_hash"] = _compute_entry_hash(entry)
+
+    chain.append(entry)
+
+    if kernel._atheneum_db.exists():
+        store_receipt = kernel._run(
+            [
+                "atheneum",
+                "memory-store",
+                str(kernel._atheneum_db),
+                _ledger_key(session_id),
+                json.dumps(chain),
+                "--scope",
+                "session",
+            ],
+            out_receipts,
+        )
+
+        parsed = parse_tool_json(store_receipt.stdout)
+        if parsed is None or store_receipt.returncode != 0:
+            err_payload = {
+                "available": True,
+                "error": "atheneum CLI failed to store ledger",
+                "returncode": store_receipt.returncode,
+                "stderr_tail": store_receipt.stderr[-300:]
+                if len(store_receipt.stderr) > 300
+                else store_receipt.stderr,
+            }
+            return make_response(
+                "ledger_append",
+                err_payload,
+                out_receipts,
+                kernel._dbs(),
+                kernel._git_head,
+                budget,
+            )
+    else:
+        err_payload = {
+            "available": False,
+            "reason": f"no atheneum DB at {kernel._atheneum_db}; ledger is unavailable.",
+        }
+        return make_response(
+            "ledger_append",
+            err_payload,
+            out_receipts,
+            kernel._dbs(),
+            kernel._git_head,
+            budget,
+        )
+
+    success_payload = {
+        "available": True,
+        "session_id": session_id,
+        "appended": True,
+        "sequence": seq,
+        "entry_hash": entry["entry_hash"],
+    }
+    return make_response(
+        "ledger_append",
+        success_payload,
+        out_receipts,
+        kernel._dbs(),
+        kernel._git_head,
+        budget,
+    )
+
+
+def ledger_verify(kernel: Kernel, session_id: str, budget: int = 400):
+    """Verify the integrity of a session's hash-chained ledger."""
+    out_receipts = []
+
+    if not kernel._atheneum_db.exists():
+        err_payload = {
+            "available": False,
+            "reason": f"no atheneum DB at {kernel._atheneum_db}; ledger verify is unavailable.",
+        }
+        return make_response(
+            "ledger_verify", err_payload, out_receipts, kernel._dbs(), kernel._git_head, budget
+        )
+
+    chain, receipt = _fetch_chain(kernel, session_id)
+    if receipt:
+        out_receipts.append(receipt)
+
+    if receipt and receipt.returncode != 0 and "not found" not in receipt.stderr.lower():
+        err_payload = {
+            "available": True,
+            "error": "atheneum CLI failed to fetch ledger",
+            "stderr_tail": receipt.stderr[-300:]
+            if len(receipt.stderr) > 300
+            else receipt.stderr,
+        }
+        return make_response(
+            "ledger_verify", err_payload, out_receipts, kernel._dbs(), kernel._git_head, budget
+        )
+
+    if not chain:
+        inconclusive_payload = {
+            "available": True,
+            "session_id": session_id,
+            "verdict": "INCONCLUSIVE",
+            "reason": "unknown or empty session chain",
+        }
+        return make_response(
+            "ledger_verify",
+            inconclusive_payload,
+            out_receipts,
+            kernel._dbs(),
+            kernel._git_head,
+            budget,
+        )
+
+    expected_prev = "0" * 64
+    expected_seq = 0
+
+    for i, entry in enumerate(chain):
+        if entry["sequence"] != expected_seq:
+            fail_payload = {
+                "available": True,
+                "session_id": session_id,
+                "verdict": "FAIL",
+                "reason": f"sequence gap detected at index {i}: expected {expected_seq}, got {entry['sequence']}",
+            }
+            return make_response(
+                "ledger_verify", fail_payload, out_receipts, kernel._dbs(), kernel._git_head, budget
+            )
+
+        if entry["prev_hash"] != expected_prev:
+            fail_payload = {
+                "available": True,
+                "session_id": session_id,
+                "verdict": "FAIL",
+                "reason": f"broken prev_hash linkage at index {i} (seq {entry['sequence']})",
+            }
+            return make_response(
+                "ledger_verify", fail_payload, out_receipts, kernel._dbs(), kernel._git_head, budget
+            )
+
+        computed_hash = _compute_entry_hash(entry)
+        if entry["entry_hash"] != computed_hash:
+            fail_payload = {
+                "available": True,
+                "session_id": session_id,
+                "verdict": "FAIL",
+                "reason": f"hash mismatch at index {i} (seq {entry['sequence']}): tampered data",
+            }
+            return make_response(
+                "ledger_verify", fail_payload, out_receipts, kernel._dbs(), kernel._git_head, budget
+            )
+
+        expected_prev = computed_hash
+        expected_seq += 1
+
+    pass_payload = {
+        "available": True,
+        "session_id": session_id,
+        "verdict": "PASS",
+        "reason": "chain verified successfully",
+        "entries": len(chain),
+    }
+    return make_response(
+        "ledger_verify", pass_payload, out_receipts, kernel._dbs(), kernel._git_head, budget
+    )

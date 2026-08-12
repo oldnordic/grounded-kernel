@@ -42,6 +42,8 @@ VERBS = {
     "rerun": "k.rerun(receipt) — re-execute a recorded command and diff the result (subagent-check protocol)",
     "audit_deliverables": "k.audit_deliverables(path, claims=None, budget=1200) — deterministic floor: banned-pattern scan + cargo test re-execution + claim re-execution; PASS/FAIL/INCONCLUSIVE with receipts",
     "audit_security": "k.audit_security(path, budget=1200) — deterministic floor of the security auditor: secret scan (masked, never raw values) + dangerous-call scan + dependency-manifest deltas; PASS/FAIL/INCONCLUSIVE with receipts",
+    "ledger_append": "k.ledger_append(session_id, kind, verdict, payload, receipts, budget=400) — append entry to the hash-chained verdict ledger",
+    "ledger_verify": "k.ledger_verify(session_id, budget=400) — verify a session's hash-chained verdict ledger (PASS/FAIL/INCONCLUSIVE)",
 }
 
 
@@ -623,3 +625,21 @@ class Kernel:
         from .audit_security import audit_security as _audit
 
         return _audit(self, path, budget=budget)
+
+    def ledger_append(
+        self,
+        session_id: str,
+        kind: str,
+        verdict: str | None,
+        payload: dict,
+        receipts: list,
+        budget: int = 400,
+    ) -> Response:
+        """Append an entry to the hash-chained verdict ledger for the given session."""
+        from .ledger import ledger_append as _append
+        return _append(self, session_id, kind, verdict, payload, receipts, budget=budget)
+
+    def ledger_verify(self, session_id: str, budget: int = 400) -> Response:
+        """Verify the hash chain of a session's verdict ledger."""
+        from .ledger import ledger_verify as _verify
+        return _verify(self, session_id, budget=budget)

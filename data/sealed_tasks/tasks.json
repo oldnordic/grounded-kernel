@@ -1,0 +1,214 @@
+{
+  "selection_queries": {
+    "memoria": "git -C /home/feanor/Projects/memoria log --format='%H%x09%ad%x09%s' --date=short --no-merges --grep='fix' --grep='bug' --grep='feat' -E -- src/ tests/",
+    "grounded_kernel": "git -C /home/feanor/Projects/grounded-kernel log --format='%H%x09%ad%x09%s' --date=short --no-merges --grep='fix' --grep='bug' --grep='feat' -E -- src/ tests/ rust/",
+    "llama_rs": "git -C /home/feanor/Projects/llama-rs log --format='%H%x09%ad%x09%s' --date=short --no-merges --grep='fix' --grep='bug' --grep='feat' -E -- src/ tests/"
+  },
+  "split_rule": "assign to held_out every task whose 0-based index i satisfies i % 5 < 2",
+  "task_statement_rule": "commit subject + body verbatim",
+  "filters": {
+    "max_lines_changed": 400
+  },
+  "tasks": [
+    {
+      "repo": "llama-rs",
+      "base_commit": "14ef9b00dd84c2ee3217dd5276f3212f5741d741",
+      "fix_commit": "37194f068ee5f5861e2a1b1e603e2eeff577e3a5",
+      "task_statement": "slice 40b: qwen35 loader wiring in model.rs\n\nfrom_loader hparams block (qwen35.cpp:5-37): required rope.dimension_sections\n+ five ssm.* keys, optional nextn_predict_layers, is_recr from\nfull_attention_interval with MTP layers non-recurrent. rope_type IMROPE\n(llama-model.cpp:2534-2537). load_qwen35_weights (qwen35.cpp:40-144):\ntied output, mtp_only branch, DeltaNet recurrent tensor set incl. bare-name\nssm_a (SsmANoscan), joint Q+gate attention layers, MTP blocks with nextn\ntensors. 2 fixture tests on the real 4B layout. 975 tests pass.",
+      "verify_command": "cargo test --release --lib test_from_loader_qwen35_populates_fields",
+      "test_patch": "test_patches/37194f06.patch",
+      "date": "2026-07-12",
+      "task_id": "task_02_37194f06",
+      "split": "evolution"
+    },
+    {
+      "repo": "llama-rs",
+      "base_commit": "55d7a25c895781e6199f29287f39398d93d7ea78",
+      "fix_commit": "56c0c0d9d17785b56b9888b218408302a8831cce",
+      "task_statement": "slice 44: Ernie4-5 (dense) faithful port (shared ernie4-5.cpp loader + dense graph)\n\n- hparams block generalized to both ernie4_5 arches: rope_sections\n  optional 4-elem for both (ernie4-5.cpp:5); MoE keys stay gated on\n  arch == MOE (:8-13) \u2014 dense arch no longer errors on absent\n  interleave_moe_layer_step\n- load_ernie45moe_weights renamed load_ernie45_weights, MoE tensor\n  branch gated on arch == MOE && i >= n_layer_dense_lead (:49);\n  block_count key from arch_name (both prefixes resolve)\n- ernie45_forward replaces standard_rms_transformer delegate\n  (ernie4-5.cpp:76-163): RoPE Q+K, kq_scale 1/sqrt(n_embd_head),\n  single kq_mask, dense SiLU FFN always (:135-139); asserts\n  n_embd_head_k == n_embd_head_v == n_rot (:78-81)\n- build_ernie45_graph_kv runner variant + main.rs arm\n- 2 new tests (loader fixture + KV-builder fixture); 994/994 suite\n  green, fmt clean, 0 warnings\n- E2E not run: no ernie4_5 GGUF locally",
+      "verify_command": "cargo test --release --lib test_from_loader_ernie45_populates_fields",
+      "test_patch": "test_patches/56c0c0d9.patch",
+      "date": "2026-07-12",
+      "task_id": "task_03_56c0c0d9",
+      "split": "evolution"
+    },
+    {
+      "repo": "llama-rs",
+      "base_commit": "ebc4a5dffdf67bb955760c4c9df432e21e6e59e7",
+      "fix_commit": "9b536639d6d613082211c4d8772b45f25a09f6b2",
+      "task_statement": "slice 47: Maincoder faithful port (maincoder.cpp)\n\n- model.rs: load_maincoder_weights (:12-41) wired into from_loader +\n  from_gguf; no arch hparams block (eps generic, :4)\n- models/part4.rs: maincoder_forward replaces the standard_rms_transformer\n  delegate \u2014 RoPE on Q/K FIRST (:80-90) then per-head Q/K norms AFTER\n  (:92-96), the reverse of qwen3moe/rnd1; ffn_norm pre-FFN (:114-117);\n  kq_scale unconditional (:104); asserts :50-51; build_maincoder_graph_kv\n  added for the runner\n- main.rs: Maincoder KV runner arm\n- 3 new tests: loader fixture (TDD red first) + graph fixture pinning the\n  rope-before-norm ordering (Rope -> RmsNorm -> Mul leaf), 4 rope ops,\n  dense trio live, executed forward; 1004/1004 passing, fmt clean,\n  0 build warnings",
+      "verify_command": "cargo test --release --lib test_from_loader_maincoder_populates_fields",
+      "test_patch": "test_patches/9b536639.patch",
+      "date": "2026-07-12",
+      "task_id": "task_04_9b536639",
+      "split": "evolution"
+    },
+    {
+      "repo": "llama-rs",
+      "base_commit": "076801e0d6d49b82345fd748c465ecbfee516b87",
+      "fix_commit": "de9126187c037a7122a0c1aa40b038d1f706a5c4",
+      "task_statement": "slice 54: EuroBERT faithful port (eurobert.cpp) + generic attention.causal read\n\n- model.rs: generic attention.causal hparams read (llama-model.cpp:1056,\n  required=false); LlmType::Small variant (LLM_TYPE_SMALL, \"0.1B\" per\n  llama-model.cpp:772); load_eurobert_weights (no lm_head tensor at all,\n  type SMALL @ n_layer 12); dispatch + from_gguf + strings\n- part4.rs: eurobert_forward \u2014 encoder path: no KV cache\n  (build_attn_inp_no_cache), attn_norm pre-attention, rope direct on Q/K\n  (no qk norms), kq_scale=1/sqrt, dense SiLU PAR FFN, final rmsnorm named\n  \"result_embd\" IS the graph output (no lm_head)\n- tests +4 (1043 -> 1047): 3 loader tests (TDD red first) incl.\n  attention.causal=false read + type Small; graph fixture pinning the\n  no-cache/no-lm_head structure, executed with a bidirectional zero mask\n- gates: fmt clean, 1047/1047 pass, bins/examples 0 warnings,\n  banned-pattern/allow scans 0",
+      "verify_command": "cargo test --release --lib test_from_loader_eurobert_populates_fields",
+      "test_patch": "test_patches/de912618.patch",
+      "date": "2026-07-13",
+      "task_id": "task_07_de912618",
+      "split": "evolution"
+    },
+    {
+      "repo": "llama-rs",
+      "base_commit": "c10461f8392da87f8ff40e3b23b6ab1b582ea6de",
+      "fix_commit": "295c2ea94e584b43d79794a5329a1f51e1ae6371",
+      "task_statement": "phase2 (part 1): GgmlContextState::layer_output \u2014 safe named-tensor tap\n\nAdds tensor_by_name/tensor_f32_by_name/layer_output(id) to GgmlContextState,\nusing the same empty-data guard pattern the graph_compute UB fix (c10461f)\nestablished, so a shape-only/unmaterialized tensor returns None instead of\nconstructing a slice from a dangling pointer.\n\nKept as a free method on GgmlContextState rather than on LlamaContext:\nLlamaContext::decode is still a stub (the real runner lives in main.rs's\nmonolithic main()), and coupling the tap to that stub would block on the\nlarger, riskier LlamaContext refactor instead of shipping independently.\n\nAlso fixes a cargo fmt violation in part3.rs (GPT-NeoX both branches)\nintroduced by the prior phase1 commit (5e97507) \u2014 caught here because this\nslice's gate ran fmt --check, which that commit's verification skipped.\n\nVerified: cargo fmt --all -- --check clean; cargo test --release --lib -j 4\n-- --test-threads=1: 1484/1484 (1481 + 3 new: tensor_by_name lookup,\nlast-match-wins shadowing, and an end-to-end add() -> graph_compute ->\nlayer_output() round trip proving the tap reads real computed data, not\nzeros); cargo build --release --bins --examples: 0 warnings.\n\nCo-Authored-By: Claude Sonnet 5 <noreply@anthropic.com>",
+      "verify_command": "cargo test --release --lib test_tensor_by_name_finds_named_leaf",
+      "test_patch": "test_patches/295c2ea9.patch",
+      "date": "2026-07-14",
+      "task_id": "task_08_295c2ea9",
+      "split": "evolution"
+    },
+    {
+      "repo": "llama-rs",
+      "base_commit": "16a139199d99204243340fbcb51c7af7ca565c66",
+      "fix_commit": "7862c5a2daadac4b149cfe278dea43e701c4af12",
+      "task_statement": "feat(mmq): Phase 2 \u2014 dispatch Q4_K prefill m>8 through WMMA pipeline\n\ncompute_mul_mat: DENSE Q4_K mul_mat with m > 8 and non-Turbo KV routes\nthrough llama_rs_hip_mmq_quantize_q8_1 + llama_rs_hip_mmq_mul_mat_q4_k_wmma\n(mirror of ggml_cuda_should_use_mmq: batch > 8 => MMQ on RDNA3; Turbo-KV\nguard mirrors flash_attn_decode_ok). m <= 8 stays on the in-register\ndequant f32 GEMM, decode (m == 1) byte-untouched. Q6_K not routed\n(Phase 3). LLAMA_RS_HIP_MMQ=0 safety opt-out. Q8_1 activation scratch is\na reused grow-only arena (stream-ordered, race-free like expert_deq_arena).\n\n- mmq_wmma_prefill_ok predicate + unit test; dispatch bit-identity test\n  (compute_mul_mat m=93 == direct WMMA FFI; m=8 and Turbo KV ==\n  kernel_mul_mat_q4_k).\n- prefill_gemm_parity_case oracle mirrors the new dispatch (bit-identity\n  vs WMMA pipeline; f64 oracle at the Q8_1 noise band, ~0.4% of output\n  scale) \u2014 same 'oracle mirrors dispatch' principle as the qwen35moe arm.\n\nGates: cargo test --lib 1684 ok; GPU suite 1855 ok; perf_gate FULL matrix\nPASS (all refs unmoved); full-path clippy exit 0.\nE2E (Qwen2.5-7B Q4_K_M, medians of 3): 1856-tok cold prefill\n17.22s -> 7.53s (2.29x); 45-tok 0.326s -> 0.177s (1.84x).",
+      "verify_command": "cargo test --release --features hip,opt-gemv --lib test_mmq_wmma_prefill_ok_predicate",
+      "test_patch": "test_patches/7862c5a2.patch",
+      "date": "2026-08-03",
+      "task_id": "task_09_7862c5a2",
+      "split": "evolution"
+    },
+    {
+      "repo": "memoria",
+      "base_commit": "dcf29928c56fdee9662fff392222da5e93d3bbe4",
+      "fix_commit": "c86cfe189aea2a28da63eb2d6d13f8933734889a",
+      "task_statement": "fix: M2.7 projection Hebbian blow-up \u2014 Frobenius-constrained update + NaN containment (12k notes run panic at 98%)\n\nRoot cause: unbounded W += lr*m*(x x W*x) hits finite-time singularity at\n~1e19 on long runs; inf score -> NaN reward magnitudes -> NaN writes past\nNaN-blind norm guards -> sort unwrap panic. Amendment (M2_7_SPEC.md):\nprojected gradient on fixed-norm sphere; containment counters in report\n(numerical_hygiene); partial_cmp().unwrap() sorts -> total_cmp (CLAUDE.md\nunwrap rule). 144/144 lib tests, 9 new regression tests.",
+      "verify_command": "cargo test --release --lib update_rejects_nonfinite",
+      "test_patch": "test_patches/c86cfe18.patch",
+      "date": "2026-08-10",
+      "task_id": "task_12_c86cfe18",
+      "split": "evolution"
+    },
+    {
+      "repo": "memoria",
+      "base_commit": "98b31327484c771c080200c1173ce0c1150b92de",
+      "fix_commit": "8f284c812411606cd354d5790d4b11e554b3a6bd",
+      "task_statement": "feat(diag): polarity-flip instrumentation \u2014 per-candidate applied-reward signs and magnitudes\n\nAdds TrainOptions::polarity_log + TrainOutcome::polarity and\n--polarity-log/--max-paragraphs flags on train_standalone. Counts\npositive/negative contrastive rewards actually applied per candidate\n(post-placebo-reassignment) with magnitude sums, since pos=LR(1-p) and\nneg=LR(p) differ in scale and event counts alone cannot show net drift.\n\nFirst result (WikiText 40-paragraph slice, A1CE, 1 epoch): cancellation\nindex |net|/gross median 0.53 \u2014 the contradictory-push 'mush' hypothesis\nis NOT supported; proxy-objective mismatch becomes the primary suspect\nfor learning-below-A0. 151/151 lib tests, fmt clean.",
+      "verify_command": "cargo test --release --lib polarity_log_populated_and_deterministic",
+      "test_patch": "test_patches/8f284c81.patch",
+      "date": "2026-08-12",
+      "task_id": "task_13_8f284c81",
+      "split": "evolution"
+    },
+    {
+      "repo": "memoria",
+      "base_commit": "76cc7436c6f0bfcf62ef7c5050302f890167c097",
+      "fix_commit": "98b31327484c771c080200c1173ce0c1150b92de",
+      "task_statement": "fix(m2.8): placebo SHUFFLE arm actually destroy candidate-target pairing\n\nInstrument defect found by the gated suite's D3 read: A1CE-SHUFFLE came\nout at 0.0870 vs committed A0 0.0957 (delta -0.0087, tolerance 0.002).\nAudit of apply_contrastive_update showed the Fisher-Yates shuffled whole\nCandidateReward structs, permuting application order while preserving\neach candidate's (target, magnitude) pairing -- the placebo delivered\nthe full contrastive signal, which is why it tracked the learning arms\n(0.0870 near A1CE 0.0813) instead of A0. The guard test asserted only\ndeterminism and hash divergence (which order effects alone produce),\nnever pairing destruction.\n\nFix: placebo_reassign_candidates() permutes candidate ids only, keeping\n(target, magnitude) pairs intact. New test asserts the positive target\nlands on the originally-correct candidate in a minority of seeded draws\nplus multiset invariants. 150/150 lib tests, fmt clean.\n\nConsequence: the D3 placebo FAIL is an instrument defect, NOT evidence\nfor the spec'd 'reward loop leaks' pivot. R4/V/RV raw data unaffected\n(placebo_rng=None on those arms). SHUFFLE arm to be re-run with the fix\nafter the gated suite completes; M2P8_NOTES.md will report both runs.",
+      "verify_command": "cargo test --release --lib placebo_reassign_destroys_pairing",
+      "test_patch": "test_patches/98b31327.patch",
+      "date": "2026-08-12",
+      "task_id": "task_14_98b31327",
+      "split": "evolution"
+    },
+    {
+      "repo": "memoria",
+      "base_commit": "6681f2ae5bd91ed60d027d2eb2cfa02f3df5837b",
+      "fix_commit": "e5cf69d7685d7b2e65aef68ba896ca0b58eee827",
+      "task_statement": "feat(m2.9): harm decomposition \u2014 grafting toggle + P-FEAT/A1CE-NOG arms (pre-registered)\n\n- M2_9_SPEC.md: channel inventory, arms, bars B1-B3, failure pivots\n- ArmConfig.grafting gates driver case-(c) graft_edge + N=3 admission\n- RoutingPolicy.enable_step_grafting (default true) gates walker step-time\n  grafting; plasticity untouched; serve.rs untouched\n- train() enforces the per-arm policy itself (no caller-wiring dependency)\n- tests: registry flags, differential graft suppression (0 grafts vs control\n  >0 on a case-(c) fixture, case_c still counted), walker policy gate\n- 154/154 lib tests, fmt+check clean, banned-pattern scan clean",
+      "verify_command": "cargo test --release --lib m2p9_arms_registry",
+      "test_patch": "test_patches/e5cf69d7.patch",
+      "date": "2026-08-13",
+      "task_id": "task_17_e5cf69d7",
+      "split": "evolution"
+    }
+  ],
+  "held_out_tasks": [
+    {
+      "repo": "llama-rs",
+      "base_commit": "9b536639d6d613082211c4d8772b45f25a09f6b2",
+      "fix_commit": "0823c0153a0034ab44296765a6f1869210b91908",
+      "task_statement": "slice 48: LLaDA faithful port (llada.cpp)\n\n- hparams: causal_attn=false unconditionally (llada.cpp:15, second arch\n  after rnd1); eps generic (:4); model_type=T8B for 32 layers (:7-11)\n- load_llada_weights: separate wq/wk/wv required (no fused qkv, no qkv\n  biases, :32-35); wo_b/ffn_*_b/rope_freqs optional (:38,42-43,50-56);\n  output tie fallback (:20-25); from_loader/from_gguf wiring + strings\n- build_llada_graph: faithful dense diffusion builder replacing the\n  standard_rms_transformer delegate \u2014 RoPE directly on Q/K (no per-head\n  norms, :96-102), kq_scale=1/sqrt (:108), no KV cache, non-causal zero\n  mask (build_attn_inp_no_cache, :80), SiLU gated dense FFN no biases\n  (:121-127); no main.rs arm by design (same class as rnd1)\n- tests +4 (1008 total): loader populates/tie/optional-absent fixtures +\n  graph execute test pinning no-cache, no-QK-norm, rope-from-reshape,\n  dense silu(gate)*up->down chain with finite non-zero logits\n- gates: 1008/1008, fmt clean, 0 build warnings, 0 banned, 0 allow w/o reason",
+      "verify_command": "cargo test --release --lib test_from_loader_llada_populates_fields",
+      "test_patch": "test_patches/0823c015.patch",
+      "date": "2026-07-12",
+      "task_id": "task_00_0823c015",
+      "split": "held_out"
+    },
+    {
+      "repo": "llama-rs",
+      "base_commit": "67a79546b128ee561e71735566305de6ac78464b",
+      "fix_commit": "1ab4eaf252aa12af1dce37fa585dc15866d5235e",
+      "task_statement": "Slice 36: re-verify residual-drift claim (stale); harden MulMat silent fallthroughs\n\n- Slice-31 attribution (f32 activation vec_dot vs q8_k) re-verified and\n  RETRACTED: vec_dot_type conversion already routes every F32 src1 through\n  Q8_0/Q8_1/Q8_K (compute.rs, ggml-cpu.c:1428-1463); q8_k quantizer is\n  bit-faithful (ggml-quants.c:2696-2733, nearest_int :563-567)\n- Fresh HEAD measurement vs llama-server (f32 cache, no FA): 0.02-0.36 nat\n  drift on qwen (24 layers), 0.02-0.76 on gemma4-coding (48 layers); top-1\n  identical; drift scales with depth, same class as llama.cpp own 0.3+\n  nat f16/f32-cache self-noise; greedy parity standard holds\n- MulMat silent zero-row fallthroughs (the \"!!!!!!!!!!!!!!!!\" bug class)\n  now abort loudly: missing operands, k mismatch (ggml-cpu.c:1381), batch\n  broadcast indivisibility (ggml.c:3293-3299), buffer/alignment asserts\n  (ggml-cpu.c:1381-1389), unsupported type pair (was _ => {})\n- Enforcement at execution, not build: build-side ggml_can_mul_mat assert\n  implemented then reverted (137 topology-only fixture tests violate it by\n  construction; real GGUF graphs are consistent) \u2014 documented in\n  ggml_graph.rs::mul_mat\n- +4 tests (938 -> 942), 0 warnings, E2E parity + goldens byte-exact",
+      "verify_command": "cargo test --release --lib mul_mat_unsupported_type_pair_aborts",
+      "test_patch": "test_patches/1ab4eaf2.patch",
+      "date": "2026-07-12",
+      "task_id": "task_01_1ab4eaf2",
+      "split": "held_out"
+    },
+    {
+      "repo": "llama-rs",
+      "base_commit": "f4bac2a3e8913b74e40fa9795ba32885ee8ec38e",
+      "fix_commit": "ebc4a5dffdf67bb955760c4c9df432e21e6e59e7",
+      "task_statement": "slice 46: RND1 faithful port (rnd1.cpp)\n\n- model.rs: rnd1 hparams block (n_ff_exp optional, n_expert/n_expert_used\n  required, causal_attn=false :13) + load_rnd1_weights (loader body\n  identical to qwen3moe, verified by upstream diff); wired into\n  from_loader/from_gguf dispatch\n- models/part4.rs: build_rnd1_graph replaces the standard_rms_transformer\n  delegate \u2014 Qwen3Moe-diffusion: non-causal no-cache attention (:80),\n  unconditional kq_scale (:123), Q/K norms before rope (:99,108), MoE FFN\n  (:138-149), asserts :68-69; no KV runner variant by design\n- 4 new tests: loader fixture (TDD red first) + graph execute test pinning\n  norm-before-rope, router chain, no cache leaves, finite non-zero logits;\n  1001/1001 passing, fmt clean, 0 build warnings",
+      "verify_command": "cargo test --release --lib test_from_loader_rnd1_populates_fields",
+      "test_patch": "test_patches/ebc4a5df.patch",
+      "date": "2026-07-12",
+      "task_id": "task_05_ebc4a5df",
+      "split": "held_out"
+    },
+    {
+      "repo": "llama-rs",
+      "base_commit": "de9126187c037a7122a0c1aa40b038d1f706a5c4",
+      "fix_commit": "8ef136edfd6df1a7290bf5c269f127884d2ebed0",
+      "task_statement": "slice 55: PaddleOCR faithful port (paddleocr.cpp, ernie4_5 loader inheritance)\n\n- loader: paddleocr inherits ernie4_5 loaders verbatim (models.h:1708) \u2014\n  rope_sections block + from_loader dispatch extended, zero new loader code\n- graph: paddleocr_forward + build_paddleocr_graph_kv + thin wrapper,\n  replacing the standard_rms_transformer delegate; optional qkv/wo biases\n  (paddleocr.cpp:10,42,62), swiglu_split FFN, KV cache runner arm\n- rope: ggml_rope_multi on the 1-D text position stream == rope_ext \u2014\n  hunyuan-vl/qwen35 precedent, cited in the doc comment\n- 3 new tests (TDD red first): 2 loader + 1 graph fixture w/ execute\n- suite 1047 -> 1050, fmt/bins-examples warnings/banned scans all clean",
+      "verify_command": "cargo test --release --lib test_from_loader_paddleocr_populates_fields",
+      "test_patch": "test_patches/8ef136ed.patch",
+      "date": "2026-07-13",
+      "task_id": "task_06_8ef136ed",
+      "split": "held_out"
+    },
+    {
+      "repo": "llama-rs",
+      "base_commit": "e46f1497aa8837cacd80dd0451a47419f8707673",
+      "fix_commit": "10011d58c92f008b0e17366cb79fadbf9df50117",
+      "task_statement": "feat(mmq): Phase 3 \u2014 Q6_K WMMA tile kernel + dispatch, rebase onto arena fix\n\nRebase onto 7a38c70 (multi-token prefill pool-buffer arena fix): conflicts\nwere all reverted prefill-flash machinery (KV view resolution + two flash\ntests) \u2014 took master; MMQ dispatch/tests merged cleanly.\n\nQ6_K WMMA kernel (kernel_mmq_mul_mat_q6_k_wmma): port of mmq.cuh:2394\nload_tiles_q6_K + mmq.cuh:2516 vec_dot_q6_K_q8_1_mma for gfx1100 Wave32.\nDifferences from the Q4_K path: signed A operand (q6-32 as s8; WMMA flagA\nprobe-verified: true = signed interpretation), 16-value sub-blocks with\nper-sub-block s8 scales (one WMMA call per sub-block, K=16), no min term,\nfp32 d + exact int8 scales (no fp16 deviation from llama.cpp at all).\nTile row stride 76 ints (64 qs + 1 d + 4 sc + 7 pad, % 8 == 4). u16-pair\nloads for the 210-byte block stride (get_int_b2 port).\n\nDispatch: predicate extended to Q6_K (same m>8 + non-Turbo guards;\nllama.cpp's RDNA3.0 Q6_K ne11<=128 cap is a hipBLAS-comparison heuristic,\ninapplicable to our f32 fallback \u2014 noted as deliberate deviation).\n\nTests: bit-parity vs kernel_mul_mat_q6_k (30 combos, m 9..640; drift\nlinear-in-k reassociation, max rel 3.7e-4/1.6e-3/6.1e-3 at k 512/2048/8192);\ngeneric-acts vs CPU oracle of the kernel's own scheme (2.4e-3 abs);\ndispatch bit-identity + m=8/Turbo guards; determinism receipts (8+8 reps\nFFI+dispatch). prefill_gemm_parity_case oracle extended to Q6_K.\n\nGates: cargo test --lib 1684; GPU suite 1858; full-path clippy exit 0;\nperf_gate FULL matrix PASS (refs unmoved); parent determinism harness x2:\nmmq_on byte-identical across runs (arena fix verified on this branch);\nresidual deterministic on/off delta = first-token flip at char 3 (Q8_1\nscheme difference, incl. Q6_K lm_head now WMMA-computed).\nE2E (worktree binary, medians of 3): 1856-tok cold prefill 18.46s -> 4.63s\n(3.98x); 45-tok 0.331s -> 0.114s (2.90x).",
+      "verify_command": "cargo test --release --features hip,opt-gemv --lib test_hip_mmq_q6_k_wmma_bit_parity",
+      "test_patch": "test_patches/10011d58.patch",
+      "date": "2026-08-04",
+      "task_id": "task_10_10011d58",
+      "split": "held_out"
+    },
+    {
+      "repo": "llama-rs",
+      "base_commit": "1eaa7786f60ad867803f5cac15119264f7370bd9",
+      "fix_commit": "7c3502185054df9fdcc0845d9ea30bc537fd0a2c",
+      "task_statement": "walker: generation-region verification \u2014 strict prompt gate + K=16 replay probes (t_4367819f)\n\nSpec specs/walker_gen_verify_spec.md (pre-registered, thresholds fixed).\nE2 autopsy showed the replay trust gate is prompt-scoped: past the prompt,\nwalked tokens are never decoded, so the gate compares stored-vs-stored and a\n1-token prompt mutation (0.9506 > 0.70 floor) replayed a stale suffix.\n\n- walker: PROMPT_GATE_COSINE=0.99 / PROBE_INTERVAL=16 / PROBE_MIN_COSINE=0.95;\n  strict prompt-region gate replaces the configured floor for verified\n  positions < prompt_len; abort_reason/pos/score/threshold recorded.\n- serve: every 16 replayed steps, materialize the walked span through the\n  normal decode path and compare each live pre-norm h_t against the stored\n  h_t at that trajectory position; cos < 0.95 aborts the walk\n  (reason=probe_fail) and remaining tokens decode normally.\n- Receipt telemetry: walker_probe_total / walker_probe_fail /\n  walker_abort{reason=prompt_gate|probe_fail|gate} counters + one log line\n  per probe batch (positions, min cosine, per-position cosines).\n- Env-gated LLAMA_RS_WALKER_PROBES, default OFF.\n\n3-way receipt (scripts/walker_probes_receipt.sh, 7B Q4_K_M, GPU under flock):\nbaseline_on fire_rate 100.00 vs 100.00 master-equivalent, probes 64/64 pass,\nresponse byte-identical to probes-off; E2's 1-token mutation aborts with\nreason prompt_gate at traj_pos=8 (score 0.950630 < 0.99); MMQ=0 drift control\ndoes NOT trip the 0.95 floor (all 64 cosines >= 0.995703) \u2014 bar fails,\nreported as-is in /tmp/kimi-walker-probes-report.md.\n\nGates: cargo test --lib 1705 pass; GPU suite 1879 pass; perf_gate full\nmatrix PASS (no re-bless); clippy --all-targets -D warnings clean.",
+      "verify_command": "cargo test --release --features hip,opt-gemv --lib test_prompt_gate_aborts_soft_prompt_position",
+      "test_patch": "test_patches/7c350218.patch",
+      "date": "2026-08-04",
+      "task_id": "task_11_7c350218",
+      "split": "held_out"
+    },
+    {
+      "repo": "memoria",
+      "base_commit": "e5cf69d7685d7b2e65aef68ba896ca0b58eee827",
+      "fix_commit": "76cec84fa0d06c59d4de3fcc68993f51a55876a6",
+      "task_statement": "fix(m2.9): quiescence early-stop is vacuous with grafting off \u2014 skip the break for grafting=false arms\n\nFirst P-FEAT/A1CE-NOG attempts stopped after 1 epoch (plasticity deltas come\nfrom graft dynamics; no grafts -> zero deltas -> false quiescent). 1-epoch\ngraphs discarded unread. Spec amended before re-run. Regression test asserts\nfull epoch cap on grafting=false arms. B1 PASS: A0-HEAD 0.0957162 (band\n0.0944-0.0984); matches committed A0 0.095716 to 4 decimals.",
+      "verify_command": "cargo test --release --lib",
+      "test_patch": "test_patches/76cec84f.patch",
+      "date": "2026-08-13",
+      "task_id": "task_15_76cec84f",
+      "split": "held_out"
+    },
+    {
+      "repo": "memoria",
+      "base_commit": "999f64fb0db49cb46a9e35e7790823c8334424b6",
+      "fix_commit": "8a9e37030627c22505af743d713ef33e6c2e09b4",
+      "task_statement": "M2.10 instrument fix: graft_dedup arms skip vacuous quiescence break\n\nFirst GDEDUP run stopped after 1 epoch (discarded unread): graft_dedup\nsuppresses grafts by construction on this substrate (every case-(c) pair\nis already a static bigram edge), so graft-plasticity deltas are zero and\nthe quiescence early-stop fired on a vacuous signal \u2014 the M2.9 amendment\nclass of bug through a new path. Skip the break for graft_dedup arms;\nregression test fails without the condition. 160/160 lib tests.",
+      "verify_command": "cargo test --release --lib graft_dedup_arm_ignores_vacuous_quiescence",
+      "test_patch": "test_patches/8a9e3703.patch",
+      "date": "2026-08-13",
+      "task_id": "task_16_8a9e3703",
+      "split": "held_out"
+    }
+  ]
+}

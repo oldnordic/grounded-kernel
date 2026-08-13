@@ -1,0 +1,388 @@
+diff --git a/PORT_STATUS.md b/PORT_STATUS.md
+index 6abfa1b..77de99b 100644
+--- a/PORT_STATUS.md
++++ b/PORT_STATUS.md
+@@ -8575,3 +8575,68 @@ and undocumented-allow scans on the diff both 0.
+ **Follow-ups:** next part4.rs delegates in file order — paddleocr,
+ minicpm3, exaone_moe, exaone4, pangu_embed, lfm2, dflash, falcon_h1,
+ eagle3.
++
++---
++
++## 2026-07-12 — Slice 55: PaddleOCR faithful port (paddleocr.cpp, ernie4_5 loader inheritance)
++
++**Source:** llama.cpp/src/models/paddleocr.cpp (107 lines) + models.h:1708.
++Suite 1047 -> 1050 (+3).
++
++**Loader — inheritance, not a new loader:**
++- `struct llama_model_paddleocr : public llama_model_ernie4_5`
++  (models.h:1708) — paddleocr.cpp has NO load_arch_hparams /
++  load_arch_tensors overrides; it inherits Ernie4.5's verbatim. Ported
++  exactly that way: the ernie4-5 rope_sections hparams block condition
++  extended to `|| arch == Paddleocr` (model.rs), and the from_loader
++  dispatch arm `Ernie45 | Ernie45Moe | Paddleocr => load_ernie45_weights`.
++  `load_ernie45_weights` sets `model.arch = loader.arch` and gates its
++  MoE branch on `arch == Ernie45Moe`, so PaddleOCR takes the dense path
++  with zero paddleocr-specific code — matching upstream's arch-gated MoE
++  branch (ernie4-5.cpp:49).
++- Tensor set (ernie4-5.cpp:30-67): tok_embd + output_norm required,
++  output NOT_REQUIRED -> tok_embd tie; per layer attn_norm, qkv
++  (fused-preferred, biases NOT_REQUIRED), wo + optional wo_b (:45),
++  ffn_norm, dense SiLU trio.
++
++**Graph (part4.rs):** `paddleocr_forward` + `build_paddleocr_graph_kv` +
++thin `build_paddleocr_graph` — replaces the standard_rms_transformer
++delegate. Faithful to paddleocr.cpp:7-107:
++- Asserts n_embd_head_v == n_embd_head_k == n_rot (:14-15).
++- attn_norm RMS weight-only (:37); qkv with OPTIONAL biases (:10,42 —
++  "same with qwen2vl.cpp, but bias tensors are optional"); rope on Q/K;
++  kq_scale = 1/sqrt(n_embd_head) (:63); wo bias after attention (:62);
++  residual; ffn_norm RMS (:75); dense SiLU PAR FFN via swiglu_split
++  (:78-83); residual; final rmsnorm "result_norm" (:95); lm_head
++  "result_output" (:101). KV cache via build_attn_inp_kv (:28) — gets a
++  `_graph_kv` variant + main.rs runner arm.
++- ROPE FIDELITY NOTE: upstream calls ggml_rope_multi UNCONDITIONALLY with
++  hparams.rope_sections (:45-57). The port has no rope_multi op; with the
++  text-only 1-D position stream (inp_pos = one scalar position per token),
++  ggml_rope_multi's per-section scaling reduces to rope_ext over the same
++  n_rot dims — the same equivalence the hunyuan-vl and qwen35 builders
++  already rely on. Cited in the fn doc comment.
++
++**Tests (+3, suite 1047 -> 1050):**
++- 2 loader tests (TDD — failed red with "not yet supported" first):
++  populates_fields (arch, rope_sections [24,20,20,0] parsed from the
++  4-entry i32 array, all dense slots, absent NOT_REQUIRED qkv/wo biases
++  stay None, no MoE tensors) + loads_wo_bias_when_present (wo_b bytes
++  verified per layer).
++- `test_paddleocr_graph_optional_biases_and_kv_path`: returned tensor
++  "result_output" MulMat {n_vocab, t}; 4 Ropes each fed by Reshape over
++  the optional qkv bias Add over the projection MulMat (NO qk norms);
++  wo-bias Add pinned as the wo MulMat's consumer with the wo_b leaf live;
++  pre-norm wq read pin (Mul over RmsNorm); runner contract (2 cache
++  pairs + 4 stores); full execute with causal mask — logits finite
++  non-zero, both layers' cache_k/cache_v written.
++
++**Gates:** cargo fmt --all -- --check clean;
++`cargo test --release --lib -j 4 -- --test-threads=1` 1050/1050;
++`cargo build --release -j 4 --bins --examples` 0 warnings; banned-pattern
++and undocumented-allow scans on the diff both 0.
++
++**E2E:** blocked — no local PaddleOCR GGUF.
++
++**Follow-ups:** next part4.rs delegates in file order — minicpm3,
++exaone_moe, exaone4, pangu_embed, lfm2, dflash, falcon_h1, eagle3.
+diff --git a/src/main.rs b/src/main.rs
+index 7612e30..33774e6 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -532,8 +532,18 @@ fn main() {
+                     n_vocab as i64,
+                 )
+             }
++            llama_rs::arch::LlmArch::Paddleocr => {
++                llama_rs::models::part4::build_paddleocr_graph_kv(
++                    &mut ctx,
++                    &model,
++                    t,
++                    n_kv,
++                    n_ctx,
++                    n_vocab as i64,
++                )
++            }
+             ref other => panic!(
+-                "runner: arch {:?} has no KV graph builder yet (implemented: Qwen2, Llama, Phi3, Gemma4, Qwen3moe, Lfm2moe, Qwen35, Qwen35moe, Step35, Ernie45, Ernie45moe, SeedOss, Maincoder, HunyuanDense, HunyuanVl, Grovemoe, Mellum, Jamba, Chameleon)",
++                "runner: arch {:?} has no KV graph builder yet (implemented: Qwen2, Llama, Phi3, Gemma4, Qwen3moe, Lfm2moe, Qwen35, Qwen35moe, Step35, Ernie45, Ernie45moe, SeedOss, Maincoder, HunyuanDense, HunyuanVl, Grovemoe, Mellum, Jamba, Chameleon, Paddleocr)",
+                 other
+             ),
+         };
+diff --git a/src/model.rs b/src/model.rs
+index fec19ce..4bcbfe1 100644
+--- a/src/model.rs
++++ b/src/model.rs
+@@ -1834,6 +1834,10 @@ impl LlamaModel {
+         //   hardcodes SOFTMAX gating (ernie4-5-moe.cpp:90).
+         if loader.arch == crate::arch::LlmArch::Ernie45
+             || loader.arch == crate::arch::LlmArch::Ernie45Moe
++            // PaddleOCR inherits Ernie4.5's loaders verbatim
++            // (`struct llama_model_paddleocr : public llama_model_ernie4_5`,
++            // models.h:1708) — same rope_sections read (ernie4-5.cpp:5).
++            || loader.arch == crate::arch::LlmArch::Paddleocr
+         {
+             if let Some(v) = loader.get_arr_i32(&key(LlmKv::RopeDimensionSections)) {
+                 if v.len() == 4 {
+@@ -1935,9 +1939,9 @@ impl LlamaModel {
+             crate::arch::LlmArch::Qwen35 => Self::load_qwen35_weights(loader, &hparams)?,
+             crate::arch::LlmArch::Qwen35moe => Self::load_qwen35moe_weights(loader, &hparams)?,
+             crate::arch::LlmArch::Step35 => Self::load_step35_weights(loader, &hparams)?,
+-            crate::arch::LlmArch::Ernie45 | crate::arch::LlmArch::Ernie45Moe => {
+-                Self::load_ernie45_weights(loader, &hparams)?
+-            }
++            crate::arch::LlmArch::Ernie45
++            | crate::arch::LlmArch::Ernie45Moe
++            | crate::arch::LlmArch::Paddleocr => Self::load_ernie45_weights(loader, &hparams)?,
+             crate::arch::LlmArch::Olmo2 => Self::load_olmo2_weights(loader)?,
+             crate::arch::LlmArch::Glm4 => Self::load_glm4_weights(loader)?,
+             crate::arch::LlmArch::Exaone => Self::load_exaone_weights(loader)?,
+@@ -1965,7 +1969,7 @@ impl LlamaModel {
+                 return Err(std::io::Error::new(
+                     std::io::ErrorKind::InvalidData,
+                     format!(
+-                        "from_loader: architecture '{}' not yet supported (implemented: LLAMA, Qwen, Qwen2, Gptneox, Gpt2, Falcon, Bloom, Mpt, Phi2, Stablelm, Gemma2, Cohere2, Qwen3, Qwen3moe, Lfm2moe, Qwen35, Qwen35moe, Step35, Ernie45, Ernie45moe, Olmo2, Glm4, Exaone, Gemma3, Gemma4, Phi3, Gemma, Smollm3, Arcee, Openelm, Granite, SeedOss, Rnd1, Maincoder, Llada, HunyuanDense, HunyuanVl, Grovemoe, Mellum, Jamba, Chameleon, Eurobert)",
++                        "from_loader: architecture '{}' not yet supported (implemented: LLAMA, Qwen, Qwen2, Gptneox, Gpt2, Falcon, Bloom, Mpt, Phi2, Stablelm, Gemma2, Cohere2, Qwen3, Qwen3moe, Lfm2moe, Qwen35, Qwen35moe, Step35, Ernie45, Ernie45moe, Olmo2, Glm4, Exaone, Gemma3, Gemma4, Phi3, Gemma, Smollm3, Arcee, Openelm, Granite, SeedOss, Rnd1, Maincoder, Llada, HunyuanDense, HunyuanVl, Grovemoe, Mellum, Jamba, Chameleon, Eurobert, Paddleocr)",
+                         loader.arch_name
+                     ),
+                 ));
+@@ -6137,7 +6141,7 @@ impl LlamaModel {
+                 return Err(std::io::Error::new(
+                     std::io::ErrorKind::InvalidData,
+                     format!(
+-                        "from_gguf: unsupported architecture '{}' (implemented: LLAMA, Qwen, Qwen2, Gptneox, Gpt2, Falcon, Bloom, Mpt, Phi2, Stablelm, Gemma2, Cohere2, Qwen3, Qwen3moe, Lfm2moe, Qwen35, Qwen35moe, Step35, Ernie45, Ernie45moe, Olmo2, Glm4, Exaone, Gemma3, Gemma4, Phi3, Gemma, Smollm3, Arcee, Openelm, Granite, SeedOss, Rnd1, Maincoder, Llada, HunyuanDense, HunyuanVl, Grovemoe, Mellum, Jamba, Chameleon, Eurobert; extend from_loader per-arch first)",
++                        "from_gguf: unsupported architecture '{}' (implemented: LLAMA, Qwen, Qwen2, Gptneox, Gpt2, Falcon, Bloom, Mpt, Phi2, Stablelm, Gemma2, Cohere2, Qwen3, Qwen3moe, Lfm2moe, Qwen35, Qwen35moe, Step35, Ernie45, Ernie45moe, Olmo2, Glm4, Exaone, Gemma3, Gemma4, Phi3, Gemma, Smollm3, Arcee, Openelm, Granite, SeedOss, Rnd1, Maincoder, Llada, HunyuanDense, HunyuanVl, Grovemoe, Mellum, Jamba, Chameleon, Eurobert, Paddleocr; extend from_loader per-arch first)",
+                         loader.arch_name
+                     ),
+                 ));
+diff --git a/src/models/part4.rs b/src/models/part4.rs
+index c75c0c7..77ef293 100644
+--- a/src/models/part4.rs
++++ b/src/models/part4.rs
+@@ -4832,10 +4832,239 @@ pub fn build_paddleocr_graph(
+     n_outputs: i64,
+     n_vocab: i64,
+ ) -> i64 {
+-    let logits = standard_rms_transformer(ctx, model, n_tokens, n_vocab);
++    let (logits, _stores, _caches) =
++        paddleocr_forward(ctx, model, n_tokens, n_tokens, n_tokens, n_vocab, false);
+     super::build_out_ids_gather(ctx, logits, n_tokens, n_outputs)
+ }
+ 
++/// PaddleOCR forward — faithful port of `llama_model_paddleocr::graph`
++/// (llama.cpp/src/models/paddleocr.cpp:7-107):
++///
++/// - NOTE at :10: "same with qwen2vl.cpp, but bias tensors are optional".
++///   Standard qwen2vl-shape decoder: pre-attention RMS norm (weight only,
++///   :37), qkv with OPTIONAL biases, rope on Q/K, attention with
++///   kq_scale = 1/sqrt(n_embd_head) (:63) and an OPTIONAL wo bias (:62),
++///   RMS-normed dense SiLU PAR FFN (:75-83), final RMS norm (:95) +
++///   lm_head (:101).
++/// - Asserts n_embd_head_v == n_embd_head_k == n_rot (:11-15) — full
++///   rotary, no partial dims.
++/// - The loaders are inherited verbatim from ernie4-5
++///   (`struct llama_model_paddleocr : public llama_model_ernie4_5`,
++///   models.h:1708), so biases are NOT_REQUIRED and the dense FFN path
++///   always applies.
++/// - ROPE: upstream calls ggml_rope_multi UNCONDITIONALLY with
++///   hparams.rope_sections (:45-57). With the text-only 1-D position
++///   stream this port feeds (inp_pos holds one scalar position per
++///   token), ggml_rope_multi's per-section scaling reduces to rope_ext
++///   over the same n_rot dims — the same equivalence the hunyuan-vl
++///   (part4.rs build_hunyuan_dense_graph comment) and qwen35 builders
++///   already rely on.
++fn paddleocr_forward(
++    ctx: &mut GgmlContextState,
++    model: &LlamaModel,
++    n_tokens: i64,
++    n_kv: i64,
++    n_ctx: i64,
++    n_vocab: i64,
++    with_cache: bool,
++) -> (i64, Vec<i64>, Vec<(i64, i64)>) {
++    let hp = &model.hparams;
++    let a = extract_hp(hp);
++
++    let n_embd = a.n_embd;
++    let n_layer = hp.n_layer() as usize;
++
++    let inp_l = ctx.new_tensor_2d(GgmlType::F32, n_embd, n_tokens);
++    ctx.set_name(inp_l, "inp_embd");
++    let inp_pos = ctx.new_tensor_1d(GgmlType::I32, n_tokens);
++    ctx.set_name(inp_pos, "inp_pos");
++    let kv_idxs = ctx.new_tensor_1d(GgmlType::I64, n_tokens);
++    ctx.set_name(kv_idxs, "kv_idxs");
++
++    let mut stores: Vec<i64> = Vec::new();
++    let mut caches: Vec<(i64, i64)> = Vec::new();
++    let mut current = inp_l;
++
++    for il in 0..n_layer {
++        let layer = model.layers.get(il);
++        let inp_sa = current;
++
++        // attn_norm — build_norm with NULL bias (paddleocr.cpp:37).
++        let cur = ctx.rms_norm(current, a.norm_eps);
++        let cur = super::bind_norm(ctx, layer.and_then(|l| l.attn_norm.as_ref()), cur);
++
++        let n_head = hp.n_head(il as u32) as i64;
++        let n_head_kv = hp.n_head_kv(il as u32) as i64;
++        let n_embd_head_k = hp.n_embd_head_k(il as u32) as i64;
++        let n_embd_head_v = hp.n_embd_head_v(il as u32) as i64;
++        let n_rot_l = hp.n_rot(il as u32) as i32;
++        // paddleocr.cpp:14-15.
++        assert_eq!(
++            n_embd_head_k, n_embd_head_v,
++            "paddleocr: n_embd_head_k != n_embd_head_v (paddleocr.cpp:14)"
++        );
++        assert_eq!(
++            n_embd_head_v, n_rot_l as i64,
++            "paddleocr: n_embd_head != n_rot (paddleocr.cpp:15) — partial \
++             rotary is not supported by this arch"
++        );
++        let n_embd_head = n_embd_head_v;
++        let kv_dim = n_embd_head * n_head_kv;
++
++        // Q/K/V projections + OPTIONAL biases (build_qkv, paddleocr.cpp:42;
++        // biases NOT_REQUIRED per the inherited ernie4-5 loader and the
++        // "bias tensors are optional" note at :10).
++        let wq = super::bind_weight(
++            ctx,
++            layer.and_then(|l| l.wq.as_ref()),
++            n_embd,
++            n_embd_head * n_head,
++        );
++        let qcur = ctx.mul_mat(wq, cur);
++        let qcur = super::bind_bias(ctx, layer.and_then(|l| l.wq_b.as_ref()), qcur);
++        let qcur = ctx.reshape_3d(qcur, n_embd_head, n_head, n_tokens);
++
++        let wk = super::bind_weight(ctx, layer.and_then(|l| l.wk.as_ref()), n_embd, kv_dim);
++        let kcur = ctx.mul_mat(wk, cur);
++        let kcur = super::bind_bias(ctx, layer.and_then(|l| l.wk_b.as_ref()), kcur);
++        let kcur = ctx.reshape_3d(kcur, n_embd_head, n_head_kv, n_tokens);
++
++        let wv = super::bind_weight(ctx, layer.and_then(|l| l.wv.as_ref()), n_embd, kv_dim);
++        let vcur = ctx.mul_mat(wv, cur);
++        let vcur = super::bind_bias(ctx, layer.and_then(|l| l.wv_b.as_ref()), vcur);
++
++        // ggml_rope_multi unconditionally (paddleocr.cpp:45-57) — see the
++        // doc comment above for the rope_ext equivalence on the 1-D text
++        // position stream.
++        let q_rope = ctx.rope(
++            qcur,
++            inp_pos,
++            n_rot_l,
++            a.rope_type,
++            a.n_ctx_orig,
++            a.freq_base,
++            a.freq_scale,
++            a.ext_factor,
++            a.attn_factor,
++            a.beta_fast,
++            a.beta_slow,
++        );
++        let k_rope = ctx.rope(
++            kcur,
++            inp_pos,
++            n_rot_l,
++            a.rope_type,
++            a.n_ctx_orig,
++            a.freq_base,
++            a.freq_scale,
++            a.ext_factor,
++            a.attn_factor,
++            a.beta_fast,
++            a.beta_slow,
++        );
++
++        // kq_scale (paddleocr.cpp:63): 1/sqrt(n_embd_head), unconditional.
++        let kq_scale = 1.0 / (n_embd_head as f32).sqrt();
++
++        let sub_out = if with_cache {
++            let cache_k = ctx.new_tensor_2d(GgmlType::F32, kv_dim, n_ctx);
++            ctx.set_name(cache_k, &format!("cache_k_{}", il));
++            let cache_v = ctx.new_tensor_2d(GgmlType::F32, kv_dim, n_ctx);
++            ctx.set_name(cache_v, &format!("cache_v_{}", il));
++            let (attn_out, store_k, store_v) = super::build_attention_core_kv(
++                ctx,
++                q_rope,
++                k_rope,
++                vcur,
++                cache_k,
++                cache_v,
++                kv_idxs,
++                n_kv,
++                kq_scale,
++                n_embd_head,
++                n_head,
++                n_head_kv,
++                n_tokens,
++                model,
++                il,
++                None,
++                "kq_mask",
++            );
++            stores.push(store_k);
++            stores.push(store_v);
++            caches.push((cache_k, cache_v));
++            attn_out
++        } else {
++            super::build_attention_core(
++                ctx,
++                q_rope,
++                k_rope,
++                vcur,
++                kq_scale,
++                n_embd_head,
++                n_head,
++                n_head_kv,
++                n_tokens,
++                model,
++                il,
++            )
++        };
++
++        // wo bias — build_attn receives model.layers[il].wo_b
++        // (paddleocr.cpp:62); NOT_REQUIRED, so bind when present.
++        let sub_out = super::bind_bias(ctx, layer.and_then(|l| l.wo_b.as_ref()), sub_out);
++
++        // Residual (paddleocr.cpp:70) + ffn_norm (:75) + dense SiLU PAR
++        // FFN (:78-83): ggml_swiglu_split(gate, up) = silu(gate)*up
++        // (llama-graph.cpp:1673,2057-2059).
++        let ffn_inp = ctx.add(sub_out, inp_sa);
++        let cur = ctx.rms_norm(ffn_inp, a.norm_eps);
++        let cur = super::bind_norm(ctx, layer.and_then(|l| l.ffn_norm.as_ref()), cur);
++        let n_ff = hp.n_ff(il as u32) as i64;
++        let gate_w = super::bind_weight(ctx, layer.and_then(|l| l.ffn_gate.as_ref()), n_embd, n_ff);
++        let up_w = super::bind_weight(ctx, layer.and_then(|l| l.ffn_up.as_ref()), n_embd, n_ff);
++        let down_w = super::bind_weight(ctx, layer.and_then(|l| l.ffn_down.as_ref()), n_ff, n_embd);
++        let gate = ctx.mul_mat(gate_w, cur);
++        let up = ctx.mul_mat(up_w, cur);
++        let act = ctx.swiglu_split(gate, up);
++        let ffn_out = ctx.mul_mat(down_w, act);
++        current = ctx.add(ffn_out, ffn_inp);
++    }
++
++    // Final RMS norm + lm_head (paddleocr.cpp:95-103).
++    let output_norm = ctx.rms_norm(current, a.norm_eps);
++    let output_norm = super::bind_norm(ctx, model.output_norm.as_ref(), output_norm);
++    ctx.set_name(output_norm, "result_norm");
++    // lm_head via bind_lm_head (mod.rs): default arm — output.weight else
++    // the tok_embd tie (ernie4-5.cpp:30-34, inherited by paddleocr).
++    let output_w = super::bind_lm_head(ctx, model, n_embd, n_vocab);
++    let logits = ctx.mul_mat(output_w, output_norm);
++    ctx.set_name(logits, "result_output");
++
++    (logits, stores, caches)
++}
++
++/// KV runner variant of `build_paddleocr_graph` — returns
++/// (logits, embd, stores, caches) like the other *_graph_kv builders.
++/// Single "kq_mask" input (build_attn_inp_kv, paddleocr.cpp:28).
++pub fn build_paddleocr_graph_kv(
++    ctx: &mut GgmlContextState,
++    model: &LlamaModel,
++    n_tokens: i64,
++    n_kv: i64,
++    n_ctx: i64,
++    n_vocab: i64,
++) -> (i64, i64, Vec<i64>, Vec<(i64, i64)>) {
++    let (logits, stores, caches) =
++        paddleocr_forward(ctx, model, n_tokens, n_kv, n_ctx, n_vocab, true);
++    let embd = ctx
++        .tensors
++        .iter()
++        .position(|t| t.name == "result_norm")
++        .unwrap_or(0) as i64;
++    (logits, embd, stores, caches)
++}
++
+ // PhiMoE: src/models/phimoe.cpp — reuses the phi3 graph template
+ // (models.h:615-616) with the MoE branch ALWAYS taken (ffn_gate_inp is
+ // created unconditionally, phimoe.cpp:38). Distinctive phi3-family traits:

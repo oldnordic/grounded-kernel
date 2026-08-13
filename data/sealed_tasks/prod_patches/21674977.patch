@@ -1,0 +1,165 @@
+diff --git a/src/hip_kernels/ops.cpp b/src/hip_kernels/ops.cpp
+index 4f9f7ed..670c288 100644
+--- a/src/hip_kernels/ops.cpp
++++ b/src/hip_kernels/ops.cpp
+@@ -2490,9 +2490,45 @@ extern "C" void llama_rs_hip_mul_mat_vec_q4_k_q8_k_act(const void* src0,
+ // set.
+ // ============================================================================
+ 
+-// Q6_K weight x Q8_K-activation GEMV — opt parallelization.  Mirrors
+-// kernel_mul_mat_vec_q6_k_q8_k_act (ops.cpp:1644) numerics; only the launch
+-// shape and reduction differ.
++// Q6_K weight x Q8_K-activation GEMV — opt parallelization, large-n rewrite
++// (Story 3, 2026-07-20).  Mirrors kernel_mul_mat_vec_q6_k_q8_k_act
++// (ops.cpp:1644) numerics; only the parallelization and load width differ.
++//
++// The previous opt kernel looped `for (ib = tid; ib < nb; ib += 32)` — one
++// 210-byte superblock per thread.  Two problems, worst at the output head
++// (n = 248320, k = 4096 -> nb = 16):
++//   1. With nb = 16 < 32, lanes 16..31 of every warp had no superblock and
++//      idled through the whole kernel — half the machine parked.
++//   2. Each active thread then issued ~24 scalar byte loads against its own
++//      superblock, so across the warp the same byte offset landed 210 bytes
++//      apart per lane — effectively no coalescing (~65-220 GB/s measured on
++//      gfx1100 depending on n).
++//
++// This rewrite follows the llama.cpp mmvq assignment (ggml-cuda/vecdotq.cuh
++// vec_dot_q6_K_q8_1, mmvq.cu): each of the 32 lanes owns a fixed 8-element
++// slice of EVERY superblock and the warp walks superblocks sequentially, so
++// all 32 lanes are always active and every load instruction covers a
++// contiguous span of one superblock (fully coalesced).  The 210-byte block
++// stride guarantees only 2-byte alignment, so weight loads go through
++// uint16_t (same solution as llama.cpp's get_int_b2, which documents
++// "assume at least 2 byte alignment" for Q6_K); the Q8_K activation blocks
++// are 260 bytes with a 4-byte-aligned qs field, so those use int loads.
++//
++// Numerics contract: the per-superblock integer accumulator is bit-exact
++// with the CPU scalar oracle — lane l covers elements [8l, 8l+8), all inside
++// 16-element subblock is = l/2, so the warp-wide integer sum
++//     acc = sum_l scales[l/2] * dot8_l = sum_is scales[is] * dot_is
++// is the oracle's int32 acc by exact integer regrouping.  The FLOAT
++// reduction is bit-identical to the previous opt kernel: that kernel summed
++// the per-superblock float terms (d6*d8)*acc sequentially inside thread
++// `ib % 32` and then tree-combined the 32 lane partials with __shfl_down
++// offsets 16,8,4,2,1.  This kernel reproduces that exact order — each lane
++// accumulates the terms of superblocks ib == tid (mod 32) sequentially, then
++// runs the same shuffle tree — so dst is bit-identical to the kernel it
++// replaces and greedy-decode output text cannot change.
++//
++// Launch shape (unchanged): dim3(32, 8) block = 8 wave32 warps, one row per
++// warp; grid = ceil(n/8).  __launch_bounds__(256, 4) keeps 4 blocks per CU.
+ __global__ __launch_bounds__(256, 4)
+ void kernel_mul_mat_vec_q6_k_q8_k_act_opt(
+     const uint8_t* __restrict__ src0, const uint8_t* __restrict__ src1_q8,
+@@ -2505,49 +2541,80 @@ void kernel_mul_mat_vec_q6_k_q8_k_act_opt(
+         return;
+     }
+     const int nb = k / 256;
+-    const uint8_t* row0 = src0 + row * nb * Q6K_BLOCK_SIZE;
++    const uint8_t* row0 =
++        src0 + static_cast<size_t>(row) * nb * Q6K_BLOCK_SIZE;
++
++    // Element -> storage mapping, identical to the CPU scalar oracle: element
++    // e = h*128 + quadrant*32 + ll with
++    //   ql byte  = h*64 + (quadrant&1)*32 + ll,  nibble shift (quadrant>>1)*4
++    //   qh byte  = h*32 + ll,                    2-bit shift   quadrant*2
++    // Lane tid covers e in [8*tid, 8*tid+8), which shares one h, one quadrant
++    // and 8 consecutive ll values, so all its loads are 8-byte contiguous.
++    const int h = tid >> 4;              // 0..1
++    const int quadrant = (tid & 15) >> 2;  // 0..3
++    const int ll = (tid & 3) * 8;        // 0,8,16,24
++    const int ql_off = h * 64 + (quadrant & 1) * 32 + ll;
++    const int qh_off = 128 + h * 32 + ll;  // qh starts at byte 128 of the block
++    const uint32_t ql_shift = (quadrant >> 1) * 4;
++    const uint32_t qh_shift = quadrant * 2;
++    const int is = tid >> 1;  // subblock (scale slot) for this lane
+ 
+     float sum = 0.0f;
+-    // Each of the 32 threads in the warp covers nb/32 superblocks, striding
+-    // by 32 so consecutive warps read consecutive 210-byte weight blocks
+-    // (coalesced-ish across the warp given the 4-byte alignment of Q6K).
+-    for (int ib = tid; ib < nb; ib += 32) {
++    for (int ib = 0; ib < nb; ++ib) {
+         const uint8_t* blk = row0 + ib * Q6K_BLOCK_SIZE;
+-        const uint8_t* ql = blk;
+-        const uint8_t* qh = blk + 128;
+-        const int8_t* scales = reinterpret_cast<const int8_t*>(blk + 192);
++        // 210-byte block stride -> 2-byte alignment only; assemble the lane's
++        // 8 ql bytes and 8 qh bytes from uint16 loads.
++        const uint16_t* qlp = reinterpret_cast<const uint16_t*>(blk + ql_off);
++        const uint16_t* qhp = reinterpret_cast<const uint16_t*>(blk + qh_off);
++        const uint32_t ql_w0 = qlp[0] | (static_cast<uint32_t>(qlp[1]) << 16);
++        const uint32_t ql_w1 = qlp[2] | (static_cast<uint32_t>(qlp[3]) << 16);
++        const uint32_t qh_w0 = qhp[0] | (static_cast<uint32_t>(qhp[1]) << 16);
++        const uint32_t qh_w1 = qhp[2] | (static_cast<uint32_t>(qhp[3]) << 16);
++        const int scale =
++            static_cast<int>(*(reinterpret_cast<const int8_t*>(blk + 192) + is));
+         const float d6 = ggml_fp16_to_fp32(
+             *reinterpret_cast<const uint16_t*>(blk + 208));
+ 
+         const uint8_t* xblk = src1_q8 + ib * Q8KACT_BLOCK_SIZE;
+         const float d8 = *reinterpret_cast<const float*>(xblk);
+-        const int8_t* xq = reinterpret_cast<const int8_t*>(xblk + 4);
++        // qs field is 4-byte aligned (260-byte blocks, +4 header): int loads.
++        const int* xq =
++            reinterpret_cast<const int*>(xblk + 4 + tid * 8);
++        const uint32_t x_w0 = static_cast<uint32_t>(xq[0]);
++        const uint32_t x_w1 = static_cast<uint32_t>(xq[1]);
+ 
+-        int acc = 0;
+-        for (int is = 0; is < 16; ++is) {
+-            const int scale = static_cast<int>(scales[is]);
+-            int dot = 0;
++        int dot = 0;
+ #pragma unroll
+-            for (int l = 0; l < 16; ++l) {
+-                const int e = is * 16 + l;
+-                const int h = e >> 7;
+-                const int r = e & 127;
+-                const int quadrant = r >> 5;
+-                const int ll = r & 31;
+-                const int qlb = h * 64 + (quadrant & 1) * 32 + ll;
+-                const int qhb = h * 32 + ll;
+-                const int q6 = static_cast<int>(
+-                                   ((ql[qlb] >> ((quadrant >> 1) * 4)) & 0x0Fu) |
+-                                   (((qh[qhb] >> (quadrant * 2)) & 3u) << 4)) -
+-                               32;
+-                dot += q6 * static_cast<int>(xq[e]);
+-            }
+-            acc += scale * dot;
++        for (int j = 0; j < 8; ++j) {
++            const uint32_t qlb = (j < 4 ? ql_w0 : ql_w1) >> ((j & 3) * 8);
++            const uint32_t qhb = (j < 4 ? qh_w0 : qh_w1) >> ((j & 3) * 8);
++            const uint32_t xb = (j < 4 ? x_w0 : x_w1) >> ((j & 3) * 8);
++            const int q6 = static_cast<int>(
++                               ((qlb >> ql_shift) & 0x0Fu) |
++                               (((qhb >> qh_shift) & 3u) << 4)) -
++                           32;
++            dot += q6 * static_cast<int>(static_cast<int8_t>(xb & 0xFFu));
++        }
++        // Exact-integer warp reduction of scale-weighted partial dots.  Lanes
++        // 2j and 2j+1 share subblock j's scale, so summing per-lane
++        // scale*dot8 products reproduces the oracle's int32 acc exactly.
++        int contrib = scale * dot;
++        contrib += __shfl_down(contrib, 16, 32);
++        contrib += __shfl_down(contrib, 8, 32);
++        contrib += __shfl_down(contrib, 4, 32);
++        contrib += __shfl_down(contrib, 2, 32);
++        contrib += __shfl_down(contrib, 1, 32);
++        // Bit-identical float order to the previous opt kernel: lane t owns
++        // the float terms of superblocks t, t+32, ... and accumulates them
++        // sequentially (broadcast the term from lane 0; each lane adds only
++        // its own superblocks' terms, so lanes without any keep exactly 0).
++        const float term =
++            (d6 * d8) * static_cast<float>(__shfl(contrib, 0, 32));
++        if (tid == (ib & 31)) {
++            sum += term;
+         }
+-        sum += (d6 * d8) * static_cast<float>(acc);
+     }
+-
+-    // Wave32 reduction: 5 shuffles sum the 32 per-thread partials.
++    // Same lane-partial shuffle tree as the previous opt kernel.
+     sum += __shfl_down(sum, 16, 32);
+     sum += __shfl_down(sum, 8, 32);
+     sum += __shfl_down(sum, 4, 32);

@@ -1,0 +1,55 @@
+diff --git a/src/tensor_network.rs b/src/tensor_network.rs
+index 9ad657b..d7131ee 100644
+--- a/src/tensor_network.rs
++++ b/src/tensor_network.rs
+@@ -75,6 +75,50 @@ impl CpTensorNode {
+         total
+     }
+ 
++    /// Performs an online local ALS update towards a target value
++    pub fn local_als_update(
++        &mut self,
++        coords: &[IndexValue],
++        target_value: f32,
++        learning_rate: f32,
++    ) {
++        assert_eq!(coords.len(), self.ports.len());
++        let current_pred = self.evaluate_at(coords);
++        let error = target_value - current_pred;
++
++        // Perform coordinating gradient updates per port and component
++        for r in 0..self.components.len() {
++            let lambda = self.components[r].lambda;
++            let mut other_products = Vec::with_capacity(self.ports.len());
++
++            for p in 0..self.ports.len() {
++                let mut other_product = lambda;
++                for q in 0..self.ports.len() {
++                    if q != p {
++                        let val = self.components[r].factors[q]
++                            .values
++                            .get(&coords[q])
++                            .copied()
++                            .unwrap_or(0.0);
++                        other_product *= val;
++                    }
++                }
++                other_products.push(other_product);
++            }
++
++            for p in 0..self.ports.len() {
++                // Retrieve and update the active factor vector value
++                let active_idx = coords[p];
++                let factor_ref = self.components[r].factors[p]
++                    .values
++                    .entry(active_idx)
++                    .or_insert(0.0);
++
++                *factor_ref += learning_rate * error * other_products[p];
++            }
++        }
++    }
++
+     /// Contracts this CP node with another CP node along shared port wires.
+     /// Returns a new `CpTensorNode` with contracted rank components (R_new = R1 * R2).
+     pub fn contract(&self, other: &CpTensorNode, new_node_name: &str) -> CpTensorNode {

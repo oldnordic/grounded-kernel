@@ -1,0 +1,186 @@
+diff --git a/src/backend_hip.rs b/src/backend_hip.rs
+index 05e1133..94df962 100644
+--- a/src/backend_hip.rs
++++ b/src/backend_hip.rs
+@@ -194,6 +194,31 @@ thread_local! {
+     static PLAIN_MEASUREMENT_LEG: std::cell::Cell<bool> =
+         const { std::cell::Cell::new(false) };
+ }
++
++/// RAII guard for `PLAIN_MEASUREMENT_LEG`: sets the flag on creation and
++/// clears it on drop.  A panic inside the measurement-leg clone dispatch
++/// must not leave the flag set — that would silently disable graph mode on
++/// this thread for the rest of the process.
++struct PlainMeasurementLegGuard;
++
++impl PlainMeasurementLegGuard {
++    fn new() -> Self {
++        PLAIN_MEASUREMENT_LEG.with(|f| f.set(true));
++        Self
++    }
++}
++
++impl Drop for PlainMeasurementLegGuard {
++    fn drop(&mut self) {
++        PLAIN_MEASUREMENT_LEG.with(|f| f.set(false));
++    }
++}
++
++/// Number of gate/up Glu fusion groups detected across `graph_compute`
++/// calls (both the Glu-op groups and the silu+mul chain groups insert into
++/// the same map).  Test instrumentation for the fusion-detection guards.
++pub(crate) static FUSED_GLU_GROUP_COUNT: std::sync::atomic::AtomicU64 =
++    std::sync::atomic::AtomicU64::new(0);
+ pub fn readback_count() -> usize {
+     HIP_READBACK_COUNT.load(Ordering::Relaxed)
+ }
+@@ -1940,16 +1965,20 @@ impl HipBackend {
+     /// whatever the arena aliased the dst onto).  Runs after a plain-dispatch
+     /// measurement leg: for each such rope node, find the earlier-dispatched
+     /// content-writing node whose buffer contains the rope dst range
+-    /// (last-writer-wins), then VERIFY by readback that every head's
+-    /// untouched channels `[0, n_dims)` equal the candidate's content at the
+-    /// aliased offset.  Returns rope idx → (source idx, byte offset).  Ropes
+-    /// with no verified alias source are absent (capture falls back to the
+-    /// rms-chain heuristic).  `skip_nodes` (fused-group members) are excluded
+-    /// from candidates: the fused kernel writes only the group's output node,
+-    /// so a member node's buffer is assigned but never written — its stale
+-    /// content would mis-attribute the alias (ornith-9B: the residual-fused
+-    /// RmsNorm 455 never writes its slice; the true source of K-rope 476's
+-    /// dst is MulMat 453, the slice's previous actual writer).
++    /// (last-writer-wins), then run a per-head readback consistency check on
++    /// the untouched channels `[0, n_dims)` (see the inline comment at the
++    /// check for what it can and cannot reject).  Returns rope idx →
++    /// (source idx, byte offset).  Ropes with no verified alias source are
++    /// absent (capture falls back to the rms-chain heuristic).  The real
++    /// guards against mis-attribution are structural, not the byte check:
++    /// `skip_nodes` completeness, the non-content-writing op filter, and the
++    /// last-writer-wins ordering.  `skip_nodes` (fused-group members) are
++    /// excluded from candidates: the fused kernel writes only the group's
++    /// output node, so a member node's buffer is assigned but never
++    /// written — its stale content would mis-attribute the alias
++    /// (ornith-9B: the residual-fused RmsNorm 455 never writes its slice;
++    /// the true source of K-rope 476's dst is MulMat 453, the slice's
++    /// previous actual writer).
+     fn build_rope_alias_map(
+         &self,
+         ctx: &mut GgmlContextState,
+@@ -2015,9 +2044,24 @@ impl HipBackend {
+             let Some((src_idx, off)) = best else {
+                 continue;
+             };
+-            // Content verification: the kernel leaves [0, n_dims) of each
+-            // head untouched, so the dst's current bytes there must equal the
+-            // source buffer's bytes at the aliased offset.
++            // Content consistency check: the kernel leaves [0, n_dims) of
++            // each head untouched, so the dst's current bytes there are
++            // compared against the source buffer's bytes at the aliased
++            // offset.  Scope of this check, precisely: when the candidate's
++            // buffer is the same arena allocation the rope dst was carved
++            // from (the common case), the comparison holds BY CONSTRUCTION —
++            // both reads hit the same memory — so it discriminates nothing
++            // among same-allocation candidates; those are disambiguated by
++            // the skip_nodes completeness, the non-content-writing op
++            // filter, and the last-writer-wins ordering above.  What the
++            // byte comparison actually rejects is (a) cross-allocation
++            // coincidences — a candidate whose recorded base/size merely
++            // arithmetically contains the dst range without the dst memory
++            // being carved from that allocation (e.g. recycled/stale buffer
++            // metadata) — and (b) shape/stride mismatches, where the
++            // per-head layout (n_dims within width, over heads) does not
++            // line up between dst and source even though the raw ranges
++            // overlap.
+             let mut verified = false;
+             if n_dims > 0 && n_dims <= width {
+                 let dbuf = ctx
+@@ -6520,6 +6564,13 @@ impl Backend for HipBackend {
+             if t.op != GgmlOp::Glu {
+                 continue;
+             }
++            // The fused kernels implement silu(gate) * up only.  A
++            // geglu/reglu/... Glu op whose gate/up MulMats match every
++            // shape and quantization condition below must NOT be fused into
++            // the silu-epilogue kernel.
++            if t.op_params[0] != crate::ggml::GgmlGluOp::Swiglu as i32 {
++                continue;
++            }
+             let gate_out = t.src[0];
+             let up_out = t.src[1];
+             if gate_out < 0 || up_out < 0 {
+@@ -6612,7 +6663,11 @@ impl Backend for HipBackend {
+         //   dst  = mul(act, up)
+         // qwen35-class FFNs (ornith-9B, qwen3.5-4b, qwen3.5-9b-flash) build
+         // SwiGLU as separate Unary(Silu) and Mul nodes instead of a single
+-        // Glu op, so the Glu detection above never fires for them.  The
++        // Glu op, so the Glu detection above never fires for them.  No
++        // separate Swiglu guard is needed here: the group is matched on a
++        // Unary node whose op_params[0] is GgmlUnaryOp::Silu (see `is_silu`
++        // below), so every group this loop detects IS silu-based by
++        // construction.  The
+         // numerics compose exactly: kernel_silu_f32 is v / (1 + expf(-v))
+         // and kernel_mul_f32 is a[i]*b[i], which is the f32act_glu kernels'
+         // epilogue term for term — so one fused launch stays bit-identical
+@@ -6722,6 +6777,8 @@ impl Backend for HipBackend {
+             skip_nodes.insert(node_idx);
+         }
+ 
++        FUSED_GLU_GROUP_COUNT.fetch_add(fused_glu.len() as u64, Ordering::Relaxed);
++
+         // Detect Add + RMSNorm + scale fusion groups:
+         //   add_out = add(residual, x)
+         //   rms_out = rms_norm(add_out)
+@@ -6861,10 +6918,14 @@ impl Backend for HipBackend {
+                     .unwrap_or(false)
+             });
+         if measurement_pending {
+-            PLAIN_MEASUREMENT_LEG.with(|f| f.set(true));
+             let mut measure_ctx = ctx.clone();
+-            self.graph_compute(&mut measure_ctx, cgraph);
+-            PLAIN_MEASUREMENT_LEG.with(|f| f.set(false));
++            {
++                // RAII: clears PLAIN_MEASUREMENT_LEG on drop, so a panic in
++                // the clone dispatch cannot leave graph mode disabled on
++                // this thread for the rest of the process.
++                let _guard = PlainMeasurementLegGuard::new();
++                self.graph_compute(&mut measure_ctx, cgraph);
++            }
+             let map = self.build_rope_alias_map(&mut measure_ctx, cgraph, &skip_nodes);
+             if std::env::var_os("LLAMA_RS_GRAPH_REPLAY_DIAG").is_some() {
+                 eprintln!("[rope-alias] measured map: {map:?}");
+@@ -7556,8 +7617,18 @@ impl Backend for HipBackend {
+                     //     FALLBACK (batch-1 Story 4): the norm-chain
+                     //     (rope <- mul <- rms) heuristic, kept for ropes the
+                     //     measurement did not cover (e.g. no verified alias
+-                    //     source — the map only ever contains verified pairs).
++                    //     source — the map only ever contains verified pairs)
++                    //     AND for ropes whose measured binding cannot be
++                    //     applied below (measured source buffer absent from
++                    //     activation_buffers, or the recorded offset+extent no
++                    //     longer fits it).  Without that fallthrough a failed
++                    //     measured binding would leave the rope on its zeroed
++                    //     dedicated buffer — the pre-Story-4 all-zero-K
++                    //     failure mode the aliasing exists to avoid.
+                     let measured_map = cache.rope_alias_map.clone().unwrap_or_default();
++                    // Ropes the measured binding was actually applied to; only
++                    // these are excluded from the rms-heuristic fallback.
++                    let mut measured_bound: HashSet<i64> = HashSet::new();
+                     for (&rope_idx, &(src_idx, off)) in &measured_map {
+                         let rope_nbytes = match ctx.get_tensor(rope_idx) {
+                             Some(t) => t.nbytes(),
+@@ -7587,6 +7658,7 @@ impl Backend for HipBackend {
+                         if let Some(t) = ctx.get_tensor_mut(rope_idx) {
+                             t.buffer = Some(view);
+                         }
++                        measured_bound.insert(rope_idx);
+                     }
+                     let rope_aliases: Vec<(i64, i64)> = (0..cgraph.n_nodes)
+                         .filter_map(|i| {
+@@ -7594,7 +7666,7 @@ impl Backend for HipBackend {
+                             if node_idx < 0 {
+                                 return None;
+                             }
+-                            if measured_map.contains_key(&node_idx) {
++                            if measured_bound.contains(&node_idx) {
+                                 return None;
+                             }
+                             let t = ctx.get_tensor(node_idx)?;

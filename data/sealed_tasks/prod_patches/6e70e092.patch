@@ -1,0 +1,191 @@
+diff --git a/src/backend_hip.rs b/src/backend_hip.rs
+index 7b783a7..d8bfc84 100644
+--- a/src/backend_hip.rs
++++ b/src/backend_hip.rs
+@@ -2822,6 +2822,56 @@ fn pinned_pool() -> Arc<HipPinnedPool> {
+     POOL.get_or_init(|| Arc::new(HipPinnedPool::new())).clone()
+ }
+ 
++/// H2D copy plan selected by `h2d_copy_plan` (t_667aeca0).
++///
++/// The split exists so the pinned-pool bypass under graph capture is a
++/// pure, CPU-testable decision: the safety-critical property — "while a
++/// HIP graph capture is in progress, no H2D copy may stage through the
++/// pinned pool" — is decided here, not buried inside the FFI branches of
++/// `HipBackend::hip_memcpy_h2d`.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++enum H2dCopyPlan {
++    /// `hipMemcpyAsync` on the compute stream reading the caller's host
++    /// buffer directly.  Used for EVERY copy issued while a HIP graph
++    /// capture is in progress, regardless of size.
++    DirectAsync,
++    /// Blocking `hipMemcpy` reading the caller's host buffer directly
++    /// (small copies outside capture).
++    DirectSync,
++    /// Blocking `hipMemcpy` staged through a pooled pinned host buffer
++    /// (large copies outside capture).
++    PinnedStage,
++}
++
++/// Decide how an H2D upload of `len` bytes must be issued.
++///
++/// Graph-capture safety invariant (t_667aeca0): a captured memcpy node
++/// bakes the host source POINTER into the graph and re-reads it at every
++/// `hipGraphLaunch`.  Staging through `pinned_pool()` would bake a pooled
++/// buffer's pointer: the `PooledPinnedBuffer` drops at the end of the
++/// issuing call, the pool recycles the buffer, and a later allocation
++/// (another large upload, or a D2H readback via `queue_async_d2h`)
++/// overwrites the contents the replayed graph then reads — silent
++/// graph-replay corruption.  Worse, the capture-time call sites
++/// (`hip_memcpy_h2d_stable`, `padded_mask_buffer`) pass STABLE cache-owned
++/// staging buffers whose contents are refreshed every decode step; only a
++/// captured node pointing at that stable buffer replays the refreshed
++/// bytes, so detouring through the pool breaks the per-step input refresh
++/// even when the pooled buffer happens not to be recycled.
++///
++/// Therefore: under capture, always copy directly from the caller's host
++/// buffer (which must be a stable, capture-owned buffer — the same
++/// requirement the pre-existing small-copy capture branch already had).
++fn h2d_copy_plan(len: usize, capturing: bool) -> H2dCopyPlan {
++    if capturing {
++        H2dCopyPlan::DirectAsync
++    } else if len < PINNED_MIN_BYTES {
++        H2dCopyPlan::DirectSync
++    } else {
++        H2dCopyPlan::PinnedStage
++    }
++}
++
+ /// A pending async D2H copy. The device source has been queued (via
+ /// `hipMemcpyAsync` on the backend's stream) into a pooled pinned host buffer
+ /// held by this entry. After a single `hipStreamSynchronize`, the caller
+@@ -3539,6 +3589,19 @@ impl HipBackend {
+         if size == 0 {
+             return None;
+         }
++        // t_667aeca0: this must never run while a graph capture is in
++        // progress.  The async D2H targets a POOLED pinned buffer; if the
++        // copy were captured, the graph would bake the pooled pointer and
++        // replay would write into a buffer the pool has since recycled —
++        // the mirror image of the hip_memcpy_h2d hazard fixed by
++        // h2d_copy_plan.  (It would also fail at drain time:
++        // hipStreamSynchronize is illegal mid-capture.)  All current call
++        // sites queue D2H after hipStreamEndCapture / on non-graph paths.
++        assert!(
++            !CAPTURE_IN_PROGRESS.load(Ordering::Relaxed),
++            "queue_async_d2h called during HIP graph capture: a captured D2H node would \
++             reference a recycled pinned-pool buffer on replay (silent corruption)"
++        );
+         let pinned = pinned_pool().alloc(size);
+         unsafe {
+             hip_result(hip_runtime_sys::hipMemcpyAsync(
+@@ -9967,62 +10030,65 @@ impl HipBackend {
+         // hipErrorStreamCaptureImplicit.  Route through hipMemcpyAsync on
+         // self.stream so input-leaf uploads (and any CpuComputed-flagged
+         // tensor refresh) are recorded into the captured graph correctly.
++        //
++        // t_667aeca0: under capture the pinned pool is BYPASSED entirely
++        // (see h2d_copy_plan): a captured memcpy node re-reads its host
++        // source pointer at every replay, and a pooled pinned buffer is
++        // recycled on drop — replay would silently read recycled contents.
+         let capturing = CAPTURE_IN_PROGRESS.load(Ordering::Relaxed);
+-        if data.len() < PINNED_MIN_BYTES {
+-            unsafe {
+-                let res = if capturing {
+-                    hip_runtime_sys::hipMemcpyAsync(
+-                        ptr as *mut c_void,
+-                        data.as_ptr() as *const c_void,
+-                        data.len(),
+-                        hip_runtime_sys::hipMemcpyKind::hipMemcpyHostToDevice,
+-                        self.stream,
+-                    )
+-                } else {
+-                    hip_runtime_sys::hipMemcpy(
+-                        ptr as *mut c_void,
+-                        data.as_ptr() as *const c_void,
+-                        data.len(),
+-                        hip_runtime_sys::hipMemcpyKind::hipMemcpyHostToDevice,
+-                    )
+-                };
++        match h2d_copy_plan(data.len(), capturing) {
++            H2dCopyPlan::DirectAsync => unsafe {
++                let res = hip_runtime_sys::hipMemcpyAsync(
++                    ptr as *mut c_void,
++                    data.as_ptr() as *const c_void,
++                    data.len(),
++                    hip_runtime_sys::hipMemcpyKind::hipMemcpyHostToDevice,
++                    self.stream,
++                );
+                 if res != hip_runtime_sys::hipError_t::hipSuccess {
+                     panic!(
+-                        "hipMemcpy H2D failed with error {:?}: ptr={:p}, len={}",
++                        "hipMemcpyAsync H2D (capture) failed with error {:?}: ptr={:p}, len={}",
+                         res,
+                         ptr,
+                         data.len()
+                     );
+                 }
+-            }
+-            return;
+-        }
+-        let pinned = pinned_pool().alloc(data.len());
+-        unsafe {
+-            std::ptr::copy_nonoverlapping(data.as_ptr(), pinned.base(), data.len());
+-            let res = if capturing {
+-                hip_runtime_sys::hipMemcpyAsync(
+-                    ptr as *mut c_void,
+-                    pinned.base() as *const c_void,
+-                    data.len(),
+-                    hip_runtime_sys::hipMemcpyKind::hipMemcpyHostToDevice,
+-                    self.stream,
+-                )
+-            } else {
+-                hip_runtime_sys::hipMemcpy(
++            },
++            H2dCopyPlan::DirectSync => unsafe {
++                let res = hip_runtime_sys::hipMemcpy(
+                     ptr as *mut c_void,
+-                    pinned.base() as *const c_void,
++                    data.as_ptr() as *const c_void,
+                     data.len(),
+                     hip_runtime_sys::hipMemcpyKind::hipMemcpyHostToDevice,
+-                )
+-            };
+-            if res != hip_runtime_sys::hipError_t::hipSuccess {
+-                panic!(
+-                    "hipMemcpy H2D (pinned) failed with error {:?}: ptr={:p}, len={}",
+-                    res,
+-                    ptr,
+-                    data.len()
+                 );
++                if res != hip_runtime_sys::hipError_t::hipSuccess {
++                    panic!(
++                        "hipMemcpy H2D failed with error {:?}: ptr={:p}, len={}",
++                        res,
++                        ptr,
++                        data.len()
++                    );
++                }
++            },
++            H2dCopyPlan::PinnedStage => {
++                let pinned = pinned_pool().alloc(data.len());
++                unsafe {
++                    std::ptr::copy_nonoverlapping(data.as_ptr(), pinned.base(), data.len());
++                    let res = hip_runtime_sys::hipMemcpy(
++                        ptr as *mut c_void,
++                        pinned.base() as *const c_void,
++                        data.len(),
++                        hip_runtime_sys::hipMemcpyKind::hipMemcpyHostToDevice,
++                    );
++                    if res != hip_runtime_sys::hipError_t::hipSuccess {
++                        panic!(
++                            "hipMemcpy H2D (pinned) failed with error {:?}: ptr={:p}, len={}",
++                            res,
++                            ptr,
++                            data.len()
++                        );
++                    }
++                }
+             }
+         }
+     }

@@ -1,0 +1,416 @@
+diff --git a/src/model.rs b/src/model.rs
+index e470a38..fec19ce 100644
+--- a/src/model.rs
++++ b/src/model.rs
+@@ -12875,6 +12990,200 @@ mod tests {
+         let _ = std::fs::remove_file(&path);
+     }
+ 
++    // EuroBERT loader fixture — eurobert.cpp:11-32 (`load_arch_tensors`).
++    // Globals: tok_embd (:13), output_norm (:15) — NO output/lm_head tensor
++    // AT ALL (the graph emits embeddings, eurobert.cpp:114-119). Per layer:
++    // attn_norm (:19), create_tensor_qkv flags=0 (:21 — fused attn_qkv
++    // preferred, else separate wq/wk/wv; qkv biases NOT_REQUIRED per
++    // llama-model.cpp:2725-2734), wo (:22), ffn_norm (:24), dense
++    // ffn_gate/up/down (:26-28). hparams (:3-9): eps generic (:4), type
++    // SMALL (0.1B) for n_layer == 12 (:6-8). causal_attn comes from the
++    // GENERIC `attention.causal` read (llama-model.cpp:1056, required=false
++    // — default true when absent); real EuroBERT GGUFs ship it false.
++    fn build_eurobert_loader(
++        with_causal_kv: bool,
++        n_layer: u32,
++    ) -> (
++        crate::model_loader::ModelLoader,
++        std::path::PathBuf,
++        std::collections::HashMap<String, Vec<u8>>,
++    ) {
++        use crate::model_loader::{GgufContext, GgufKvPair, GgufValue, TensorWeight};
++
++        let arch_name = "eurobert";
++
++        let mut names: Vec<String> = ["token_embd.weight", "output_norm.weight"]
++            .iter()
++            .map(|s| s.to_string())
++            .collect();
++        for i in 0..n_layer as usize {
++            for role in &[
++                "attn_norm.weight",
++                "attn_q.weight",
++                "attn_k.weight",
++                "attn_v.weight",
++                "attn_output.weight",
++                "ffn_norm.weight",
++                "ffn_gate.weight",
++                "ffn_up.weight",
++                "ffn_down.weight",
++            ] {
++                names.push(format!("blk.{i}.{role}"));
++            }
++        }
++
++        let mut file_bytes: Vec<u8> = Vec::new();
++        let mut weights_map = std::collections::HashMap::new();
++        let mut expected: std::collections::HashMap<String, Vec<u8>> =
++            std::collections::HashMap::new();
++        let mut tag: u8 = 1;
++        for name in &names {
++            let offs = file_bytes.len() as u64;
++            let bytes = vec![tag; 4];
++            tag = tag.wrapping_add(1);
++            file_bytes.extend_from_slice(&bytes);
++            expected.insert(name.clone(), bytes);
++            let w = TensorWeight {
++                idx: 0,
++                offs,
++                name: name.clone(),
++                ne: vec![1],
++                ggml_type: crate::ggml::GgmlType::F32,
++                n_bytes: 4,
++            };
++            weights_map.insert(name.clone(), w);
++        }
++
++        let mut path = std::env::temp_dir();
++        path.push(format!(
++            "llama_rs_{}_{}_{}.bin",
++            arch_name,
++            std::process::id(),
++            tag
++        ));
++        std::fs::write(&path, &file_bytes).unwrap();
++
++        let mut kvs: Vec<(String, GgufValue)> = vec![
++            (format!("{arch_name}.block_count"), GgufValue::U32(n_layer)),
++            (format!("{arch_name}.embedding_length"), GgufValue::U32(64)),
++            (
++                format!("{arch_name}.attention.head_count"),
++                GgufValue::U32(4),
++            ),
++            (
++                format!("{arch_name}.attention.head_count_kv"),
++                GgufValue::U32(2),
++            ),
++            (
++                format!("{arch_name}.attention.layer_norm_rms_epsilon"),
++                GgufValue::F32(1e-6),
++            ),
++            (
++                format!("{arch_name}.feed_forward_length"),
++                GgufValue::U32(256),
++            ),
++        ];
++        if with_causal_kv {
++            kvs.push((
++                format!("{arch_name}.attention.causal"),
++                GgufValue::Bool(false),
++            ));
++        }
++        let mut metadata = GgufContext::new();
++        for (i, (k, v)) in kvs.iter().enumerate() {
++            metadata.kv_index.insert(k.to_string(), i);
++            metadata.kv_pairs.push(GgufKvPair {
++                key: k.to_string(),
++                value: v.clone(),
++            });
++        }
++
++        let loader = crate::model_loader::ModelLoader {
++            metadata,
++            fver: crate::model_loader::FileVersion::V3,
++            ftype: crate::ggml::GgmlFtype::AllF32,
++            arch_name: arch_name.to_string(),
++            arch: LlmArch::Eurobert,
++            llm_kv: crate::arch::LlmKvBuilder::new(LlmArch::Eurobert),
++            weights_map,
++            kv_overrides: std::collections::HashMap::new(),
++            n_tensors: names.len() as i32,
++            n_kv: kvs.len() as i32,
++            n_elements: names.len() as u64,
++            n_bytes: file_bytes.len() as u64,
++            use_mmap: false,
++            check_tensors: false,
++            no_alloc: true,
++            file_paths: vec![path.to_string_lossy().to_string()],
++        };
++        (loader, path, expected)
++    }
++
++    #[test]
++    fn test_from_loader_eurobert_populates_fields() {
++        let (loader, path, expected) = build_eurobert_loader(false, 2);
++        let model = LlamaModel::from_loader(&loader).expect("from_loader ok");
++
++        assert_eq!(model.arch, LlmArch::Eurobert);
++        assert_eq!(model.n_layers(), 2);
++        // eps read generically (eurobert.cpp:4).
++        assert!((model.hparams.f_norm_rms_eps - 1e-6).abs() < 1e-12);
++        // causal_attn keeps the default true without the KV
++        // (llama-model.cpp:1056 required=false, llama-hparams.h:182).
++        assert!(model.hparams.causal_attn);
++        // NO output/lm_head tensor at all (eurobert.cpp:11-32).
++        assert!(model.output.is_none(), "eurobert has no lm_head");
++        assert_eq!(
++            model.output_norm.as_ref().unwrap().data,
++            *expected.get("output_norm.weight").unwrap()
++        );
++        // 2 layers -> type UNKNOWN (eurobert.cpp:6-8).
++        assert_eq!(model.model_type, crate::model::LlmType::Unknown);
++        let layer = &model.layers[0];
++        for (slot, name) in [
++            (&layer.attn_norm, "blk.0.attn_norm.weight"),
++            (&layer.wq, "blk.0.attn_q.weight"),
++            (&layer.wk, "blk.0.attn_k.weight"),
++            (&layer.wv, "blk.0.attn_v.weight"),
++            (&layer.wo, "blk.0.attn_output.weight"),
++            (&layer.ffn_norm, "blk.0.ffn_norm.weight"),
++            (&layer.ffn_gate, "blk.0.ffn_gate.weight"),
++            (&layer.ffn_up, "blk.0.ffn_up.weight"),
++            (&layer.ffn_down, "blk.0.ffn_down.weight"),
++        ] {
++            assert_eq!(
++                slot.as_ref()
++                    .unwrap_or_else(|| panic!("{name} not loaded"))
++                    .data,
++                *expected.get(name).unwrap(),
++                "{name} bytes"
++            );
++        }
++        let _ = std::fs::remove_file(&path);
++    }
++
++    #[test]
++    fn test_from_loader_eurobert_causal_kv_read() {
++        // Real EuroBERT GGUFs ship attention.causal = false; the generic
++        // read (llama-model.cpp:1056) must pick it up.
++        let (loader, path, _expected) = build_eurobert_loader(true, 2);
++        let model = LlamaModel::from_loader(&loader).expect("from_loader ok");
++        assert!(
++            !model.hparams.causal_attn,
++            "attention.causal=false must load"
++        );
++        let _ = std::fs::remove_file(&path);
++    }
++
++    #[test]
++    fn test_from_loader_eurobert_type_small_at_12_layers() {
++        // n_layer == 12 -> LLM_TYPE_SMALL (eurobert.cpp:6-8).
++        let (loader, path, _expected) = build_eurobert_loader(false, 12);
++        let model = LlamaModel::from_loader(&loader).expect("from_loader ok");
++        assert_eq!(model.model_type, crate::model::LlmType::Small);
++        let _ = std::fs::remove_file(&path);
++    }
++
+     // Chameleon loader fixture — chameleon.cpp:16-46 (`load_arch_tensors`).
+     // Globals: tok_embd (:18), output_norm (:21), output NOT_REQUIRED with
+     // the tok_embd DUPLICATED tie fallback (:22-26). Per layer: attn_norm
+diff --git a/src/models/part4.rs b/src/models/part4.rs
+index 9a425c1..c75c0c7 100644
+--- a/src/models/part4.rs
++++ b/src/models/part4.rs
+@@ -15590,6 +15744,206 @@ mod tests {
+         );
+     }
+ 
++    // EuroBERT ground truth (eurobert.cpp:39-123): encoder transformer —
++    // NO KV cache (build_attn_inp_no_cache, :47), NO lm_head (the graph
++    // output is the "result_embd" embedding, :114-119), attn_norm before
++    // attention (:53-57), rope DIRECTLY on Q/K with no qk norms (:62-74),
++    // kq_scale = 1/sqrt (:79), ffn_norm + dense SiLU PAR FFN (:91-103).
++    // Real EuroBERT GGUFs ship attention.causal = false (generic read,
++    // llama-model.cpp:1056), so the mask fill here is all-zeros
++    // (bidirectional) — what a real run gets. Pins: no cache/kv_idxs
++    // leaves, returned tensor is the Mul-on-RmsNorm named "result_embd",
++    // no output.weight leaf anywhere, Ropes fed straight from the Q/K
++    // Reshapes, wq matmul fed by a Mul over RmsNorm, full execute with a
++    // non-causal mask finite non-zero.
++    #[test]
++    fn test_eurobert_graph_executes_no_cache_encoder_path() {
++        use crate::ggml::GgmlOp;
++        use crate::ggml::GgmlType;
++        use crate::model::WeightTensor;
++
++        const N_VOCAB: i64 = 64;
++        let f32_bytes = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|f| f.to_ne_bytes()).collect() };
++
++        // dims: n_embd=32, n_head=4, n_head_kv=2, n_embd_head=8 == n_rot,
++        // n_ff=128.
++        let mut model = make_test_model(2, 4, 32);
++        model.arch = crate::arch::LlmArch::Eurobert;
++        // Real EuroBERT GGUFs set attention.causal = false
++        // (llama-model.cpp:1056).
++        model.hparams.causal_attn = false;
++        model.hparams.n_head_arr[1] = 4;
++        model.hparams.n_head_kv_arr[0] = 2;
++        model.hparams.n_head_kv_arr[1] = 2;
++        model.hparams.n_embd_head_k_full = 8;
++        model.hparams.n_embd_head_v_full = 8;
++        model.hparams.n_rot_full = 8;
++        model.hparams.n_ff_arr[0] = 128;
++        model.hparams.n_ff_arr[1] = 128;
++        model.hparams.rope_type = crate::hparams::RopeType::NeoX;
++        model.hparams.rope_freq_scale_train = 1.0;
++        for (il, layer) in model.layers.iter_mut().enumerate() {
++            let bias = il as f32;
++            let gen = |n: usize, scale: f32| -> Vec<u8> {
++                let v: Vec<f32> = (0..n)
++                    .map(|i| (((i % 97) as f32 - 48.0) / 48.0) * scale + bias * 0.01)
++                    .collect();
++                f32_bytes(&v)
++            };
++            let wt = |name: &str, ne: Vec<i64>, n: usize, scale: f32| WeightTensor {
++                name: format!("blk.{il}.{name}"),
++                ne,
++                ggml_type: GgmlType::F32,
++                data: gen(n, scale),
++            };
++            layer.attn_norm = Some(wt("attn_norm.weight", vec![32], 32, 0.1));
++            layer.wq = Some(wt("attn_q.weight", vec![32, 32], 32 * 32, 0.02));
++            layer.wk = Some(wt("attn_k.weight", vec![32, 16], 32 * 16, 0.02));
++            layer.wv = Some(wt("attn_v.weight", vec![32, 16], 32 * 16, 0.02));
++            layer.wo = Some(wt("attn_output.weight", vec![32, 32], 32 * 32, 0.02));
++            layer.ffn_norm = Some(wt("ffn_norm.weight", vec![32], 32, 0.1));
++            layer.ffn_gate = Some(wt("ffn_gate.weight", vec![32, 128], 32 * 128, 0.02));
++            layer.ffn_up = Some(wt("ffn_up.weight", vec![32, 128], 32 * 128, 0.02));
++            layer.ffn_down = Some(wt("ffn_down.weight", vec![128, 32], 128 * 32, 0.02));
++        }
++        model.output_norm = Some(WeightTensor {
++            name: "output_norm.weight".into(),
++            ne: vec![32],
++            ggml_type: GgmlType::F32,
++            data: f32_bytes(&vec![0.5f32; 32]),
++        });
++        // NO output/lm_head tensor at all (eurobert.cpp:11-32).
++        model.output = None;
++
++        let (n_tokens, n_outputs) = (2i64, 2i64);
++        let mut ctx = GgmlContextState::new(1024 * 1024 * 1024, false);
++        let embd = build_eurobert_graph(&mut ctx, &model, n_tokens, n_outputs, N_VOCAB);
++
++        // The graph output is the embedding itself (n_outputs >= n_tokens
++        // -> build_out_ids_gather returns it unchanged).
++        let et = ctx.get_tensor(embd).unwrap();
++        assert_eq!(
++            et.name, "result_embd",
++            "eurobert emits embeddings (eurobert.cpp:114)"
++        );
++        assert_eq!(et.ne, [32, n_tokens, 1, 1], "embedding shape");
++        assert_eq!(
++            et.op,
++            GgmlOp::Mul,
++            "result_embd is the output_norm weight Mul"
++        );
++        assert_eq!(
++            ctx.get_tensor(et.src[0]).unwrap().op,
++            GgmlOp::RmsNorm,
++            "result_embd Mul sits on the final RmsNorm"
++        );
++        // No cache: no cache_*/kv_idxs leaves, no store tensors.
++        for t in &ctx.tensors {
++            assert!(
++                !t.name.starts_with("cache_k_") && !t.name.starts_with("cache_v_"),
++                "unexpected cache leaf {}",
++                t.name
++            );
++        }
++        assert!(
++            !ctx.tensors.iter().any(|t| t.name == "kv_idxs"),
++            "kv_idxs leaf present — the graph took the KV-cache path"
++        );
++        // No lm_head: no output.weight leaf and no matmul consuming one.
++        assert!(
++            !ctx.tensors.iter().any(|t| t.name == "output.weight"),
++            "output.weight leaf present — a lm_head was built"
++        );
++        // Rope directly on Q/K (eurobert.cpp:62-74): every rope reads a
++        // Reshape, not a norm chain.
++        let rope_srcs: Vec<i64> = ctx
++            .tensors
++            .iter()
++            .filter(|t| t.op == GgmlOp::Rope)
++            .map(|t| t.src[0])
++            .collect();
++        assert_eq!(rope_srcs.len(), 4, "one rope per Q/K per layer");
++        for rs in &rope_srcs {
++            assert_eq!(
++                ctx.get_tensor(*rs).unwrap().op,
++                GgmlOp::Reshape,
++                "eurobert ropes Q/K directly, no qk norms (eurobert.cpp:62-74)"
++            );
++        }
++        // Pre-attention norm: layer-0's wq matmul is fed by a Mul over an
++        // RmsNorm (eurobert.cpp:53-57).
++        let wq_leaf = ctx
++            .tensors
++            .iter()
++            .position(|t| t.name == "blk.0.attn_q.weight")
++            .expect("wq leaf") as i64;
++        let wq_mm = ctx
++            .tensors
++            .iter()
++            .position(|t| t.op == GgmlOp::MulMat && t.src[0] == wq_leaf)
++            .expect("wq mul_mat") as i64;
++        let wq_src = ctx
++            .get_tensor(ctx.get_tensor(wq_mm).unwrap().src[1])
++            .unwrap();
++        assert_eq!(wq_src.op, GgmlOp::Mul, "wq must read the attn_norm output");
++        assert_eq!(
++            ctx.get_tensor(wq_src.src[0]).unwrap().op,
++            GgmlOp::RmsNorm,
++            "attn_norm weight Mul must sit on an RmsNorm"
++        );
++
++        // Fill the inputs: inp_embd, inp_pos, and kq_mask ALL ZEROS —
++        // the non-causal (bidirectional) fill a real eurobert run gets
++        // (attention.causal = false -> set_input_kq_mask's causal flag off,
++        // llama-graph.cpp:494).
++        {
++            let inp = ctx
++                .tensors
++                .iter()
++                .position(|t| t.name == "inp_embd")
++                .expect("inp_embd leaf") as i64;
++            let t = ctx.get_tensor_mut(inp).unwrap();
++            let f: &mut [f32] =
++                unsafe { std::slice::from_raw_parts_mut(t.data.as_mut_ptr() as *mut f32, 32 * 2) };
++            for (i, v) in f.iter_mut().enumerate() {
++                *v = ((i % 31) as f32 - 15.0) / 75.0;
++            }
++            let pos = ctx
++                .tensors
++                .iter()
++                .position(|t| t.name == "inp_pos")
++                .unwrap() as i64;
++            let t = ctx.get_tensor_mut(pos).unwrap();
++            let p: &mut [i32] =
++                unsafe { std::slice::from_raw_parts_mut(t.data.as_mut_ptr() as *mut i32, 2) };
++            p.copy_from_slice(&[0, 1]);
++            let mask = ctx
++                .tensors
++                .iter()
++                .position(|t| t.name == "kq_mask")
++                .unwrap() as i64;
++            let t = ctx.get_tensor_mut(mask).unwrap();
++            let m: &mut [f32] =
++                unsafe { std::slice::from_raw_parts_mut(t.data.as_mut_ptr() as *mut f32, 4) };
++            m.copy_from_slice(&[0.0, 0.0, 0.0, 0.0]);
++        }
++
++        let mut cgraph = Cgraph::new(8192);
++        build_forward_expand(&ctx, &mut cgraph, embd);
++        crate::compute::graph_compute(&mut ctx, &cgraph);
++
++        let t = ctx.get_tensor(embd).unwrap();
++        let out: &[f32] = unsafe { std::slice::from_raw_parts(t.data.as_ptr() as *const f32, 64) };
++        assert!(
++            out.iter().all(|v| v.is_finite()),
++            "embeddings must be finite after a full eurobert encoder forward"
++        );
++        assert!(
++            out.iter().any(|v| v.abs() > 1e-6),
++            "embeddings all zero — the eurobert encoder path did not carry signal"
++        );
++    }
++
+     // LLaDA ground truth (llada.cpp:66-151): LLaMA-shaped dense topology
+     // but a DIFFUSION model — NON-CAUSAL attention with NO KV cache
+     // (build_attn_inp_no_cache, :80), separate Q/K/V with NO biases

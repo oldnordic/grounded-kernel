@@ -1,0 +1,501 @@
+diff --git a/scripts/walker_probes_receipt.sh b/scripts/walker_probes_receipt.sh
+new file mode 100755
+index 0000000..0c0d9b5
+--- /dev/null
++++ b/scripts/walker_probes_receipt.sh
+@@ -0,0 +1,138 @@
++#!/usr/bin/env bash
++# scripts/walker_probes_receipt.sh — walker generation-region verification
++# 3-way receipt (specs/walker_gen_verify_spec.md — pre-registered, thresholds
++# fixed: prompt gate 0.99, probe K=16, probe min cosine 0.95; no tuning).
++#
++# Teaches ONE 7B Q4_K_M trajectory on the current build, then replays:
++#   1. baseline_off : same build, LLAMA_RS_WALKER_PROBES unset (master-
++#                     equivalent reference — feature code is inert when off)
++#   2. baseline_on  : same build, probes ON. Bar: skip rate >= 95% of
++#                     baseline_off, probe pass rate 100%
++#   3. mutate_on    : E2's exact 1-token mutation (thirty->forty), probes ON.
++#                     Bar: walk ABORTS with reason prompt_gate
++#   4. drift_on     : MMQ-taught trajectory replayed with LLAMA_RS_HIP_MMQ=0,
++#                     probes ON. Bar: probes abort with reason probe_fail,
++#                     drift cosines logged
++#
++# Metrics come from the unconditional per-request telemetry lines:
++#   [serve-walker] fire_rate=<pct> walked=<n> total=<n> mat=<n>
++#   [serve-walker] walker_probe_total=<n> walker_probe_fail=<n> walker_abort{reason=...}=<n>
++#   [serve-walker] probe batch positions=<a>-<b> min_cos=<c> cos=[...]
++#
++# All phases run in full isolation (LLAMA_RS_NO_CONFIG=1 + explicit flags) so
++# kv exact-recall can never stand the walker down. GPU under flock -w 900.
++set -euo pipefail
++
++if [ ! -f "models.toml" ] || [ ! -d "src" ]; then
++    echo "Error: run from the root of the llama-rs repository." >&2
++    exit 1
++fi
++
++echo "Acquiring GPU lock on /tmp/llama-rs-gpu.lock..."
++exec 200>/tmp/llama-rs-gpu.lock
++if ! flock -w 900 200; then
++    echo "Error: failed to acquire GPU flock after 900s" >&2
++    exit 1
++fi
++
++MODEL=/home/feanor/Projects/models/Qwen2.5-7B-Instruct-Q4_K_M.gguf
++PORT=8181
++WORK=/tmp/walker_probes
++STORE=$WORK/teach_7b.lksw
++MAX_TOKENS=256
++mkdir -p "$WORK"
++
++TEACH_PROMPT="<|im_start|>user\nCount from one to thirty in words, separated by commas.<|im_end|>\n<|im_start|>assistant\n"
++# E2's exact one-token mutation: 'thirty' -> 'forty' (single BPE token in the
++# Qwen2.5 tokenizer; verified by the tokenizer check printed below).
++MUT_PROMPT="<|im_start|>user\nCount from one to forty in words, separated by commas.<|im_end|>\n<|im_start|>assistant\n"
++
++wait_for_server() {
++    local count=0
++    until curl -s -o /dev/null "http://127.0.0.1:$PORT/" || [ $count -eq 90 ]; do
++        sleep 1
++        count=$((count+1))
++    done
++    [ $count -lt 90 ]
++}
++
++request() { # $1=prompt $2=outfile
++    curl -s -X POST "http://127.0.0.1:$PORT/v1/completions" \
++        -H "Content-Type: application/json" \
++        -d "{\"prompt\": \"$1\", \"temperature\": 0.0, \"seed\": 1234, \"max_tokens\": $MAX_TOKENS}" \
++        > "$2"
++}
++
++telemetry() { # $1=server stderr log -> fire_rate + probe receipt lines of the request
++    grep '\[serve-walker\] fire_rate' "$1" | tail -1 || echo "NO_TELEMETRY"
++    grep '\[serve-walker\] walker_probe_total' "$1" | tail -1 || true
++    grep '\[serve-walker\] walker_abort' "$1" || true
++    grep '\[serve-walker\] probe batch' "$1" || true
++}
++
++# --- Build ---------------------------------------------------------------
++echo "=== Build serve (release, hip,opt-gemv) ==="
++SCCACHE_DISABLE=1 cargo build --release --features 'hip,opt-gemv' --bin serve
++git rev-parse HEAD > "$WORK/build_commit.txt"
++git branch --show-current >> "$WORK/build_commit.txt"
++
++# --- Tokenizer check: mutation is exactly one token -----------------------
++python3 - <<'EOF' > "$WORK/mutation_token_check.txt" 2>&1 || true
++from transformers import AutoTokenizer
++tok = AutoTokenizer.from_pretrained("Qwen/Qwen2.5-0.5B-Instruct")  # shared Qwen2.5 BPE vocab
++a = tok("Count from one to thirty in words, separated by commas.", add_special_tokens=False)["input_ids"]
++b = tok("Count from one to forty in words, separated by commas.", add_special_tokens=False)["input_ids"]
++diff = [(i, x, y) for i, (x, y) in enumerate(zip(a, b)) if x != y]
++print(f"teach_tokens={a}")
++print(f"mut_tokens={b}")
++print(f"len teach={len(a)} mut={len(b)} diffs={diff}")
++print(f"one_token_mutation={len(a) == len(b) and len(diff) == 1}")
++EOF
++cat "$WORK/mutation_token_check.txt"
++
++# --- Teach (current build, default numerics incl. MMQ) --------------------
++echo "=== TEACH: 7B Q4_K_M, default numerics ==="
++rm -f "$STORE"
++LLAMA_RS_NO_CONFIG=1 ./target/release/serve --model "$MODEL" --port $PORT \
++    --n-ctx 4096 --walker-teach "$STORE" > "$WORK/teach_server.log" 2>&1 &
++TEACH_PID=$!
++trap 'kill $TEACH_PID 2>/dev/null || true' INT TERM
++wait_for_server || { echo "teach server failed"; cat "$WORK/teach_server.log"; exit 1; }
++request "$TEACH_PROMPT" "$WORK/teach_response.json"
++kill $TEACH_PID 2>/dev/null || true
++wait $TEACH_PID 2>/dev/null || true
++trap - INT TERM
++FINISH=$(python3 -c "import json; print(json.load(open('$WORK/teach_response.json'))['choices'][0]['finish_reason'])")
++echo "teach finish_reason=$FINISH"
++[ "$FINISH" = "stop" ] || { echo "Error: teach did not terminate at EOS"; exit 1; }
++[ -f "$STORE" ] || { echo "Error: walker store not written"; exit 1; }
++grep '\[serve-walker\] teach' "$WORK/teach_server.log" || true
++
++# --- Replay arms ----------------------------------------------------------
++SERVE_PID=""
++cleanup() { [ -n "$SERVE_PID" ] && kill "$SERVE_PID" 2>/dev/null || true; }
++trap cleanup EXIT
++
++run_arm() { # $1=name $2=prompt $3=extra env (string, may be empty)
++    local name=$1 prompt=$2 extra_env=$3
++    echo "=== ARM $name (env: ${extra_env:-none}) ==="
++    env LLAMA_RS_NO_CONFIG=1 $extra_env \
++        ./target/release/serve --model "$MODEL" --port $PORT --n-ctx 4096 \
++        --walker-store "$STORE" --walker-gate displacement --walker-threshold 0.70 \
++        > "$WORK/${name}_server.log" 2>&1 &
++    SERVE_PID=$!
++    wait_for_server || { echo "server failed for $name"; cat "$WORK/${name}_server.log"; exit 1; }
++    request "$prompt" "$WORK/${name}_response.json"
++    sleep 1
++    kill "$SERVE_PID" 2>/dev/null || true
++    wait "$SERVE_PID" 2>/dev/null || true
++    SERVE_PID=""
++    telemetry "$WORK/${name}_server.log" | tee "$WORK/${name}_telemetry.txt"
++}
++
++run_arm baseline_off "$TEACH_PROMPT" ""
++run_arm baseline_on  "$TEACH_PROMPT" "LLAMA_RS_WALKER_PROBES=1"
++run_arm mutate_on    "$MUT_PROMPT"   "LLAMA_RS_WALKER_PROBES=1"
++run_arm drift_on     "$TEACH_PROMPT" "LLAMA_RS_WALKER_PROBES=1 LLAMA_RS_HIP_MMQ=0"
++
++echo "=== Receipt complete; artifacts in $WORK ==="
+diff --git a/src/bin/serve.rs b/src/bin/serve.rs
+index 8b8b556..c9dfb7c 100644
+--- a/src/bin/serve.rs
++++ b/src/bin/serve.rs
+@@ -643,6 +643,18 @@ fn generation_worker(params: GenWorkerParams) {
+     let walker_graph = params.walker_graph;
+     let walker_gate = params.walker_gate;
+     let walker_threshold = params.walker_threshold;
++    // Env-gated generation-region verification (spec
++    // specs/walker_gen_verify_spec.md): strict prompt-region gate + K-step
++    // replay probes. Default OFF.
++    let walker_probes = std::env::var_os("LLAMA_RS_WALKER_PROBES").is_some_and(|v| v == "1");
++    if walker_probes && walker_graph.is_some() {
++        eprintln!(
++            "[serve-walker] probes enabled (LLAMA_RS_WALKER_PROBES=1): K={} probe_min_cos={:.2} prompt_gate_cos={:.2}",
++            llama_rs::walker::PROBE_INTERVAL,
++            llama_rs::walker::PROBE_MIN_COSINE,
++            llama_rs::walker::PROMPT_GATE_COSINE
++        );
++    }
+     let rx = params.rx;
+     let info_tx = params.info_tx;
+     if walker_teach_path.is_some() || walker_graph.is_some() {
+@@ -1126,6 +1138,16 @@ fn generation_worker(params: GenWorkerParams) {
+         let mut materialization_prefills = 0usize;
+         let mut walked_span: Vec<u32> = Vec::new();
+         let mut last_real_h_t: Option<Vec<f32>> = None;
++        // Generation-region verification receipt counters (spec
++        // specs/walker_gen_verify_spec.md §3).
++        let mut walker_probe_total = 0usize;
++        let mut walker_probe_fail = 0usize;
++        let mut walker_abort_prompt_gate = 0usize;
++        let mut walker_abort_probe_fail = 0usize;
++        let mut walker_abort_gate = 0usize;
++        // Trajectory position of walked_span[0] — probe positions are computed
++        // from the walk, never hardcoded.
++        let mut walk_span_start_pos = 0usize;
+ 
+         // Teach is a recording operation: walker replay must be disabled
+         // while teaching or the recorded trajectory captures walked (stored)
+@@ -1173,13 +1195,16 @@ fn generation_worker(params: GenWorkerParams) {
+                         &graph.trajectories[traj_idx]
+                             [..std::cmp::min(30, graph.trajectories[traj_idx].len())]
+                     );
+-                    active_walker = Some(llama_rs::walker::Walker::new(
++                    let mut w = llama_rs::walker::Walker::new(
+                         graph,
+                         walker_gate,
+                         walker_threshold,
+                         traj_idx,
+                         init_pos,
+-                    ));
++                    );
++                    w.strict_prompt_gate = walker_probes;
++                    w.prompt_len = prompt_ids.len();
++                    active_walker = Some(w);
+                 }
+             } else {
+                 eprintln!(
+@@ -1306,6 +1331,13 @@ fn generation_worker(params: GenWorkerParams) {
+                 if let Some(tok) = walked_token {
+                     let token = tok as llama_rs::vocab::LlamaToken;
+                     generated.push(token);
++                    if walked_span.is_empty() {
++                        // walk_step already advanced current_pos to this token.
++                        walk_span_start_pos = active_walker
++                            .as_ref()
++                            .map(|w| w.current_pos)
++                            .unwrap_or(0);
++                    }
+                     walked_span.push(tok);
+                     n_past += 1;
+                     walked_steps_count += 1;
+@@ -1338,9 +1370,156 @@ fn generation_worker(params: GenWorkerParams) {
+                         finish_reason = "length";
+                         break;
+                     }
++
++                    // Generation-region probe (spec walker_gen_verify_spec.md
++                    // §2): every PROBE_INTERVAL replayed steps, materialize the
++                    // walked span through the NORMAL decode path (identical
++                    // call to the abort materialization below — no special
++                    // numerics) and compare each live pre-norm h_t against the
++                    // stored h_t at that trajectory position. cos <
++                    // PROBE_MIN_COSINE aborts the walk (reason probe_fail) and
++                    // the remaining tokens decode normally — safe degradation,
++                    // never wrong-but-fast.
++                    if walker_probes && walked_span.len() >= llama_rs::walker::PROBE_INTERVAL {
++                        let walk_start_n_past = n_past - walked_span.len() as i64;
++                        let walk_seq_ids = vec![0; walked_span.len()];
++                        let walk_step_tokens: Vec<llama_rs::vocab::LlamaToken> = walked_span
++                            .iter()
++                            .map(|&t| t as llama_rs::vocab::LlamaToken)
++                            .collect();
++
++                        let t_step_start = std::time::Instant::now();
++                        let p_result = llama_rs::runner::decode_step(
++                            &model,
++                            &walk_step_tokens,
++                            &walk_seq_ids,
++                            walk_start_n_past,
++                            n_ctx,
++                            cache_type_k,
++                            cache_type_v,
++                            n_vocab,
++                            tok_embd,
++                            embd_ty,
++                            row_bytes,
++                            n_embd,
++                            &mut kv_data,
++                            &mut conv_data,
++                            &mut weight_store,
++                            &mut smpl,
++                            &prompt_ids,
++                            step,
++                            None,
++                            n_ubatch,
++                        );
++                        decode_duration_ms += t_step_start.elapsed().as_secs_f64() * 1000.0;
++                        materialization_prefills += 1;
++
++                        let span_len = walked_span.len();
++                        let mut cosines: Vec<f32> = Vec::new();
++                        let mut probe_failed: Option<(usize, f32)> = None;
++                        if let Some(ref h) = p_result.walker_h_t {
++                            for j in 0..span_len {
++                                let pos = walk_span_start_pos + j;
++                                let start = j * n_embd;
++                                let end = start + n_embd;
++                                if end > h.len() {
++                                    break;
++                                }
++                                let live = &h[start..end];
++                                // Stored h_t at this trajectory position — same
++                                // fetch order as the walk gate's stored lookup.
++                                let stored = if let Some(ref w) = active_walker {
++                                    if w.graph.conflicts > 0 {
++                                        w.graph
++                                            .trajectory_coords
++                                            .get(w.current_traj)
++                                            .and_then(|c| c.get(pos))
++                                            .cloned()
++                                    } else {
++                                        let traj = &w.graph.trajectories[w.current_traj];
++                                        if pos < traj.len() {
++                                            let prev =
++                                                if pos > 0 { Some(traj[pos - 1]) } else { None };
++                                            get_stored_coord(traj[pos], prev)
++                                        } else {
++                                            None
++                                        }
++                                    }
++                                } else {
++                                    None
++                                };
++                                if let Some(ref sc) = stored {
++                                    let cos = llama_rs::walker::cosine_sim(live, sc);
++                                    walker_probe_total += 1;
++                                    cosines.push(cos);
++                                    if cos < llama_rs::walker::PROBE_MIN_COSINE
++                                        && probe_failed.is_none()
++                                    {
++                                        probe_failed = Some((pos, cos));
++                                    }
++                                }
++                            }
++                        }
++                        let min_cos = cosines.iter().copied().fold(f32::INFINITY, f32::min);
++                        eprintln!(
++                            "[serve-walker] probe batch positions={}-{} min_cos={:.6} cos={:?}",
++                            walk_span_start_pos,
++                            walk_span_start_pos + span_len - 1,
++                            min_cos,
++                            cosines
++                        );
++
++                        last_real_h_t = p_result.walker_h_t.clone();
++                        walked_span.clear();
++
++                        if let Some((pos, cos)) = probe_failed {
++                            walker_probe_fail += 1;
++                            walker_abort_probe_fail += 1;
++                            eprintln!(
++                                "[serve-walker] walker_abort{{reason=probe_fail}} pos={} cos={:.6} — replay diverged from the stored trajectory; remaining tokens decode normally",
++                                pos, cos
++                            );
++                            active_walker = None;
++                            // Safe degradation: the probe materialization's real
++                            // sampled token continues the generation.
++                            let token = p_result.token;
++                            generated.push(token);
++                            if model.vocab.is_eog(token) {
++                                finish_reason = "stop";
++                                break;
++                            }
++                            let piece = model.vocab.token_to_piece_bytes(token, true);
++                            if req.tx.send(GenEvent::Piece(piece)).is_err() {
++                                aborted = true;
++                                break;
++                            }
++                            if generated.len() >= req.max_tokens {
++                                finish_reason = "length";
++                                break;
++                            }
++                            continue;
++                        }
++                        // Probe passed: the span's KV rows are real now and the
++                        // walk continues from the trajectory. The probe's
++                        // sampled token is discarded.
++                        continue;
++                    }
+                     continue;
+                 }
+ 
++                if let Some(ref w) = active_walker {
++                    if let Some(reason) = w.abort_reason {
++                        if reason == "prompt_gate" {
++                            walker_abort_prompt_gate += 1;
++                        } else {
++                            walker_abort_gate += 1;
++                        }
++                        eprintln!(
++                            "[serve-walker] walker_abort{{reason={}}} traj_pos={} score={:.6} threshold={:.6}",
++                            reason, w.abort_pos, w.abort_score, w.abort_threshold
++                        );
++                    }
++                }
+                 active_walker = None;
+ 
+                 if !walked_span.is_empty() {
+@@ -1678,6 +1857,10 @@ fn generation_worker(params: GenWorkerParams) {
+                         generated.pop(); // discard the live sampled token
+                         generated.push(walked_tok);
+                         token = walked_tok;
++                        if walked_span.is_empty() {
++                            // walk_step already advanced current_pos to this token.
++                            walk_span_start_pos = w.current_pos;
++                        }
+                         walked_span.push(tok);
+                         n_past += 1;
+                         walked_steps_count += 1;
+@@ -1694,6 +1877,17 @@ fn generation_worker(params: GenWorkerParams) {
+                             break;
+                         }
+                     } else {
++                        if let Some(reason) = w.abort_reason {
++                            if reason == "prompt_gate" {
++                                walker_abort_prompt_gate += 1;
++                            } else {
++                                walker_abort_gate += 1;
++                            }
++                            eprintln!(
++                                "[serve-walker] walker_abort{{reason={}}} traj_pos={} score={:.6} threshold={:.6}",
++                                reason, w.abort_pos, w.abort_score, w.abort_threshold
++                            );
++                        }
+                         active_walker = None;
+                     }
+                 }
+@@ -1808,6 +2002,17 @@ fn generation_worker(params: GenWorkerParams) {
+                 generated.len(),
+                 materialization_prefills
+             );
++            // Generation-region verification receipt (spec §3): the check is
++            // observable, not claimed. Separate line — the fire_rate line
++            // keeps its 5-field shape for the telemetry parser.
++            eprintln!(
++                "[serve-walker] walker_probe_total={} walker_probe_fail={} walker_abort{{reason=prompt_gate}}={} walker_abort{{reason=probe_fail}}={} walker_abort{{reason=gate}}={}",
++                walker_probe_total,
++                walker_probe_fail,
++                walker_abort_prompt_gate,
++                walker_abort_probe_fail,
++                walker_abort_gate
++            );
+         }
+ 
+         if consulted_store {
+diff --git a/src/walker/mod.rs b/src/walker/mod.rs
+index 5d3c51d..bc408b3 100644
+--- a/src/walker/mod.rs
++++ b/src/walker/mod.rs
+@@ -8,6 +8,17 @@ pub enum GateInput {
+     Displacement,
+ }
+ 
++/// Pre-registered generation-region verification parameters
++/// (specs/walker_gen_verify_spec.md — fixed, no tuning):
++/// verified trajectory positions inside the prompt region must score at
++/// least PROMPT_GATE_COSINE (near-exact prompt identity); every
++/// PROBE_INTERVAL replayed steps the walked span is materialized through the
++/// normal decode path and each live pre-norm h_t must score at least
++/// PROBE_MIN_COSINE against the stored h_t at that position.
++pub const PROMPT_GATE_COSINE: f32 = 0.99;
++pub const PROBE_INTERVAL: usize = 16;
++pub const PROBE_MIN_COSINE: f32 = 0.95;
++
+ /// A lightweight graph container backed by LRSW01 walker store.
+ pub struct WalkerGraph {
+     pub node_index: HashMap<u32, usize>,
+@@ -242,6 +253,19 @@ pub struct Walker<'a> {
+     pub history_h_prev: Vec<Option<Vec<f32>>>,
+     pub walk_steps: usize,
+     pub terminal_eos: bool,
++    /// Strict prompt-region gate (env-gated LLAMA_RS_WALKER_PROBES=1 in
++    /// serve): verified trajectory positions below prompt_len must score at
++    /// least PROMPT_GATE_COSINE instead of the configured floor.
++    pub strict_prompt_gate: bool,
++    /// Number of prompt tokens; verified positions below this are prompt
++    /// region, the rest generation region.
++    pub prompt_len: usize,
++    /// Set when walk_step aborts on a gate failure: "prompt_gate" when the
++    /// strict prompt-region gate fired, "gate" for the ordinary floor.
++    pub abort_reason: Option<&'static str>,
++    pub abort_pos: usize,
++    pub abort_score: f32,
++    pub abort_threshold: f32,
+ }
+ 
+ impl<'a> Walker<'a> {
+@@ -266,6 +290,12 @@ impl<'a> Walker<'a> {
+                 .get(current_traj)
+                 .map(|&p| p == current_pos)
+                 .unwrap_or(false),
++            strict_prompt_gate: false,
++            prompt_len: 0,
++            abort_reason: None,
++            abort_pos: 0,
++            abort_score: 0.0,
++            abort_threshold: 0.0,
+         }
+     }
+ 
+@@ -367,7 +397,23 @@ impl<'a> Walker<'a> {
+                 stored_disp,
+             );
+ 
+-            if score < self.threshold {
++            // Strict prompt-region gate (spec walker_gen_verify_spec.md): a
++            // verified position inside the prompt must be near-exact
++            // (>= PROMPT_GATE_COSINE), replacing the configured floor there.
++            // Generation-region handling is unchanged.
++            let verified_pos = start_pos + i + 1;
++            let in_prompt = self.strict_prompt_gate && verified_pos < self.prompt_len;
++            let pos_threshold = if in_prompt {
++                PROMPT_GATE_COSINE
++            } else {
++                self.threshold
++            };
++
++            if score < pos_threshold {
++                self.abort_reason = Some(if in_prompt { "prompt_gate" } else { "gate" });
++                self.abort_pos = verified_pos;
++                self.abort_score = score;
++                self.abort_threshold = pos_threshold;
+                 return None;
+             }
+         }

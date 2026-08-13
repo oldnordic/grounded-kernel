@@ -1,0 +1,257 @@
+diff --git a/src/backend_hip.rs b/src/backend_hip.rs
+index 7b1c821..edff7b6 100644
+--- a/src/backend_hip.rs
++++ b/src/backend_hip.rs
+@@ -10095,6 +10282,103 @@ mod tests {
+     use crate::ggml_graph::{build_forward_expand, Cgraph, GgmlContextState};
+     use crate::scheduler::Scheduler;
+ 
++    // ====================================================================
++    // Paged-attention address-transform unit tests (S-kernel-1 / S-kernel-2).
++    // These are pure host tests of the logical->physical KV-row map that the
++    // device `paged_phys_row` performs bit-for-bit. They need no GPU: they
++    // pin the arithmetic so the kernel gather is trustworthy.
++    // ====================================================================
++
++    #[test]
++    fn paged_blocks_per_seq_is_ceil_div_bs() {
++        // BS=16: exact multiples and the ragged tail.
++        assert_eq!(paged_blocks_per_seq(16), 1);
++        assert_eq!(paged_blocks_per_seq(32), 2);
++        assert_eq!(paged_blocks_per_seq(256), 16);
++        assert_eq!(paged_blocks_per_seq(17), 2); // tail block
++        assert_eq!(paged_blocks_per_seq(1), 1);
++        assert_eq!(paged_blocks_per_seq(4096), 256);
++    }
++
++    #[test]
++    fn paged_identity_table_maps_logical_to_itself() {
++        // The S-kernel-1 gate: with bt[i]==i, phys_row(j)==j for every j in
++        // range => the paged gather reads exactly the contiguous bytes =>
++        // byte-identical output BY CONSTRUCTION (design §0).
++        let blocks = 16i64; // covers n_kv up to 256
++        let bt = paged_identity_block_table(blocks);
++        assert_eq!(bt.len(), blocks as usize);
++        for j in 0..(blocks * PAGED_BLOCK_SIZE) {
++            assert_eq!(
++                paged_phys_row(&bt, j),
++                j,
++                "identity table must map logical row {j} to itself"
++            );
++        }
++    }
++
++    #[test]
++    fn paged_permuted_table_preserves_logical_sequence() {
++        // S-kernel-2 falsification setup: a PHYSICALLY shuffled block table
++        // whose LOGICAL sequence is unchanged. phys_row(j) points into a
++        // scattered physical block, but for a permuted-but-consistent write
++        // side the gathered logical sequence is identical. Here we assert the
++        // exact scatter arithmetic: block b of logical space lives at physical
++        // block bt[b], intra-block offset preserved.
++        // Permutation of 4 blocks: logical 0,1,2,3 -> physical 3,1,0,2.
++        let bt: Vec<i32> = vec![3, 1, 0, 2];
++        // logical row 0 (block 0, off 0) -> phys block 3 * 16 + 0 = 48
++        assert_eq!(paged_phys_row(&bt, 0), 48);
++        // logical row 5 (block 0, off 5) -> 3*16 + 5 = 53
++        assert_eq!(paged_phys_row(&bt, 5), 53);
++        // logical row 15 (block 0, off 15) -> 3*16 + 15 = 63
++        assert_eq!(paged_phys_row(&bt, 15), 63);
++        // logical row 16 (block 1, off 0) -> bt[1]=1 -> 1*16 + 0 = 16
++        assert_eq!(paged_phys_row(&bt, 16), 16);
++        // logical row 33 (block 2, off 1) -> bt[2]=0 -> 0*16 + 1 = 1
++        assert_eq!(paged_phys_row(&bt, 33), 1);
++        // logical row 50 (block 3, off 2) -> bt[3]=2 -> 2*16 + 2 = 34
++        assert_eq!(paged_phys_row(&bt, 50), 34);
++    }
++
++    #[test]
++    fn paged_shift_mask_matches_div_mod_for_bs16() {
++        // The kernel uses j>>4 / j&15 (design §0 constraint 4: BS power of two).
++        // Assert these equal the divmod form across a range incl. boundaries.
++        let bt = paged_identity_block_table(64);
++        for j in 0..1024i64 {
++            let block_idx = (j / PAGED_BLOCK_SIZE) as usize;
++            let expect = bt[block_idx] as i64 * PAGED_BLOCK_SIZE + (j % PAGED_BLOCK_SIZE);
++            assert_eq!(paged_phys_row(&bt, j), expect, "divmod mismatch at j={j}");
++        }
++    }
++
++    #[test]
++    fn paged_corrupted_table_diverges_from_identity() {
++        // S-kernel-4 negative-control at the arithmetic level: a deliberately
++        // corrupted table MUST produce a different phys_row than identity for
++        // at least one logical row — otherwise a corruption would be
++        // undetectable and the identity PASS would be vacuous. Here block 0 is
++        // redirected to physical block 7.
++        let identity = paged_identity_block_table(16);
++        let mut corrupt = identity.clone();
++        corrupt[0] = 7; // point logical block 0 at the wrong physical block
++        let mut diverged = false;
++        for j in 0..(16 * PAGED_BLOCK_SIZE) {
++            if paged_phys_row(&identity, j) != paged_phys_row(&corrupt, j) {
++                diverged = true;
++                break;
++            }
++        }
++        assert!(
++            diverged,
++            "corrupted block table must diverge from identity (negative control)"
++        );
++        // Specifically, logical row 0 now reads physical row 7*16 = 112.
++        assert_eq!(paged_phys_row(&corrupt, 0), 112);
++        assert_eq!(paged_phys_row(&identity, 0), 0);
++    }
++
+     /// Returns the current free VRAM in bytes for device 0, or `None` if the
+     /// query fails.
+     fn vram_free_bytes() -> Option<usize> {
+@@ -11179,6 +11463,148 @@ mod tests {
+         }
+     }
+ 
++    /// S-kernel-1 GPU byte-identity gate + S-kernel-4 negative control, at the
++    /// kernel level (single flash-attn op, no full decode). Builds a Qwen-shape
++    /// flash-attn op and runs it three ways through the HIP backend:
++    ///   1. contiguous (LLAMA_RS_PAGED_KV unset) — the master reference.
++    ///   2. paged with the IDENTITY block table — MUST be byte-identical to (1)
++    ///      (S-kernel-1 gate: address-only transform, no FP reassociation).
++    ///   3. paged with a deliberately CORRUPTED block table — MUST DIVERGE from
++    ///      (1) (S-kernel-4 negative control: proves the byte check can detect a
++    ///      mis-addressed gather, so the identity PASS in (2) is not vacuous).
++    /// Requires a GPU; ignored by default like the other HIP kernel tests are
++    /// run under `--test-threads=1`. Guards against the two failure modes the
++    /// design pre-registers: a vacuous pass (2 must equal 1 bit-for-bit) and an
++    /// undetectable corruption (3 must differ from 1).
++    #[test]
++    fn test_hip_paged_flash_attn_identity_byte_identical_and_neg_control() {
++        let d_head: i64 = 64;
++        let n_head: i64 = 14;
++        let n_head_kv: i64 = 2;
++        let n_kv: i64 = 48; // 3 blocks of BS=16
++        let n_tokens: i64 = 1;
++        let n_batches: i64 = 1;
++        let scale = 1.0f32 / (d_head as f32).sqrt();
++
++        // Distinct per-row K/V content so a wrong physical row is detectable.
++        let mk = |mul: f32, add: f32, n: usize| -> Vec<f32> {
++            (0..n)
++                .map(|i| {
++                    ((i as f32) * mul + add).sin() * 0.75
++                        + ((i as f32) * (mul * 0.37) + add * 1.7).cos() * 0.25
++                })
++                .collect()
++        };
++        let q = mk(0.013, 0.1, (d_head * n_head * n_tokens) as usize);
++        let k = mk(0.017, 0.2, (d_head * n_head_kv * n_kv) as usize);
++        let v = mk(0.019, 0.3, (d_head * n_head_kv * n_kv) as usize);
++        let mask = vec![0.0f32; (n_kv * n_tokens) as usize];
++        let out_elems = (d_head * n_head * n_tokens * n_batches) as usize;
++
++        let hip = HipBackend::new(0);
++
++        // Upload Q/K/V/mask once; reuse for all three runs.
++        let q_buf = Arc::from(hip.alloc_buffer(q.len() * 4));
++        let k_buf = Arc::from(hip.alloc_buffer(k.len() * 4));
++        let v_buf = Arc::from(hip.alloc_buffer(v.len() * 4));
++        let m_buf = Arc::from(hip.alloc_buffer(mask.len() * 4));
++        let up = |buf: &Arc<dyn BackendBuffer>, data: &[f32]| {
++            let bytes =
++                unsafe { std::slice::from_raw_parts(data.as_ptr() as *const u8, data.len() * 4) };
++            // SAFETY: single-owner Arc during setup.
++            let raw = Arc::as_ptr(buf) as *mut dyn BackendBuffer;
++            unsafe { (*raw).set_tensor(bytes, 0) };
++        };
++        up(&q_buf, &q);
++        up(&k_buf, &k);
++        up(&v_buf, &v);
++        up(&m_buf, &mask);
++
++        let run = |paged: bool, block_table: Option<Vec<i32>>| -> Vec<u32> {
++            let dst = hip.alloc_buffer(out_elems * 4);
++            unsafe {
++                if paged {
++                    let blocks = paged_blocks_per_seq(n_kv);
++                    let bt = block_table.unwrap_or_else(|| paged_identity_block_table(blocks));
++                    let mut bt_norm = bt;
++                    bt_norm.resize(blocks as usize, 0);
++                    let bt_buf = hip.alloc_buffer(bt_norm.len() * 4);
++                    let bt_bytes = std::slice::from_raw_parts(
++                        bt_norm.as_ptr() as *const u8,
++                        bt_norm.len() * 4,
++                    );
++                    let bt_raw =
++                        &bt_buf as *const Box<dyn BackendBuffer> as *mut Box<dyn BackendBuffer>;
++                    (*bt_raw).set_tensor(bt_bytes, 0);
++                    llama_rs_hip_flash_attn_ext_paged_f32(
++                        q_buf.base() as *const f32,
++                        k_buf.base() as *const f32,
++                        v_buf.base() as *const f32,
++                        m_buf.base() as *const f32,
++                        dst.base() as *mut f32,
++                        d_head as i32,
++                        n_head as i32,
++                        n_head_kv as i32,
++                        n_kv as i32,
++                        n_tokens as i32,
++                        n_batches as i32,
++                        scale,
++                        0,
++                        0,
++                        bt_buf.base() as *const i32,
++                        blocks as i32,
++                        hip.stream,
++                    );
++                } else {
++                    llama_rs_hip_flash_attn_ext_f32(
++                        q_buf.base() as *const f32,
++                        k_buf.base() as *const f32,
++                        v_buf.base() as *const f32,
++                        m_buf.base() as *const f32,
++                        dst.base() as *mut f32,
++                        d_head as i32,
++                        n_head as i32,
++                        n_head_kv as i32,
++                        n_kv as i32,
++                        n_tokens as i32,
++                        n_batches as i32,
++                        scale,
++                        0,
++                        0,
++                        hip.stream,
++                    );
++                }
++                hip_runtime_sys::hipStreamSynchronize(hip.stream);
++            }
++            let mut out = vec![0u8; out_elems * 4];
++            dst.get_tensor(&mut out, 0);
++            unsafe { std::slice::from_raw_parts(out.as_ptr() as *const f32, out_elems) }
++                .iter()
++                .map(|f| f.to_bits())
++                .collect()
++        };
++
++        let contiguous = run(false, None);
++        let paged_identity = run(true, None);
++
++        // S-kernel-1 HARD gate: identity-table paged == contiguous, bit-for-bit.
++        assert_eq!(
++            contiguous, paged_identity,
++            "S-kernel-1: identity-table paged path must be BYTE-IDENTICAL to contiguous"
++        );
++
++        // S-kernel-4 negative control: corrupt logical block 0 -> physical 2.
++        // (n_kv=48 => 3 blocks, physical blocks 0,1,2 all valid & distinct).
++        let mut corrupt = paged_identity_block_table(paged_blocks_per_seq(n_kv));
++        corrupt[0] = 2; // logical block 0 now reads physical block 2's K/V
++        let paged_corrupt = run(true, Some(corrupt));
++        assert_ne!(
++            contiguous, paged_corrupt,
++            "S-kernel-4: corrupted block table MUST diverge from contiguous \
++             (harness can detect a scrambled gather — identity PASS is not vacuous)"
++        );
++    }
++
+     /// Per-shape kernel correctness for split-KV flash-attention
+     /// (`docs/split_kv_opt_in_design.md` §2 item 1). n_kv=128 at the Qwen
+     /// decode shape forces `flash_attn_n_splits(128) = ceil(128/32) = 4`,

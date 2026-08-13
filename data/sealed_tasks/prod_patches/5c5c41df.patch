@@ -1,0 +1,166 @@
+diff --git a/specs/qwen36-a3b-recon.md b/specs/qwen36-a3b-recon.md
+index e07cd15..56e1c14 100644
+--- a/specs/qwen36-a3b-recon.md
++++ b/specs/qwen36-a3b-recon.md
+@@ -384,3 +384,112 @@ earlier gap.
+   rope.dimension_sections `[11,11,10]`, mrope_sections `[11,11,10]`.
+ 
+ No merge. No download. GPU lock queued and released, S3 never disturbed.
++
++## VERIFIED STATUS — kanban t_089f6e87 (A3B-R, 2026-07-24)
++
++The len-3 `rope.dimension_sections` loader fix (gap #6b from the A3B-V section
++above), plus a second config-phase gap surfaced by the load attempt, then a
++clean full-load run to the shared residency wall. Worktree off master
++`4d5624c`. Every claim traces to a command run this session.
++
++### 1. len-3 rope.dimension_sections — FIXED (mechanical llama.cpp port) ✅
++
++`src/model.rs` from_loader rope block (the Qwen35/Qwen35moe branch,
++model.rs:2954) previously required `rope.dimension_sections` to be exactly
++len 4 and returned `InvalidData` otherwise. Now it accepts len `1..=4`, copies
++the present sections into a `[i32; 4]`, and zero-pads the tail — the exact
++llama.cpp handling in `~/Projects/llama.cpp/src/models/qwen35moe.cpp:9-19`
++(`n_rope_sections = gguf_get_arr_n(...)`; `get_key_or_arr(...)`; then
++`std::fill(rope_sections.begin()+n, rope_sections.end(), 0)` when `n < 4`).
++
++- A3B `qwen3.6.gguf` ships `[11,11,10]` (len 3, the linear-attn hybrid layout)
++  -> now pads to `[11,11,10,0]`.
++- ornith (arch `qwen35`, the SAME code branch) ships `[11,11,10,0]` (len 4)
++  -> unchanged (identity).
++
++Regression tests (both config-phase metadata parse, gated on the real
++artifacts; `cargo test --lib -- --test-threads=1`):
++
++- `model::tests::test_a3b_len3_rope_dimension_sections_present` — asserts
++  qwen3.6.gguf ships raw `[11,11,10]` and the zero-pad transform yields
++  `[11,11,10,0]`. **passed.**
++- `model::tests::test_ornith_len4_rope_dimension_sections_unchanged` — ornith-9b
++  (`/home/feanor/Projects/models/ornith-1.0-9b-Q4_K_M.gguf`, arch qwen35)
++  ships raw `[11,11,10,0]`; the transform is the identity. **ZERO len-4
++  regression.** **passed.**
++- `model::tests::test_a3b_per_layer_head_count_kv_array_parses` (A3B-V) still
++  **passed** — no regression to the KV-array path.
++
++### 2. Second config-phase gap surfaced + FIXED: bare `ssm_dt` ⚠️->✅
++
++The A3B-V section predicted rope was "the ONLY remaining wall". The load
++attempt after the rope fix disproved that: it hit a NEW config-phase wall:
++
++```
++failed to load GGUF: InvalidData { "missing required tensor 'blk.0.ssm_dt.bias'" }
++```
++
++Root cause (verified by a raw GGUF tensor-table parse of qwen3.6.gguf): the
++delta-net layers ship a BARE `blk.N.ssm_dt` (F32) tensor, but the qwen35moe
++weight loader (`load_qwen35moe_weights`, model.rs:11552) hard-required the
++`ssm_dt.bias`-suffixed name (ornith's naming). llama.cpp handles exactly this
++in `qwen35moe.cpp:99-102`: create `ssm_dt` with the `"bias"` suffix as
++`TENSOR_NOT_REQUIRED`, and if null, fall back to the bare `tn(SSM_DT, il)`
++name (required). Ported verbatim: `get(SsmDt,"bias")` first, else
++`need_bare(SsmDt)`. ornith (ships `ssm_dt.bias`) takes the first branch
++unchanged; A3B takes the bare fallback.
++
++### 3. Full-load attempt under 40G/40G + flock — RESIDENCY WALL REACHED CLEANLY ✅
++
++With both config-phase gaps fixed, `serve --model qwen3.6.gguf` (release,
++`--features hip,opt-gemv`) under
++`systemd-run --user --scope -p MemoryMax=40G -p MemorySwapMax=40G` +
++`flock 9 /tmp/llama-rs-gpu.lock` progressed through the ENTIRE config phase and
++deep into tensor residency (observed VRAM 20.88 GiB / 21.4 GiB total, serve
++RSS ~13 GB, host 53/61 GB), then aborted at the EXPECTED shared residency wall:
++
++```
++thread 'generation-worker' panicked at src/backend_hip.rs:1465:
++hipMalloc failed: HipError(hipErrorOutOfMemory)   # rc=101
++```
++
++This is **gap #4** from §Q5 (the raw `hipMalloc` OOM before the VRAM-budget
++assert) — the SAME residency-wall signature as the ornith run-46/S3 path.
++**A3B now reaches the shared residency wall cleanly, completing the free-rider
++thesis end-to-end**: the ONLY A3B-specific blockers ahead of the shared ornith
++offload epic (#1-#5) were the two small config-phase loader gaps fixed here
++(len-3 rope + bare ssm_dt). No new arch track; A3B rides the ornith epic.
++
++The GPU lock was QUEUED, acquired cleanly, and released cleanly at every run;
++the S3 co-tenant continuation worker was never killed. exit 143/OOM caps were
++never removed.
++
++### 4. Net verdict
++
++- **Gap #6b (len-3 rope.dimension_sections): FIXED** — mechanical llama.cpp
++  port, zero len-4 regression proven by the ornith test.
++- **New gap #6c (bare ssm_dt tensor name): FIXED** — mechanical llama.cpp port
++  of the bias->bare fallback; ornith path unchanged.
++- **Residency wall (gap #4): REACHED and OBSERVED** — clean hipMalloc OOM,
++  same signature as ornith. The free-rider thesis is proven end-to-end for
++  config + full-load-to-residency.
++
++### Commands actually run (this A3B-R session)
++
++- `hermes kanban --board llama-rs show/claim/comment t_089f6e87`.
++- Reads: `~/Projects/llama.cpp/src/models/qwen35moe.cpp:1-30,99-102`,
++  `qwen35.cpp` ssm_dt handling, `src/llama-arch.cpp` SSM_DT name map.
++- Edits: `src/model.rs` rope block (len 1..=4 zero-pad) + qwen35moe weight
++  loader ssm_dt bias->bare fallback; added two regression tests.
++- `cargo fmt --check` (model.rs change clean; backend_hip.rs + model.rs:46340
++  diffs are PRE-EXISTING master baseline noise, verified via `git stash`).
++- `cargo check --all-targets` -> Finished.
++- `cargo test --lib -- --test-threads=1` (rope tests + A3B KV test) -> passed.
++- `cargo build --release --features "hip,opt-gemv" --bin serve` -> Finished.
++- Two `systemd-run` 40G/40G + `flock 9` serve load attempts: (1) after rope fix
++  -> `missing required tensor 'blk.0.ssm_dt.bias'`; (2) after ssm_dt fix ->
++  `hipMalloc ... hipErrorOutOfMemory` (residency wall, rc=101), VRAM ~20.88/21.4G.
++- Raw Python `struct` parse of qwen3.6.gguf: rope.dimension_sections `[11,11,10]`,
++  blk.0 ssm tensors include bare `ssm_dt` (no `.bias`).
++
++No merge. GPU lock queued and released, S3 never disturbed.
+diff --git a/src/model.rs b/src/model.rs
+index d229c0b..f9422a6 100644
+--- a/src/model.rs
++++ b/src/model.rs
+@@ -2951,15 +2951,22 @@ impl LlamaModel {
+                 "qwen35.cpp"
+             };
+             let arch_name = &loader.arch_name;
++            // rope.dimension_sections may be shorter than 4; llama.cpp reads
++            // whatever length is present and zero-pads the tail to 4
++            // (qwen35moe.cpp:9-19 / qwen35.cpp:7). The qwen3.6 A3B linear-attn
++            // hybrid GGUF ships len-3 [11,11,10]; ornith ships len-4. An empty
++            // or >4 array is malformed for this arch.
+             match loader.get_arr_i32(&key(LlmKv::RopeDimensionSections)) {
+-                Some(v) if v.len() == 4 => {
+-                    hparams.rope_sections = [v[0], v[1], v[2], v[3]];
++                Some(v) if !v.is_empty() && v.len() <= 4 => {
++                    let mut sections = [0i32; 4];
++                    sections[..v.len()].copy_from_slice(&v);
++                    hparams.rope_sections = sections;
+                 }
+                 _ => {
+                     return Err(std::io::Error::new(
+                         std::io::ErrorKind::InvalidData,
+                         format!(
+-                            "from_loader: {arch_name} requires rope.dimension_sections [4] ({src}:{})",
++                            "from_loader: {arch_name} requires rope.dimension_sections [1..=4] ({src}:{})",
+                             if is_moe { 9 } else { 7 }
+                         ),
+                     ));
+@@ -11542,7 +11549,17 @@ impl LlamaModel {
+                 layer.wqkv_gate = get(LlmTensor::AttnGate, "weight", bid)?;
+                 if !mtp_only {
+                     layer.ssm_conv1d = Some(need(LlmTensor::SsmConv1d, "weight", bid)?);
+-                    layer.ssm_dt = Some(need(LlmTensor::SsmDt, "bias", bid)?);
++                    // ssm_dt: try the "bias"-suffixed name first (NOT_REQUIRED),
++                    // else fall back to the bare "ssm_dt" name (required). The
++                    // A3B linear-attn hybrid GGUF (qwen3.6.gguf) ships the bare
++                    // form; ornith ships ssm_dt.bias. Exact port of
++                    // qwen35moe.cpp:99-102 (try bias flags|TENSOR_NOT_REQUIRED,
++                    // then bare tn(SSM_DT, il) required). Bound to layer.ssm_dt;
++                    // the graph adds it as the dt bias (qwen35moe.cpp:410).
++                    layer.ssm_dt = match get(LlmTensor::SsmDt, "bias", bid)? {
++                        Some(w) => Some(w),
++                        None => Some(need_bare(LlmTensor::SsmDt, bid)?),
++                    };
+                     layer.ssm_a = Some(need_bare(LlmTensor::SsmANoscan, bid)?);
+                     layer.ssm_beta = Some(need(LlmTensor::SsmBeta, "weight", bid)?);
+                     layer.ssm_alpha = Some(need(LlmTensor::SsmAlpha, "weight", bid)?);

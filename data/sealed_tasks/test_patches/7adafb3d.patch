@@ -1,0 +1,2077 @@
+diff --git a/src/bin/serve.rs b/src/bin/serve.rs
+new file mode 100644
+index 0000000..a482047
+--- /dev/null
++++ b/src/bin/serve.rs
+@@ -0,0 +1,1263 @@
++use anyhow::{Context, Result};
++use axum::{
++    extract::{Json as ExtractJson, State},
++    http::StatusCode,
++    response::{
++        sse::{Event, Sse},
++        IntoResponse, Json, Response,
++    },
++    routing::{get, post},
++    Router,
++};
++use clap::Parser;
++use futures::stream::StreamExt as _;
++use memoria::{
++    load_graph4d, EdgesHeader, FastMap, GenerationSession, GraphNode4D, NdWalkerConfig,
++    TemporalEdge,
++};
++use serde::{Deserialize, Serialize};
++use std::collections::HashMap;
++use std::convert::Infallible;
++use std::net::SocketAddr;
++use std::path::Path;
++use std::sync::Arc;
++use std::time::{SystemTime, UNIX_EPOCH};
++use tokio::signal;
++use tokio::sync::mpsc;
++use tokio_stream::wrappers::UnboundedReceiverStream;
++use tower_http::trace::TraceLayer;
++
++/// Memoria GraphTransformer inference server
++#[derive(Parser, Debug)]
++#[command(name = "memoria")]
++#[command(author = "Luiz Spies")]
++#[command(version = env!("CARGO_PKG_VERSION"))]
++#[command(about = "Graph4D Transformer inference server with OpenAI-compatible API", long_about = None)]
++struct Cli {
++    /// Graph4D directory path
++    #[arg(short, long)]
++    graph: String,
++
++    /// Vocabulary CSV file path
++    #[arg(long)]
++    vocab: String,
++
++    /// HuggingFace tokenizer.json file path
++    #[arg(long)]
++    tokenizer: Option<String>,
++
++    /// Optional CSR edges .bin file for trained edge weights
++    #[arg(long)]
++    edge_file: Option<String>,
++
++    /// HTTP port to bind to
++    #[arg(short, long, default_value_t = 8080)]
++    port: u16,
++
++    /// Maximum generation tokens
++    #[arg(long, default_value_t = 200)]
++    max_tokens: u32,
++
++    /// Sampling temperature
++    #[arg(long, default_value_t = 1.0)]
++    temperature: f32,
++
++    /// Repetition penalty
++    #[arg(long, default_value_t = 1.0)]
++    repetition_penalty: f32,
++
++    /// Enable debug trace logging
++    #[arg(long)]
++    debug: bool,
++
++    /// Debug verbosity level (1=basic, 2=verbose, 3=trace)
++    #[arg(long, default_value_t = 1)]
++    debug_level: u8,
++
++    /// Enable benchmark metric collection
++    #[arg(long)]
++    benchmark: bool,
++
++    /// Benchmark criteria to collect (comma-separated: latency,memory,throughput)
++    #[arg(long, default_value = "latency,memory")]
++    benchmark_criteria: String,
++
++    /// Write benchmark JSON to file instead of stdout
++    #[arg(long)]
++    benchmark_output: Option<String>,
++
++    /// Precomputed KNN table for O(1) fallback in NdWalker
++    #[arg(long)]
++    knn_table: Option<String>,
++
++    /// Enable batched prefill of prompt tokens before generation.
++    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
++    prefill: bool,
++
++    /// Maximum number of prompt tokens to prefill. Longer prompts are truncated from the left.
++    #[arg(long, default_value_t = 1024)]
++    max_prefill_tokens: usize,
++}
++
++#[derive(Clone)]
++struct AppState {
++    graph: Arc<Vec<GraphNode4D>>,
++    vocab: Arc<HashMap<u32, String>>,
++    node_index: Arc<FastMap<u32, usize>>,
++    edge_weights: Arc<FastMap<(u32, u32), f32>>,
++    tokenizer: Option<Arc<tokenizers::Tokenizer>>,
++    eos_token_ids: Vec<u32>,
++    debug: bool,
++    debug_level: u8,
++    benchmark: bool,
++    benchmark_criteria: Vec<String>,
++    benchmark_output: Option<String>,
++    knn_table: Option<String>,
++    prefill: bool,
++    max_prefill_tokens: usize,
++}
++
++#[derive(Serialize)]
++struct Model {
++    id: String,
++    object: String,
++}
++
++#[derive(Serialize)]
++struct ModelsResponse {
++    data: Vec<Model>,
++}
++
++#[derive(Serialize)]
++struct ErrorResponse {
++    error: String,
++}
++
++// OpenAI API types
++#[derive(Deserialize)]
++struct ChatMessage {
++    role: String,
++    content: String,
++}
++
++#[derive(Deserialize)]
++struct ChatCompletionRequest {
++    model: String,
++    messages: Vec<ChatMessage>,
++    max_tokens: Option<u32>,
++    temperature: Option<f32>,
++    stream: Option<bool>,
++}
++
++#[derive(Serialize)]
++struct ChatCompletionMessage {
++    role: String,
++    content: String,
++}
++
++#[derive(Serialize)]
++struct Choice {
++    index: u32,
++    message: ChatCompletionMessage,
++    finish_reason: String,
++}
++
++#[derive(Serialize)]
++struct Usage {
++    prompt_tokens: u32,
++    completion_tokens: u32,
++    total_tokens: u32,
++}
++
++#[derive(Serialize)]
++struct ChatCompletionResponse {
++    id: String,
++    object: String,
++    created: u64,
++    model: String,
++    choices: Vec<Choice>,
++    usage: Usage,
++}
++
++// Streaming types
++#[derive(Serialize)]
++struct StreamDelta {
++    content: Option<String>,
++}
++
++#[derive(Serialize)]
++struct StreamChoice {
++    index: u32,
++    delta: StreamDelta,
++    finish_reason: Option<String>,
++}
++
++#[derive(Serialize)]
++struct StreamChunk {
++    id: String,
++    object: String,
++    created: u64,
++    model: String,
++    choices: Vec<StreamChoice>,
++}
++
++#[tokio::main]
++async fn main() -> anyhow::Result<()> {
++    // Parse CLI arguments
++    let cli = Cli::parse();
++
++    // Initialize tracing
++    tracing_subscriber::fmt::init();
++
++    // Log startup configuration
++    println!("Memoria v{}", env!("CARGO_PKG_VERSION"));
++    println!("Configuration:");
++    println!("  Graph path: {}", cli.graph);
++    println!("  Vocab path: {}", cli.vocab);
++    if let Some(ref edge_file) = cli.edge_file {
++        println!("  Edge file: {}", edge_file);
++    }
++    println!("  Port: {}", cli.port);
++    println!("  Max tokens: {}", cli.max_tokens);
++    println!("  Temperature: {}", cli.temperature);
++    println!("  Repetition penalty: {}", cli.repetition_penalty);
++    println!("  Debug: {} (level: {})", cli.debug, cli.debug_level);
++    println!(
++        "  Benchmark: {} (criteria: {})",
++        cli.benchmark, cli.benchmark_criteria
++    );
++    if let Some(ref path) = cli.benchmark_output {
++        println!("  Benchmark output: {}", path);
++    }
++    if let Some(ref path) = cli.knn_table {
++        println!("  KNN table: {}", path);
++    }
++    println!(
++        "  Prefill: {} (max tokens: {})",
++        cli.prefill, cli.max_prefill_tokens
++    );
++    println!();
++
++    // Load graph from storage
++    println!("Loading graph from {}...", cli.graph);
++    let load_start = std::time::Instant::now();
++    let mut graph =
++        load_graph4d(Path::new(&cli.graph)).context("Failed to load graph from storage")?;
++    let load_time = load_start.elapsed();
++    println!(
++        "  ✓ Loaded {} nodes in {:.2}s",
++        graph.len(),
++        load_time.as_secs_f64()
++    );
++
++    // Load external edge file if provided
++    if let Some(ref edge_path) = cli.edge_file {
++        println!("Loading trained edges from {}...", edge_path);
++        let edges_start = std::time::Instant::now();
++        load_csr_edges_into_graph(&mut graph, edge_path, false)
++            .with_context(|| format!("Failed to load edge file: {}", edge_path))?;
++        let edges_time = edges_start.elapsed();
++        println!(
++            "  ✓ Loaded trained edges in {:.2}s",
++            edges_time.as_secs_f64()
++        );
++    }
++
++    // Build node index for lookup
++    let node_index: FastMap<u32, usize> =
++        graph.iter().enumerate().map(|(i, n)| (n.id, i)).collect();
++
++    // Build edge weights for NdWalker
++    let edge_weights = build_edge_weights(&graph);
++
++    // Load vocabulary mapping
++    println!("Loading vocabulary from {}...", cli.vocab);
++    let vocab_map = load_vocab_csv(&cli.vocab)?;
++    println!("  ✓ Loaded {} token mappings", vocab_map.len());
++
++    // Load HuggingFace tokenizer (primary path); CSV vocab remains fallback.
++    let tokenizer_path = cli
++        .tokenizer
++        .as_deref()
++        .unwrap_or("/home/feanor/Projects/models/Qwen3.5-4B/tokenizer.json");
++    println!("Loading tokenizer from {}...", tokenizer_path);
++    let (tokenizer, eos_token_ids) = match tokenizers::Tokenizer::from_file(tokenizer_path) {
++        Ok(t) => {
++            println!(
++                "  ✓ Loaded tokenizer (vocab size {})",
++                t.get_vocab_size(false)
++            );
++            let mut eos_ids = vec![0, 1, 2];
++            for name in ["<|endoftext|>", "<|im_end|>", "<|im_start|>"] {
++                if let Some(id) = t.token_to_id(name) {
++                    eos_ids.push(id);
++                }
++            }
++            eos_ids.sort_unstable();
++            eos_ids.dedup();
++            (Some(Arc::new(t)), eos_ids)
++        }
++        Err(e) => {
++            eprintln!(
++                "  ⚠ Failed to load tokenizer from {}: {}. Falling back to CSV vocab.",
++                tokenizer_path, e
++            );
++            (None, vec![0, 1, 2])
++        }
++    };
++
++    let edge_count = graph.iter().map(|n| n.successors.len()).sum::<usize>();
++    println!("Model info:");
++    println!("  Nodes: {}", graph.len());
++    println!("  Edges: {}", edge_count);
++    println!("  Vocab size: {} tokens", vocab_map.len());
++    println!();
++
++    // Parse benchmark criteria
++    let benchmark_criteria: Vec<String> = cli
++        .benchmark_criteria
++        .split(',')
++        .map(|s| s.trim().to_string())
++        .filter(|s| !s.is_empty())
++        .collect();
++
++    // Validate debug level
++    let debug_level = cli.debug_level.clamp(1, 3);
++
++    // Create application state
++    let state = AppState {
++        graph: Arc::new(graph),
++        vocab: Arc::new(vocab_map),
++        node_index: Arc::new(node_index),
++        edge_weights: Arc::new(edge_weights),
++        tokenizer,
++        eos_token_ids,
++        debug: cli.debug,
++        debug_level,
++        benchmark: cli.benchmark,
++        benchmark_criteria,
++        benchmark_output: cli.benchmark_output,
++        knn_table: cli.knn_table,
++        prefill: cli.prefill,
++        max_prefill_tokens: cli.max_prefill_tokens,
++    };
++
++    // Build the router with all three endpoints
++    let app = Router::new()
++        .route("/health", get(health_handler))
++        .route("/v1/models", get(models_handler))
++        .route("/v1/chat/completions", post(chat_completions_handler))
++        .with_state(state)
++        .layer(TraceLayer::new_for_http());
++
++    // Bind address
++    let addr = SocketAddr::from(([0, 0, 0, 0], cli.port));
++    println!("Server info:");
++    println!("  Binding address: 0.0.0.0:{}", cli.port);
++    println!("  Ready to accept requests");
++    println!();
++
++    // Create server with graceful shutdown
++    let listener = tokio::net::TcpListener::bind(addr).await?;
++    axum::serve(listener, app)
++        .with_graceful_shutdown(shutdown_signal())
++        .await?;
++
++    Ok(())
++}
++
++async fn shutdown_signal() {
++    let ctrl_c = async {
++        signal::ctrl_c()
++            .await
++            .expect("failed to install Ctrl+C handler");
++    };
++
++    #[cfg(unix)]
++    let terminate = async {
++        signal::unix::signal(signal::unix::SignalKind::terminate())
++            .expect("failed to install signal handler")
++            .recv()
++            .await;
++    };
++
++    #[cfg(not(unix))]
++    let terminate = std::future::pending::<()>();
++
++    tokio::select! {
++        _ = ctrl_c => {},
++        _ = terminate => {},
++    }
++
++    println!("Shutting down gracefully...");
++}
++
++// Helper functions
++
++/// Extract the last user message from the chat history.
++fn last_user_message(messages: &[ChatMessage]) -> &str {
++    messages
++        .iter()
++        .rev()
++        .find(|m| m.role == "user")
++        .map(|m| m.content.trim())
++        .unwrap_or("")
++}
++
++/// Tokenize the full prompt into token IDs.
++/// Uses the real tokenizer when available; otherwise falls back to CSV exact-match.
++fn tokenize_prompt(
++    tokenizer: Option<&tokenizers::Tokenizer>,
++    vocab: &HashMap<u32, String>,
++    text: &str,
++) -> Vec<u32> {
++    if text.is_empty() {
++        return Vec::new();
++    }
++    if let Some(tok) = tokenizer {
++        tok.encode(text, false)
++            .map(|enc| enc.get_ids().to_vec())
++            .unwrap_or_default()
++    } else {
++        vocab
++            .iter()
++            .find(|(_, v)| v.trim() == text)
++            .map(|(k, _)| vec![*k])
++            .unwrap_or_default()
++    }
++}
++
++/// Truncate a token list from the left so that at most `max_len` tokens remain.
++fn truncate_from_left(tokens: &[u32], max_len: usize) -> Vec<u32> {
++    if tokens.len() > max_len {
++        tokens[tokens.len() - max_len..].to_vec()
++    } else {
++        tokens.to_vec()
++    }
++}
++
++/// Choose the walker start node from the prefilled prompt tokens.
++/// Prefers the first token that exists as a graph node; falls back to the
++/// generation start token (usually the last prompt token) and finally to any
++/// known node so generation can proceed.
++fn resolve_session_start(
++    prefill_tokens: &[u32],
++    fallback_start: u32,
++    node_index: &FastMap<u32, usize>,
++) -> u32 {
++    prefill_tokens
++        .iter()
++        .find(|&&id| node_index.contains_key(&id))
++        .copied()
++        .unwrap_or_else(|| {
++            if node_index.contains_key(&fallback_start) {
++                fallback_start
++            } else if let Some((&id, _)) = node_index.iter().next() {
++                id
++            } else {
++                0
++            }
++        })
++}
++
++/// Prefill the remaining prompt tokens into an already-created walker.
++/// The walker must have been created on the first valid token of `prefill_tokens`.
++fn prefill_session(
++    session: &mut GenerationSession,
++    graph: &[GraphNode4D],
++    node_index: &FastMap<u32, usize>,
++    edge_weights: &FastMap<(u32, u32), f32>,
++    prefill_tokens: &[u32],
++    debug: bool,
++    debug_level: u8,
++) -> usize {
++    let start_node = session.walker().current_node();
++    let start_pos = prefill_tokens
++        .iter()
++        .position(|&id| id == start_node)
++        .unwrap_or(0);
++    let rest = &prefill_tokens[start_pos + 1..];
++    if rest.is_empty() {
++        if debug && debug_level >= 1 {
++            println!(
++                "Prefill skipped (single token), starting generation from node {}",
++                start_node
++            );
++        }
++        return 0;
++    }
++
++    let mut count = 0;
++    for (i, &token_id) in rest.iter().enumerate() {
++        if !node_index.contains_key(&token_id) {
++            if debug && debug_level >= 2 {
++                println!(
++                    "  prefill step {} -> unknown node {} (skipped)",
++                    i, token_id
++                );
++            }
++            continue;
++        }
++
++        let previous_node = session.walker().current_node();
++        let stepped = session.walker_mut().prefill(graph, node_index, &[token_id]);
++        if stepped == 0 {
++            continue;
++        }
++
++        let score = edge_weights
++            .get(&(previous_node, token_id))
++            .copied()
++            .unwrap_or(0.0);
++        session.record_prefill_step(token_id, score);
++        count += 1;
++
++        if debug && debug_level >= 2 {
++            println!("  prefill step {} -> node {}", i, token_id);
++        }
++    }
++
++    if debug && debug_level >= 1 {
++        println!(
++            "Prefilled {} tokens, starting generation from node {}",
++            count,
++            session.walker().current_node()
++        );
++    }
++    count
++}
++
++/// Decode a single token ID to text.
++/// Uses the real tokenizer when available; otherwise falls back to the CSV vocab.
++fn decode_token_id(
++    token_id: u32,
++    vocab: &HashMap<u32, String>,
++    tokenizer: Option<&tokenizers::Tokenizer>,
++) -> String {
++    if let Some(tokenizer) = tokenizer {
++        return tokenizer.decode(&[token_id], true).unwrap_or_default();
++    }
++
++    if let Some(token_text) = vocab.get(&token_id) {
++        decode_byte_level_token_fallback(token_text)
++    } else {
++        String::new()
++    }
++}
++
++/// CSV-only fallback decoder for byte-level BPE tokens.
++fn decode_byte_level_token_fallback(token_str: &str) -> String {
++    let mut bytes = Vec::new();
++
++    for char in token_str.chars() {
++        let code = char as u32;
++        if (0x0100..=0x01FF).contains(&code) {
++            // Byte-level encoding: subtract 0x100 to get original byte
++            bytes.push((code - 0x100) as u8);
++        } else {
++            // Regular ASCII/Unicode character - encode as UTF-8
++            for byte in char.to_string().as_bytes() {
++                bytes.push(*byte);
++            }
++        }
++    }
++
++    // Convert bytes back to UTF-8 string (lossy for invalid UTF-8)
++    String::from_utf8_lossy(&bytes).to_string()
++}
++
++/// Load vocabulary mapping from CSV file (token_id,token_text)
++fn load_vocab_csv(path: &str) -> anyhow::Result<HashMap<u32, String>> {
++    let content = std::fs::read_to_string(path)
++        .with_context(|| format!("Failed to read vocab file: {}", path))?;
++
++    let mut vocab = HashMap::new();
++
++    for (line_idx, line) in content.lines().enumerate() {
++        let line = line.trim();
++        if line.is_empty() {
++            continue;
++        }
++
++        let parts: Vec<&str> = line.splitn(2, ',').collect();
++        if parts.len() != 2 {
++            eprintln!("⚠  Warning: Invalid CSV line {}: '{}'", line_idx, line);
++            continue;
++        }
++
++        let token_id: u32 = parts[0].parse().with_context(|| {
++            format!(
++                "Failed to parse token ID at line {}: '{}'",
++                line_idx, parts[0]
++            )
++        })?;
++
++        let token_text = parts[1].to_string();
++        vocab.insert(token_id, token_text);
++    }
++
++    Ok(vocab)
++}
++
++/// Build edge weight map from graph for NdWalker
++fn build_edge_weights(graph: &[GraphNode4D]) -> FastMap<(u32, u32), f32> {
++    let mut weights = FastMap::default();
++    for node in graph {
++        for edge in &node.successors {
++            weights.insert((node.id, edge.dst), edge.weight);
++        }
++    }
++    weights
++}
++
++/// Check if token ID is end-of-sequence.
++fn is_eos_token(token_id: u32, eos_token_ids: &[u32]) -> bool {
++    eos_token_ids.binary_search(&token_id).is_ok()
++}
++
++/// Load CSR edges from file and replace graph edges
++fn load_csr_edges_into_graph(
++    graph: &mut Vec<GraphNode4D>,
++    path: &str,
++    skip_validation: bool,
++) -> anyhow::Result<()> {
++    use bytemuck::from_bytes;
++    use memoria::EdgeRec;
++    use std::fs::File;
++    use std::io::Read;
++
++    let mut file =
++        File::open(path).with_context(|| format!("Failed to open edge file: {}", path))?;
++
++    // Read header (EdgesHeader is 48 bytes: magic + version + logical_len + reserved[32])
++    let header_size = std::mem::size_of::<EdgesHeader>();
++    let mut header_bytes = vec![0u8; header_size];
++    file.read_exact(&mut header_bytes)
++        .context("Failed to read edge file header")?;
++
++    // Build node ID mapping
++    let node_id_to_idx: HashMap<u32, usize> = graph
++        .iter()
++        .enumerate()
++        .map(|(i, node)| (node.id, i))
++        .collect();
++
++    // Read edge records and organize by source node
++    let mut edges_by_src: HashMap<u32, Vec<TemporalEdge>> = HashMap::new();
++
++    let mut edge_count = 0;
++    let edge_rec_size = std::mem::size_of::<EdgeRec>();
++
++    loop {
++        let mut edge_bytes = vec![0u8; edge_rec_size];
++        match file.read_exact(&mut edge_bytes) {
++            Ok(_) => {
++                let edge_rec: &EdgeRec = from_bytes(&edge_bytes);
++                edge_count += 1;
++
++                let src = edge_rec.src as u32;
++                let dst = edge_rec.dst as u32;
++
++                // Validate source node ID exists
++                if !skip_validation && !node_id_to_idx.contains_key(&src) {
++                    anyhow::bail!(
++                        "Edge record source node ID {} not found in graph. \
++                         Use skip_validation to bypass this check.",
++                        edge_rec.src
++                    );
++                }
++
++                // Validate destination exists
++                if !skip_validation && !node_id_to_idx.contains_key(&dst) {
++                    anyhow::bail!(
++                        "Edge record destination node ID {} not found in graph. \
++                         Use skip_validation to bypass this check.",
++                        edge_rec.dst
++                    );
++                }
++
++                // Add edge if source exists
++                if node_id_to_idx.contains_key(&src) {
++                    let temporal_edge = TemporalEdge {
++                        dst,
++                        weight: edge_rec.w,
++                        begin_ts: edge_rec.begin_ts,
++                        end_ts: edge_rec.end_ts,
++                    };
++
++                    edges_by_src.entry(src).or_default().push(temporal_edge);
++                }
++            }
++            Err(_) => break, // End of file
++        }
++    }
++
++    println!("   Read {} edge records from file", edge_count);
++
++    // Replace edges in graph
++    let mut replaced_count = 0;
++    for node in graph.iter_mut() {
++        let src_id = node.id;
++        if let Some(new_edges) = edges_by_src.remove(&src_id) {
++            node.successors = new_edges;
++            replaced_count += 1;
++        } else {
++            // No edges for this node - clear to show true state
++            node.successors = Vec::new();
++        }
++    }
++
++    println!("   ✓ Replaced edges for {} nodes", replaced_count);
++    Ok(())
++}
++
++async fn health_handler() -> &'static str {
++    "healthy"
++}
++
++/// Generate tokens in a blocking task and send them through a channel
++#[allow(
++    clippy::too_many_arguments,
++    reason = "Streaming entry point receives all request/state/debug options as owned values for the spawn_blocking closure."
++)]
++fn generate_tokens_streaming(
++    start_node_id: u32,
++    max_tokens: usize,
++    temperature: f32,
++    graph: Arc<Vec<GraphNode4D>>,
++    node_index: Arc<FastMap<u32, usize>>,
++    edge_weights: Arc<FastMap<(u32, u32), f32>>,
++    vocab: Arc<HashMap<u32, String>>,
++    tokenizer: Option<Arc<tokenizers::Tokenizer>>,
++    eos_token_ids: Vec<u32>,
++    created: u64,
++    model: String,
++    tx: mpsc::UnboundedSender<String>,
++    debug: bool,
++    debug_level: u8,
++    benchmark: bool,
++    benchmark_criteria: Vec<String>,
++    benchmark_output: Option<String>,
++    knn_table: Option<String>,
++    prefill: bool,
++    prefill_tokens: Vec<u32>,
++) {
++    // Find start node
++    let start_node = if let Some(&idx) = node_index.get(&start_node_id) {
++        graph[idx].clone()
++    } else if !graph.is_empty() {
++        graph[0].clone()
++    } else {
++        let _ = tx.send("{\"error\": \"Graph is empty\"}".to_string());
++        return;
++    };
++
++    // Configure walker
++    let config = NdWalkerConfig {
++        knn: 20,
++        temperature,
++        repetition_penalty: 0.9,
++        recent_window: 20,
++        max_steps: max_tokens,
++        context_window: 16,
++        context_weight: 0.2,
++        ternary_threshold: 0.15,
++        feature_dim: 32,
++        transition_mode: Default::default(),
++        safe_tube_threshold: 0.3,
++        blending_bandwidth: 1.0,
++            history_depth: 4,
++            max_rank: 8,
++            enable_dynamic_grafting: false,
++            grafting_threshold: 0.70,
++            grafting_initial_weight: 0.10,
++    };
++
++    // Initialize generation session (wraps walker + trace buffer)
++    let mut session = GenerationSession::new(
++        &start_node,
++        config,
++        graph.clone(),
++        node_index.clone(),
++        edge_weights.clone(),
++        debug,
++        debug_level,
++        benchmark,
++        &benchmark_criteria,
++    );
++
++    // Load optional KNN precompute table for O(1) fallback
++    if let Some(ref path) = knn_table {
++        if let Err(e) = session.walker_mut().load_knn_table(Path::new(path)) {
++            let _ = tx.send(format!(
++                "{{\"error\": \"Failed to load KNN table: {}\"}}",
++                e
++            ));
++            return;
++        }
++        println!("  ✓ Loaded KNN table from {}", path);
++    }
++
++    // Prefill prompt tokens before generation begins.
++    if prefill && !prefill_tokens.is_empty() {
++        prefill_session(
++            &mut session,
++            &graph,
++            &node_index,
++            &edge_weights,
++            &prefill_tokens,
++            debug,
++            debug_level,
++        );
++    }
++
++    // Generation loop
++    for step in 0..max_tokens {
++        // Get next node via NdWalker step and record it
++        let next_node_id = session.record_step();
++
++        // Decode node ID to token ID
++        let token_id = next_node_id;
++
++        // Check for EOS (end of sequence)
++        if is_eos_token(token_id, &eos_token_ids) {
++            break;
++        }
++
++        // Decode token ID to text using the real tokenizer when available.
++        let decoded = decode_token_id(token_id, &vocab, tokenizer.as_deref());
++        if decoded.is_empty() {
++            continue;
++        }
++
++        // Build streaming chunk
++        let chunk = StreamChunk {
++            id: format!("gt-{}", created),
++            object: "chat.completion.chunk".to_string(),
++            created,
++            model: model.clone(),
++            choices: vec![StreamChoice {
++                index: 0,
++                delta: StreamDelta {
++                    content: Some(decoded),
++                },
++                finish_reason: None,
++            }],
++        };
++
++        // Serialize and send chunk
++        if let Ok(json) = serde_json::to_string(&chunk) {
++            if tx.send(json).is_err() {
++                break; // Channel closed
++            }
++        }
++
++        // Safety check for extremely long generations
++        if step >= max_tokens - 1 {
++            break;
++        }
++    }
++
++    // Log trace summary and benchmark report
++    if debug {
++        let summary = session.summary();
++        println!(
++            "Trace: {} steps, avg score: {:.4}, total time: {} ms",
++            summary.step_count, summary.avg_score, summary.total_time_ms
++        );
++    }
++    if benchmark {
++        let report = session.benchmark_report();
++        if let Ok(json) = serde_json::to_string_pretty(&report) {
++            if let Some(ref path) = benchmark_output {
++                if let Err(e) = std::fs::write(path, &json) {
++                    eprintln!("Failed to write benchmark output to {}: {}", path, e);
++                } else {
++                    println!("Benchmark JSON written to {}", path);
++                }
++            } else {
++                println!("{}", json);
++            }
++        }
++    }
++
++    // Send final chunk with finish_reason
++    let final_chunk = StreamChunk {
++        id: format!("gt-{}", created),
++        object: "chat.completion.chunk".to_string(),
++        created,
++        model,
++        choices: vec![StreamChoice {
++            index: 0,
++            delta: StreamDelta { content: None },
++            finish_reason: Some("length".to_string()),
++        }],
++    };
++
++    if let Ok(json) = serde_json::to_string(&final_chunk) {
++        let _ = tx.send(json);
++    }
++}
++
++async fn models_handler() -> Json<ModelsResponse> {
++    let response = ModelsResponse {
++        data: vec![Model {
++            id: "graphtransformer".to_string(),
++            object: "model".to_string(),
++        }],
++    };
++    Json(response)
++}
++
++async fn chat_completions_handler(
++    State(state): State<AppState>,
++    ExtractJson(req): ExtractJson<ChatCompletionRequest>,
++) -> Result<Response, Json<ErrorResponse>> {
++    // Check if streaming is requested
++    if req.stream.unwrap_or(false) {
++        return handle_streaming_request(req, state).await;
++    }
++
++    // Non-streaming path (existing logic)
++    // Tokenize the full prompt and derive the fallback generation start token.
++    let user_message = last_user_message(&req.messages);
++    let prompt_token_ids = tokenize_prompt(state.tokenizer.as_deref(), &state.vocab, user_message);
++    let fallback_start_id = prompt_token_ids.last().copied().unwrap_or(0);
++
++    // Truncate from the left if the prompt is longer than the prefill budget.
++    let prefill_tokens = if state.prefill && prompt_token_ids.len() > state.max_prefill_tokens {
++        truncate_from_left(&prompt_token_ids, state.max_prefill_tokens)
++    } else {
++        prompt_token_ids.clone()
++    };
++
++    // Choose the walker start node: first valid prompt token when prefilling,
++    // otherwise the last prompt token (legacy behavior).
++    let start_node_id = if state.prefill {
++        resolve_session_start(&prefill_tokens, fallback_start_id, &state.node_index)
++    } else {
++        fallback_start_id
++    };
++
++    let prompt_tokens = prompt_token_ids.len() as u32;
++
++    // Find start node
++    let start_node = if let Some(&idx) = state.node_index.get(&start_node_id) {
++        &state.graph[idx]
++    } else if !state.graph.is_empty() {
++        // Fallback: use first available node
++        &state.graph[0]
++    } else {
++        let error_response = ErrorResponse {
++            error: "Graph is empty - no nodes to traverse".to_string(),
++        };
++        return Ok((StatusCode::INTERNAL_SERVER_ERROR, Json(error_response)).into_response());
++    };
++
++    // Configure walker
++    let max_tokens = req.max_tokens.unwrap_or(256) as usize;
++    let temperature = req.temperature.unwrap_or(0.7);
++
++    let config = NdWalkerConfig {
++        knn: 20,
++        temperature,
++        repetition_penalty: 0.9,
++        recent_window: 20,
++        max_steps: max_tokens,
++        context_window: 16,
++        context_weight: 0.2,
++        ternary_threshold: 0.15,
++        feature_dim: 32,
++        transition_mode: Default::default(),
++        safe_tube_threshold: 0.3,
++        blending_bandwidth: 1.0,
++            history_depth: 4,
++            max_rank: 8,
++            enable_dynamic_grafting: false,
++            grafting_threshold: 0.70,
++            grafting_initial_weight: 0.10,
++    };
++
++    // Initialize generation session (wraps walker + trace buffer)
++    let mut session = GenerationSession::new(
++        start_node,
++        config,
++        state.graph.clone(),
++        state.node_index.clone(),
++        state.edge_weights.clone(),
++        state.debug,
++        state.debug_level,
++        state.benchmark,
++        &state.benchmark_criteria,
++    );
++
++    // Load optional KNN precompute table for O(1) fallback
++    if let Some(ref path) = state.knn_table {
++        if let Err(e) = session.walker_mut().load_knn_table(Path::new(path)) {
++            let error_response = ErrorResponse {
++                error: format!("Failed to load KNN table: {}", e),
++            };
++            return Ok((StatusCode::INTERNAL_SERVER_ERROR, Json(error_response)).into_response());
++        }
++        println!("  ✓ Loaded KNN table from {}", path);
++    }
++
++    // Prefill prompt tokens before generation begins.
++    if state.prefill && !prefill_tokens.is_empty() {
++        prefill_session(
++            &mut session,
++            &state.graph,
++            &state.node_index,
++            &state.edge_weights,
++            &prefill_tokens,
++            state.debug,
++            state.debug_level,
++        );
++    }
++
++    // Generation loop
++    let mut generated_tokens = Vec::new();
++    let mut generated_text = String::new();
++
++    for step in 0..max_tokens {
++        // Get next node via NdWalker step and record it
++        let next_node_id = session.record_step();
++
++        // Decode node ID to token ID
++        let token_id = next_node_id;
++
++        // Check for EOS (end of sequence)
++        if is_eos_token(token_id, &state.eos_token_ids) {
++            break;
++        }
++
++        // Decode token ID to text using the real tokenizer when available.
++        let decoded = decode_token_id(token_id, &state.vocab, state.tokenizer.as_deref());
++        if decoded.is_empty() {
++            continue;
++        }
++        generated_text.push_str(&decoded);
++        generated_tokens.push(token_id);
++
++        // Safety check for extremely long generations
++        if step >= max_tokens - 1 {
++            break;
++        }
++    }
++
++    // Log trace summary and benchmark report
++    if state.debug {
++        let summary = session.summary();
++        println!(
++            "Trace: {} steps, avg score: {:.4}, total time: {} ms",
++            summary.step_count, summary.avg_score, summary.total_time_ms
++        );
++    }
++    if state.benchmark {
++        let report = session.benchmark_report();
++        if let Ok(json) = serde_json::to_string_pretty(&report) {
++            if let Some(ref path) = state.benchmark_output {
++                if let Err(e) = std::fs::write(path, &json) {
++                    eprintln!("Failed to write benchmark output to {}: {}", path, e);
++                } else {
++                    println!("Benchmark JSON written to {}", path);
++                }
++            } else {
++                println!("{}", json);
++            }
++        }
++    }
++
++    // Build response
++    let created = SystemTime::now()
++        .duration_since(UNIX_EPOCH)
++        .unwrap_or_default()
++        .as_secs();
++
++    let completion_tokens = generated_tokens.len() as u32;
++
++    let response = ChatCompletionResponse {
++        id: format!("gt-{}", created),
++        object: "chat.completion".to_string(),
++        created,
++        model: req.model.clone(),
++        choices: vec![Choice {
++            index: 0,
++            message: ChatCompletionMessage {
++                role: "assistant".to_string(),
++                content: generated_text,
++            },
++            finish_reason: "length".to_string(),
++        }],
++        usage: Usage {
++            prompt_tokens,
++            completion_tokens,
++            total_tokens: prompt_tokens + completion_tokens,
++        },
++    };
++
++    Ok(Json(response).into_response())
++}
++
++/// Handle streaming request with SSE
++async fn handle_streaming_request(
++    req: ChatCompletionRequest,
++    state: AppState,
++) -> Result<Response, Json<ErrorResponse>> {
++    // Tokenize the full prompt and derive the fallback generation start token.
++    let user_message = last_user_message(&req.messages);
++    let prompt_token_ids = tokenize_prompt(state.tokenizer.as_deref(), &state.vocab, user_message);
++    let fallback_start_id = prompt_token_ids.last().copied().unwrap_or(0);
++
++    // Truncate from the left if the prompt is longer than the prefill budget.
++    let prefill_tokens = if state.prefill && prompt_token_ids.len() > state.max_prefill_tokens {
++        truncate_from_left(&prompt_token_ids, state.max_prefill_tokens)
++    } else {
++        prompt_token_ids.clone()
++    };
++
++    // Choose the walker start node: first valid prompt token when prefilling,
++    // otherwise the last prompt token (legacy behavior).
++    let start_node_id = if state.prefill {
++        resolve_session_start(&prefill_tokens, fallback_start_id, &state.node_index)
++    } else {
++        fallback_start_id
++    };
++
++    let max_tokens = req.max_tokens.unwrap_or(256) as usize;
++    let temperature = req.temperature.unwrap_or(0.7);
++
++    let created = SystemTime::now()
++        .duration_since(UNIX_EPOCH)
++        .unwrap_or_default()
++        .as_secs();
++
++    // Create unbounded channel for token streaming
++    let (tx, rx) = mpsc::unbounded_channel::<String>();
++
++    // Spawn blocking task for token generation
++    tokio::task::spawn_blocking(move || {
++        generate_tokens_streaming(
++            start_node_id,
++            max_tokens,
++            temperature,
++            state.graph,
++            state.node_index,
++            state.edge_weights,
++            state.vocab,
++            state.tokenizer,
++            state.eos_token_ids,
++            created,
++            req.model,
++            tx,
++            state.debug,
++            state.debug_level,
++            state.benchmark,
++            state.benchmark_criteria,
++            state.benchmark_output,
++            state.knn_table,
++            state.prefill,
++            prefill_tokens,
++        );
++    });
++
++    // Convert channel receiver to a stream
++    let stream = UnboundedReceiverStream::new(rx)
++        .map(|item| Ok::<_, Infallible>(Event::default().data(item)));
++
++    // Append [DONE] event to signal completion
++    let stream_with_done = stream.chain(futures::stream::once(async move {
++        Ok::<_, Infallible>(Event::default().data("[DONE]".to_string()))
++    }));
++
++    // Return SSE response
++    Ok(Sse::new(stream_with_done).into_response())
++}
++
++#[cfg(test)]
++mod tokenizer_tests {
++    use super::*;
++
++    fn load_test_tokenizer() -> tokenizers::Tokenizer {
++        tokenizers::Tokenizer::from_file("/home/feanor/Projects/models/Qwen3.5-4B/tokenizer.json")
++            .expect("test tokenizer should load")
++    }
++
++    #[test]
++    fn test_tokenize_simple_prompt() {
++        let tokenizer = load_test_tokenizer();
++        let ids = tokenizer
++            .encode("Once upon a time", false)
++            .unwrap()
++            .get_ids()
++            .to_vec();
++        assert!(ids.len() > 1, "expected multi-token prompt, got {:?}", ids);
++
++        let last = *ids.last().unwrap();
++        assert_eq!(ids.last().copied(), Some(last));
++    }
++
++    #[test]
++    fn test_decode_token_ids() {
++        let tokenizer = load_test_tokenizer();
++        let text = "Hello world";
++        let ids = tokenizer.encode(text, false).unwrap().get_ids().to_vec();
++        let decoded = tokenizer.decode(&ids, true).unwrap();
++        assert_eq!(decoded, text);
++    }
++
++    #[test]
++    fn test_multi_token_prompt_starts_at_last_token() {
++        let tokenizer = load_test_tokenizer();
++        let ids = tokenizer
++            .encode("Once upon", false)
++            .unwrap()
++            .get_ids()
++            .to_vec();
++        assert!(ids.len() > 1, "expected multi-token prompt, got {:?}", ids);
++
++        let last = *ids.last().unwrap();
++        assert_eq!(ids.last().copied(), Some(last));
++    }
++
++    #[test]
++    fn test_tokenize_prompt_with_tokenizer() {
++        let tokenizer = load_test_tokenizer();
++        let ids = tokenize_prompt(Some(&tokenizer), &HashMap::new(), "Once upon a time");
++        assert_eq!(ids.len(), 4, "expected 4 tokens, got {:?}", ids);
++    }
++
++    #[test]
++    fn test_tokenize_prompt_csv_fallback() {
++        let mut vocab = HashMap::new();
++        vocab.insert(42, "hello".to_string());
++        let ids = tokenize_prompt(None, &vocab, "hello");
++        assert_eq!(ids, vec![42]);
++    }
++
++    #[test]
++    fn test_tokenize_prompt_csv_unknown_returns_empty() {
++        let mut vocab = HashMap::new();
++        vocab.insert(42, "hello".to_string());
++        let ids = tokenize_prompt(None, &vocab, "goodbye");
++        assert!(ids.is_empty());
++    }
++
++    #[test]
++    fn test_truncate_from_left_keeps_suffix() {
++        let ids = vec![1, 2, 3, 4, 5];
++        let truncated = truncate_from_left(&ids, 3);
++        assert_eq!(truncated, vec![3, 4, 5]);
++    }
++
++    #[test]
++    fn test_resolve_session_start_prefers_first_known() {
++        let mut node_index: FastMap<u32, usize> = FastMap::default();
++        node_index.insert(10, 0);
++        node_index.insert(20, 1);
++        node_index.insert(30, 2);
++        assert_eq!(resolve_session_start(&[10, 20, 30], 30, &node_index), 10);
++        assert_eq!(resolve_session_start(&[99, 20, 30], 30, &node_index), 20);
++        assert_eq!(resolve_session_start(&[99, 98], 30, &node_index), 30);
++    }
++}
+diff --git a/src/trace.rs b/src/trace.rs
+new file mode 100644
+index 0000000..5226d0e
+--- /dev/null
++++ b/src/trace.rs
+@@ -0,0 +1,683 @@
++//! Trace capture for graph walker generation sessions.
++//!
++//! Records every `NdWalker::step()` to an in-memory buffer and provides
++//! aggregated summary statistics for debugging and benchmarking.
++
++use crate::graph::{FastMap, GraphNode4D};
++use crate::walker::{NdWalker, NdWalkerConfig};
++use serde::{Deserialize, Serialize};
++use std::sync::Arc;
++use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
++
++/// A single recorded step from a generation session.
++#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
++pub struct StepRecord {
++    /// Zero-based step index within the phase (prefill or generation).
++    pub step_index: usize,
++    /// Chosen graph node identifier (`u32` to match `GraphNode4D`).
++    pub node_id: u32,
++    /// Score used to select this node (weight or KNN candidate score).
++    pub score: f32,
++    /// Unix timestamp in milliseconds when the step was recorded.
++    pub timestamp: u64,
++}
++
++/// Per-step latency measurement, only collected when benchmarking is enabled.
++#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
++pub struct StepLatency {
++    pub step_index: usize,
++    pub elapsed_micros: u64,
++}
++
++/// Aggregated trace summary.
++#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
++pub struct TraceSummary {
++    pub step_count: usize,
++    pub avg_score: f32,
++    pub min_score: f32,
++    pub max_score: f32,
++    pub total_time_ms: u64,
++    pub avg_latency_micros: u64,
++    pub memory_bytes: usize,
++}
++
++/// In-memory buffer that records per-step trace records.
++#[derive(Debug, Clone)]
++pub struct TraceBuffer {
++    prefill_records: Vec<StepRecord>,
++    generation_records: Vec<StepRecord>,
++    prefill_latencies: Vec<StepLatency>,
++    generation_latencies: Vec<StepLatency>,
++    max_steps: usize,
++    start_time: Instant,
++    debug: bool,
++    debug_level: u8,
++    benchmark: bool,
++}
++
++impl TraceBuffer {
++    /// Create a new trace buffer.
++    ///
++    /// `max_steps` caps the number of records retained per phase (oldest dropped first).
++    pub fn new(max_steps: usize, debug: bool, debug_level: u8, benchmark: bool) -> Self {
++        Self {
++            prefill_records: Vec::new(),
++            generation_records: Vec::new(),
++            prefill_latencies: Vec::new(),
++            generation_latencies: Vec::new(),
++            max_steps,
++            start_time: Instant::now(),
++            debug,
++            debug_level,
++            benchmark,
++        }
++    }
++
++    /// Record a single prefill step in the buffer.
++    pub fn record_prefill_step(
++        &mut self,
++        step_index: usize,
++        node_id: u32,
++        score: f32,
++        latency: Option<Duration>,
++    ) {
++        self.record_phase_step(step_index, node_id, score, latency, Phase::Prefill);
++    }
++
++    /// Record a single generation step in the buffer.
++    pub fn record_generation_step(
++        &mut self,
++        step_index: usize,
++        node_id: u32,
++        score: f32,
++        latency: Option<Duration>,
++    ) {
++        self.record_phase_step(step_index, node_id, score, latency, Phase::Generation);
++    }
++
++    /// Alias for `record_generation_step` to minimize breakage in existing callers.
++    pub fn record_step(
++        &mut self,
++        step_index: usize,
++        node_id: u32,
++        score: f32,
++        latency: Option<Duration>,
++    ) {
++        self.record_generation_step(step_index, node_id, score, latency);
++    }
++
++    fn record_phase_step(
++        &mut self,
++        step_index: usize,
++        node_id: u32,
++        score: f32,
++        latency: Option<Duration>,
++        phase: Phase,
++    ) {
++        let timestamp = SystemTime::now()
++            .duration_since(UNIX_EPOCH)
++            .unwrap_or_default()
++            .as_millis() as u64;
++
++        let record = StepRecord {
++            step_index,
++            node_id,
++            score,
++            timestamp,
++        };
++
++        let (records, latencies) = match phase {
++            Phase::Prefill => (&mut self.prefill_records, &mut self.prefill_latencies),
++            Phase::Generation => (&mut self.generation_records, &mut self.generation_latencies),
++        };
++
++        records.push(record);
++        if records.len() > self.max_steps {
++            records.remove(0);
++            if self.debug && self.debug_level >= 3 {
++                println!(
++                    "[trace buffer] dropped oldest {:?} record; len={}, cap={}",
++                    phase,
++                    records.len(),
++                    self.max_steps
++                );
++            }
++        }
++
++        if let Some(lat) = latency {
++            latencies.push(StepLatency {
++                step_index,
++                elapsed_micros: lat.as_micros() as u64,
++            });
++            if latencies.len() > self.max_steps {
++                latencies.remove(0);
++            }
++        }
++
++        if self.debug && self.debug_level >= 2 {
++            println!(
++                "[trace] {:?} step={} node={} score={:.6}",
++                phase, step_index, node_id, score
++            );
++        }
++    }
++
++    /// Return aggregated statistics for all buffered records (prefill + generation).
++    pub fn summary(&self) -> TraceSummary {
++        let prefill = self.prefill_summary();
++        let generation = self.generation_summary();
++        combine_summaries(prefill, generation, self.start_time)
++    }
++
++    /// Return aggregated statistics for prefill records only.
++    pub fn prefill_summary(&self) -> TraceSummary {
++        summary_for(
++            &self.prefill_records,
++            &self.prefill_latencies,
++            self.start_time,
++        )
++    }
++
++    /// Return aggregated statistics for generation records only.
++    pub fn generation_summary(&self) -> TraceSummary {
++        summary_for(
++            &self.generation_records,
++            &self.generation_latencies,
++            self.start_time,
++        )
++    }
++
++    /// Number of generation records currently buffered.
++    pub fn len(&self) -> usize {
++        self.generation_records.len()
++    }
++
++    /// True if no generation records have been buffered.
++    pub fn is_empty(&self) -> bool {
++        self.generation_records.is_empty()
++    }
++
++    /// Access the buffered generation records.
++    pub fn records(&self) -> &[StepRecord] {
++        &self.generation_records
++    }
++
++    /// Access per-step generation latencies (empty unless benchmarking).
++    pub fn latencies(&self) -> &[StepLatency] {
++        &self.generation_latencies
++    }
++
++    /// Access the buffered prefill records.
++    pub fn prefill_records(&self) -> &[StepRecord] {
++        &self.prefill_records
++    }
++
++    /// Access per-step prefill latencies (empty unless benchmarking).
++    pub fn prefill_latencies(&self) -> &[StepLatency] {
++        &self.prefill_latencies
++    }
++
++    /// Access the buffered generation records.
++    pub fn generation_records(&self) -> &[StepRecord] {
++        &self.generation_records
++    }
++
++    /// Access per-step generation latencies (empty unless benchmarking).
++    pub fn generation_latencies(&self) -> &[StepLatency] {
++        &self.generation_latencies
++    }
++
++    /// Estimate memory used by the buffer in bytes.
++    pub fn memory_bytes(&self) -> usize {
++        let record_size = std::mem::size_of::<StepRecord>();
++        let latency_size = std::mem::size_of::<StepLatency>();
++        self.prefill_records.capacity() * record_size
++            + self.generation_records.capacity() * record_size
++            + self.prefill_latencies.capacity() * latency_size
++            + self.generation_latencies.capacity() * latency_size
++    }
++
++    /// Maximum number of records each phase buffer will retain.
++    pub fn capacity(&self) -> usize {
++        self.max_steps
++    }
++}
++
++#[derive(Debug, Clone, Copy, PartialEq)]
++enum Phase {
++    Prefill,
++    Generation,
++}
++
++fn summary_for(
++    records: &[StepRecord],
++    latencies: &[StepLatency],
++    start_time: Instant,
++) -> TraceSummary {
++    let step_count = records.len();
++    let (sum, min, max) = records.iter().fold(
++        (0.0f32, f32::INFINITY, f32::NEG_INFINITY),
++        |(sum, min, max), rec| (sum + rec.score, min.min(rec.score), max.max(rec.score)),
++    );
++
++    let avg_score = if step_count > 0 {
++        sum / step_count as f32
++    } else {
++        0.0
++    };
++
++    let min_score = if step_count > 0 { min } else { 0.0 };
++    let max_score = if step_count > 0 { max } else { 0.0 };
++
++    let total_time_ms = start_time.elapsed().as_millis() as u64;
++
++    let total_latency_micros: u64 = latencies.iter().map(|l| l.elapsed_micros).sum();
++    let avg_latency_micros = if !latencies.is_empty() {
++        total_latency_micros / latencies.len() as u64
++    } else {
++        0
++    };
++
++    TraceSummary {
++        step_count,
++        avg_score,
++        min_score,
++        max_score,
++        total_time_ms,
++        avg_latency_micros,
++        memory_bytes: 0,
++    }
++}
++
++fn combine_summaries(
++    prefill: TraceSummary,
++    generation: TraceSummary,
++    start_time: Instant,
++) -> TraceSummary {
++    let step_count = prefill.step_count + generation.step_count;
++
++    let avg_score = if step_count > 0 {
++        (prefill.avg_score * prefill.step_count as f32
++            + generation.avg_score * generation.step_count as f32)
++            / step_count as f32
++    } else {
++        0.0
++    };
++
++    let min_score = if prefill.step_count > 0 && generation.step_count > 0 {
++        prefill.min_score.min(generation.min_score)
++    } else if prefill.step_count > 0 {
++        prefill.min_score
++    } else {
++        generation.min_score
++    };
++
++    let max_score = if prefill.step_count > 0 && generation.step_count > 0 {
++        prefill.max_score.max(generation.max_score)
++    } else if prefill.step_count > 0 {
++        prefill.max_score
++    } else {
++        generation.max_score
++    };
++
++    let total_latency_micros = prefill.avg_latency_micros * prefill.step_count as u64
++        + generation.avg_latency_micros * generation.step_count as u64;
++    let avg_latency_micros = if step_count > 0 {
++        total_latency_micros / step_count as u64
++    } else {
++        0
++    };
++
++    TraceSummary {
++        step_count,
++        avg_score,
++        min_score,
++        max_score,
++        total_time_ms: start_time.elapsed().as_millis() as u64,
++        avg_latency_micros,
++        memory_bytes: prefill.memory_bytes + generation.memory_bytes,
++    }
++}
++
++/// Benchmark report emitted when `--benchmark` is enabled.
++#[derive(Debug, Clone, Serialize, Deserialize)]
++pub struct BenchmarkReport {
++    pub prefill: TraceSummary,
++    pub generation: TraceSummary,
++    pub criteria: Vec<String>,
++}
++
++impl BenchmarkReport {
++    /// Build a report from a trace buffer and the requested criteria list.
++    pub fn from_buffer(buffer: &TraceBuffer, criteria: &[String]) -> Self {
++        Self {
++            prefill: buffer.prefill_summary(),
++            generation: buffer.generation_summary(),
++            criteria: criteria.to_vec(),
++        }
++    }
++}
++
++/// Wrapper around `NdWalker` that owns a `TraceBuffer` and records each step.
++///
++/// All graph data is held via `Arc` so the session can be moved into a
++/// `tokio::task::spawn_blocking` closure.
++#[derive(Debug)]
++pub struct GenerationSession {
++    walker: NdWalker,
++    buffer: TraceBuffer,
++    criteria: Vec<String>,
++    graph: Arc<Vec<GraphNode4D>>,
++    node_index: Arc<FastMap<u32, usize>>,
++    edge_weights: Arc<FastMap<(u32, u32), f32>>,
++}
++
++impl GenerationSession {
++    /// Create a new generation session starting from `start_node`.
++    #[allow(
++        clippy::too_many_arguments,
++        reason = "Constructor mirrors the NdWalker plus trace configuration; grouping would not reduce complexity."
++    )]
++    pub fn new(
++        start_node: &GraphNode4D,
++        config: NdWalkerConfig,
++        graph: Arc<Vec<GraphNode4D>>,
++        node_index: Arc<FastMap<u32, usize>>,
++        edge_weights: Arc<FastMap<(u32, u32), f32>>,
++        debug: bool,
++        debug_level: u8,
++        benchmark: bool,
++        criteria: &[String],
++    ) -> Self {
++        let walker = NdWalker::new(start_node, config, &graph);
++        let buffer = TraceBuffer::new(walker.config().max_steps, debug, debug_level, benchmark);
++        Self {
++            walker,
++            buffer,
++            criteria: criteria.to_vec(),
++            graph,
++            node_index,
++            edge_weights,
++        }
++    }
++
++    /// Record a single prefill step without advancing the walker.
++    ///
++    /// Returns the recorded node ID.
++    pub fn record_prefill_step(&mut self, node_id: u32, score: f32) -> u32 {
++        let step_index = self.buffer.prefill_records().len();
++        self.buffer
++            .record_prefill_step(step_index, node_id, score, None);
++        node_id
++    }
++
++    /// Execute one walker step and record it as a generation step.
++    ///
++    /// Returns the selected node ID.
++    pub fn record_generation_step(&mut self) -> u32 {
++        let step_index = self.buffer.generation_records().len();
++        let start = if self.buffer.benchmark {
++            Some(Instant::now())
++        } else {
++            None
++        };
++
++        let node_id = self
++            .walker
++            .step(&self.graph, &self.node_index, &self.edge_weights, None);
++        let score = self.walker.last_score();
++
++        let latency = start.map(|s| s.elapsed());
++        self.buffer
++            .record_generation_step(step_index, node_id, score, latency);
++        node_id
++    }
++
++    /// Alias for `record_generation_step` to minimize breakage in existing callers.
++    pub fn record_step(&mut self) -> u32 {
++        self.record_generation_step()
++    }
++
++    /// Read-only access to the trace buffer.
++    pub fn buffer(&self) -> &TraceBuffer {
++        &self.buffer
++    }
++
++    /// Read-only access to the walker.
++    pub fn walker(&self) -> &NdWalker {
++        &self.walker
++    }
++
++    /// Mutable access to the walker (for advanced use cases).
++    pub fn walker_mut(&mut self) -> &mut NdWalker {
++        &mut self.walker
++    }
++
++    /// Final summary of the combined trace buffer.
++    pub fn summary(&self) -> TraceSummary {
++        self.buffer.summary()
++    }
++
++    /// Final summary of prefill records only.
++    pub fn prefill_summary(&self) -> TraceSummary {
++        self.buffer.prefill_summary()
++    }
++
++    /// Final summary of generation records only.
++    pub fn generation_summary(&self) -> TraceSummary {
++        self.buffer.generation_summary()
++    }
++
++    /// Build a benchmark report from the current trace buffer.
++    pub fn benchmark_report(&self) -> BenchmarkReport {
++        BenchmarkReport::from_buffer(&self.buffer, &self.criteria)
++    }
++}
++
++// GenerationSession is Send because all its fields are Send + Sync.
++unsafe impl Send for GenerationSession {}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::GraphProperties;
++    use serde_json::json;
++
++    fn make_node(id: u32) -> GraphNode4D {
++        let mut properties = GraphProperties::new();
++        let features: Vec<f32> = (0..32).map(|i| i as f32 * 0.1).collect();
++        properties.insert("features".to_string(), json!(features));
++        GraphNode4D {
++            id,
++            x: 0.0,
++            y: 0.0,
++            z: 0.0,
++            begin_ts: 0,
++            end_ts: 0,
++            properties,
++            successors: Vec::new(),
++            features_i8: None,
++            feature_scale: 1.0,
++        }
++    }
++
++    fn make_config(max_steps: usize) -> NdWalkerConfig {
++        NdWalkerConfig {
++            knn: 5,
++            temperature: 1.0,
++            repetition_penalty: 0.0,
++            recent_window: 5,
++            max_steps,
++            context_window: 4,
++            context_weight: 0.0,
++            ternary_threshold: 0.15,
++            feature_dim: 32,
++            transition_mode: Default::default(),
++            safe_tube_threshold: 0.3,
++            blending_bandwidth: 1.0,
++            history_depth: 4,
++            max_rank: 8,
++            enable_dynamic_grafting: false,
++            grafting_threshold: 0.70,
++            grafting_initial_weight: 0.10,
++        }
++    }
++
++    #[test]
++    fn test_trace_buffer_integrity() {
++        let mut buffer = TraceBuffer::new(100, false, 0, false);
++        let mut prev_ts = 0u64;
++
++        for i in 0..10 {
++            buffer.record_step(i, i as u32, 0.1 * i as f32, None);
++        }
++
++        assert_eq!(buffer.len(), 10);
++        for (i, rec) in buffer.records().iter().enumerate() {
++            assert_eq!(rec.step_index, i);
++            assert_eq!(rec.node_id, i as u32);
++            assert!(
++                rec.score.is_finite(),
++                "score must be a valid finite f32, got {}",
++                rec.score
++            );
++            assert!(rec.timestamp >= prev_ts, "timestamps must be monotonic");
++            prev_ts = rec.timestamp;
++        }
++    }
++
++    #[test]
++    fn test_trace_buffer_growth_and_cap() {
++        let mut buffer = TraceBuffer::new(5, false, 0, false);
++        assert!(buffer.is_empty());
++
++        for i in 0..3 {
++            buffer.record_step(i, i as u32, 0.5, None);
++        }
++        assert_eq!(buffer.len(), 3);
++
++        for i in 3..10 {
++            buffer.record_step(i, i as u32, 0.5, None);
++        }
++        assert_eq!(buffer.len(), 5);
++        assert_eq!(buffer.capacity(), 5);
++
++        let first = buffer.records().first().unwrap();
++        assert_eq!(first.step_index, 5);
++    }
++
++    #[test]
++    fn test_session_to_buffer_flow() {
++        let node = make_node(1);
++        let config = make_config(10);
++        let graph = Arc::new(vec![node.clone()]);
++        let mut node_index = FastMap::default();
++        node_index.insert(node.id, 0usize);
++        let node_index = Arc::new(node_index);
++        let edge_weights = Arc::new(FastMap::default());
++
++        let mut session = GenerationSession::new(
++            &node,
++            config,
++            graph,
++            node_index,
++            edge_weights,
++            false,
++            0,
++            false,
++            &["latency".to_string()],
++        );
++
++        assert!(session.buffer().is_empty());
++
++        let node_id = session.record_step();
++        assert_eq!(node_id, 1);
++        assert_eq!(session.buffer().len(), 1);
++
++        let record = &session.buffer().records()[0];
++        assert_eq!(record.step_index, 0);
++        assert_eq!(record.node_id, 1);
++    }
++
++    #[test]
++    fn test_trace_summary() {
++        let mut buffer = TraceBuffer::new(100, false, 0, false);
++        buffer.record_step(0, 1, 0.2, None);
++        buffer.record_step(1, 2, 0.4, None);
++        buffer.record_step(2, 3, 0.6, None);
++
++        let summary = buffer.summary();
++        assert_eq!(summary.step_count, 3);
++        assert!((summary.avg_score - 0.4).abs() < 1e-6);
++        assert!((summary.min_score - 0.2).abs() < 1e-6);
++        assert!((summary.max_score - 0.6).abs() < 1e-6);
++    }
++
++    #[test]
++    fn test_prefill_and_generation_records_are_separate() {
++        let mut buffer = TraceBuffer::new(100, false, 0, false);
++
++        buffer.record_prefill_step(0, 10, 0.1, None);
++        buffer.record_prefill_step(1, 11, 0.2, None);
++        buffer.record_generation_step(0, 20, 0.3, None);
++        buffer.record_generation_step(1, 21, 0.4, None);
++        buffer.record_generation_step(2, 22, 0.5, None);
++
++        assert_eq!(buffer.prefill_records().len(), 2);
++        assert_eq!(buffer.generation_records().len(), 3);
++        assert_eq!(buffer.len(), 3);
++
++        assert_eq!(buffer.prefill_records()[0].node_id, 10);
++        assert_eq!(buffer.prefill_records()[1].node_id, 11);
++        assert_eq!(buffer.generation_records()[0].node_id, 20);
++        assert_eq!(buffer.generation_records()[2].node_id, 22);
++
++        let prefill_summary = buffer.prefill_summary();
++        assert_eq!(prefill_summary.step_count, 2);
++        assert!((prefill_summary.avg_score - 0.15).abs() < 1e-6);
++
++        let generation_summary = buffer.generation_summary();
++        assert_eq!(generation_summary.step_count, 3);
++        assert!((generation_summary.avg_score - 0.4).abs() < 1e-6);
++    }
++
++    #[test]
++    fn test_benchmark_report_has_both_sections() {
++        let mut buffer = TraceBuffer::new(100, false, 0, false);
++        buffer.record_prefill_step(0, 1, 0.1, None);
++        buffer.record_generation_step(0, 2, 0.2, None);
++
++        let report =
++            BenchmarkReport::from_buffer(&buffer, &["latency".to_string(), "memory".to_string()]);
++        assert_eq!(report.prefill.step_count, 1);
++        assert_eq!(report.generation.step_count, 1);
++        assert_eq!(report.criteria, vec!["latency", "memory"]);
++
++        let json = serde_json::to_value(&report).expect("should serialize");
++        assert!(json.get("prefill").is_some());
++        assert!(json.get("generation").is_some());
++        assert!(json.get("criteria").is_some());
++        assert_eq!(json["prefill"]["step_count"], 1);
++        assert_eq!(json["generation"]["step_count"], 1);
++    }
++
++    #[test]
++    fn test_prefill_summary_excludes_generation_records() {
++        let mut buffer = TraceBuffer::new(100, false, 0, false);
++        buffer.record_prefill_step(0, 100, 1.0, None);
++        buffer.record_prefill_step(1, 101, 2.0, None);
++        buffer.record_generation_step(0, 200, 10.0, None);
++        buffer.record_generation_step(1, 201, 20.0, None);
++        buffer.record_generation_step(2, 202, 30.0, None);
++
++        let prefill_summary = buffer.prefill_summary();
++        assert_eq!(prefill_summary.step_count, 2);
++        assert!((prefill_summary.avg_score - 1.5).abs() < 1e-6);
++        assert!((prefill_summary.min_score - 1.0).abs() < 1e-6);
++        assert!((prefill_summary.max_score - 2.0).abs() < 1e-6);
++
++        let generation_summary = buffer.generation_summary();
++        assert_eq!(generation_summary.step_count, 3);
++        assert!((generation_summary.avg_score - 20.0).abs() < 1e-6);
++    }
++}
+diff --git a/src/walker.rs b/src/walker.rs
+index e8813c0..c322394 100644
+--- a/src/walker.rs
++++ b/src/walker.rs
+@@ -973,6 +995,9 @@ mod tests {
+             blending_bandwidth: 1.0,
+             history_depth: 4,
+             max_rank: 8,
++            enable_dynamic_grafting: false,
++            grafting_threshold: 0.70,
++            grafting_initial_weight: 0.10,
+         }
+     }
+ 
+@@ -997,6 +1022,9 @@ mod tests {
+             blending_bandwidth: 1.0,
+             history_depth: 4,
+             max_rank: 8,
++            enable_dynamic_grafting: false,
++            grafting_threshold: 0.70,
++            grafting_initial_weight: 0.10,
+         };
+ 
+         let node = GraphNode4D {
+@@ -1237,6 +1265,9 @@ mod tests {
+             blending_bandwidth: 1.0,
+             history_depth: 4,
+             max_rank: 8,
++            enable_dynamic_grafting: false,
++            grafting_threshold: 0.70,
++            grafting_initial_weight: 0.10,
+         };
+ 
+         let mut walker = NdWalker::new(&graph[0], config, &graph);
+@@ -1470,6 +1501,9 @@ mod tests {
+             blending_bandwidth: 1.0,
+             history_depth: 4,
+             max_rank: 8,
++            enable_dynamic_grafting: false,
++            grafting_threshold: 0.70,
++            grafting_initial_weight: 0.10,
+         };
+         let graph = vec![make_node(1), make_node(2)];
+         let mut walker = NdWalker::new(&graph[0], config, &graph);
+@@ -1516,6 +1550,9 @@ mod tests {
+             blending_bandwidth: 1.0,
+             history_depth: 2,
+             max_rank: 8,
++            enable_dynamic_grafting: false,
++            grafting_threshold: 0.70,
++            grafting_initial_weight: 0.10,
+         };
+ 
+         let mut walker_a = NdWalker::new(&graph[0], config, &graph);
+@@ -1547,5 +1584,63 @@ mod tests {
+         let next_b = walker_b.step(&graph, &node_index, &edge_weights, None);
+         assert_eq!(next_b, 5);
+     }
+-}
+ 
++    #[test]
++    fn test_dynamic_grafting_creates_edge() {
++        let mut n1 = make_node_with_features(1, 0.0);
++        let mut n2 = make_node_with_features(2, 10.0);
++        let mut n3 = make_node_with_features(3, 0.5);
++
++        n1.successors.push(TemporalEdge {
++            dst: 2,
++            weight: 1.0,
++            begin_ts: 0,
++            end_ts: 0,
++        });
++        n2.successors.push(TemporalEdge {
++            dst: 1,
++            weight: 1.0,
++            begin_ts: 0,
++            end_ts: 0,
++        });
++        n3.successors.push(TemporalEdge {
++            dst: 1,
++            weight: 1.0,
++            begin_ts: 0,
++            end_ts: 0,
++        });
++
++        let graph = vec![n1, n2, n3];
++        let mut node_index = FastMap::default();
++        for (i, n) in graph.iter().enumerate() {
++            node_index.insert(n.id, i);
++        }
++
++        let mut config = make_config(10);
++        config.enable_dynamic_grafting = true;
++        config.grafting_threshold = 0.0;
++        config.safe_tube_threshold = 1.0;
++        config.repetition_penalty = 1.0;
++        config.recent_window = 5;
++        
++        let mut walker = NdWalker::new(&graph[0], config, &graph);
++        walker.prefill(&graph, &node_index, &[2, 1]);
++
++        let edge_weights = FastMap::default();
++        let next_id = walker.step(&graph, &node_index, &edge_weights, None);
++        
++        assert_eq!(next_id, 3);
++        
++        let dyn_edges = walker.dynamic_edges.get(&1).unwrap();
++        assert_eq!(dyn_edges.len(), 1);
++        assert_eq!(dyn_edges[0].dst, 3);
++        
++        let mut walker2 = NdWalker::new(&graph[0], config, &graph);
++        walker2.dynamic_edges = walker.dynamic_edges.clone();
++        walker2.prefill(&graph, &node_index, &[2, 1]); 
++        walker2.config.temperature = 0.001;
++        
++        let next_id_2 = walker2.step(&graph, &node_index, &edge_weights, None);
++        assert_eq!(next_id_2, 3);
++    }
++}

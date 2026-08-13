@@ -1,0 +1,113 @@
+diff --git a/src/hip_kernels/ops.cpp b/src/hip_kernels/ops.cpp
+index bdc5a5b..7d941fd 100644
+--- a/src/hip_kernels/ops.cpp
++++ b/src/hip_kernels/ops.cpp
+@@ -4201,6 +4201,8 @@ __global__ void kernel_mmvq_q6_k_moe(
+             quantize_q8_1_block32_serial(xf + j * 32, xq + j * 32, &d8[j]);
+         }
+         const uint8_t* blk = row0 + ib * Q6K_BLOCK_SIZE;
++        const uint8_t* ql = blk;
++        const uint8_t* qh = blk + 128;
+         const int8_t* scales = reinterpret_cast<const int8_t*>(blk + 192);
+         const float d6 = ggml_fp16_to_fp32(*reinterpret_cast<const uint16_t*>(blk + 208));
+         // Per-superblock: sumf accumulates d6*(d8*(sum of sc*dot)) group by
+@@ -4222,8 +4224,8 @@ __global__ void kernel_mmvq_q6_k_moe(
+                 const int qlb = h * 64 + (quadrant & 1) * 32 + ll;
+                 const int qhb = h * 32 + ll;
+                 const int q6 = static_cast<int>(
+-                                   ((blk[qlb] >> ((quadrant >> 1) * 4)) & 0x0Fu) |
+-                                   (((blk[qhb] >> (quadrant * 2)) & 3u) << 4)) -
++                                   ((ql[qlb] >> ((quadrant >> 1) * 4)) & 0x0Fu) |
++                                   (((qh[qhb] >> (quadrant * 2)) & 3u) << 4)) -
+                                32;
+                 qw[l] = static_cast<int8_t>(q6);
+             }
+diff --git a/src/kquants.rs b/src/kquants.rs
+index 72a0827..b270441 100644
+--- a/src/kquants.rs
++++ b/src/kquants.rs
+@@ -2264,21 +2264,22 @@ pub fn quantize_to_q8_1(x: &[f32], d_out: &mut [f32], q_out: &mut [i8]) {
+         for &v in xb {
+             amax = amax.max(v.abs());
+         }
+-        let d = if amax == 0.0 {
+-            0.0f32
+-        } else {
+-            // llama.cpp stores d as half and reads it back as float.
+-            let h = fp32_to_fp16(amax / 127.0f32);
+-            fp16_to_fp32(h)
+-        };
+-        d_out[b] = d;
++        // llama.cpp quantize_q8_1 (ggml-cuda/quantize.cu:41-51): the quant
++        // uses FULL-PRECISION d = amax/127 (q = roundf(xi/d)); only the
++        // stored/reported d (block_q8_1.ds = make_half2(d, sum)) is rounded
++        // to fp16 and read back as float by the mmvq dot. Quantizing qs with
++        // the fp16-rounded d (the prior bug) shifts every qs and produced the
++        // Q4_K oracle Δ=0.056 mismatch vs the GPU kernel.
++        let d_full = if amax == 0.0 { 0.0f32 } else { amax / 127.0f32 };
++        // Reported/dot scale is the fp16 round-trip of d_full.
++        d_out[b] = fp16_to_fp32(fp32_to_fp16(d_full));
+         if amax == 0.0 {
+             for q in q_out[b * 32..b * 32 + 32].iter_mut() {
+                 *q = 0;
+             }
+         } else {
+             for (i, &v) in xb.iter().enumerate() {
+-                q_out[b * 32 + i] = nearest_int(v / d).clamp(-127, 127) as i8;
++                q_out[b * 32 + i] = nearest_int(v / d_full).clamp(-127, 127) as i8;
+             }
+         }
+     }
+@@ -2289,9 +2290,7 @@ pub fn quantize_to_q8_1(x: &[f32], d_out: &mut [f32], q_out: &mut [i8]) {
+ /// groups of 16 weights each, scale[is]).  Used as the acceptance oracle for
+ /// kernel_mmvq_q6_k_moe so the parity port is checked against Q8_1, the
+ /// actual quant llama.cpp's GPU uses.
+-pub fn mul_mat_q6_k_q8_1(
+-    dst: &mut [f32], weights: &[BlockQ6K], act: &[f32], n: usize, nrc: usize,
+-) {
++pub fn mul_mat_q6_k_q8_1(dst: &mut [f32], weights: &[BlockQ6K], act: &[f32], n: usize, nrc: usize) {
+     assert_eq!(nrc, 1);
+     let nb = act.len() / QK_K;
+     let mut d8 = vec![0.0f32; nb * (QK_K / 32)];
+@@ -2299,13 +2298,18 @@ pub fn mul_mat_q6_k_q8_1(
+     quantize_to_q8_1(act, &mut d8, &mut q8);
+     for row in 0..n {
+         let w = &weights[row * nb..row * nb + nb];
+-        let d6 = fp16_to_fp32(w[0].d);
+         let mut sumf = 0.0f32;
+         for ib in 0..nb {
+             let scales = &w[ib].scales;
+-            // 16 sub-blocks of 16 elements; Q8_1 scale per 32 -> d8[2*ib + is/8]
++            // Per-superblock d6 (llama.cpp mmvq applies d6 inside the ib loop:
++            // ops.cpp:4238 sumf += d6 * sb_sumf).
++            let d6 = fp16_to_fp32(w[ib].d);
++            let mut sb_sumf = 0.0f32;
++            // 16 sub-blocks of 16 elements; Q8_1 scale is per 32 elements, so
++            // sub-block `is` (16 elems) -> Q8_1 block is/2 (llama.cpp mmvq
++            // kernel uses d8[is >> 1], ops.cpp:4236).
+             for is in 0..16 {
+-                let d8i = d8[ib * 8 + is / 8];
++                let d8i = d8[ib * 8 + is / 2];
+                 let scale = scales[is] as i32;
+                 let mut dot = 0i32;
+                 for l in 0..16 {
+@@ -2319,14 +2323,15 @@ pub fn mul_mat_q6_k_q8_1(
+                     let ql = w[ib].ql[qlb];
+                     let qh = w[ib].qh[qhb];
+                     let q6 = (((ql >> ((quadrant >> 1) * 4)) & 0x0F)
+-                        | (((qh >> (quadrant * 2)) & 3u8) << 4)) as i32
++                        | (((qh >> (quadrant * 2)) & 3u8) << 4))
++                        as i32
+                         - 32;
+                     dot += q6 as i32 * q8[ib * QK_K + is * 16 + l] as i32;
+                 }
+-                sumf += d8i * (dot as f32 * scale as f32);
++                sb_sumf += d8i * (dot as f32 * scale as f32);
+             }
++            sumf += d6 * sb_sumf;
+         }
+-        let d6 = fp16_to_fp32(weights[row * nb].d);
+-        dst[row] = d6 * sumf;
++        dst[row] = sumf;
+     }
+ }

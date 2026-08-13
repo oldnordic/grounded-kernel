@@ -1,0 +1,142 @@
+diff --git a/src/backend_hip.rs b/src/backend_hip.rs
+index 9925d27..2ead413 100644
+--- a/src/backend_hip.rs
++++ b/src/backend_hip.rs
+@@ -16895,6 +16923,137 @@ mod tests {
+         );
+     }
+ 
++    /// TQ-W1 (t_2f19ba80) bit-exactness: HIP quantizing set_rows for a Turbo
++    /// dst must produce byte-identical output to the CPU TurboQuant encoder
++    /// (turboquant.rs quantize_row, wired into compute.rs set_rows). The
++    /// rotation is deterministic (sign-pattern seed 0 + WHT), so GPU-encoded
++    /// blocks must equal `quantize_row_to_vec` byte-for-byte — not just within
++    /// a dequant tolerance.
++    ///
++    /// Drives `llama_rs_hip_set_rows` directly (the same entry the graph and
++    /// non-graph dispatch paths call) with a device rows buffer, ids buffer,
++    /// and a Turbo3_0 dst buffer, reads the packed bytes back, and asserts
++    /// equality with the CPU reference for every bit width (2/3/4).
++    ///
++    /// Negative control: on the pre-fix build the panic arm
++    /// ("HIP SetRows: unsupported dst type Turbo3_0") fires before any bytes
++    /// are written — the panic itself is the failing control.
++    #[test]
++    fn turbo_set_rows_gpu_matches_cpu() {
++        use crate::turboquant::{quantize_row_to_vec, turbo_block_size};
++
++        let d_head: usize = 128; // 4 Turbo blocks of 32 elems
++        let n_rows: usize = 3; // three source rows written to scattered slots
++        let n_ctx: usize = 8; // dst cache capacity (rows)
++
++        // Deterministic source rows (F32) — same values the CPU encodes.
++        let src_row = |r: usize, i: usize| -> f32 {
++            (((r * 13 + i) as f32) * 0.021 - 0.3).sin() * 0.7
++        };
++
++        for &bits in &[2u8, 3u8, 4u8] {
++            let blk_bytes = turbo_block_size(bits).unwrap();
++            let dst_row_bytes = (d_head / crate::turboquant::QK_TURBO) * blk_bytes;
++
++            // Build source rows and CPU reference blocks.
++            let mut src_f32 = vec![0.0f32; n_rows * d_head];
++            let mut cpu_ref: Vec<Vec<u8>> = Vec::with_capacity(n_rows);
++            for r in 0..n_rows {
++                let row: Vec<f32> = (0..d_head).map(|i| src_row(r, i)).collect();
++                src_f32[r * d_head..(r + 1) * d_head].copy_from_slice(&row);
++                cpu_ref.push(quantize_row_to_vec(bits, &row).unwrap());
++                assert_eq!(cpu_ref[r].len(), dst_row_bytes);
++            }
++
++            // Scatter destination slots (exercise the on-device idx read).
++            let ids: [i64; 3] = [5, 1, 6];
++
++            // Allocate device buffers.
++            let hip = HipBackend::new(0);
++            let buft = HipBufferType::new(0);
++            let mut rows_buf = buft.alloc_buffer(n_rows * d_head * 4);
++            let mut ids_buf = buft.alloc_buffer(n_rows * std::mem::size_of::<i64>());
++            let mut dst_buf = buft.alloc_buffer(n_ctx * dst_row_bytes);
++            // Zero the dst so untouched slots stay 0 (sanity).
++            dst_buf.clear(0);
++            rows_buf.set_tensor(
++                unsafe {
++                    std::slice::from_raw_parts(
++                        src_f32.as_ptr() as *const u8,
++                        src_f32.len() * 4,
++                    )
++                },
++                0,
++            );
++            ids_buf.set_tensor(
++                unsafe {
++                    std::slice::from_raw_parts(
++                        ids.as_ptr() as *const u8,
++                        ids.len() * std::mem::size_of::<i64>(),
++                    )
++                },
++                0,
++            );
++
++            let row_bytes = (d_head * 4) as i64;
++            let dst_turbo_bits = bits as i32;
++            unsafe {
++                llama_rs_hip_set_rows(
++                    rows_buf.base() as *const c_void,
++                    ids_buf.base() as *const c_void,
++                    dst_buf.base() as *mut c_void,
++                    row_bytes,
++                    dst_row_bytes as i64,
++                    0,               // dst_f16
++                    dst_turbo_bits,  // TurboQuant encode
++                    n_rows as i32,   // nr
++                    1,               // ids_is_i64
++                    1,               // rows_ne2
++                    1,               // rows_ne3
++                    0,               // rows_nb2 (nr>1 uses row_bytes stride via i)
++                    0,               // rows_nb3
++                    1,               // ids_ne1
++                    1,               // ids_ne2
++                    std::mem::size_of::<i64>() as i64, // ids_nb0
++                    0,               // ids_nb1
++                    0,               // ids_nb2
++                    0,               // dst_nb2
++                    0,               // dst_nb3
++                    0,               // rows_off
++                    0,               // ids_off
++                    0,               // dst_off
++                    n_ctx as i64,    // dst_ne1
++                    hip.stream,
++                );
++                hip_result(hip_runtime_sys::hipStreamSynchronize(hip.stream))
++                    .expect("stream sync after turbo set_rows");
++            }
++
++            // Read the whole dst cache back and compare each written slot.
++            let mut dst_host = vec![0u8; n_ctx * dst_row_bytes];
++            dst_buf.get_tensor(&mut dst_host, 0);
++
++            for (r, &slot) in ids.iter().enumerate() {
++                let off = slot as usize * dst_row_bytes;
++                let gpu_blk = &dst_host[off..off + dst_row_bytes];
++                assert_eq!(
++                    gpu_blk,
++                    cpu_ref[r].as_slice(),
++                    "TurboQuant {bits}-bit GPU set_rows block for src row {r} \
++                     (slot {slot}) is not byte-identical to the CPU encoder"
++                );
++            }
++            // Sanity: an untouched slot stays zero (guards against a kernel
++            // that writes every row / wrong stride).
++            let untouched = 0usize; // not in ids
++            let uoff = untouched * dst_row_bytes;
++            assert!(
++                dst_host[uoff..uoff + dst_row_bytes].iter().all(|&b| b == 0),
++                "untouched Turbo{bits} dst slot was written — wrong idx/stride"
++            );
++        }
++    }
++
+     /// Multi-step graph-replay coherence test (acceptance criterion #3).
+     ///
+     /// Decodes 64 tokens from a deterministic pseudo-prompt twice on the real

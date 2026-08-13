@@ -1,0 +1,13 @@
+diff --git a/src/runner.rs b/src/runner.rs
+index 514f47a..687aec0 100644
+--- a/src/runner.rs
++++ b/src/runner.rs
+@@ -1319,6 +1319,8 @@ fn decode_step_pass(
+     need_logits: bool,
+     argmax_only: bool,
+ ) -> (u128, Option<DecodePassOutput>) {
++    #[cfg(not(feature = "hip"))]
++    let _ = argmax_only; // consumed only by the HIP publish site below
+     assert_eq!(
+         seq_ids.len(),
+         step_tokens.len(),

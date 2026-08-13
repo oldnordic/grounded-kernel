@@ -1,0 +1,180 @@
+diff --git a/src/backend_hip.rs b/src/backend_hip.rs
+index 020e8a5..c0fff5f 100644
+--- a/src/backend_hip.rs
++++ b/src/backend_hip.rs
+@@ -20356,6 +20578,175 @@ mod tests {
+         assert!(max_diff < 1e-4, "max flash-attn d512 diff {max_diff}");
+     }
+ 
++    /// t_c74d1679 discriminator: the 14B (qwen35moe) f16 V-cache decode defect.
++    /// The 14B is the ONLY model in the fleet with n_embd_head=256 (n_head=16,
++    /// n_head_kv=2); every f16-passing model has d_head<=128. The fused decode
++    /// kernel (ops.cpp kernel_flash_attn_ext_f32) is the ONLY path where a
++    /// K=f16/V=f16 config diverges from K=f16/V=turbo3 (turbo forces the
++    /// per-head path, mod.rs:596-603). This test exercises the exact
++    /// {D_HEAD=256, K_F16=1, V_F16=1} instantiation against a CPU oracle
++    /// computed on the f16-roundtripped values, sweeping n_kv (the
++    /// defect is prompt-class specific => possibly n_kv-parity dependent),
++    /// plus controls {d=128 f16} and {d=256 f32}.
++    fn run_flash_f16_case(
++        d_head: i64,
++        n_head: i64,
++        n_head_kv: i64,
++        n_kv: i64,
++        kv_f16: bool,
++    ) -> (f32, usize) {
++        let n_tokens: i64 = 1;
++        let scale = 1.0f32 / (d_head as f32).sqrt();
++        let kv_ty = if kv_f16 {
++            GgmlType::F16
++        } else {
++            GgmlType::F32
++        };
++
++        let fill_f32 = |data: &mut [u8], mul: f32, add: f32| {
++            let slice = unsafe {
++                std::slice::from_raw_parts_mut(data.as_mut_ptr() as *mut f32, data.len() / 4)
++            };
++            for (i, x) in slice.iter_mut().enumerate() {
++                *x = ((i as f32) * mul + add).sin() * 0.75
++                    + ((i as f32) * (mul * 0.37) + add * 1.7).cos() * 0.25;
++            }
++        };
++        // Fill an F16 tensor with the fp32_to_fp16 image of the pattern, and
++        // return the roundtripped f32 values for the oracle context.
++        let fill_f16 = |data: &mut [u8], mul: f32, add: f32| -> Vec<f32> {
++            let n = data.len() / 2;
++            let mut out = Vec::with_capacity(n);
++            let slice = unsafe {
++                std::slice::from_raw_parts_mut(data.as_mut_ptr() as *mut u16, n)
++            };
++            for (i, x) in slice.iter_mut().enumerate() {
++                let f = ((i as f32) * mul + add).sin() * 0.75
++                    + ((i as f32) * (mul * 0.37) + add * 1.7).cos() * 0.25;
++                let h = crate::ggml_compute::fp32_to_fp16(f);
++                *x = h;
++                out.push(crate::ggml_compute::fp16_to_fp32(h));
++            }
++            out
++        };
++
++        // GPU context: K/V in the target type.
++        let mut gpu_ctx = GgmlContextState::new(0, false);
++        let q = gpu_ctx.new_tensor_3d(GgmlType::F32, d_head, n_head, n_tokens);
++        let k = gpu_ctx.new_tensor_3d(kv_ty, d_head, n_head_kv, n_kv);
++        let v = gpu_ctx.new_tensor_3d(kv_ty, d_head, n_head_kv, n_kv);
++        let mask = gpu_ctx.new_tensor_2d(GgmlType::F32, n_kv, n_tokens);
++        fill_f32(&mut gpu_ctx.get_tensor_mut(q).unwrap().data, 0.013, 0.1);
++        let (k_vals, v_vals) = if kv_f16 {
++            (
++                fill_f16(&mut gpu_ctx.get_tensor_mut(k).unwrap().data, 0.017, 0.2),
++                fill_f16(&mut gpu_ctx.get_tensor_mut(v).unwrap().data, 0.019, 0.3),
++            )
++        } else {
++            fill_f32(&mut gpu_ctx.get_tensor_mut(k).unwrap().data, 0.017, 0.2);
++            fill_f32(&mut gpu_ctx.get_tensor_mut(v).unwrap().data, 0.019, 0.3);
++            (Vec::new(), Vec::new())
++        };
++        gpu_ctx.get_tensor_mut(mask).unwrap().data.fill(0);
++        let gpu_out = gpu_ctx.flash_attn_ext(q, k, v, mask, scale, 0.0, 0.0);
++
++        let hip = Box::new(HipBackend::new(0));
++        let cpu = Box::new(CpuBackend::new());
++        let mut sched = Scheduler::new(vec![hip, cpu]);
++        let mut cgraph = Cgraph::default_new();
++        build_forward_expand(&gpu_ctx, &mut cgraph, gpu_out);
++        sched.graph_compute(&mut gpu_ctx, &cgraph);
++        assert!(
++            sched.splits().iter().any(|s| {
++                s.backend_id == 0 && (s.i_start..s.i_end).any(|i| cgraph.nodes[i] == gpu_out)
++            }),
++            "FlashAttnExt node was not scheduled on the HIP backend"
++        );
++        let gpu_slice: &[f32] = unsafe {
++            std::slice::from_raw_parts(
++                gpu_ctx.get_tensor(gpu_out).unwrap().data.as_ptr() as *const f32,
++                (d_head * n_head * n_tokens) as usize,
++            )
++        };
++        let gpu_vec: Vec<f32> = gpu_slice.to_vec();
++
++        // CPU oracle: same shapes, F32 K/V holding the f16-roundtripped values
++        // (or the plain f32 values for the f32 control).
++        let mut ref_ctx = GgmlContextState::new(0, false);
++        let q2 = ref_ctx.new_tensor_3d(GgmlType::F32, d_head, n_head, n_tokens);
++        let k2 = ref_ctx.new_tensor_3d(GgmlType::F32, d_head, n_head_kv, n_kv);
++        let v2 = ref_ctx.new_tensor_3d(GgmlType::F32, d_head, n_head_kv, n_kv);
++        let mask2 = ref_ctx.new_tensor_2d(GgmlType::F32, n_kv, n_tokens);
++        fill_f32(&mut ref_ctx.get_tensor_mut(q2).unwrap().data, 0.013, 0.1);
++        if kv_f16 {
++            let write = |data: &mut [u8], vals: &[f32]| {
++                let slice = unsafe {
++                    std::slice::from_raw_parts_mut(data.as_mut_ptr() as *mut f32, vals.len())
++                };
++                slice.copy_from_slice(vals);
++            };
++            write(&mut ref_ctx.get_tensor_mut(k2).unwrap().data, &k_vals);
++            write(&mut ref_ctx.get_tensor_mut(v2).unwrap().data, &v_vals);
++        } else {
++            fill_f32(&mut ref_ctx.get_tensor_mut(k2).unwrap().data, 0.017, 0.2);
++            fill_f32(&mut ref_ctx.get_tensor_mut(v2).unwrap().data, 0.019, 0.3);
++        }
++        ref_ctx.get_tensor_mut(mask2).unwrap().data.fill(0);
++        let ref_out = ref_ctx.flash_attn_ext(q2, k2, v2, mask2, scale, 0.0, 0.0);
++        let mut cgraph2 = Cgraph::default_new();
++        build_forward_expand(&ref_ctx, &mut cgraph2, ref_out);
++        crate::compute::graph_compute(&mut ref_ctx, &cgraph2);
++        let ref_slice: &[f32] = unsafe {
++            std::slice::from_raw_parts(
++                ref_ctx.get_tensor(ref_out).unwrap().data.as_ptr() as *const f32,
++                (d_head * n_head * n_tokens) as usize,
++            )
++        };
++
++        let mut max_diff: f32 = 0.0;
++        let mut worst: usize = 0;
++        for (i, (&g, &r)) in gpu_vec.iter().zip(ref_slice.iter()).enumerate() {
++            let diff = (g - r).abs();
++            if diff > max_diff {
++                max_diff = diff;
++                worst = i;
++            }
++        }
++        (max_diff, worst)
++    }
++
++    #[test]
++    fn test_hip_backend_flash_attn_ext_decode_f16_d256_gqa() {
++        // Controls first: d=128 f16 (the shape every passing model uses) and
++        // d=256 f32 (same head dim, no f16 loads).
++        let (d128_diff, _) = run_flash_f16_case(128, 16, 2, 10, true);
++        eprintln!("[f16-ctl d=128 n_kv=10] max_diff={d128_diff}");
++        assert!(d128_diff < 1e-3, "d=128 f16 control diverged: {d128_diff}");
++        let (d256_f32_diff, _) = run_flash_f16_case(256, 16, 2, 10, false);
++        eprintln!("[f32-ctl d=256 n_kv=10] max_diff={d256_f32_diff}");
++        assert!(
++            d256_f32_diff < 1e-3,
++            "d=256 f32 control diverged: {d256_f32_diff}"
++        );
++
++        // The 14B shape: d=256, n_head=16, n_head_kv=2, K=f16, V=f16, n_kv
++        // sweep (the field defect is prompt-class specific).
++        for n_kv in [2i64, 3, 5, 9, 10, 11, 17, 33] {
++            let (diff, worst) = run_flash_f16_case(256, 16, 2, n_kv, true);
++            let head = worst / 256;
++            let ch = worst % 256;
++            eprintln!(
++                "[14B d=256 f16 n_kv={n_kv}] max_diff={diff} worst_idx={worst} \
++                 (head={head} ch={ch})"
++            );
++            assert!(
++                diff < 1e-3,
++                "14B d=256 f16 flash decode diverged at n_kv={n_kv}: \
++                 max_diff={diff} worst_idx={worst} (head={head} ch={ch})"
++            );
++        }
++    }
++
+     #[test]
+     fn test_hip_backend_l2_norm_strided_view_regression() {
+         let mut ctx = GgmlContextState::new(0, false);

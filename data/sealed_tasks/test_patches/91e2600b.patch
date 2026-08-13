@@ -1,0 +1,43 @@
+diff --git a/src/backend_hip.rs b/src/backend_hip.rs
+index 6409ab8..ba0aac5 100644
+--- a/src/backend_hip.rs
++++ b/src/backend_hip.rs
+@@ -13126,19 +13126,15 @@ mod tests {
+         let mut q_ref = vec![0i8; act.len()];
+         crate::kquants::quantize_to_q8_1(&act, &mut d_ref, &mut q_ref);
+ 
+-        // Independent re-derivation (mirror of quantize.cu quantize_q8_1):
+-        // per-32 amax, d = amax/127, q = round(x/d), with fp16-rounded d on
+-        // read-back.  The test asserts the helper equals this closed form.
++        // Independent re-derivation (mirror of quantize.cu quantize_q8_1
++        // ggml-cuda/quantize.cu:41-51): per-32 amax, FULL-PRECISION d =
++        // amax/127, q = round(x/d); only the stored/reported d is rounded to
++        // fp16 and read back as float.
+         for b in 0..nb {
+             let xb = &act[b * 32..b * 32 + 32];
+             let amax = xb.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+-            let d = if amax == 0.0 {
+-                0.0f32
+-            } else {
+-                crate::ggml_compute::fp16_to_fp32(crate::ggml_compute::fp32_to_fp16(
+-                    amax / 127.0f32,
+-                ))
+-            };
++            let d_full = if amax == 0.0 { 0.0f32 } else { amax / 127.0f32 };
++            let d = crate::ggml_compute::fp16_to_fp32(crate::ggml_compute::fp32_to_fp16(d_full));
+             assert!(
+                 (d - d_ref[b]).abs() < 1e-7,
+                 "Q8_1 scale block {b}: got {d:?} want {:?}",
+@@ -13146,9 +13142,10 @@ mod tests {
+             );
+             if amax > 0.0 {
+                 for (i, &v) in xb.iter().enumerate() {
+-                    let q = (v / d).round().clamp(-127.0, 127.0) as i8;
++                    let q = (v / d_full).round().clamp(-127.0, 127.0) as i8;
+                     assert_eq!(
+-                        q, q_ref[b * 32 + i],
++                        q,
++                        q_ref[b * 32 + i],
+                         "Q8_1 quant block {b} elem {i}: got {q} want {}",
+                         q_ref[b * 32 + i]
+                     );

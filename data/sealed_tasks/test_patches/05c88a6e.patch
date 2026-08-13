@@ -1,0 +1,183 @@
+diff --git a/src/backend_hip.rs b/src/backend_hip.rs
+index a435fd2..9925d27 100644
+--- a/src/backend_hip.rs
++++ b/src/backend_hip.rs
+@@ -16641,20 +16622,14 @@ mod tests {
+                 {
+                     let kt = ctx.get_tensor_mut(k_rows).unwrap();
+                     let ks: &mut [f32] = unsafe {
+-                        std::slice::from_raw_parts_mut(
+-                            kt.data.as_mut_ptr() as *mut f32,
+-                            n_embd_gqa,
+-                        )
++                        std::slice::from_raw_parts_mut(kt.data.as_mut_ptr() as *mut f32, n_embd_gqa)
+                     };
+                     for (i, x) in ks.iter_mut().enumerate() {
+                         *x = kfill(pos, i);
+                     }
+                     let vt = ctx.get_tensor_mut(v_rows).unwrap();
+                     let vs: &mut [f32] = unsafe {
+-                        std::slice::from_raw_parts_mut(
+-                            vt.data.as_mut_ptr() as *mut f32,
+-                            n_embd_gqa,
+-                        )
++                        std::slice::from_raw_parts_mut(vt.data.as_mut_ptr() as *mut f32, n_embd_gqa)
+                     };
+                     for (i, x) in vs.iter_mut().enumerate() {
+                         *x = vfill(pos, i);
+@@ -16677,8 +16652,7 @@ mod tests {
+             let blk = crate::ggml_compute::ggml_blck_size(cache_ty) as usize;
+             let row_bytes = (d_head as usize) * es / blk;
+             let gqa_bytes = n_embd_gqa * es / blk;
+-            let k_view =
+-                ctx.view_3d(cache_k, d_head, n_head_kv, n_kv, row_bytes, gqa_bytes, 0);
++            let k_view = ctx.view_3d(cache_k, d_head, n_head_kv, n_kv, row_bytes, gqa_bytes, 0);
+             let v_view = ctx.view_2d(cache_v, d_head * n_head_kv, n_kv, gqa_bytes, 0);
+ 
+             let q = ctx.new_tensor_3d(GgmlType::F32, d_head, n_head, n_tokens);
+@@ -16782,6 +16756,145 @@ mod tests {
+         let _ = f16_roundtrip(vfill(0, 0));
+     }
+ 
++    /// t_634c9605 regression #2 (the ACTUAL residual bug): HIP `mul_mat` with
++    /// an F16 src0 (the non-flash prefill attention K·Q / scores·V when the KV
++    /// cache is `--cache-type f16`) must compute on the GPU and match an F32
++    /// reference.
++    ///
++    /// Pre-fix, `supports_op` rejected (F16,F32) MulMat, so the scheduler
++    /// assigned the node to the CPU backend while its F16 input stayed resident
++    /// on the GPU (cross-backend copies are unimplemented, scheduler.rs:141).
++    /// CPU mul_mat then read stale/zero host data and produced a wrong result,
++    /// which surfaced as PAD-token garbage on every F16 KV config after a
++    /// multi-token prefill. This test builds `mul_mat(F16, F32)`, runs it on the
++    /// real HIP+CPU scheduler, and asserts the output matches the reference
++    /// dot-products (within F16 tolerance).
++    ///
++    /// Negative control (proven on the pre-fix build via `git stash`): this
++    /// test FAILS pre-fix — the GPU output is all-zero / stale (max abs diff ~=
++    /// full reference magnitude, >> tolerance), confirming it catches the bug.
++    #[test]
++    fn test_hip_mul_mat_f16_src0_computes_on_gpu() {
++        // src0 = [k, n] F16 "weight" (stands in for a contiguous F16 KV slab),
++        // src1 = [k, m] F32 activation. dst = [n, m] F32.
++        let k: i64 = 128;
++        let n: i64 = 32;
++        let m: i64 = 3; // m>1 => GEMM path (prefill), the failing shape.
++
++        let wfill = |row: usize, col: usize| -> f32 {
++            (((row * 7 + col) as f32) * 0.013 - 0.4).sin() * 0.5
++        };
++        let afill = |row: usize, col: usize| -> f32 {
++            (((row * 5 + col) as f32) * 0.017 + 0.2).cos() * 0.5
++        };
++
++        // F16 round-trip so the reference uses the exact values the F16 tensor
++        // stores (the GPU dequant path reads these same F16 bits).
++        let rt = |x: f32| crate::ggml_compute::fp16_to_fp32(crate::ggml_compute::fp32_to_fp16(x));
++
++        let build = || {
++            let mut ctx = GgmlContextState::new(0, false);
++            // Store src0 as F16.
++            let w = ctx.new_tensor_2d(GgmlType::F16, k, n);
++            {
++                let wt = ctx.get_tensor_mut(w).unwrap();
++                let ws: &mut [u16] = unsafe {
++                    std::slice::from_raw_parts_mut(
++                        wt.data.as_mut_ptr() as *mut u16,
++                        (k * n) as usize,
++                    )
++                };
++                for row in 0..n as usize {
++                    for col in 0..k as usize {
++                        ws[row * k as usize + col] =
++                            crate::ggml_compute::fp32_to_fp16(wfill(row, col));
++                    }
++                }
++            }
++            let a = ctx.new_tensor_2d(GgmlType::F32, k, m);
++            {
++                let at = ctx.get_tensor_mut(a).unwrap();
++                let as_: &mut [f32] = unsafe {
++                    std::slice::from_raw_parts_mut(
++                        at.data.as_mut_ptr() as *mut f32,
++                        (k * m) as usize,
++                    )
++                };
++                for row in 0..m as usize {
++                    for col in 0..k as usize {
++                        as_[row * k as usize + col] = afill(row, col);
++                    }
++                }
++            }
++            // Force the F16 operand to be GPU-resident (as it is in the model:
++            // the mul_mat operand is a `cont` of a permuted F16 KV-cache view,
++            // materialized on the GPU). A plain F16 leaf would be host-resident
++            // and the pre-fix CPU fallback could read it directly — masking the
++            // bug. Routing through `cont` (HIP-supported) leaves the F16 result
++            // on-device with no host mirror, so the pre-fix CPU mul_mat reads
++            // stale/zero host data.
++            let w_cont = ctx.cont(w);
++            let out = ctx.mul_mat(w_cont, a);
++            (ctx, out)
++        };
++
++        let (mut ctx, out) = build();
++        let hip = Box::new(HipBackend::new(0));
++        let cpu = Box::new(CpuBackend::new());
++        let mut sched = Scheduler::new(vec![hip, cpu]);
++        let mut cgraph = Cgraph::default_new();
++        build_forward_expand(&ctx, &mut cgraph, out);
++        sched.graph_compute(&mut ctx, &cgraph);
++        let gpu: Vec<f32> = unsafe {
++            std::slice::from_raw_parts(
++                ctx.get_tensor(out).unwrap().data.as_ptr() as *const f32,
++                (n * m) as usize,
++            )
++        }
++        .to_vec();
++
++        // Reference: dst[col_m, row_n] = sum_k rt(w[row_n,k]) * a[col_m,k].
++        let mut reference = vec![0.0f32; (n * m) as usize];
++        let mut ref_mag = 0.0f32;
++        for cm in 0..m as usize {
++            for rn in 0..n as usize {
++                let mut acc = 0.0f32;
++                for kk in 0..k as usize {
++                    acc += rt(wfill(rn, kk)) * afill(cm, kk);
++                }
++                reference[cm * n as usize + rn] = acc;
++                ref_mag = ref_mag.max(acc.abs());
++            }
++        }
++        assert!(
++            ref_mag > 0.05,
++            "reference magnitude {ref_mag} too small — a stale/zero GPU output \
++             could pass trivially"
++        );
++
++        assert!(
++            gpu.iter().all(|x| x.is_finite()),
++            "GPU F16 mul_mat produced non-finite output"
++        );
++        let mut max_diff = 0.0f32;
++        for (i, (&g, &r)) in gpu.iter().zip(reference.iter()).enumerate() {
++            let d = (g - r).abs();
++            if d > max_diff {
++                max_diff = d;
++            }
++            assert!(
++                d < 5e-2,
++                "F16 mul_mat GPU output diverges from reference at {i}: \
++                 gpu={g}, ref={r}, diff={d} (pre-fix: node ran on CPU with \
++                 stale GPU-resident F16 input — the t_634c9605 bug)"
++            );
++        }
++        assert!(
++            max_diff < 5e-2,
++            "F16 mul_mat max diff {max_diff} exceeds F16 tolerance"
++        );
++    }
++
+     /// Multi-step graph-replay coherence test (acceptance criterion #3).
+     ///
+     /// Decodes 64 tokens from a deterministic pseudo-prompt twice on the real

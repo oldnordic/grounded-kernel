@@ -1,0 +1,39 @@
+diff --git a/src/runner.rs b/src/runner.rs
+index f9e21ad..5896485 100644
+--- a/src/runner.rs
++++ b/src/runner.rs
+@@ -3075,6 +3212,34 @@ mod tests {
+         }
+     }
+ 
++    // Paged-KV S2: the pool layout is [k0, v0, k1, v1, ...] — each view starts
++    // where the previous ends, so the total equals the sum and no two views
++    // overlap. This is the offset math that could be wrong independently of the
++    // GPU; a wrong offset would alias two layers' KV and scramble decode.
++    #[test]
++    fn kv_pool_layout_is_packed_and_ordered() {
++        // Empty pool.
++        let (total, offs) = super::kv_pool_layout(&[]);
++        assert_eq!(total, 0);
++        assert!(offs.is_empty());
++
++        // GQA-style layout: uneven k/v sizes across layers.
++        let sizes = [(100usize, 40usize), (100, 40), (16, 16)];
++        let (total, offs) = super::kv_pool_layout(&sizes);
++        assert_eq!(total, 100 + 40 + 100 + 40 + 16 + 16);
++        assert_eq!(offs, vec![(0, 100), (140, 240), (280, 296)]);
++
++        // Each view lies fully within the pool and is disjoint from the next,
++        // and k/v of the same layer are contiguous (k then v).
++        let mut prev_end = 0usize;
++        for (i, ((kb, vb), (k_off, v_off))) in sizes.iter().zip(&offs).enumerate() {
++            assert_eq!(*k_off, prev_end, "layer {i} k not packed");
++            assert_eq!(*v_off, k_off + kb, "layer {i} v not right after k");
++            prev_end = v_off + vb;
++        }
++        assert_eq!(prev_end, total, "pool has no trailing gap");
++    }
++
+     #[test]
+     fn cells_layer_mirrors_flat_seq_ids_single_tenant() {
+         // Emulate the sequence exercised by the runner: a prefill of 3 tokens

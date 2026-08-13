@@ -1,0 +1,63 @@
+diff --git a/src/runner.rs b/src/runner.rs
+index aac7279..93bfd6a 100644
+--- a/src/runner.rs
++++ b/src/runner.rs
+@@ -2957,6 +3060,58 @@ mod tests {
+         assert_eq!(slots[1].seq_ids, vec![0, 0, 1, 1, 0, 0, 0, 0]);
+     }
+ 
++    // Paged-KV S1: the cells layer must mirror the flat `KvSlot::seq_ids` under
++    // the identity `phys_row` map, so the cells-routed mask read is
++    // byte-identical to the flat read it replaces.
++    #[test]
++    fn phys_row_is_identity_in_s1() {
++        for logical in [0i64, 1, 15, 16, 17, 255, 4096] {
++            assert_eq!(super::phys_row(logical), logical);
++        }
++    }
++
++    #[test]
++    fn cells_layer_mirrors_flat_seq_ids_single_tenant() {
++        // Emulate the sequence exercised by the runner: a prefill of 3 tokens
++        // (seq 0) then two decode steps, comparing the cells-routed read to
++        // the flat mirror at each n_past.
++        let n_ctx = 128i64;
++        super::reset_kv_cells();
++
++        // Flat reference mirror (what record_kv_seq_ids maintains on kv_data[0]).
++        let mut flat = vec![0 as crate::batch::LlamaSeqId; n_ctx as usize];
++
++        // Prefill: positions 0..3, seq 0.
++        super::cells_apply(n_ctx, 0, &[0, 0, 0]);
++        for p in 0..3 {
++            flat[p] = 0;
++        }
++        assert_eq!(super::cells_cached_seq_ids(3), flat[..3].to_vec());
++
++        // Decode step at n_past=3, seq 0.
++        super::cells_apply(n_ctx, 3, &[0]);
++        flat[3] = 0;
++        assert_eq!(super::cells_cached_seq_ids(4), flat[..4].to_vec());
++
++        // Decode step at n_past=4, seq 0.
++        super::cells_apply(n_ctx, 4, &[0]);
++        flat[4] = 0;
++        assert_eq!(super::cells_cached_seq_ids(5), flat[..5].to_vec());
++    }
++
++    #[test]
++    fn cells_layer_reapply_same_position_is_single_owner() {
++        // Re-decoding the same logical position (prefix-reuse resume path)
++        // must overwrite, not double-own, mirroring the flat `seq_ids[p] = s`
++        // assignment. Two applies at the same n_past must leave a well-formed
++        // single-owner cell that seq_get can read.
++        let n_ctx = 32i64;
++        super::reset_kv_cells();
++        super::cells_apply(n_ctx, 0, &[0, 0]);
++        super::cells_apply(n_ctx, 0, &[0, 0]); // re-apply same positions
++        assert_eq!(super::cells_cached_seq_ids(2), vec![0, 0]);
++    }
++
+     #[cfg(feature = "hip")]
+     #[test]
+     fn hip_graph_replay_arch_allowed_allows_verified_archs() {

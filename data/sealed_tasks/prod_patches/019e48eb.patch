@@ -1,0 +1,164 @@
+diff --git a/src/hip_kernels/ops.cpp b/src/hip_kernels/ops.cpp
+index 4778350..301ac93 100644
+--- a/src/hip_kernels/ops.cpp
++++ b/src/hip_kernels/ops.cpp
+@@ -449,6 +449,128 @@ __global__ void kernel_soft_max_f32(const float* __restrict__ x,
+     }
+ }
+ 
++// SPEED-6 (t_dae6cc0d) opt-out: LLAMA_RS_HIP_SOFTMAX_TUNED=0 forces the
++// legacy one-thread-per-row kernel (the A/B arm).  Default (unset or any
++// other value) keeps the tuned block-cooperative dispatch.  Read once; the
++// tuned kernel is bit-identical to the legacy one, so the flag flips speed
++// only, never numerics.
++static inline bool softmax_tuned_enabled() {
++    // POD constant-init cache (no __cxa_guard_* — absent from this link);
++    // the idempotent recompute makes the benign race harmless.
++    static int cached = -1;
++    if (cached < 0) {
++        const char* v = getenv("LLAMA_RS_HIP_SOFTMAX_TUNED");
++        cached = !(v != nullptr && v[0] == '0' && v[1] == '\0');
++    }
++    return cached != 0;
++}
++
++// SPEED-6 (t_dae6cc0d): block-cooperative softmax, byte-identical to
++// kernel_soft_max_f32.  The legacy kernel assigns one thread per row, so the
++// MoE router case (n_rows=1, ne0=256) ran as a SINGLE serial thread making
++// four passes over the row — ~113µs/call, 4.5ms/step over 40 MoE layers.
++// Here one block handles one row:
++//   pass 1: wp = scale*x + slope*mask into shared (same expression as the
++//           legacy kernel, elementwise → identical values), tracking a
++//           strided local max;
++//   max:    shared tree-reduction of the per-thread maxima.  max is
++//           associative/commutative on floats, so the reduced value equals
++//           the legacy sequential left-to-right max bit-for-bit;
++//   pass 2: buf[i] = expf(buf[i] - max) in parallel (same expf, elementwise);
++//   sum:    thread 0 adds the shared values in ASCENDING INDEX ORDER — the
++//           identical accumulation order (and therefore identical rounding)
++//           to the legacy kernel's serial sum;
++//   pass 3: dst[i] = buf[i] / sum in parallel (same division, not a
++//           reciprocal multiply).
++// Dynamic shared: ne0 floats (buf) + blockDim.x floats (max reduction) +
++// 1 float (sum broadcast).  The launcher falls back to the legacy kernel
++// when this exceeds the 48 KiB no-opt-in limit.
++__global__ void kernel_soft_max_f32_block(const float* __restrict__ x,
++                                          const float* __restrict__ mask,
++                                          float* __restrict__ dst, int ne0,
++                                          int n_rows, int nq, int n_head,
++                                          int mask_ne1, int mask_ne2,
++                                          int mask_nelem, float scale,
++                                          float max_bias) {
++    extern __shared__ float smem[];
++    float* buf = smem;                       // ne0 floats
++    float* red = smem + ne0;                 // blockDim.x floats
++    float* ssum = red + blockDim.x;          // 1 float
++
++    const int row = blockIdx.x;
++    const int tid = threadIdx.x;
++    const float* x_row = x + static_cast<long long>(row) * ne0;
++    float* dst_row = dst + static_cast<long long>(row) * ne0;
++
++    const int i01 = nq > 0 ? row % nq : 0;
++    const int i02 = (nq > 0 && n_head > 0) ? (row / nq) % n_head : 0;
++
++    // Identical slope expression to kernel_soft_max_f32 (per-row constant;
++    // recomputed redundantly per thread — same ops, same value).
++    float slope = 1.0f;
++    if (max_bias > 0.0f) {
++        const int n_head_log2 =
++            1 << (int)floorf(log2f(fmaxf(static_cast<float>(n_head), 1.0f)));
++        const float m0 = powf(2.0f, -max_bias / static_cast<float>(n_head_log2));
++        const float m1 =
++            powf(2.0f, -(max_bias / 2.0f) / static_cast<float>(n_head_log2));
++        slope = i02 < n_head_log2
++                    ? powf(m0, static_cast<float>(i02 + 1))
++                    : powf(m1, static_cast<float>(2 * (i02 - n_head_log2) + 1));
++    }
++
++    const long long mask_base =
++        static_cast<long long>(i01) * ne0 +
++        static_cast<long long>(mask_ne2 > 0 ? i02 % mask_ne2 : 0) * ne0 *
++            mask_ne1;
++
++    // pass 1: wp into shared + strided local max.
++    float local_max = -INFINITY;
++    for (int i = tid; i < ne0; i += blockDim.x) {
++        float w = x_row[i] * scale;
++        if (mask != nullptr && mask_base + i < mask_nelem) {
++            w += slope * mask[mask_base + i];
++        }
++        buf[i] = w;
++        if (w > local_max) {
++            local_max = w;
++        }
++    }
++    red[tid] = local_max;
++    __syncthreads();
++    // tree max-reduction (order-independent → identical to sequential max)
++    for (int s = blockDim.x / 2; s > 0; s >>= 1) {
++        if (tid < s) {
++            red[tid] = fmaxf(red[tid], red[tid + s]);
++        }
++        __syncthreads();
++    }
++    const float max_val = red[0];
++
++    // pass 2: expf(wp - max) in place.
++    for (int i = tid; i < ne0; i += blockDim.x) {
++        buf[i] = expf(buf[i] - max_val);
++    }
++    __syncthreads();
++
++    // sum: thread 0, ascending index order — identical accumulation order
++    // (and rounding) to the legacy serial sum.
++    if (tid == 0) {
++        float sum = 0.0f;
++        for (int i = 0; i < ne0; i++) {
++            sum += buf[i];
++        }
++        ssum[0] = sum;
++    }
++    __syncthreads();
++    const float sum = ssum[0];
++
++    // pass 3: divide out (same per-element division as legacy).
++    for (int i = tid; i < ne0; i += blockDim.x) {
++        dst_row[i] = buf[i] / sum;
++    }
++}
++
+ extern "C" void llama_rs_hip_soft_max_f32(const float* x, const float* mask,
+                                           float* dst, int ne0, int n_rows,
+                                           int nq, int n_head, int mask_ne1,
+@@ -456,6 +578,30 @@ extern "C" void llama_rs_hip_soft_max_f32(const float* x, const float* mask,
+                                           float scale, float max_bias,
+                                           hipStream_t stream) {
+     constexpr int block = 256;
++    const size_t shmem =
++        (static_cast<size_t>(ne0) + block + 1) * sizeof(float);
++    if (softmax_tuned_enabled() && ne0 > 0 && n_rows > 0 &&
++        shmem <= 48 * 1024) {
++        hipLaunchKernelGGL(kernel_soft_max_f32_block, dim3(n_rows),
++                           dim3(block), shmem, stream, x, mask, dst, ne0,
++                           n_rows, nq, n_head, mask_ne1, mask_ne2, mask_nelem,
++                           scale, max_bias);
++        return;
++    }
++    int grid = (n_rows + block - 1) / block;
++    hipLaunchKernelGGL(kernel_soft_max_f32, dim3(grid), dim3(block), 0, stream,
++                       x, mask, dst, ne0, n_rows, nq, n_head, mask_ne1,
++                       mask_ne2, mask_nelem, scale, max_bias);
++}
++
++// SPEED-6 (t_dae6cc0d): always-legacy launcher, used by the tuned-vs-legacy
++// byte-identity test (the dispatching launcher above is the tuned arm when
++// LLAMA_RS_HIP_SOFTMAX_TUNED is unset).
++extern "C" void llama_rs_hip_soft_max_f32_ref(
++    const float* x, const float* mask, float* dst, int ne0, int n_rows,
++    int nq, int n_head, int mask_ne1, int mask_ne2, int mask_nelem,
++    float scale, float max_bias, hipStream_t stream) {
++    constexpr int block = 256;
+     int grid = (n_rows + block - 1) / block;
+     hipLaunchKernelGGL(kernel_soft_max_f32, dim3(grid), dim3(block), 0, stream,
+                        x, mask, dst, ne0, n_rows, nq, n_head, mask_ne1,

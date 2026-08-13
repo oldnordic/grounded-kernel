@@ -1,0 +1,77 @@
+diff --git a/src/runner.rs b/src/runner.rs
+index 5896485..45b0bbf 100644
+--- a/src/runner.rs
++++ b/src/runner.rs
+@@ -3212,6 +3329,72 @@ mod tests {
+         }
+     }
+ 
++    // Paged-KV S3 gate leg (ii): host-side id translation vs a reference
++    // modular-arithmetic oracle, including tail blocks and the n_ctx boundary.
++    #[test]
++    fn block_table_phys_row_matches_modular_reference() {
++        // Identity table: translation is the identity for every row.
++        let n_ctx = 4096i64;
++        let n_blocks = ((n_ctx + 15) / 16) as usize;
++        let ident = super::build_kv_block_table(n_blocks, false);
++        for j in [0i64, 1, 15, 16, 17, 255, 256, 4095] {
++            assert_eq!(super::block_table_phys_row(&ident, j), j);
++        }
++
++        // Permuted (reversed) table: reference oracle computed independently
++        // with plain modular arithmetic.
++        let perm = super::build_kv_block_table(n_blocks, true);
++        for j in [0i64, 1, 15, 16, 17, 31, 32, 255, 2048, 4080, 4095] {
++            let expect = (n_blocks as i64 - 1 - j / 16) * 16 + j % 16;
++            assert_eq!(super::block_table_phys_row(&perm, j), expect, "j={j}");
++        }
++        // n_ctx boundary: the last logical row maps into the FIRST physical
++        // block under reversal, at the same intra-block offset.
++        assert_eq!(super::block_table_phys_row(&perm, n_ctx - 1), 15);
++        // And row 0 maps to the last block's row 0.
++        assert_eq!(
++            super::block_table_phys_row(&perm, 0),
++            (n_blocks as i64 - 1) * 16
++        );
++        // Round trip: applying the reversal twice is the identity (reversal
++        // is an involution) — every physical row is hit exactly once.
++        let mut hit = vec![false; n_ctx as usize];
++        for j in 0..n_ctx {
++            let p = super::block_table_phys_row(&perm, j);
++            assert!((0..n_ctx).contains(&p), "OOB phys row {p}");
++            assert!(!hit[p as usize], "phys row {p} hit twice");
++            hit[p as usize] = true;
++        }
++        assert!(hit.iter().all(|&h| h), "permutation not a bijection");
++    }
++
++    // Tail block: n_ctx not a multiple of 16 — the identity table still
++    // covers ceil(n_ctx/16) blocks and translates the tail rows correctly.
++    #[test]
++    fn block_table_tail_block_identity() {
++        let n_ctx = 100i64; // 7 blocks, tail block holds rows 96..100
++        let n_blocks = ((n_ctx + 15) / 16) as usize;
++        assert_eq!(n_blocks, 7);
++        let ident = super::build_kv_block_table(n_blocks, false);
++        for j in [95i64, 96, 97, 99] {
++            assert_eq!(super::block_table_phys_row(&ident, j), j);
++        }
++    }
++
++    // The per-run table lifecycle: ensure installs the fixed ceil(n_ctx/16)
++    // shape and phys_row routes through it; reset restores the identity
++    // fallback.
++    #[test]
++    fn kv_block_table_lifecycle_identity() {
++        super::reset_kv_block_table();
++        super::ensure_kv_block_table(4096);
++        for j in [0i64, 17, 255, 4095] {
++            assert_eq!(super::phys_row(j), j, "identity table must be identity");
++        }
++        super::reset_kv_block_table();
++        assert_eq!(super::phys_row(31), 31);
++    }
++
+     // Paged-KV S2: the pool layout is [k0, v0, k1, v1, ...] — each view starts
+     // where the previous ends, so the total equals the sum and no two views
+     // overlap. This is the offset math that could be wrong independently of the

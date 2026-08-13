@@ -1,0 +1,42 @@
+diff --git a/src/turboquant.rs b/src/turboquant.rs
+index 11ba7c1..63fa795 100644
+--- a/src/turboquant.rs
++++ b/src/turboquant.rs
+@@ -668,6 +676,10 @@ mod tests {
+         assert_eq!(KvQuantMode::parse("V-ONLY"), Some(KvQuantMode::VOnly));
+         assert_eq!(KvQuantMode::parse("v_only"), Some(KvQuantMode::VOnly));
+         assert_eq!(KvQuantMode::parse("vonly"), Some(KvQuantMode::VOnly));
++        // TQ-W4: the 4-bit V point.
++        assert_eq!(KvQuantMode::parse("v-only-4"), Some(KvQuantMode::VOnly4));
++        assert_eq!(KvQuantMode::parse("V-ONLY-4"), Some(KvQuantMode::VOnly4));
++        assert_eq!(KvQuantMode::parse("vonly4"), Some(KvQuantMode::VOnly4));
+         assert_eq!(KvQuantMode::parse("garbage"), None);
+         // Negative control: K-only / K+V are NOT offered — incoherent per §4.3.
+         assert_eq!(KvQuantMode::parse("k-only"), None);
+@@ -738,6 +750,26 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn kv_quant_mode_vonly4_forces_f16_k_turbo4_v() {
++        // TQ-W4: the 4-bit V point. K stays F16, V must be Turbo4_0.
++        for (k, v) in [
++            (GgmlType::F32, GgmlType::F32),
++            (GgmlType::Turbo3_0, GgmlType::Turbo3_0),
++            (GgmlType::F16, GgmlType::F16),
++        ] {
++            let (rk, rv) = KvQuantMode::VOnly4.apply(k, v);
++            assert_eq!(rk, GgmlType::F16, "K must stay F16 in v-only-4 mode");
++            assert_eq!(
++                rv,
++                GgmlType::Turbo4_0,
++                "V must be Turbo4_0 in v-only-4 mode"
++            );
++            assert!(!is_turboquant_type(rk), "v-only-4 must never quantize K");
++            assert!(is_turboquant_type(rv), "v-only-4 must quantize V");
++        }
++    }
++
+     /// Simple deterministic xorshift RNG for reproducible test data.
+     struct XorShift64 {
+         state: u64,

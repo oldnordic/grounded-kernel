@@ -1,0 +1,351 @@
+diff --git a/src/backend_hip.rs b/src/backend_hip.rs
+index 942b7c2..01a7a48 100644
+--- a/src/backend_hip.rs
++++ b/src/backend_hip.rs
+@@ -28,6 +28,61 @@ use std::sync::{Arc, Mutex, OnceLock};
+ /// transient scratch) are tracked against this limit.
+ const HIP_VRAM_BUDGET_BYTES: usize = 20 * 1024 * 1024 * 1024;
+ 
++/// Desktop/compositor VRAM reservation, adopted from rocmforge's budget system
++/// (`rocmforge/src/gpu/vram_budget.rs:18,21` — `DESKTOP_VRAM_RESERVATION_BYTES`
++/// + `desktop_vram_reservation()`).  On this display-shared RX 7900 XT the
++/// compositor (cosmic-comp/Xwayland/Chrome GPU process) holds untracked VRAM;
++/// a hard reservation keeps inference from stealing it (the T3/T6 hazard in
++/// specs/gpu-safety-protocols.md).  Default 3 GiB; override with
++/// `LLAMA_RS_DESKTOP_VRAM_GB`.
++const DESKTOP_VRAM_RESERVATION_BYTES: usize = 3 * 1024 * 1024 * 1024;
++
++/// Effective desktop reservation, honouring the env override
++/// (mirrors rocmforge `desktop_vram_reservation()`, vram_budget.rs:21-30).
++fn desktop_vram_reservation() -> usize {
++    if let Ok(s) = std::env::var("LLAMA_RS_DESKTOP_VRAM_GB") {
++        if let Ok(gb) = s.trim().parse::<f64>() {
++            if gb >= 0.0 {
++                return (gb * 1024.0 * 1024.0 * 1024.0) as usize;
++            }
++        }
++    }
++    DESKTOP_VRAM_RESERVATION_BYTES
++}
++
++/// Pre-allocation VRAM budget check, adapted minimally from rocmforge's
++/// `check_allocation_fits` (vram_budget.rs:227-237) + `query_vram_budget`
++/// (:52-69).  Queries LIVE free VRAM via `hipMemGetInfo`, subtracts the
++/// desktop reservation, and returns an error string if `bytes` would not fit.
++/// Called before large `hipMalloc`s so no allocation is ever launched into an
++/// unvalidated size/space condition (task USER DIRECTIVE #1).  Returns Ok on
++/// query failure (fail-open: the tracked-budget assert and hipMalloc itself
++/// remain as backstops) but Err when the live query succeeds and the request
++/// provably overflows the usable budget.
++fn check_allocation_fits(bytes: usize) -> Result<(), String> {
++    let (mut free, mut total): (usize, usize) = (0, 0);
++    let ok = unsafe {
++        hip_runtime_sys::hipMemGetInfo(&mut free, &mut total)
++            == hip_runtime_sys::hipError_t::hipSuccess
++    };
++    if !ok {
++        return Ok(());
++    }
++    let reserved = desktop_vram_reservation();
++    let usable = free.saturating_sub(reserved);
++    if bytes > usable {
++        return Err(format!(
++            "VRAM budget guard (rocmforge vram_budget.rs pattern): requested {} MiB but only {} MiB usable ({} MiB free - {} MiB desktop reservation, {} MiB total). Refusing allocation to avoid T3 VRAM exhaustion / T6 display eviction.",
++            bytes / (1024 * 1024),
++            usable / (1024 * 1024),
++            free / (1024 * 1024),
++            reserved / (1024 * 1024),
++            total / (1024 * 1024),
++        ));
++    }
++    Ok(())
++}
++
+ /// Running total of bytes currently allocated via `HipBuffer`.
+ static HIP_VRAM_BYTES: AtomicUsize = AtomicUsize::new(0);
+ /// Set while a HIP stream capture is in progress, so `alloc_buffer` can
+@@ -1532,27 +1587,50 @@ impl HipBufferType {
+         unsafe {
+             let mut ptr: *mut c_void = std::ptr::null_mut();
+             if std::env::var_os("LLAMA_RS_DBG_BIGALLOC").is_some() && size > 1_000_000 {
+-                eprintln!("[bigalloc] ptrless size={} held={}", size, HIP_VRAM_BYTES.load(Ordering::Relaxed));
++                eprintln!(
++                    "[bigalloc] ptrless size={} held={}",
++                    size,
++                    HIP_VRAM_BYTES.load(Ordering::Relaxed)
++                );
++            }
++            // Pre-allocation VRAM budget guard (rocmforge vram_budget.rs
++            // pattern): validate large allocations against LIVE free VRAM minus
++            // the desktop reservation BEFORE the hipMalloc, so no allocation is
++            // launched into an unvalidated space condition (T3/T6). Small
++            // (<8 MiB) transient buffers skip the live query for speed; they
++            // are covered by the tracked-budget assert below.
++            if size >= 8 * 1024 * 1024 {
++                if let Err(e) = check_allocation_fits(size) {
++                    // Retry once after dropping idle pooled buffers, which may
++                    // free enough live VRAM to satisfy the request.
++                    if let Some(pool) = GLOBAL_BUFFER_POOL.get().and_then(|w| w.upgrade()) {
++                        pool.buckets.lock().unwrap().clear();
++                    }
++                    if let Err(e2) = check_allocation_fits(size) {
++                        let _ = e;
++                        panic!("{e2}");
++                    }
++                }
+             }
+             if hip_result(hip_runtime_sys::hipMalloc(&mut ptr, size)).is_err() {
+                 // Retry once after dropping every idle pooled buffer — a
+                 // topology change strands old exact-size buckets in the pool.
+-                if let Some(pool) = GLOBAL_BUFFER_POOL
+-                    .get()
+-                    .and_then(|w| w.upgrade())
+-                {
++                if let Some(pool) = GLOBAL_BUFFER_POOL.get().and_then(|w| w.upgrade()) {
+                     pool.buckets.lock().unwrap().clear();
+                 }
+                 if let Err(e) = hip_result(hip_runtime_sys::hipMalloc(&mut ptr, size)) {
+                     let held = HIP_VRAM_BYTES.load(Ordering::Relaxed);
+-                    panic!(
+-                        "hipMalloc failed: {e:?} (requested {size} bytes, tracked held {held})"
+-                    );
++                    panic!("hipMalloc failed: {e:?} (requested {size} bytes, tracked held {held})");
+                 }
+             }
+             let prev = HIP_VRAM_BYTES.fetch_add(size, Ordering::Relaxed);
+             if std::env::var_os("LLAMA_RS_DBG_BIGALLOC").is_some() && size > 1_000_000 {
+-                eprintln!("[bigalloc] ptr={:p} size={} held={}", ptr, size, prev + size);
++                eprintln!(
++                    "[bigalloc] ptr={:p} size={} held={}",
++                    ptr,
++                    size,
++                    prev + size
++                );
+             }
+             assert!(
+                 prev.saturating_add(size) <= HIP_VRAM_BUDGET_BYTES,
+@@ -1606,7 +1684,12 @@ impl Drop for HipBuffer {
+     fn drop(&mut self) {
+         if !self.ptr.is_null() {
+             if std::env::var_os("LLAMA_RS_DBG_BIGALLOC").is_some() && self.size > 1_000_000 {
+-                eprintln!("[bigfree] ptr={:p} size={} held_before={}", self.ptr, self.size, HIP_VRAM_BYTES.load(Ordering::Relaxed));
++                eprintln!(
++                    "[bigfree] ptr={:p} size={} held_before={}",
++                    self.ptr,
++                    self.size,
++                    HIP_VRAM_BYTES.load(Ordering::Relaxed)
++                );
+             }
+             unsafe {
+                 // Ignore errors during teardown; we cannot recover anyway.
+@@ -2673,14 +2756,30 @@ impl HipBackend {
+         let dst_buf = self.tensor_buffer_dst(ctx, node_idx, bytes);
+ 
+         if std::env::var_os("LLAMA_RS_DBG_MUL").is_some() && n == 196608 {
+-            unsafe { hip_runtime_sys::hipStreamSynchronize(self.stream); }
++            unsafe {
++                hip_runtime_sys::hipStreamSynchronize(self.stream);
++            }
+             let mut a_host = vec![0f32; 8];
+             let mut b_host = vec![0f32; 8];
+             unsafe {
+-                hip_runtime_sys::hipMemcpy(a_host.as_mut_ptr() as *mut c_void, a_buf.base() as *const c_void, 32, hip_runtime_sys::hipMemcpyKind::hipMemcpyDeviceToHost);
+-                hip_runtime_sys::hipMemcpy(b_host.as_mut_ptr() as *mut c_void, b_buf.base() as *const c_void, 32, hip_runtime_sys::hipMemcpyKind::hipMemcpyDeviceToHost);
++                hip_runtime_sys::hipMemcpy(
++                    a_host.as_mut_ptr() as *mut c_void,
++                    a_buf.base() as *const c_void,
++                    32,
++                    hip_runtime_sys::hipMemcpyKind::hipMemcpyDeviceToHost,
++                );
++                hip_runtime_sys::hipMemcpy(
++                    b_host.as_mut_ptr() as *mut c_void,
++                    b_buf.base() as *const c_void,
++                    32,
++                    hip_runtime_sys::hipMemcpyKind::hipMemcpyDeviceToHost,
++                );
+             }
+-            let (t0, t1) = { let a = ctx.get_tensor(src0).unwrap(); let b = ctx.get_tensor(src1).unwrap(); (a.name.clone(), b.name.clone()) };
++            let (t0, t1) = {
++                let a = ctx.get_tensor(src0).unwrap();
++                let b = ctx.get_tensor(src1).unwrap();
++                (a.name.clone(), b.name.clone())
++            };
+             eprintln!("[mul-dbg] node={node_idx} src0={src0}({t0}) src1={src1}({t1}) a_dev={a_host:?} b_dev={b_host:?}");
+         }
+ 
+@@ -3726,14 +3825,29 @@ impl HipBackend {
+         }
+ 
+         if std::env::var_os("LLAMA_RS_DEBUG_MOE").is_some() {
+-            unsafe { hip_runtime_sys::hipStreamSynchronize(self.stream); }
++            unsafe {
++                hip_runtime_sys::hipStreamSynchronize(self.stream);
++            }
+             let mut out_host = vec![0f32; (n_ids * nc).min(16)];
+             let mut src_host = vec![0f32; (nc * ne01).min(16)];
+             unsafe {
+-                hip_runtime_sys::hipMemcpy(out_host.as_mut_ptr() as *mut c_void, dst_ptr as *const c_void, out_host.len()*4, hip_runtime_sys::hipMemcpyKind::hipMemcpyDeviceToHost);
+-                hip_runtime_sys::hipMemcpy(src_host.as_mut_ptr() as *mut c_void, src0_ptr as *const c_void, src_host.len()*4, hip_runtime_sys::hipMemcpyKind::hipMemcpyDeviceToHost);
++                hip_runtime_sys::hipMemcpy(
++                    out_host.as_mut_ptr() as *mut c_void,
++                    dst_ptr as *const c_void,
++                    out_host.len() * 4,
++                    hip_runtime_sys::hipMemcpyKind::hipMemcpyDeviceToHost,
++                );
++                hip_runtime_sys::hipMemcpy(
++                    src_host.as_mut_ptr() as *mut c_void,
++                    src0_ptr as *const c_void,
++                    src_host.len() * 4,
++                    hip_runtime_sys::hipMemcpyKind::hipMemcpyDeviceToHost,
++                );
+             }
+-            eprintln!("[getrows-dbg]   src0_dev[0..16]={:?} dst_dev[0..16]={:?}", src_host, out_host);
++            eprintln!(
++                "[getrows-dbg]   src0_dev[0..16]={:?} dst_dev[0..16]={:?}",
++                src_host, out_host
++            );
+         }
+ 
+         if write_back {
+@@ -6569,9 +6683,8 @@ impl HipBackend {
+                     if crate::model::is_expert_tensor_pub(&td.name) {
+                         continue;
+                     }
+-                    let is_cpu_computed = (td.flags
+-                        & (crate::ggml::GgmlTensorFlag::CpuComputed as i32))
+-                        != 0;
++                    let is_cpu_computed =
++                        (td.flags & (crate::ggml::GgmlTensorFlag::CpuComputed as i32)) != 0;
+                     if !td.data.is_empty()
+                         && (td.op == crate::ggml::GgmlOp::None || is_cpu_computed)
+                     {
+@@ -7102,8 +7215,21 @@ impl HipBackend {
+                 if std::env::var_os("LLAMA_RS_DBG_XS").is_some() {
+                     let t = ctx.get_tensor(src_idx).unwrap();
+                     let tb = ctx.get_tensor(up_idx).unwrap();
+-                    let f: &[f32] = unsafe { std::slice::from_raw_parts(tb.data.as_ptr() as *const f32, (tb.data.len()/4).min(4)) };
+-                    eprintln!("[xs-dbg] src={}({}) up={}({}) up_data[0..4]={:?} src_dlen={}", src_idx, t.name, up_idx, tb.name, f, t.data.len());
++                    let f: &[f32] = unsafe {
++                        std::slice::from_raw_parts(
++                            tb.data.as_ptr() as *const f32,
++                            (tb.data.len() / 4).min(4),
++                        )
++                    };
++                    eprintln!(
++                        "[xs-dbg] src={}({}) up={}({}) up_data[0..4]={:?} src_dlen={}",
++                        src_idx,
++                        t.name,
++                        up_idx,
++                        tb.name,
++                        f,
++                        t.data.len()
++                    );
+                 }
+                 if let Some(t) = ctx.get_tensor_mut(up_idx) {
+                     t.flags |= crate::ggml::GgmlTensorFlag::CpuComputed as i32;
+@@ -7116,8 +7242,7 @@ impl HipBackend {
+                 // [n_expert x n_tokens] argsort output).  Upload the
+                 // contiguous host bytes into the view's own (reused) device
+                 // buffer so HIP kernels read the materialized values.
+-                if up_idx != src_idx
+-                    && ctx.get_tensor(src_idx).is_some_and(|t| !t.data.is_empty())
++                if up_idx != src_idx && ctx.get_tensor(src_idx).is_some_and(|t| !t.data.is_empty())
+                 {
+                     if let Some(t) = ctx.get_tensor_mut(src_idx) {
+                         t.flags |= crate::ggml::GgmlTensorFlag::CpuComputed as i32;
+@@ -7353,7 +7478,22 @@ impl HipBackend {
+         ctx: &mut GgmlContextState,
+         idx: i64,
+     ) -> Arc<dyn BackendBuffer> {
+-        let required = ctx.get_tensor(idx).expect("missing tensor").nbytes();
++        // The device buffer must hold whichever is LARGER: the tensor's logical
++        // (possibly strided) `nbytes()`, or the length of its host `.data`.  A
++        // cross-split VIEW is materialized CONTIGUOUSLY by the CPU backend
++        // (compute.rs `materialize`), so `data.len()` is the contiguous element
++        // count while `nbytes()` reflects the STRIDED view extent (smaller).
++        // The GPU consumer reads the contiguous layout, so we must size/refresh
++        // the device buffer to the contiguous extent — NOT clamp the upload to
++        // the strided extent (that silently truncates the view and collapses
++        // the MoE hidden state = the degenerate-logits wall, B8-S4).  Sizing to
++        // the max makes the H2D refresh in-bounds by construction; a residual
++        // mismatch is a hard error, never a clamp (task USER DIRECTIVE #1).
++        let (nbytes, data_len) = {
++            let t = ctx.get_tensor(idx).expect("missing tensor");
++            (t.nbytes(), t.data.len())
++        };
++        let required = nbytes.max(data_len);
+         if let Some(buf) = ctx
+             .get_tensor(idx)
+             .expect("missing tensor")
+@@ -7393,36 +7533,34 @@ impl HipBackend {
+                         // stable host pointer (re-read correctly on every
+                         // fast-replay step) rather than the per-step context
+                         // Vec address (freed/reallocated each decode step).
+-                        // Defensive extent clamp (T1 OOB-write guard): a
+-                        // cross-split view's host `.data` is materialized
+-                        // CONTIGUOUSLY by the CPU backend (compute.rs
+-                        // `materialize`), so its length is the contiguous
+-                        // element count `dneed`, while its device buffer is
+-                        // sized to the view's STRIDED `nbytes()`.  For the
+-                        // MoE router views (argsort `selected`, Div-reshape
+-                        // `weights`, per-expert `experts` views) the strided
+-                        // nbytes() happens to be >= dneed, so the refresh is
+-                        // bound-safe today — but any view with a sub-element
+-                        // stride (nb[1] < ne[0]*es) yields nbytes() < dneed
+-                        // and would copy PAST the device buffer end = a T1
+-                        // OOB write that resets the card.  Clamp the upload to
+-                        // the buffer's real extent so the H2D refresh can
+-                        // never write out of bounds, mirroring the clamp the
+-                        // D2H writeback paths already apply.  (This path has
+-                        // no debug_assert on size — the fresh-allocation path
+-                        // guards via HipBufferView::set_tensor's assert, but a
+-                        // reused/larger buffer skips that assert, so the clamp
+-                        // is the authoritative bound here.)
+-                        let upload_len = data.len().min(buf.size());
++                        // Hard bound check (T1 OOB-write guard): the device
++                        // buffer was sized to `required = nbytes.max(data_len)`
++                        // above, so the full contiguous `data` fits by
++                        // construction.  If a reused buffer is somehow smaller
++                        // than the host bytes, that is a sizing bug — fail loud
++                        // (NOT a clamp-and-pray truncation, which would corrupt
++                        // a strided view and collapse the MoE hidden state).
++                        assert!(
++                            data.len() <= buf.size(),
++                            "H2D refresh OOB: tensor {idx} host data {} bytes > device buffer {} bytes. \
++                             The device buffer must be sized to the contiguous materialization extent \
++                             (nbytes.max(data_len)); a smaller buffer means the reuse guard let a \
++                             strided-view buffer through. Refusing to truncate (would corrupt the view).",
++                            data.len(),
++                            buf.size(),
++                        );
++                        let upload_len = data.len();
+                         if upload_len > 0 {
+-                            let capturing =
+-                                CAPTURE_IN_PROGRESS.load(Ordering::Relaxed);
++                            let capturing = CAPTURE_IN_PROGRESS.load(Ordering::Relaxed);
+                             if capturing {
+                                 crate::runner::GRAPH_CACHE.with(|c| {
+                                     if let Some(ref mut cache) = *c.borrow_mut() {
+                                         self.hip_memcpy_h2d_stable(
+-                                            cache, idx, buf.base(),
+-                                            &data[..upload_len], true,
++                                            cache,
++                                            idx,
++                                            buf.base(),
++                                            &data[..upload_len],
++                                            true,
+                                         );
+                                     }
+                                 });
+@@ -7443,7 +7581,10 @@ impl HipBackend {
+         }
+         let t = ctx.get_tensor(idx).expect("missing tensor");
+         if std::env::var_os("LLAMA_RS_DBG_ALLOC").is_some() {
+-            eprintln!("[alloc-dbg] idx={} name={} op={:?} bytes={}", idx, t.name, t.op, required);
++            eprintln!(
++                "[alloc-dbg] idx={} name={} op={:?} bytes={}",
++                idx, t.name, t.op, required
++            );
+         }
+         let data = &t.data;
+         let mut buf = self.alloc_buffer(required);

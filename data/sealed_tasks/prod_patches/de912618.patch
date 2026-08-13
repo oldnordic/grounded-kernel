@@ -1,0 +1,452 @@
+diff --git a/PORT_STATUS.md b/PORT_STATUS.md
+index 11a1dc2..6abfa1b 100644
+--- a/PORT_STATUS.md
++++ b/PORT_STATUS.md
+@@ -8500,3 +8500,78 @@ and undocumented-allow scans on the diff both 0.
+ paddleocr, minicpm3, exaone_moe, exaone4, pangu_embed, lfm2, dflash,
+ falcon_h1, eagle3 (encoder-like archs may need non-causal paths;
+ llada/maincoder precedents exist).
++
++## Slice 54 (2026-07-12): EuroBERT faithful port (eurobert.cpp) + generic attention.causal read
++
++Replaces the `standard_rms_transformer` delegate for
++`LlmArch::Eurobert` with a faithful port of
++`llama.cpp/src/models/eurobert.cpp` (124 lines: load_arch_hparams :3-9,
++load_arch_tensors :11-32, graph :39-123). EuroBERT is an ENCODER
++(BERT-style) transformer: no KV cache, no lm_head — the graph emits
++embeddings.
++
++**Cross-arch infra (small, cited):**
++- Generic `attention.causal` read added to from_loader's generic hparams
++  section (llama-model.cpp:1056, required=false — a missing KV keeps the
++  default true, llama-hparams.h:182; the value flows to
++  cparams.causal_attn at llama-context.cpp:194-197 and drives the mask
++  fill). Every arch benefits; all existing fixtures lack the key, so
++  behavior is unchanged for them (verified by the full suite).
++- `LlmType::Small` variant added (upstream LLM_TYPE_SMALL, llama-arch.h;
++  "0.1B" label per llama-model.cpp:772) — eurobert.cpp:7 uses it; the
++  port previously had no equivalent.
++
++**Loader (model.rs):**
++- hparams (eurobert.cpp:3-9): eps generic (:4); causal via the generic
++  read above; type set in the weights loader (mellum convention): SMALL
++  for n_layer == 12, else UNKNOWN (:6-8).
++- `load_eurobert_weights` (eurobert.cpp:11-32): tok_embd + output_norm
++  required; NO output/lm_head tensor AT ALL — model.output stays None
++  (the graph emits embeddings, :114-119); per layer attn_norm,
++  create_tensor_qkv flags=0 (:21 — fused attn_qkv preferred, else
++  wq/wk/wv; biases NOT_REQUIRED per llama-model.cpp:2725-2734), wo,
++  ffn_norm, dense ffn_gate/up/down.
++- from_loader dispatch arm, from_gguf match arm, both "implemented:"
++  strings, doc comment extended with Eurobert.
++
++**Graph (part4.rs `eurobert_forward`, eurobert.cpp:39-123):**
++- Asserts n_embd_head_v == n_embd_head_k (:41-43) — n_rot NOT asserted
++  (partial rotary allowed upstream).
++- inp_embd + inp_pos leaves only; NO kv_idxs (build_attn_inp_no_cache,
++  :47). attn_norm before attention (:53-57); Q/K/V + optional biases
++  (build_qkv, :59-60); rope_ext DIRECTLY on Q/K, no qk norms (:62-74);
++  kq_scale = 1/sqrt (:79); attention via build_attention_core reading the
++  shared "kq_mask" input; residual; ffn_norm (:91-95); dense SiLU PAR FFN
++  (:97-103); residual; final rmsnorm named "result_embd" is the output
++  (:108-119) — no lm_head, no output.weight anywhere.
++- NO `_graph_kv` runner variant (no-cache arch — llada/maincoder
++  precedent; llada is likewise absent from main.rs's KV dispatch).
++- NOTE (runner gap, not this slice): main.rs's kq_mask fill
++  (main.rs:665-673) is unconditional causal — faithful for every arch
++  currently dispatched there (all causal). When a no-cache arch is wired
++  into that runner, the fill must gate on hparams.causal_attn
++  (llama-context.cpp:194-197 -> set_input_kq_mask's causal flag,
++  llama-graph.cpp:494).
++
++**Tests (+4, suite 1043 -> 1047):**
++- 3 loader tests (TDD — failed red with "not yet supported" first):
++  populates_fields (eps, causal default true w/o KV, model.output NONE,
++  all layer slots, type Unknown @ 2 layers), causal_kv_read
++  (attention.causal=false loads), type_small_at_12_layers (LlmType::Small).
++- `test_eurobert_graph_executes_no_cache_encoder_path`: returned tensor
++  is the Mul-on-RmsNorm named "result_embd" {n_embd, t}; NO cache_*/
++  kv_idxs leaves; NO output.weight leaf; 4 Ropes each fed straight from a
++  Q/K Reshape (no qk norms); wq matmul fed by a Mul over RmsNorm; full
++  execute with an ALL-ZEROS (bidirectional) mask — embeddings finite
++  non-zero.
++
++**Gates:** cargo fmt --all -- --check clean;
++`cargo test --release --lib -j 4 -- --test-threads=1` 1047/1047;
++`cargo build --release -j 4 --bins --examples` 0 warnings; banned-pattern
++and undocumented-allow scans on the diff both 0.
++
++**E2E:** blocked — no local EuroBERT GGUF.
++
++**Follow-ups:** next part4.rs delegates in file order — paddleocr,
++minicpm3, exaone_moe, exaone4, pangu_embed, lfm2, dflash, falcon_h1,
++eagle3.
+diff --git a/src/model.rs b/src/model.rs
+index e470a38..fec19ce 100644
+--- a/src/model.rs
++++ b/src/model.rs
+@@ -21,6 +21,9 @@ use std::collections::{HashMap, HashSet};
+ #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+ pub enum LlmType {
+     Unknown,
++    // Upstream LLM_TYPE_SMALL (llama-arch.h) — "0.1B" label
++    // (llama-model.cpp:772); eurobert.cpp:7 and gpt2.cpp:7 use it.
++    Small,
+     T14M,
+     T17M,
+     T22M,
+@@ -108,6 +111,7 @@ pub enum LlmType {
+ pub fn llm_type_name(t: LlmType) -> &'static str {
+     match t {
+         LlmType::Unknown => "?B",
++        LlmType::Small => "0.1B",
+         LlmType::T14M => "14M",
+         LlmType::T17M => "17M",
+         LlmType::T22M => "22M",
+@@ -830,6 +834,15 @@ impl LlamaModel {
+         hparams.use_par_res = loader
+             .get_key_bool(&key(LlmKv::UseParallelResidual))
+             .unwrap_or(false);
++        // Generic causal read (llama-model.cpp:1056): `attention.causal`
++        // with required=false — a missing key keeps the hparams default
++        // (true, llama-hparams.h:182). Encoder archs like eurobert ship
++        // `attention.causal = false` and rely on this read; the value flows
++        // to cparams.causal_attn (llama-context.cpp:194-197) and selects the
++        // attention mask fill.
++        hparams.causal_attn = loader
++            .get_key_bool(&key(LlmKv::AttentionCausal))
++            .unwrap_or(hparams.causal_attn);
+         // get_key_or_arr (llama-model.cpp:1113-1122,
+         // llama-model-loader.cpp:442-480): a scalar KV broadcasts to
+         // every layer; an array KV must have exactly n_layer entries
+@@ -1455,6 +1468,16 @@ impl LlamaModel {
+             hparams.swin_norm = loader.get_key_bool(&key(LlmKv::SwinNorm)).unwrap_or(false);
+         }
+ 
++        // EuroBERT arch-specific hparams (llama.cpp/src/models/eurobert.cpp:
++        // 3-9):
++        // - f_norm_rms_eps read generically above (:4 — same key).
++        // - causal_attn read generically above (llama-model.cpp:1056 —
++        //   `attention.causal`, required=false; real EuroBERT GGUFs ship
++        //   false for bidirectional attention).
++        // - type set in the weights loader (mellum convention): SMALL (0.1B)
++        //   for n_layer == 12, else UNKNOWN (:6-8).
++        // Nothing else is arch-specific — no extra reads.
++
+         // LFM2-MoE arch-specific hparams (llama.cpp/src/models/lfm2moe.cpp:
+         // 6-15):
+         // - n_shortconv_l_cache REQUIRED (:6 — upstream get_key with no
+@@ -1937,11 +1960,12 @@ impl LlamaModel {
+             crate::arch::LlmArch::Mellum => Self::load_mellum_weights(loader)?,
+             crate::arch::LlmArch::Jamba => Self::load_jamba_weights(loader)?,
+             crate::arch::LlmArch::Chameleon => Self::load_chameleon_weights(loader)?,
++            crate::arch::LlmArch::Eurobert => Self::load_eurobert_weights(loader)?,
+             _ => {
+                 return Err(std::io::Error::new(
+                     std::io::ErrorKind::InvalidData,
+                     format!(
+-                        "from_loader: architecture '{}' not yet supported (implemented: LLAMA, Qwen, Qwen2, Gptneox, Gpt2, Falcon, Bloom, Mpt, Phi2, Stablelm, Gemma2, Cohere2, Qwen3, Qwen3moe, Lfm2moe, Qwen35, Qwen35moe, Step35, Ernie45, Ernie45moe, Olmo2, Glm4, Exaone, Gemma3, Gemma4, Phi3, Gemma, Smollm3, Arcee, Openelm, Granite, SeedOss, Rnd1, Maincoder, Llada, HunyuanDense, HunyuanVl, Grovemoe, Mellum, Jamba, Chameleon)",
++                        "from_loader: architecture '{}' not yet supported (implemented: LLAMA, Qwen, Qwen2, Gptneox, Gpt2, Falcon, Bloom, Mpt, Phi2, Stablelm, Gemma2, Cohere2, Qwen3, Qwen3moe, Lfm2moe, Qwen35, Qwen35moe, Step35, Ernie45, Ernie45moe, Olmo2, Glm4, Exaone, Gemma3, Gemma4, Phi3, Gemma, Smollm3, Arcee, Openelm, Granite, SeedOss, Rnd1, Maincoder, Llada, HunyuanDense, HunyuanVl, Grovemoe, Mellum, Jamba, Chameleon, Eurobert)",
+                         loader.arch_name
+                     ),
+                 ));
+@@ -3953,6 +3977,96 @@ impl LlamaModel {
+         Ok(model)
+     }
+ 
++    // EuroBERT weight loader — translated from
++    // llama.cpp/src/models/eurobert.cpp:11-32 (`load_arch_tensors`).
++    // Globals: tok_embd (:13), output_norm (:15) — NO output/lm_head tensor
++    // AT ALL: the graph emits embeddings (eurobert.cpp:114-119), so
++    // model.output stays None. Per layer: attn_norm (:19),
++    // create_tensor_qkv flags=0 (:21 — fused attn_qkv preferred, else
++    // separate wq/wk/wv; qkv biases NOT_REQUIRED per
++    // llama-model.cpp:2725-2734), wo (:22), ffn_norm (:24), dense
++    // ffn_gate/up/down (:26-28). n_layer from `eurobert.block_count`; type
++    // SMALL (0.1B) for n_layer == 12, else UNKNOWN (:6-8).
++    fn load_eurobert_weights(loader: &crate::model_loader::ModelLoader) -> std::io::Result<Self> {
++        use crate::arch::LlmTensor;
++
++        let get =
++            |role: LlmTensor, suffix: &str, bid: i32| -> std::io::Result<Option<WeightTensor>> {
++                match loader.resolve_weight(role, suffix, bid, -1) {
++                    None => Ok(None),
++                    Some(tw) => {
++                        let data = loader.read_tensor_bytes(tw)?;
++                        Ok(Some(WeightTensor {
++                            name: tw.name.clone(),
++                            ne: tw.ne.clone(),
++                            ggml_type: tw.ggml_type,
++                            data,
++                        }))
++                    }
++                }
++            };
++
++        let need = |role: LlmTensor, suffix: &str, bid: i32| -> std::io::Result<WeightTensor> {
++            get(role, suffix, bid)?.ok_or_else(|| {
++                let name = crate::arch::LlmTn::new(loader.arch).build(role, Some(suffix), bid, -1);
++                std::io::Error::new(
++                    std::io::ErrorKind::InvalidData,
++                    format!("missing required tensor '{}'", name),
++                )
++            })
++        };
++
++        let mut model = LlamaModel::default();
++        model.arch = loader.arch;
++        model.name = loader.arch_name.clone();
++
++        model.tok_embd = Some(need(LlmTensor::TokenEmbd, "weight", -1)?);
++        model.output_norm = Some(need(LlmTensor::OutputNorm, "weight", -1)?);
++        // NO output/lm_head tensor at all (eurobert.cpp:11-32) — encoder
++        // embeddings are the output (eurobert.cpp:114-119).
++        model.output = None;
++
++        let block_count_key = format!("{}.block_count", loader.arch_name);
++        let n_layer = loader.get_key_u32(&block_count_key).unwrap_or(0) as usize;
++        // type SMALL for n_layer == 12 (eurobert.cpp:6-8).
++        model.model_type = if n_layer == 12 {
++            crate::model::LlmType::Small
++        } else {
++            crate::model::LlmType::Unknown
++        };
++
++        let mut layers = Vec::with_capacity(n_layer);
++        for i in 0..n_layer {
++            let bid = i as i32;
++            let mut layer = Layer::default();
++            layer.attn_norm = Some(need(LlmTensor::AttnNorm, "weight", bid)?);
++            // create_tensor_qkv flags=0 (eurobert.cpp:21) — fused attn_qkv
++            // preferred, else separate wq/wk/wv; biases NOT_REQUIRED
++            // (llama-model.cpp:2725-2734).
++            if let Some(wqkv) = get(LlmTensor::AttnQkv, "weight", bid)? {
++                layer.wqkv = Some(wqkv);
++                layer.wqkv_b = get(LlmTensor::AttnQkv, "bias", bid)?;
++            } else {
++                layer.wq = Some(need(LlmTensor::AttnQ, "weight", bid)?);
++                layer.wk = Some(need(LlmTensor::AttnK, "weight", bid)?);
++                layer.wv = Some(need(LlmTensor::AttnV, "weight", bid)?);
++                layer.wq_b = get(LlmTensor::AttnQ, "bias", bid)?;
++                layer.wk_b = get(LlmTensor::AttnK, "bias", bid)?;
++                layer.wv_b = get(LlmTensor::AttnV, "bias", bid)?;
++            }
++            layer.wo = Some(need(LlmTensor::AttnOut, "weight", bid)?);
++            layer.ffn_norm = Some(need(LlmTensor::FfnNorm, "weight", bid)?);
++            // Dense SiLU triplet (eurobert.cpp:26-28).
++            layer.ffn_gate = Some(need(LlmTensor::FfnGate, "weight", bid)?);
++            layer.ffn_up = Some(need(LlmTensor::FfnUp, "weight", bid)?);
++            layer.ffn_down = Some(need(LlmTensor::FfnDown, "weight", bid)?);
++            layers.push(layer);
++        }
++        model.layers = layers;
++
++        Ok(model)
++    }
++
+     // LFM2-MoE weight loader — translated from
+     // llama.cpp/src/models/lfm2moe.cpp:23-76 (`load_arch_tensors`).
+     // Globals: tok_embd required; output_norm loads from
+@@ -5969,7 +6083,7 @@ impl LlamaModel {
+     /// Gemma3, Gemma4,
+     /// Phi3, Gemma, Smollm3, Arcee, Openelm, Granite, SeedOss, Rnd1 and
+     /// Maincoder, Llada, HunyuanDense, HunyuanVl, Grovemoe, Mellum, Jamba,
+-    /// Chameleon to `from_loader`;
++    /// Chameleon, Eurobert to `from_loader`;
+     /// other architectures are rejected here with a clear error rather than a
+     /// confusing "missing required tensor" from a role that arch names
+     /// differently. Extend `from_loader`'s dispatch (and this guard) together
+@@ -6017,12 +6131,13 @@ impl LlamaModel {
+             | crate::arch::LlmArch::Grovemoe
+             | crate::arch::LlmArch::Mellum
+             | crate::arch::LlmArch::Jamba
+-            | crate::arch::LlmArch::Chameleon => {}
++            | crate::arch::LlmArch::Chameleon
++            | crate::arch::LlmArch::Eurobert => {}
+             _ => {
+                 return Err(std::io::Error::new(
+                     std::io::ErrorKind::InvalidData,
+                     format!(
+-                        "from_gguf: unsupported architecture '{}' (implemented: LLAMA, Qwen, Qwen2, Gptneox, Gpt2, Falcon, Bloom, Mpt, Phi2, Stablelm, Gemma2, Cohere2, Qwen3, Qwen3moe, Lfm2moe, Qwen35, Qwen35moe, Step35, Ernie45, Ernie45moe, Olmo2, Glm4, Exaone, Gemma3, Gemma4, Phi3, Gemma, Smollm3, Arcee, Openelm, Granite, SeedOss, Rnd1, Maincoder, Llada, HunyuanDense, HunyuanVl, Grovemoe, Mellum, Jamba, Chameleon; extend from_loader per-arch first)",
++                        "from_gguf: unsupported architecture '{}' (implemented: LLAMA, Qwen, Qwen2, Gptneox, Gpt2, Falcon, Bloom, Mpt, Phi2, Stablelm, Gemma2, Cohere2, Qwen3, Qwen3moe, Lfm2moe, Qwen35, Qwen35moe, Step35, Ernie45, Ernie45moe, Olmo2, Glm4, Exaone, Gemma3, Gemma4, Phi3, Gemma, Smollm3, Arcee, Openelm, Granite, SeedOss, Rnd1, Maincoder, Llada, HunyuanDense, HunyuanVl, Grovemoe, Mellum, Jamba, Chameleon, Eurobert; extend from_loader per-arch first)",
+                         loader.arch_name
+                     ),
+                 ));
+diff --git a/src/models/part4.rs b/src/models/part4.rs
+index 9a425c1..c75c0c7 100644
+--- a/src/models/part4.rs
++++ b/src/models/part4.rs
+@@ -4658,7 +4658,9 @@ pub fn build_chameleon_graph_kv(
+     (logits, embd, stores, caches)
+ }
+ 
+-// EuroBERT: src/models/eurobert.cpp - RMS
++// EuroBERT: src/models/eurobert.cpp — encoder transformer, NO KV cache
++// (build_attn_inp_no_cache, eurobert.cpp:47), NO lm_head (the graph emits
++// embeddings, :114-119).
+ pub fn build_eurobert_graph(
+     ctx: &mut GgmlContextState,
+     model: &LlamaModel,
+@@ -4666,8 +4668,160 @@ pub fn build_eurobert_graph(
+     n_outputs: i64,
+     n_vocab: i64,
+ ) -> i64 {
+-    let logits = standard_rms_transformer(ctx, model, n_tokens, n_vocab);
+-    super::build_out_ids_gather(ctx, logits, n_tokens, n_outputs)
++    let embd = eurobert_forward(ctx, model, n_tokens, n_vocab);
++    super::build_out_ids_gather(ctx, embd, n_tokens, n_outputs)
++}
++
++/// EuroBERT forward — faithful port of `llama_model_eurobert::graph`
++/// (llama.cpp/src/models/eurobert.cpp:39-123):
++///
++/// - Encoder (BERT-style) transformer: `build_attn_inp_no_cache` (:47) —
++///   attention over the full batch with NO KV cache; the mask is the
++///   shared "kq_mask" input, filled non-causal (all zeros) for real
++///   EuroBERT GGUFs which ship `attention.causal = false` (generic read,
++///   llama-model.cpp:1056 -> cparams, llama-context.cpp:194-197). Asserts
++///   n_embd_head_v == n_embd_head_k (:41-43) — n_rot is NOT asserted
++///   (partial rotary allowed).
++/// - Per layer: attn_norm BEFORE attention (:53-57); Q/K/V via build_qkv
++///   (:59-60, optional biases — create_tensor_qkv flags=0, :21); rope_ext
++///   DIRECTLY on Q/K, no per-head qk norms (:62-74); kq_scale =
++///   1/sqrt(n_embd_head) (:79); wo without bias; residual; ffn_norm
++///   (:91-95); dense SiLU PAR FFN (:97-103); residual.
++/// - Tail (:108-119): final rmsnorm over output_norm, named "result_embd",
++///   and THAT is the graph output (res->t_embd) — there is no lm_head, no
++///   output.weight tensor anywhere upstream (:11-32).
++fn eurobert_forward(
++    ctx: &mut GgmlContextState,
++    model: &LlamaModel,
++    n_tokens: i64,
++    _n_vocab: i64,
++) -> i64 {
++    let hp = &model.hparams;
++    let a = extract_hp(hp);
++
++    let n_embd = a.n_embd;
++    let n_layer = hp.n_layer() as usize;
++
++    let inp_l = ctx.new_tensor_2d(GgmlType::F32, n_embd, n_tokens);
++    ctx.set_name(inp_l, "inp_embd");
++    let inp_pos = ctx.new_tensor_1d(GgmlType::I32, n_tokens);
++    ctx.set_name(inp_pos, "inp_pos");
++
++    let mut current = inp_l;
++
++    for il in 0..n_layer {
++        let layer = model.layers.get(il);
++        let inp_sa = current;
++
++        // attn_norm before attention (eurobert.cpp:53-57).
++        let cur = ctx.rms_norm(current, a.norm_eps);
++        let cur = super::bind_norm(ctx, layer.and_then(|l| l.attn_norm.as_ref()), cur);
++
++        let n_head = hp.n_head(il as u32) as i64;
++        let n_head_kv = hp.n_head_kv(il as u32) as i64;
++        let n_embd_head_k = hp.n_embd_head_k(il as u32) as i64;
++        let n_embd_head_v = hp.n_embd_head_v(il as u32) as i64;
++        let n_rot_l = hp.n_rot(il as u32) as i32;
++        // eurobert.cpp:41-43 — head dims equal; n_rot NOT asserted.
++        assert_eq!(
++            n_embd_head_k, n_embd_head_v,
++            "eurobert: n_embd_head_k != n_embd_head_v (eurobert.cpp:41-43)"
++        );
++        let n_embd_head = n_embd_head_v;
++        let kv_dim = n_embd_head * n_head_kv;
++
++        // Q/K/V projections + optional biases (build_qkv, eurobert.cpp:
++        // 59-60; biases NOT_REQUIRED per create_tensor_qkv flags=0, :21).
++        let wq = super::bind_weight(
++            ctx,
++            layer.and_then(|l| l.wq.as_ref()),
++            n_embd,
++            n_embd_head * n_head,
++        );
++        let qcur = ctx.mul_mat(wq, cur);
++        let qcur = super::bind_bias(ctx, layer.and_then(|l| l.wq_b.as_ref()), qcur);
++        let qcur = ctx.reshape_3d(qcur, n_embd_head, n_head, n_tokens);
++
++        let wk = super::bind_weight(ctx, layer.and_then(|l| l.wk.as_ref()), n_embd, kv_dim);
++        let kcur = ctx.mul_mat(wk, cur);
++        let kcur = super::bind_bias(ctx, layer.and_then(|l| l.wk_b.as_ref()), kcur);
++        let kcur = ctx.reshape_3d(kcur, n_embd_head, n_head_kv, n_tokens);
++
++        let wv = super::bind_weight(ctx, layer.and_then(|l| l.wv.as_ref()), n_embd, kv_dim);
++        let vcur = ctx.mul_mat(wv, cur);
++        let vcur = super::bind_bias(ctx, layer.and_then(|l| l.wv_b.as_ref()), vcur);
++
++        // rope_ext DIRECTLY on Q/K — no per-head qk norms
++        // (eurobert.cpp:62-74).
++        let q_rope = ctx.rope(
++            qcur,
++            inp_pos,
++            n_rot_l,
++            a.rope_type,
++            a.n_ctx_orig,
++            a.freq_base,
++            a.freq_scale,
++            a.ext_factor,
++            a.attn_factor,
++            a.beta_fast,
++            a.beta_slow,
++        );
++        let k_rope = ctx.rope(
++            kcur,
++            inp_pos,
++            n_rot_l,
++            a.rope_type,
++            a.n_ctx_orig,
++            a.freq_base,
++            a.freq_scale,
++            a.ext_factor,
++            a.attn_factor,
++            a.beta_fast,
++            a.beta_slow,
++        );
++
++        // kq_scale (eurobert.cpp:79): 1/sqrt(n_embd_head), unconditional;
++        // wo bias NULL. NO KV cache (build_attn_inp_no_cache, :47) — the
++        // mask is the shared "kq_mask" input.
++        let kq_scale = 1.0 / (n_embd_head as f32).sqrt();
++        let attn_out = super::build_attention_core(
++            ctx,
++            q_rope,
++            k_rope,
++            vcur,
++            kq_scale,
++            n_embd_head,
++            n_head,
++            n_head_kv,
++            n_tokens,
++            model,
++            il,
++        );
++
++        // Residual + ffn_norm + dense SiLU PAR FFN + residual
++        // (eurobert.cpp:84-106).
++        let ffn_inp = ctx.add(attn_out, inp_sa);
++        let cur = ctx.rms_norm(ffn_inp, a.norm_eps);
++        let cur = super::bind_norm(ctx, layer.and_then(|l| l.ffn_norm.as_ref()), cur);
++        let n_ff = hp.n_ff(il as u32) as i64;
++        let gate_w = super::bind_weight(ctx, layer.and_then(|l| l.ffn_gate.as_ref()), n_embd, n_ff);
++        let up_w = super::bind_weight(ctx, layer.and_then(|l| l.ffn_up.as_ref()), n_embd, n_ff);
++        let down_w = super::bind_weight(ctx, layer.and_then(|l| l.ffn_down.as_ref()), n_ff, n_embd);
++        let gate = ctx.mul_mat(gate_w, cur);
++        let up = ctx.mul_mat(up_w, cur);
++        // LLM_FFN_SILU PAR: ggml_swiglu_split(gate, up) = silu(gate)*up
++        // (llama-graph.cpp:1673,2057-2059).
++        let act = ctx.swiglu_split(gate, up);
++        let ffn_out = ctx.mul_mat(down_w, act);
++        current = ctx.add(ffn_out, ffn_inp);
++    }
++
++    // Final rmsnorm — the graph output is the EMBEDDING, named
++    // "result_embd" (eurobert.cpp:108-119); there is no lm_head.
++    let output_norm = ctx.rms_norm(current, a.norm_eps);
++    let output_norm = super::bind_norm(ctx, model.output_norm.as_ref(), output_norm);
++    ctx.set_name(output_norm, "result_embd");
++    output_norm
+ }
+ 
+ // PaddleOCR: src/models/paddleocr.cpp - RMS, OCR

@@ -1,0 +1,175 @@
+diff --git a/src/training.rs b/src/training.rs
+index 7353d3d..3cfc5f4 100644
+--- a/src/training.rs
++++ b/src/training.rs
+@@ -774,14 +799,22 @@ mod tests {
+             .flat_map(|n| n.successors.iter().map(move |e| ((n.id, e.dst), e.weight)))
+             .collect();
+         let mut shadow = EmbeddingShadow::from_graph(&graph, 32);
++        let mut working = graph.clone();
+         let before = *shadow.get(1).unwrap();
+ 
+-        let mut walker = NdWalker::new_with_policy(&graph[0], config, &graph, test_policy());
++        let mut walker = NdWalker::new_with_policy(&working[0], config, &working, test_policy());
+         walker.set_seed(TRAIN_SEED);
+-        let predicted = walker.step(&graph, &node_index, &edge_weights, None);
++        let predicted = walker.step(&working, &node_index, &edge_weights, None);
+         assert_eq!(predicted, 1, "single-successor chain must step to node 1");
+ 
+-        apply_context_update(&mut walker, &mut shadow, &node_index, 32, LR_A);
++        apply_context_update(
++            &mut walker,
++            &mut shadow,
++            &node_index,
++            &mut working,
++            32,
++            LR_A,
++        );
+ 
+         let after = *shadow.get(1).unwrap();
+         assert_ne!(
+@@ -887,6 +920,118 @@ mod tests {
+         assert_eq!(three.n3_admissions, 1);
+     }
+ 
++    /// M2.5 read-back (M2_5_SPEC.md §3): after one case-(a) update quantized
++    /// into the working graph, a *subsequent* paragraph walker constructed
++    /// from that working graph must read the updated embedding — the
++    /// cross-paragraph channel that was missing when walkers read base_graph.
++    #[test]
++    fn read_back_reaches_next_paragraph_walker() {
++        let graph = chain_graph();
++        let config = test_config();
++        let node_index: FastMap<u32, usize> =
++            graph.iter().enumerate().map(|(i, n)| (n.id, i)).collect();
++        let edge_weights: FastMap<(u32, u32), f32> = graph
++            .iter()
++            .flat_map(|n| n.successors.iter().map(move |e| ((n.id, e.dst), e.weight)))
++            .collect();
++        let mut working = graph.clone();
++        let mut shadow = EmbeddingShadow::from_graph(&working, 32);
++        let original = extract_features_for_node(&graph[1], 32);
++
++        // First paragraph: walker built from and stepped on the working graph.
++        let mut walker = NdWalker::new_with_policy(&working[0], config, &working, test_policy());
++        walker.set_seed(TRAIN_SEED);
++        let predicted = walker.step(&working, &node_index, &edge_weights, None);
++        assert_eq!(predicted, 1, "single-successor chain must step to node 1");
++        apply_context_update(
++            &mut walker,
++            &mut shadow,
++            &node_index,
++            &mut working,
++            32,
++            LR_A,
++        );
++
++        let updated = *shadow.get(1).unwrap();
++        assert_ne!(
++            updated.iter().collect::<Vec<_>>(),
++            original.iter().collect::<Vec<_>>(),
++            "sanity: the update must actually move node 1's embedding"
++        );
++
++        // The working node carries the quantized update immediately, within
++        // i8 round-trip tolerance of the f32 shadow.
++        let working_feats = extract_features_for_node(&working[1], 32);
++        for (d, (&u, &w)) in updated.iter().zip(working_feats.iter()).enumerate() {
++            assert!(
++                (u - w).abs() < 0.01,
++                "working graph must hold the quantized update at dim {d}: shadow {u} vs i8 {w}"
++            );
++        }
++
++        // A subsequent paragraph's walker, constructed from the working
++        // graph, reads the updated embedding at construction time.
++        let next = NdWalker::new_with_policy(&working[1], config, &working, test_policy());
++        let cached = next
++            .cached_features_for_test(&node_index, 1)
++            .expect("node 1 is indexed");
++        assert_eq!(
++            cached, working_feats,
++            "next paragraph walker must read the working graph's updated features"
++        );
++        assert!(
++            cached
++                .iter()
++                .zip(original.iter())
++                .any(|(a, b)| (a - b).abs() > 1e-6),
++            "read-back must differ from the original pre-update features"
++        );
++    }
++
++    /// M2.5 regression guard (M2_5_SPEC.md §3): arm A0 (embedding_learning
++    /// off) writes nothing to the working graph, so behavior must be
++    /// bit-identical to the pre-fix code path. Values captured from the
++    /// pre-fix code at commit 8901c82 before the fix was applied.
++    #[test]
++    fn arm_a0_regression_guard() {
++        let mut graph = chain_graph();
++        graph[2].successors.push(TemporalEdge {
++            dst: 0,
++            weight: 0.5,
++            begin_ts: 0,
++            end_ts: 0,
++        });
++        let seqs = vec![vec![0, 1, 2, 3], vec![2, 3, 4, 5], vec![4, 5, 0, 1]];
++        let config = test_config();
++        let arms = ablation_arms();
++        let options = TrainOptions {
++            max_epochs: 2,
++            ..TrainOptions::default()
++        };
++        let out = train(&graph, &seqs, &config, test_policy(), &arms[0], &options);
++
++        let cases: Vec<(usize, usize, usize)> = out
++            .epoch_reports
++            .iter()
++            .map(|r| (r.case_a, r.case_b, r.case_c))
++            .collect();
++        assert_eq!(cases, vec![(8, 1, 0)], "A0 case counts regressed");
++        let top1 = deterministic_top1(&out.graph, &seqs, &config, test_policy());
++        assert_eq!(top1, (8, 9), "A0 predictions regressed");
++        assert!(
++            out.graph
++                .iter()
++                .zip(graph.iter())
++                .all(|(a, b)| a.features_i8 == b.features_i8 && a.feature_scale == b.feature_scale),
++            "A0 must leave node features bit-identical to the input"
++        );
++        assert_eq!(
++            graph_state_hash(&out.graph),
++            3154878239619653914,
++            "A0 trained-graph state hash regressed"
++        );
++    }
++
+     #[test]
+     fn g4_spread_detects_collapse() {
+         // Collapsed table: every node shares one embedding.
+diff --git a/src/walker.rs b/src/walker.rs
+index 2c5441f..ef9ae18 100644
+--- a/src/walker.rs
++++ b/src/walker.rs
+@@ -456,6 +456,21 @@ impl NdWalker {
+             }
+         }
+     }
++
++    /// Test-only view of a node's cached feature row, as read at walker
++    /// construction. Used by the M2.5 read-back test to prove a walker built
++    /// from the working graph sees quantized embedding write-backs.
++    #[cfg(test)]
++    pub(crate) fn cached_features_for_test(
++        &self,
++        node_index: &FastMap<u32, usize>,
++        node_id: u32,
++    ) -> Option<Vec<f32>> {
++        let &idx = node_index.get(&node_id)?;
++        let dim = self.feat_dim;
++        Some(self.coord_cache[idx * dim..(idx + 1) * dim].to_vec())
++    }
++
+     /// Load a precomputed KNN table from a flat binary file (n_nodes × k × u32 LE).
+     /// When loaded, find_nearest_candidates returns in O(1) instead of O(N).
+     pub fn load_knn_table(&mut self, path: &std::path::Path) -> std::io::Result<()> {

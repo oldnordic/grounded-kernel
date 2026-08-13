@@ -1,0 +1,1530 @@
+diff --git a/src/backend_hip.rs b/src/backend_hip.rs
+index 61f4f67..78c8b60 100644
+--- a/src/backend_hip.rs
++++ b/src/backend_hip.rs
+@@ -2566,6 +2566,9 @@ impl HipBufferType {
+     /// the backend buffer pool so pooled buffers can be returned to the pool
+     /// on drop instead of freed.
+     fn alloc_raw(&self, size: usize) -> HipBuffer {
++        #[cfg(test)]
++        let _alloc_guard = crate::test_sync::alloc_guard();
++
+         if size == 0 {
+             return HipBuffer {
+                 buft: HipBufferType::new(self.device),
+@@ -2690,6 +2693,9 @@ pub struct HipBuffer {
+ 
+ impl Drop for HipBuffer {
+     fn drop(&mut self) {
++        #[cfg(test)]
++        let _alloc_guard = crate::test_sync::alloc_guard();
++
+         if !self.ptr.is_null() {
+             if std::env::var_os("LLAMA_RS_DBG_BIGALLOC").is_some() && self.size > 1_000_000 {
+                 eprintln!(
+@@ -11765,6 +11771,9 @@ impl Backend for HipBackend {
+     }
+ 
+     fn graph_compute(&self, ctx: &mut GgmlContextState, cgraph: &Cgraph) {
++        #[cfg(test)]
++        let _alloc_guard = crate::test_sync::alloc_guard();
++
+         // SPEED r1: bump the dispatch epoch so the router-ids memo
+         // (residency-LRU lazy D2H) cannot leak across steps.
+         self.dispatch_epoch.fetch_add(1, Ordering::Relaxed);
+@@ -14768,6 +14777,7 @@ mod tests {
+     /// pool pointer into the captured graph (silent replay corruption).
+     #[test]
+     fn h2d_copy_plan_capture_never_uses_pinned_pool() {
++        let _guard = crate::test_sync::guard();
+         let sizes = [
+             1usize,
+             PINNED_MIN_BYTES - 1,
+@@ -14790,6 +14800,7 @@ mod tests {
+     /// the pinned pool.
+     #[test]
+     fn h2d_copy_plan_non_capture_threshold() {
++        let _guard = crate::test_sync::guard();
+         assert_eq!(h2d_copy_plan(1, false), H2dCopyPlan::DirectSync);
+         assert_eq!(
+             h2d_copy_plan(PINNED_MIN_BYTES - 1, false),
+@@ -14812,6 +14823,7 @@ mod tests {
+     /// reference pool-managed pinned memory.
+     #[test]
+     fn h2d_copy_plan_pinned_stage_implies_not_capturing() {
++        let _guard = crate::test_sync::guard();
+         let sizes = [
+             0usize,
+             1,
+@@ -14853,6 +14865,7 @@ mod tests {
+     /// semantics byte-for-byte (unset: on, `=1`: on, `=0`: off).
+     #[test]
+     fn hip_graph_mode_denied_verdict_refuses_explicit_opt_in() {
++        let _guard = crate::test_sync::guard();
+         // Denied verdict: off in every env configuration.
+         set_hip_graph_arch_default(false);
+         std::env::set_var("LLAMA_RS_HIP_GRAPH", "1");
+@@ -14887,6 +14900,7 @@ mod tests {
+     /// delivered exactly once; a cleared result is never delivered.
+     #[test]
+     fn gpu_argmax_take_clear_roundtrip() {
++        let _guard = crate::test_sync::guard();
+         GPU_ARGMAX_RESULT.with(|c| c.set(Some(42)));
+         assert_eq!(take_gpu_argmax(), Some(42));
+         assert_eq!(take_gpu_argmax(), None, "result must be consumed once");
+@@ -14920,6 +14934,7 @@ mod tests {
+     /// HIP device is present.
+     #[test]
+     fn gpu_argmax_kernel_matches_host_fold() {
++        let _guard = crate::test_sync::guard();
+         let mut count: i32 = 0;
+         let err = unsafe { hip_runtime_sys::hipGetDeviceCount(&mut count) };
+         if err != hip_runtime_sys::hipError_t::hipSuccess || count == 0 {
+@@ -14997,6 +15012,7 @@ mod tests {
+ 
+     #[test]
+     fn desktop_vram_reservation_defaults_to_3gib() {
++        let _guard = crate::test_sync::guard();
+         // Env unset in the test process: the default is the rocmforge 3 GiB.
+         if std::env::var_os("LLAMA_RS_DESKTOP_VRAM_GB").is_none() {
+             assert_eq!(desktop_vram_reservation(), 3 * 1024 * 1024 * 1024);
+@@ -15005,6 +15021,7 @@ mod tests {
+ 
+     #[test]
+     fn check_allocation_fits_rejects_provably_impossible_request() {
++        let _guard = crate::test_sync::guard();
+         // A request larger than any physical card must be refused when the
+         // live query succeeds, and pass (fail-open) when it does not. Either
+         // way it must not clamp or silently succeed-with-impossible.
+@@ -15024,6 +15041,7 @@ mod tests {
+ 
+     #[test]
+     fn paged_blocks_per_seq_is_ceil_div_bs() {
++        let _guard = crate::test_sync::guard();
+         // BS=16: exact multiples and the ragged tail.
+         assert_eq!(paged_blocks_per_seq(16), 1);
+         assert_eq!(paged_blocks_per_seq(32), 2);
+@@ -15035,6 +15053,7 @@ mod tests {
+ 
+     #[test]
+     fn paged_identity_table_maps_logical_to_itself() {
++        let _guard = crate::test_sync::guard();
+         // The S-kernel-1 gate: with bt[i]==i, phys_row(j)==j for every j in
+         // range => the paged gather reads exactly the contiguous bytes =>
+         // byte-identical output BY CONSTRUCTION (design §0).
+@@ -15052,6 +15071,7 @@ mod tests {
+ 
+     #[test]
+     fn paged_permuted_table_preserves_logical_sequence() {
++        let _guard = crate::test_sync::guard();
+         // S-kernel-2 falsification setup: a PHYSICALLY shuffled block table
+         // whose LOGICAL sequence is unchanged. phys_row(j) points into a
+         // scattered physical block, but for a permuted-but-consistent write
+@@ -15076,6 +15096,7 @@ mod tests {
+ 
+     #[test]
+     fn paged_shift_mask_matches_div_mod_for_bs16() {
++        let _guard = crate::test_sync::guard();
+         // The kernel uses j>>4 / j&15 (design §0 constraint 4: BS power of two).
+         // Assert these equal the divmod form across a range incl. boundaries.
+         let bt = paged_identity_block_table(64);
+@@ -15088,6 +15109,7 @@ mod tests {
+ 
+     #[test]
+     fn paged_multi_tier_block_growth_crosses_all_boundaries() {
++        let _guard = crate::test_sync::guard();
+         // S-kernel-3 tiny-size unit test: walk n_kv 1..=300 (the soak's growth
+         // range) and assert (a) pad_tier crosses exactly the expected boundary
+         // sequence 16->32->64->128->256->per-step past 256, (b) at every step
+@@ -15150,6 +15172,7 @@ mod tests {
+     /// placed `j`'s bytes in. Tiny sizes per task.
+     #[test]
+     fn paged_permuted_table_is_bijective_and_matches_write_side() {
++        let _guard = crate::test_sync::guard();
+         for blocks in [3i64, 5, 9, 17, 257] {
+             let bt = paged_permuted_block_table(blocks);
+             assert_eq!(bt.len(), blocks as usize);
+@@ -15182,6 +15205,7 @@ mod tests {
+     /// can detect a write/read layout mismatch.
+     #[test]
+     fn paged_permuted_writes_identity_reads_mismatch_past_block0() {
++        let _guard = crate::test_sync::guard();
+         let blocks = 5i64;
+         let identity = paged_identity_block_table(blocks);
+         for j in 0..(blocks * PAGED_BLOCK_SIZE) {
+@@ -15203,6 +15227,7 @@ mod tests {
+ 
+     #[test]
+     fn paged_corrupted_table_diverges_from_identity() {
++        let _guard = crate::test_sync::guard();
+         // S-kernel-4 negative-control at the arithmetic level: a deliberately
+         // corrupted table MUST produce a different phys_row than identity for
+         // at least one logical row — otherwise a corruption would be
+@@ -15244,6 +15269,7 @@ mod tests {
+ 
+     #[test]
+     fn test_hip_buft_name_and_alignment() {
++        let _guard = crate::test_sync::guard();
+         let buft = HipBufferType::new(0);
+         assert_eq!(buft.name(), "HIP");
+         assert_eq!(buft.alignment(), 256);
+@@ -15252,6 +15278,7 @@ mod tests {
+ 
+     #[test]
+     fn test_hip_buffer_roundtrip() {
++        let _guard = crate::test_sync::guard();
+         let buft = HipBufferType::new(0);
+         let mut buf = buft.alloc_buffer(256);
+         assert_eq!(buf.size(), 256);
+@@ -15267,6 +15294,7 @@ mod tests {
+ 
+     #[test]
+     fn test_hip_buffer_clear() {
++        let _guard = crate::test_sync::guard();
+         let buft = HipBufferType::new(0);
+         let mut buf = buft.alloc_buffer(64);
+         buf.clear(0xCD);
+@@ -15278,6 +15306,7 @@ mod tests {
+ 
+     #[test]
+     fn test_hip_buffer_zero_size() {
++        let _guard = crate::test_sync::guard();
+         let buft = HipBufferType::new(0);
+         let buf = buft.alloc_buffer(0);
+         assert_eq!(buf.size(), 0);
+@@ -15286,6 +15315,7 @@ mod tests {
+ 
+     #[test]
+     fn test_hip_backend_synchronizes() {
++        let _guard = crate::test_sync::guard();
+         let backend = HipBackend::new(0);
+         assert_eq!(backend.name(), "HIP");
+         backend.synchronize();
+@@ -15295,6 +15325,7 @@ mod tests {
+     /// scope.
+     #[test]
+     fn test_hip_vram_cleanup() {
++        let _guard = crate::test_sync::guard();
+         {
+             let buft = HipBufferType::new(0);
+             let _dummy = buft.alloc_buffer(1024);
+@@ -15319,6 +15350,7 @@ mod tests {
+ 
+     #[test]
+     fn test_hip_backend_add_f32() {
++        let _guard = crate::test_sync::guard();
+         let mut ctx = GgmlContextState::new(0, false);
+         let a = ctx.new_tensor_1d(GgmlType::F32, 4);
+         let b = ctx.new_tensor_1d(GgmlType::F32, 4);
+@@ -15369,6 +15401,7 @@ mod tests {
+ 
+     #[test]
+     fn test_hip_backend_silu_f32() {
++        let _guard = crate::test_sync::guard();
+         let mut ctx = GgmlContextState::new(0, false);
+         let a = ctx.new_tensor_1d(GgmlType::F32, 4);
+         {
+@@ -15411,6 +15444,7 @@ mod tests {
+ 
+     #[test]
+     fn test_hip_backend_silu_mul_chain_f32() {
++        let _guard = crate::test_sync::guard();
+         let mut ctx = GgmlContextState::new(0, false);
+         let a = ctx.new_tensor_2d(GgmlType::F32, 4, 2);
+         let b = ctx.new_tensor_2d(GgmlType::F32, 4, 2);
+@@ -15544,6 +15578,7 @@ mod tests {
+     /// along dim 0.
+     #[test]
+     fn test_hip_backend_mul_dim1_bcast_routing_weights_decode() {
++        let _guard = crate::test_sync::guard();
+         assert_mul_bitexact_vs_cpu(&[2048, 8], &[1, 8]);
+     }
+ 
+@@ -15551,6 +15586,7 @@ mod tests {
+     /// [1, n_used, n_tokens]`.
+     #[test]
+     fn test_hip_backend_mul_dim1_bcast_routing_weights_prefill() {
++        let _guard = crate::test_sync::guard();
+         assert_mul_bitexact_vs_cpu(&[2048, 8, 4], &[1, 8, 4]);
+     }
+ 
+@@ -15558,6 +15594,7 @@ mod tests {
+     /// broadcast over `[n_embd, n_tokens]` (models/part4.rs:21609).
+     #[test]
+     fn test_hip_backend_mul_dim1_bcast_shared_expert_gate() {
++        let _guard = crate::test_sync::guard();
+         assert_mul_bitexact_vs_cpu(&[2048, 4], &[1, 4]);
+     }
+ 
+@@ -15566,6 +15603,7 @@ mod tests {
+     /// their original kernels and dispatch order).
+     #[test]
+     fn test_hip_backend_mul_existing_shapes_bitexact() {
++        let _guard = crate::test_sync::guard();
+         assert_mul_bitexact_vs_cpu(&[96, 3], &[96, 3]);
+         assert_mul_bitexact_vs_cpu(&[96, 3], &[96, 1]);
+         assert_mul_bitexact_vs_cpu(&[96, 3], &[1, 1]);
+@@ -15573,6 +15611,7 @@ mod tests {
+ 
+     #[test]
+     fn test_hip_backend_fused_q4_0_glu() {
++        let _guard = crate::test_sync::guard();
+         use crate::quants::{quantize_row_q4_0_ref, BlockQ4_0};
+ 
+         let k: i64 = 64; // must be a multiple of QK4_0 (32)
+@@ -15705,6 +15744,7 @@ mod tests {
+ 
+     #[test]
+     fn test_hip_backend_mul_mat_id_f32() {
++        let _guard = crate::test_sync::guard();
+         // Small MoE gather: 2 experts, k=4, n=3, n_tokens=2, n_used=2.
+         // Reuses the hand-checkable data from compute.rs's MulMatId test.
+         let build_graph = || {
+@@ -15808,6 +15848,7 @@ mod tests {
+     /// upload truncated to 16 B and this readback assert fails — stash-verified.
+     #[test]
+     fn test_strided_view_refresh_no_oob_no_truncation() {
++        let _guard = crate::test_sync::guard();
+         let hip = HipBackend::new(0);
+         let mut ctx = GgmlContextState::new(1024 * 1024, false);
+ 
+@@ -15879,6 +15920,7 @@ mod tests {
+ 
+     #[test]
+     fn test_hip_backend_mul_mat_id_q4_0_f32() {
++        let _guard = crate::test_sync::guard();
+         // Q4_0 expert weights, F32 activation, n_tokens=1, n_used=2.
+         use crate::quants::{quantize_row_q4_0_ref, BlockQ4_0};
+         let build_graph = || {
+@@ -16153,6 +16195,7 @@ mod tests {
+ 
+     #[test]
+     fn test_hip_mulmatid_q4_k_expert_granular_bitexact() {
++        let _guard = crate::test_sync::guard();
+         use crate::kquants::QK_K;
+         let (k, n, n_expert) = (QK_K, 2usize, 4usize);
+         let w = build_q4k_bank(n_expert, n);
+@@ -16179,6 +16222,7 @@ mod tests {
+ 
+     #[test]
+     fn test_hip_mulmatid_q6_k_expert_granular_bitexact() {
++        let _guard = crate::test_sync::guard();
+         use crate::kquants::QK_K;
+         let (k, n, n_expert) = (QK_K, 2usize, 4usize);
+         let w = build_q6k_bank(n_expert, n);
+@@ -16203,6 +16247,7 @@ mod tests {
+ 
+     #[test]
+     fn test_hip_mulmatid_expert_granular_scratch_negative_control() {
++        let _guard = crate::test_sync::guard();
+         // f32act contract (cont-11/12): Q4_K/Q6_K MoE MulMatId now routes
+         // through the fused f32act GEMV kernels (backend_hip.rs:6152), which
+         // read the QUANTIZED expert bytes directly and quantize the activation
+@@ -16241,6 +16286,7 @@ mod tests {
+ 
+     #[test]
+     fn test_hip_mulmatid_arena_reuse_stable_base_and_grow() {
++        let _guard = crate::test_sync::guard();
+         // The arena must hand back the SAME device buffer (same base pointer)
+         // for repeated requests that fit, growing only when a larger request
+         // arrives. On the per-call-alloc build every request minted a fresh
+@@ -16282,6 +16328,7 @@ mod tests {
+ 
+     #[test]
+     fn test_hip_mulmatid_arena_no_stale_reads_poison_negative_control() {
++        let _guard = crate::test_sync::guard();
+         // Two sequential "layers" share the arena. Poison the arena between
+         // them and prove layer 2's output is bit-identical to a run using a
+         // FRESH dedicated buffer — i.e. each call fully rewrites every byte it
+@@ -16385,6 +16432,7 @@ mod tests {
+ 
+     #[test]
+     fn test_hip_backend_flash_attn_ext_decode_f32() {
++        let _guard = crate::test_sync::guard();
+         // GQA decode shape: d_head=64, n_head=2, n_head_kv=1, n_kv=3, n_tokens=1.
+         let d_head: i64 = 64;
+         let n_head: i64 = 2;
+@@ -16464,6 +16512,7 @@ mod tests {
+ 
+     #[test]
+     fn test_hip_backend_flash_attn_ext_decode_qwen_shape_f32() {
++        let _guard = crate::test_sync::guard();
+         let d_head: i64 = 64;
+         let n_head: i64 = 14;
+         let n_tokens: i64 = 1;
+@@ -16549,6 +16598,7 @@ mod tests {
+     /// undetectable corruption (3 must differ from 1).
+     #[test]
+     fn test_hip_paged_flash_attn_identity_byte_identical_and_neg_control() {
++        let _guard = crate::test_sync::guard();
+         let d_head: i64 = 64;
+         let n_head: i64 = 14;
+         let n_head_kv: i64 = 2;
+@@ -16687,6 +16737,7 @@ mod tests {
+     /// comparison, matching the design's explicit correctness model).
+     #[test]
+     fn test_hip_backend_flash_attn_ext_split_kv_f32() {
++        let _guard = crate::test_sync::guard();
+         let d_head: i64 = 64;
+         let n_head: i64 = 14;
+         let n_tokens: i64 = 1;
+@@ -16766,6 +16817,7 @@ mod tests {
+ 
+     #[test]
+     fn test_hip_backend_rms_norm_f32() {
++        let _guard = crate::test_sync::guard();
+         let mut ctx = GgmlContextState::new(0, false);
+         let a = ctx.new_tensor_1d(GgmlType::F32, 4);
+         {
+@@ -16801,6 +16853,7 @@ mod tests {
+ 
+     #[test]
+     fn test_hip_backend_add_rms_norm_fused_f32() {
++        let _guard = crate::test_sync::guard();
+         let mut ctx = GgmlContextState::new(0, false);
+         // Two rows of residual and main stream values.
+         let x = ctx.new_tensor_2d(GgmlType::F32, 4, 2);
+@@ -16868,6 +16921,7 @@ mod tests {
+ 
+     #[test]
+     fn test_hip_backend_soft_max_f32() {
++        let _guard = crate::test_sync::guard();
+         let mut ctx = GgmlContextState::new(0, false);
+         let a = ctx.new_tensor_1d(GgmlType::F32, 3);
+         {
+@@ -16908,6 +16962,7 @@ mod tests {
+ 
+     #[test]
+     fn test_hip_backend_soft_max_masked_scaled() {
++        let _guard = crate::test_sync::guard();
+         let mut ctx = GgmlContextState::new(0, false);
+         let a = ctx.new_tensor_3d(GgmlType::F32, 5, 5, 14); // ne0 = 5, nq = 5, n_head = 14
+         let mask = ctx.new_tensor_2d(GgmlType::F32, 5, 5); // mask: 5x5
+@@ -17078,12 +17133,14 @@ mod tests {
+ 
+     #[test]
+     fn test_hip_soft_max_tuned_byte_identical_router_shape() {
++        let _guard = crate::test_sync::guard();
+         // MoE router: 1 row x 256 experts, no mask, unit scale.
+         assert_soft_max_tuned_matches_ref(256, 1, 1, None, 1.0, 0.0);
+     }
+ 
+     #[test]
+     fn test_hip_soft_max_tuned_byte_identical_masked_alibi() {
++        let _guard = crate::test_sync::guard();
+         // multi-row, causal-style mask broadcast + ALiBi slopes.
+         let ne0 = 320;
+         let nq = 4;
+@@ -17106,12 +17163,14 @@ mod tests {
+ 
+     #[test]
+     fn test_hip_soft_max_tuned_byte_identical_odd_ne0() {
++        let _guard = crate::test_sync::guard();
+         // ne0 not a multiple of the 256-thread block; no mask.
+         assert_soft_max_tuned_matches_ref(100, 3, 1, None, 0.5, 0.0);
+     }
+ 
+     #[test]
+     fn test_hip_backend_rope_f32() {
++        let _guard = crate::test_sync::guard();
+         let mut ctx = GgmlContextState::new(0, false);
+         let a = ctx.new_tensor_3d(GgmlType::F32, 4, 1, 1);
+         {
+@@ -17158,6 +17217,7 @@ mod tests {
+ 
+     #[test]
+     fn test_hip_backend_rope_f32_qwen_shape_regression() {
++        let _guard = crate::test_sync::guard();
+         let mut ctx = GgmlContextState::new(0, false);
+         let a = ctx.new_tensor_3d(GgmlType::F32, 64, 14, 5);
+         let a_len = 64 * 14 * 5;
+@@ -17231,6 +17291,7 @@ mod tests {
+ 
+     #[test]
+     fn test_hip_backend_rope_after_gpu_add_qwen_shape_regression() {
++        let _guard = crate::test_sync::guard();
+         let mut ctx = GgmlContextState::new(0, false);
+         let a = ctx.new_tensor_2d(GgmlType::F32, 896, 5);
+         let b = ctx.new_tensor_1d(GgmlType::F32, 896);
+@@ -17332,6 +17393,7 @@ mod tests {
+ 
+     #[test]
+     fn test_hip_backend_qwen_query_rope_intermediate_survives_deferred_writeback() {
++        let _guard = crate::test_sync::guard();
+         fn make_context() -> (GgmlContextState, i64, i64) {
+             let mut ctx = GgmlContextState::new(0, false);
+ 
+@@ -17459,6 +17521,7 @@ mod tests {
+ 
+     #[test]
+     fn test_hip_backend_mul_mat_f32() {
++        let _guard = crate::test_sync::guard();
+         let mut ctx = GgmlContextState::new(0, false);
+ 
+         // src0: [k=3, n=2]  (row-major: two rows of length 3)
+@@ -17814,6 +17877,7 @@ mod tests {
+ 
+     #[test]
+     fn test_hip_q8_k_activation_quantization_matches_cpu_bytes() {
++        let _guard = crate::test_sync::guard();
+         let input_f32: Vec<f32> = (0..(2 * QK_K))
+             .map(|i| ((i as f32) * 0.1 - 1.7).sin() * ((i % 7 + 1) as f32))
+             .collect();
+@@ -17826,6 +17890,7 @@ mod tests {
+ 
+     #[test]
+     fn test_hip_q6_k_q8_k_activation_kernel_matches_cpu_oracle() {
++        let _guard = crate::test_sync::guard();
+         let q6_blocks = build_test_q6_blocks();
+         let input_f32: Vec<f32> = (0..QK_K).map(|i| ((i as f32) * 0.1).sin()).collect();
+         let gpu_q8 = gpu_q8_k_activation_bytes(&input_f32);
+@@ -17866,6 +17931,7 @@ mod tests {
+     /// (needs > 32 superblocks per row so each warp covers >1 block).
+     #[test]
+     fn test_hip_q6_k_q8_k_act_opt_matches_non_opt() {
++        let _guard = crate::test_sync::guard();
+         // 40 rows -> 5 blocks of 8 rows each, multiple warps active.
+         // 64 superblocks per row (k = 64*256 = 16384) -> each of the 32
+         // threads in a warp covers 2 superblocks, exercising the stride loop.
+@@ -17908,6 +17974,7 @@ mod tests {
+     /// at the same 1e-2 tolerance as the non-opt kernel.
+     #[test]
+     fn test_hip_q6_k_q8_k_act_opt_matches_cpu_oracle() {
++        let _guard = crate::test_sync::guard();
+         const NROWS: usize = 40;
+         const NB: usize = 64;
+         let q6_blocks: Vec<BlockQ6K> = (0..NROWS)
+@@ -17983,6 +18050,7 @@ mod tests {
+     /// of the wave32 idle).  Same 1e-5 gate as the small test.
+     #[test]
+     fn test_hip_q6_k_q8_k_act_opt_matches_non_opt_output_head() {
++        let _guard = crate::test_sync::guard();
+         const NROWS: usize = 248320;
+         const NB: usize = 16;
+         let q6_blocks = build_test_q6_blocks_sized(NROWS, NB, 5e-6);
+@@ -18007,6 +18075,7 @@ mod tests {
+     /// Same 1e-2 gate as the small test.
+     #[test]
+     fn test_hip_q6_k_q8_k_act_opt_matches_cpu_oracle_output_head() {
++        let _guard = crate::test_sync::guard();
+         const NROWS: usize = 248320;
+         const NB: usize = 16;
+         let q6_blocks = build_test_q6_blocks_sized(NROWS, NB, 0.01);
+@@ -18124,6 +18193,7 @@ mod tests {
+     /// different reduction order) at <1e-5.
+     #[test]
+     fn test_hip_q4_k_q8_k_act_opt_matches_non_opt() {
++        let _guard = crate::test_sync::guard();
+         const NROWS: usize = 40;
+         const NB: usize = 64;
+         let q4_blocks = build_test_q4_k_blocks(NROWS);
+@@ -18148,6 +18218,7 @@ mod tests {
+     /// at the same tolerance the non-opt kernel uses.
+     #[test]
+     fn test_hip_q4_k_q8_k_act_opt_matches_cpu_oracle() {
++        let _guard = crate::test_sync::guard();
+         const NROWS: usize = 40;
+         const NB: usize = 64;
+         let q4_blocks = build_test_q4_k_blocks(NROWS);
+@@ -18490,6 +18561,7 @@ mod tests {
+ 
+     #[test]
+     fn test_hip_mmvq_q6_k_moe_fused_byte_identical() {
++        let _guard = crate::test_sync::guard();
+         // Decode-shaped: n_used=8, one token; ids include a repeat to exercise
+         // the shared-src0 case (two columns pointing at the same expert bank).
+         assert_fused_matches_per_expert_q6k(256, 8, &[3, 1, 4, 1, 5, 9, 2, 6]);
+@@ -18582,6 +18654,7 @@ mod tests {
+ 
+     #[test]
+     fn test_hip_mmvq_q4_k_moe_fused_byte_identical() {
++        let _guard = crate::test_sync::guard();
+         assert_fused_matches_per_expert_q4k(512, 8, &[7, 0, 7, 2, 3, 3, 6, 1]);
+     }
+ 
+@@ -18679,6 +18752,7 @@ mod tests {
+ 
+     #[test]
+     fn test_hip_mmvq_q4_k_moe_fused_devids_byte_identical() {
++        let _guard = crate::test_sync::guard();
+         assert_devids_matches_per_expert_q4k(512, 8, &[7, 0, 7, 2, 3, 3, 6, 1]);
+     }
+ 
+@@ -18686,6 +18760,7 @@ mod tests {
+     /// devids (base+stride) kernel.
+     #[test]
+     fn test_hip_mmvq_q4_k_moe_fused_devids_byte_identical_down_shape() {
++        let _guard = crate::test_sync::guard();
+         assert_devids_matches_per_expert_q4k(516, 2, &[7, 0, 7, 2, 3, 3, 6, 1]);
+     }
+ 
+@@ -18832,6 +18907,7 @@ mod tests {
+ 
+     #[test]
+     fn test_hip_mmvq_q4_k_moe_fused_devids_ptrtab_byte_identical() {
++        let _guard = crate::test_sync::guard();
+         assert_ptrtab_matches_per_expert_q4k(512, 8, &[7, 0, 7, 2, 3, 3, 6, 1]);
+     }
+ 
+@@ -18844,6 +18920,7 @@ mod tests {
+     /// decode step, n=516 covers its warp-uniform row >= n tail guard.
+     #[test]
+     fn test_hip_mmvq_q4_k_moe_fused_devids_ptrtab_byte_identical_down_shape() {
++        let _guard = crate::test_sync::guard();
+         assert_ptrtab_matches_per_expert_q4k(2048, 2, &[7, 0, 7, 2, 3, 3, 6, 1]);
+         assert_ptrtab_matches_per_expert_q4k(516, 2, &[7, 0, 7, 2, 3, 3, 6, 1]);
+     }
+@@ -18937,6 +19014,7 @@ mod tests {
+ 
+     #[test]
+     fn test_hip_mmvq_q6_k_moe_fused_devids_byte_identical() {
++        let _guard = crate::test_sync::guard();
+         assert_devids_matches_per_expert_q6k(256, 8, &[3, 1, 4, 1, 5, 9, 2, 6]);
+     }
+ 
+@@ -18944,6 +19022,7 @@ mod tests {
+     /// devids (base+stride) kernel.
+     #[test]
+     fn test_hip_mmvq_q6_k_moe_fused_devids_byte_identical_down_shape() {
++        let _guard = crate::test_sync::guard();
+         assert_devids_matches_per_expert_q6k(516, 2, &[3, 1, 4, 1, 5, 9, 2, 6]);
+     }
+ 
+@@ -18954,6 +19033,7 @@ mod tests {
+     /// n=200 case covers the row >= n group-tail guard.
+     #[test]
+     fn test_hip_mmvq_q6_k_moe_fused_devids_ptrtab_byte_identical_nb2() {
++        let _guard = crate::test_sync::guard();
+         assert_ptrtab_matches_per_expert_q6k(2048, 2, &[3, 1, 4, 1, 5, 9, 2, 6]);
+         assert_ptrtab_matches_per_expert_q6k(200, 2, &[7, 0, 9, 3]);
+     }
+@@ -19099,6 +19179,7 @@ mod tests {
+ 
+     #[test]
+     fn test_hip_mmvq_q6_k_moe_fused_devids_ptrtab_byte_identical() {
++        let _guard = crate::test_sync::guard();
+         assert_ptrtab_matches_per_expert_q6k(256, 8, &[3, 1, 4, 1, 5, 9, 2, 6]);
+     }
+ 
+@@ -19106,6 +19187,7 @@ mod tests {
+     /// down-shape test).
+     #[test]
+     fn test_hip_mmvq_q6_k_moe_fused_devids_ptrtab_byte_identical_down_shape() {
++        let _guard = crate::test_sync::guard();
+         assert_ptrtab_matches_per_expert_q6k(516, 2, &[3, 1, 4, 1, 5, 9, 2, 6]);
+     }
+ 
+@@ -19118,6 +19200,7 @@ mod tests {
+     /// scale round-trip or the per-32 grouping regresses, this test fails.
+     #[test]
+     fn test_hip_q8_1_activation_roundtrip_matches_ref() {
++        let _guard = crate::test_sync::guard();
+         // Deterministic input spanning a few 32-element blocks with varied
+         // magnitude so each block gets a distinct scale.
+         let act: Vec<f32> = (0..256)
+@@ -19165,6 +19248,7 @@ mod tests {
+     /// single d8 per 256 would differ from the Q8_1 oracle by >1e-2.
+     #[test]
+     fn test_hip_mmvq_q4_k_moe_q8_1_parity() {
++        let _guard = crate::test_sync::guard();
+         const NROWS: usize = 2048;
+         const NB: usize = 8;
+         let q4_blocks = build_test_q4_k_blocks_sized(NROWS, NB, 0.01);
+@@ -19233,6 +19317,7 @@ mod tests {
+     /// the two prefill rounding schemes are genuinely distinct (not a no-op).
+     #[test]
+     fn test_hip_mmq_lite_q4_k_prefill_m_gt_1_matches_q8_1_oracle() {
++        let _guard = crate::test_sync::guard();
+         const NROWS: usize = 2048; // n (output dim)
+         const NB: usize = 8; // k = NB*256 = 2048
+         const M: usize = 93; // real experts-dim activation column count
+@@ -19489,6 +19574,7 @@ mod tests {
+     /// 1e-5 (reduction-order-only drift).
+     #[test]
+     fn test_hip_q6_k_f32act_node80_shape_matches_cpu_oracle() {
++        let _guard = crate::test_sync::guard();
+         const NROWS: usize = 2048;
+         const NB: usize = 8;
+         let q6_blocks = build_test_q6_blocks_sized(NROWS, NB, 0.01);
+@@ -19557,6 +19643,7 @@ mod tests {
+     /// flagging that the Q8_1 activation parity work landed.
+     #[test]
+     fn test_hip_mmvq_q6_k_moe_reduction_plumbing() {
++        let _guard = crate::test_sync::guard();
+         const NROWS: usize = 2048;
+         const NB: usize = 8;
+         let q6_blocks = build_test_q6_blocks_sized(NROWS, NB, 0.01);
+@@ -19612,6 +19699,7 @@ mod tests {
+     /// test_hip_mmvq_q6_k_moe_reduction_plumbing).
+     #[test]
+     fn test_hip_mmvq_q6_k_large_n_bit_identical_lm_head_shape() {
++        let _guard = crate::test_sync::guard();
+         const NROWS: usize = 248320;
+         const NB: usize = 8; // k = 2048
+         let q6_blocks = build_test_q6_blocks_sized(NROWS, NB, 0.01);
+@@ -19649,6 +19737,7 @@ mod tests {
+     /// that the cooperative staging phases don't corrupt the valid rows.
+     #[test]
+     fn test_hip_mmvq_q6_k_large_n_bit_identical_tail() {
++        let _guard = crate::test_sync::guard();
+         const NROWS: usize = 2050; // 256 full blocks + 2-row tail block
+         const NB: usize = 8;
+         let q6_blocks = build_test_q6_blocks_sized(NROWS, NB, 0.01);
+@@ -19673,6 +19762,7 @@ mod tests {
+     /// nb > 8 where the lane-stride loop iterates more than once per lane.
+     #[test]
+     fn test_hip_mmvq_q6_k_large_n_bit_identical_nb_sweep() {
++        let _guard = crate::test_sync::guard();
+         for nb in [1usize, 4, 8, 12, 24] {
+             const NROWS: usize = 1024;
+             let q6_blocks = build_test_q6_blocks_sized(NROWS, nb, 0.01);
+@@ -19700,6 +19790,7 @@ mod tests {
+     /// order, and butterfly fold, so every output row must match to_bits.
+     #[test]
+     fn test_hip_mmvq_q6_k_large_n_bit_identical_dense_shapes() {
++        let _guard = crate::test_sync::guard();
+         const NB: usize = 8; // k = 2048
+         let input_f32: Vec<f32> = (0..(NB * QK_K))
+             .map(|i| ((i as f32) * 0.037).sin() * ((i % 11) as f32) * 0.5)
+@@ -19729,6 +19820,7 @@ mod tests {
+     /// match to_bits.
+     #[test]
+     fn test_hip_mmvq_q4_k_large_n_bit_identical_dense_shape() {
++        let _guard = crate::test_sync::guard();
+         const NROWS: usize = 4096;
+         const NB: usize = 8; // k = 2048
+         let q4_blocks = build_test_q4_k_blocks_sized(NROWS, NB, 0.01);
+@@ -19755,6 +19847,7 @@ mod tests {
+     /// that the cooperative staging phases don't corrupt the valid rows.
+     #[test]
+     fn test_hip_mmvq_q4_k_large_n_bit_identical_tail() {
++        let _guard = crate::test_sync::guard();
+         const NROWS: usize = 2050; // 256 full blocks + 2-row tail block
+         const NB: usize = 8;
+         let q4_blocks = build_test_q4_k_blocks_sized(NROWS, NB, 0.01);
+@@ -19779,6 +19872,7 @@ mod tests {
+     /// nb > 8 where the lane-stride loop iterates more than once per lane.
+     #[test]
+     fn test_hip_mmvq_q4_k_large_n_bit_identical_nb_sweep() {
++        let _guard = crate::test_sync::guard();
+         for nb in [1usize, 4, 8, 12, 24, 32] {
+             const NROWS: usize = 1024;
+             let q4_blocks = build_test_q4_k_blocks_sized(NROWS, nb, 0.01);
+@@ -19806,6 +19900,7 @@ mod tests {
+     /// Story 3's output-head tests; tolerances unchanged, not loosened).
+     #[test]
+     fn test_hip_q6_k_f32act_opt_matches_f32act() {
++        let _guard = crate::test_sync::guard();
+         const NROWS: usize = 40;
+         const NB: usize = 64;
+         let q6_blocks = build_test_q6_blocks_sized(NROWS, NB, 1e-5);
+@@ -19830,6 +19925,7 @@ mod tests {
+     /// so 1e-2 is a sub-1e-3 relative gate.
+     #[test]
+     fn test_hip_q6_k_f32act_opt_matches_cpu_oracle() {
++        let _guard = crate::test_sync::guard();
+         const NROWS: usize = 40;
+         const NB: usize = 64;
+         let q6_blocks = build_test_q6_blocks_sized(NROWS, NB, 0.01);
+@@ -19857,6 +19953,7 @@ mod tests {
+     /// 1e-5 absolute gate was calibrated on (see build_test_q6_blocks_sized).
+     #[test]
+     fn test_hip_q6_k_f32act_opt_matches_f32act_output_head() {
++        let _guard = crate::test_sync::guard();
+         const NROWS: usize = 248320;
+         const NB: usize = 16;
+         let q6_blocks = build_test_q6_blocks_sized(NROWS, NB, 5e-6);
+@@ -19880,6 +19977,7 @@ mod tests {
+     /// d_scale = 0.01 -> outputs O(10), so 1e-2 is a sub-1e-3 relative gate.
+     #[test]
+     fn test_hip_q6_k_f32act_opt_matches_cpu_oracle_output_head() {
++        let _guard = crate::test_sync::guard();
+         const NROWS: usize = 248320;
+         const NB: usize = 16;
+         let q6_blocks = build_test_q6_blocks_sized(NROWS, NB, 0.01);
+@@ -19911,6 +20009,7 @@ mod tests {
+     /// exceeds the 1e-5 absolute gate on noise, not numerics).
+     #[test]
+     fn test_hip_q6_k_f32act_opt_matches_f32act_ffn_down() {
++        let _guard = crate::test_sync::guard();
+         const NROWS: usize = 3584;
+         const NB: usize = 74;
+         let q6_blocks = build_test_q6_blocks_sized(NROWS, NB, 2e-6);
+@@ -19937,6 +20036,7 @@ mod tests {
+     /// exceeds the absolute 1e-2 gate on noise, not numerics).
+     #[test]
+     fn test_hip_q6_k_f32act_opt_matches_cpu_oracle_ffn_down() {
++        let _guard = crate::test_sync::guard();
+         const NROWS: usize = 3584;
+         const NB: usize = 74;
+         let q6_blocks = build_test_q6_blocks_sized(NROWS, NB, 2e-6);
+@@ -19963,6 +20063,7 @@ mod tests {
+     /// outputs O(10-20), same calibration rationale as the Q6_K test above.
+     #[test]
+     fn test_hip_q4_k_f32act_opt_matches_f32act() {
++        let _guard = crate::test_sync::guard();
+         const NROWS: usize = 40;
+         const NB: usize = 64;
+         let q4_blocks = build_test_q4_k_blocks_sized(NROWS, NB, 1e-5);
+@@ -19987,6 +20088,7 @@ mod tests {
+     /// so 1e-2 is a sub-1e-3 relative gate.
+     #[test]
+     fn test_hip_q4_k_f32act_opt_matches_cpu_oracle() {
++        let _guard = crate::test_sync::guard();
+         const NROWS: usize = 40;
+         const NB: usize = 64;
+         let q4_blocks = build_test_q4_k_blocks_sized(NROWS, NB, 0.01);
+@@ -20016,6 +20118,7 @@ mod tests {
+     /// calibration rationale as the small-shape test.
+     #[test]
+     fn test_hip_q4_k_f32act_opt_matches_f32act_dominant_bucket() {
++        let _guard = crate::test_sync::guard();
+         const NROWS: usize = 18944;
+         const NB: usize = 14;
+         let q4_blocks = build_test_q4_k_blocks_sized(NROWS, NB, 1e-5);
+@@ -20040,6 +20143,7 @@ mod tests {
+     /// relative gate.
+     #[test]
+     fn test_hip_q4_k_f32act_opt_matches_cpu_oracle_dominant_bucket() {
++        let _guard = crate::test_sync::guard();
+         const NROWS: usize = 18944;
+         const NB: usize = 14;
+         let q4_blocks = build_test_q4_k_blocks_sized(NROWS, NB, 0.01);
+@@ -20066,6 +20170,7 @@ mod tests {
+     /// 1e-5-gate calibration as the Q6_K output-head test.
+     #[test]
+     fn test_hip_q4_k_f32act_opt_matches_f32act_output_head() {
++        let _guard = crate::test_sync::guard();
+         const NROWS: usize = 248320;
+         const NB: usize = 16;
+         let q4_blocks = build_test_q4_k_blocks_sized(NROWS, NB, 5e-6);
+@@ -20089,6 +20194,7 @@ mod tests {
+     /// d_scale = 0.01 -> outputs O(10), so 1e-2 is a sub-1e-3 relative gate.
+     #[test]
+     fn test_hip_q4_k_f32act_opt_matches_cpu_oracle_output_head() {
++        let _guard = crate::test_sync::guard();
+         const NROWS: usize = 248320;
+         const NB: usize = 16;
+         let q4_blocks = build_test_q4_k_blocks_sized(NROWS, NB, 0.01);
+@@ -20289,6 +20395,7 @@ mod tests {
+     /// multi-block shape (40 rows, nb = 64 so the 16-lane stride iterates).
+     #[test]
+     fn test_hip_q4_0_f32act_matches_two_launch() {
++        let _guard = crate::test_sync::guard();
+         const NROWS: usize = 40;
+         const NB: usize = 64;
+         let q4_blocks = build_test_q4_0_blocks_sized(NROWS, NB, 1.0);
+@@ -20307,6 +20414,7 @@ mod tests {
+     /// relative gate.
+     #[test]
+     fn test_hip_q4_0_f32act_matches_cpu_oracle() {
++        let _guard = crate::test_sync::guard();
+         const NROWS: usize = 40;
+         const NB: usize = 64;
+         let q4_blocks = build_test_q4_0_blocks_sized(NROWS, NB, 0.01);
+@@ -20329,6 +20437,7 @@ mod tests {
+     /// small multi-block shape.
+     #[test]
+     fn test_hip_q4_0_f32act_opt_matches_two_launch() {
++        let _guard = crate::test_sync::guard();
+         const NROWS: usize = 40;
+         const NB: usize = 64;
+         let q4_blocks = build_test_q4_0_blocks_sized(NROWS, NB, 1.0);
+@@ -20346,6 +20455,7 @@ mod tests {
+     /// shape.  d_scale = 0.01 -> outputs O(10).
+     #[test]
+     fn test_hip_q4_0_f32act_opt_matches_cpu_oracle() {
++        let _guard = crate::test_sync::guard();
+         const NROWS: usize = 40;
+         const NB: usize = 64;
+         let q4_blocks = build_test_q4_0_blocks_sized(NROWS, NB, 0.01);
+@@ -20442,6 +20552,7 @@ mod tests {
+     /// rows-per-block tail — nb = 64 so the 16-lane stride iterates).
+     #[test]
+     fn test_hip_q5_0_f32act_opt_matches_f32act() {
++        let _guard = crate::test_sync::guard();
+         const NROWS: usize = 40;
+         const NB: usize = 64;
+         let q5_blocks = build_test_q5_0_blocks_sized(NROWS, NB, 1.1);
+@@ -20461,6 +20572,7 @@ mod tests {
+     /// quantize branch).
+     #[test]
+     fn test_hip_q5_0_f32act_opt_matches_f32act_qwen_buckets() {
++        let _guard = crate::test_sync::guard();
+         const NB: usize = 28; // k = 896
+         let input_f32: Vec<f32> = (0..(NB * quants::QK8_0))
+             .map(|i| {
+@@ -20487,6 +20599,7 @@ mod tests {
+     /// (17.3 KB shared).
+     #[test]
+     fn test_hip_q4_0_f32act_matches_two_launch_gemma_buckets() {
++        let _guard = crate::test_sync::guard();
+         for (nrows, nb) in [(15360usize, 120usize), (3840, 480)] {
+             let q4_blocks = build_test_q4_0_blocks_sized(nrows, nb, 1.0);
+             let input_f32: Vec<f32> = (0..(nb * quants::QK8_0))
+@@ -20520,6 +20633,7 @@ mod tests {
+     /// exercises the zero-amax edge the smooth sine input never produces).
+     #[test]
+     fn test_hip_q4_0_f32act_opt_matches_f32act_gemma_buckets() {
++        let _guard = crate::test_sync::guard();
+         for (nrows, nb) in [(15360usize, 120usize), (3840, 480), (40, 120)] {
+             let q4_blocks = build_test_q4_0_blocks_sized(nrows, nb, 1.0);
+             let input_f32: Vec<f32> = (0..(nb * quants::QK8_0))
+@@ -20547,6 +20661,7 @@ mod tests {
+     /// ffn_down bucket (n = 3840, k = 15360).  d_scale = 0.01.
+     #[test]
+     fn test_hip_q4_0_f32act_opt_matches_cpu_oracle_gemma_down() {
++        let _guard = crate::test_sync::guard();
+         const NROWS: usize = 3840;
+         const NB: usize = 480; // k = 15360
+         let q4_blocks = build_test_q4_0_blocks_sized(NROWS, NB, 0.01);
+@@ -20614,6 +20729,7 @@ mod tests {
+     /// Story-0 profile).
+     #[test]
+     fn test_hip_q4_1_gemv_matches_dequant_oracle() {
++        let _guard = crate::test_sync::guard();
+         for (n, k) in [(64usize, 2048usize), (3840, 15360)] {
+             let nb = k / quants::QK4_1;
+             let mut blocks = vec![
+@@ -20952,6 +21068,7 @@ mod tests {
+     /// replicates the separate kernels' float order exactly.
+     #[test]
+     fn test_hip_q4_k_f32act_glu_matches_separate_small() {
++        let _guard = crate::test_sync::guard();
+         const NROWS: usize = 40;
+         const NB: usize = 64;
+         let gate_blocks = build_test_q4_k_blocks_sized(NROWS, NB, 1e-5);
+@@ -20978,6 +21095,7 @@ mod tests {
+     /// split path with a PARTIAL warp: lanes 14..15 and 30..31 idle).
+     #[test]
+     fn test_hip_q4_k_f32act_glu_matches_separate_dominant_bucket() {
++        let _guard = crate::test_sync::guard();
+         const NROWS: usize = 18944;
+         const NB: usize = 14;
+         let gate_blocks = build_test_q4_k_blocks_sized(NROWS, NB, 1e-5);
+@@ -21004,6 +21122,7 @@ mod tests {
+     /// -> nb = 16, split path with a full warp).
+     #[test]
+     fn test_hip_q4_k_f32act_glu_matches_separate_ornith_bucket() {
++        let _guard = crate::test_sync::guard();
+         const NROWS: usize = 12288;
+         const NB: usize = 16;
+         let gate_blocks = build_test_q4_k_blocks_sized(NROWS, NB, 1e-5);
+@@ -21035,6 +21154,7 @@ mod tests {
+     /// sub-1e-2 relative gate on the fused output.
+     #[test]
+     fn test_hip_q4_k_f32act_glu_matches_cpu_oracle() {
++        let _guard = crate::test_sync::guard();
+         const NROWS: usize = 40;
+         const NB: usize = 64;
+         let gate_blocks = build_test_q4_k_blocks_sized(NROWS, NB, 1e-4);
+@@ -21066,6 +21186,7 @@ mod tests {
+     /// per-superblock warp walk iterates).
+     #[test]
+     fn test_hip_q6_k_f32act_glu_matches_separate_small() {
++        let _guard = crate::test_sync::guard();
+         const NROWS: usize = 40;
+         const NB: usize = 64;
+         let gate_blocks = build_test_q6_blocks_sized(NROWS, NB, 1e-5);
+@@ -21094,6 +21215,7 @@ mod tests {
+     /// in the same warp-walk regime as the decode path's Q6_K GEMVs).
+     #[test]
+     fn test_hip_q6_k_f32act_glu_matches_separate_nb16() {
++        let _guard = crate::test_sync::guard();
+         const NROWS: usize = 12288;
+         const NB: usize = 16;
+         let gate_blocks = build_test_q6_blocks_sized(NROWS, NB, 5e-6);
+@@ -21121,6 +21243,7 @@ mod tests {
+     /// -> sums O(3.6), products O(13), so 1e-2 is a sub-1e-2 relative gate.
+     #[test]
+     fn test_hip_q6_k_f32act_glu_matches_cpu_oracle() {
++        let _guard = crate::test_sync::guard();
+         const NROWS: usize = 40;
+         const NB: usize = 64;
+         let gate_blocks = build_test_q6_blocks_sized(NROWS, NB, 5e-5);
+@@ -21157,6 +21280,7 @@ mod tests {
+     /// test_hip_backend_fused_q4_0_glu.
+     #[test]
+     fn test_hip_backend_fused_q4_k_glu() {
++        let _guard = crate::test_sync::guard();
+         let k: i64 = 512; // multiple of QK_K so the Q4_K glu kernels apply
+         let n: i64 = 64;
+ 
+@@ -21283,6 +21407,7 @@ mod tests {
+     /// feature (Q4_K groups only fuse under opt-gemv).
+     #[test]
+     fn test_hip_backend_glu_fusion_requires_swiglu() {
++        let _guard = crate::test_sync::guard();
+         use crate::quants::{quantize_row_q4_0_ref, BlockQ4_0};
+ 
+         let k: i64 = 64; // must be a multiple of QK4_0 (32)
+@@ -21405,6 +21530,7 @@ mod tests {
+     /// test_hip_backend_fused_q4_k_glu.
+     #[test]
+     fn test_hip_backend_fused_q4_k_glu_silu_mul_chain() {
++        let _guard = crate::test_sync::guard();
+         let k: i64 = 512; // multiple of QK_K so the Q4_K glu kernels apply
+         let n: i64 = 64;
+ 
+@@ -21524,6 +21650,7 @@ mod tests {
+ 
+     #[test]
+     fn test_hip_backend_mul_mat_q4_0_f32() {
++        let _guard = crate::test_sync::guard();
+         let k = 32usize;
+         let n = 2usize;
+         let m = 3usize;
+@@ -21609,6 +21736,7 @@ mod tests {
+ 
+     #[test]
+     fn test_hip_backend_mul_mat_q4_1_f32() {
++        let _guard = crate::test_sync::guard();
+         let k = 32usize;
+         let n = 2usize;
+         let m = 3usize;
+@@ -21694,6 +21822,7 @@ mod tests {
+ 
+     #[test]
+     fn test_hip_backend_mul_mat_q8_0_f32() {
++        let _guard = crate::test_sync::guard();
+         let k = 32usize;
+         let n = 2usize;
+         let m = 3usize;
+@@ -21779,6 +21908,7 @@ mod tests {
+ 
+     #[test]
+     fn test_hip_backend_mul_mat_q5_0_f32() {
++        let _guard = crate::test_sync::guard();
+         let k = 32usize;
+         let n = 2usize;
+         let m = 3usize;
+@@ -21864,6 +21994,7 @@ mod tests {
+ 
+     #[test]
+     fn test_hip_backend_mul_mat_q5_1_f32() {
++        let _guard = crate::test_sync::guard();
+         let k = 32usize;
+         let n = 2usize;
+         let m = 3usize;
+@@ -21949,6 +22080,7 @@ mod tests {
+ 
+     #[test]
+     fn test_hip_backend_mul_mat_q4_k_f32() {
++        let _guard = crate::test_sync::guard();
+         let k = QK_K;
+         let n = 2usize;
+         let m = 3usize;
+@@ -22053,6 +22185,7 @@ mod tests {
+ 
+     #[test]
+     fn test_hip_backend_mul_mat_q5_k_f32() {
++        let _guard = crate::test_sync::guard();
+         let k = QK_K;
+         let n = 2usize;
+         let m = 3usize;
+@@ -22169,6 +22302,7 @@ mod tests {
+ 
+     #[test]
+     fn test_hip_backend_mul_mat_q6_k_f32() {
++        let _guard = crate::test_sync::guard();
+         let k = QK_K;
+         let n = 2usize;
+         let m = 3usize;
+@@ -22637,6 +22771,7 @@ mod tests {
+ 
+     #[test]
+     fn test_hip_backend_prefill_gemm_q4_k_matches_cpu_oracle() {
++        let _guard = crate::test_sync::guard();
+         // qwen2.5-7B FFN down-proj shape; m spans gate prefill step (5),
+         // a mid chunk (32) and a long prompt chunk (128).
+         let k = 3584usize;
+@@ -22650,6 +22785,7 @@ mod tests {
+ 
+     #[test]
+     fn test_hip_backend_prefill_gemm_q5_k_matches_cpu_oracle() {
++        let _guard = crate::test_sync::guard();
+         let k = 3584usize;
+         let n = 18944usize;
+         let (blocks, deq) = gen_q5_k_weights(n, k);
+@@ -22666,6 +22802,7 @@ mod tests {
+ 
+     #[test]
+     fn test_hip_backend_prefill_gemm_q6_k_matches_cpu_oracle() {
++        let _guard = crate::test_sync::guard();
+         let k = 3584usize;
+         let n = 18944usize;
+         let (blocks, deq) = gen_q6_k_weights(n, k);
+@@ -22694,6 +22831,7 @@ mod tests {
+ 
+     #[test]
+     fn test_hip_backend_prefill_gemm_q4_k_attn_v_shape() {
++        let _guard = crate::test_sync::guard();
+         let k = 3584usize;
+         let (blocks, deq) = gen_q4_k_weights(512, k);
+         prefill_gemm_parity_case(
+@@ -22709,6 +22847,7 @@ mod tests {
+ 
+     #[test]
+     fn test_hip_backend_prefill_gemm_q4_0_matches_cpu_oracle() {
++        let _guard = crate::test_sync::guard();
+         let k = 3584usize;
+         let n = 18944usize;
+         let nb = n * k / quants::QK4_0;
+@@ -22734,6 +22873,7 @@ mod tests {
+ 
+     #[test]
+     fn test_hip_backend_prefill_gemm_q5_0_matches_cpu_oracle() {
++        let _guard = crate::test_sync::guard();
+         let k = 3584usize;
+         let n = 18944usize;
+         let nb = n * k / quants::QK5_0;
+@@ -22760,6 +22900,7 @@ mod tests {
+ 
+     #[test]
+     fn test_hip_backend_prefill_gemm_q8_0_matches_cpu_oracle() {
++        let _guard = crate::test_sync::guard();
+         let k = 3584usize;
+         let n = 18944usize;
+         let nb = n * k / quants::QK8_0;
+@@ -22785,6 +22926,7 @@ mod tests {
+ 
+     #[test]
+     fn test_hip_backend_mul_mat_bf16_f32() {
++        let _guard = crate::test_sync::guard();
+         let k = 32usize;
+         let n = 2usize;
+         let m = 3usize;
+@@ -22870,6 +23012,7 @@ mod tests {
+ 
+     #[test]
+     fn test_hip_backend_mul_mat_vec_q4_k_f32() {
++        let _guard = crate::test_sync::guard();
+         let k = QK_K;
+         let n = 2usize;
+         let m = 1usize;
+@@ -22967,6 +23110,7 @@ mod tests {
+ 
+     #[test]
+     fn test_hip_backend_mul_mat_vec_q5_k_f32() {
++        let _guard = crate::test_sync::guard();
+         let k = QK_K;
+         let n = 2usize;
+         let m = 1usize;
+@@ -23076,6 +23220,7 @@ mod tests {
+ 
+     #[test]
+     fn test_hip_backend_mul_mat_vec_q6_k_f32() {
++        let _guard = crate::test_sync::guard();
+         let k = QK_K;
+         let n = 2usize;
+         let m = 1usize;
+@@ -23155,6 +23300,7 @@ mod tests {
+ 
+     #[test]
+     fn test_hip_backend_mul_mat_vec_q6_k_matches_cpu_graph_oracle() {
++        let _guard = crate::test_sync::guard();
+         let k = QK_K;
+         let n = 8usize;
+         let m = 1usize;
+@@ -23239,6 +23385,7 @@ mod tests {
+ 
+     #[test]
+     fn test_hip_backend_mul_mat_vec_q5_0_matches_cpu_graph_oracle() {
++        let _guard = crate::test_sync::guard();
+         let k = quants::QK5_0 * 8;
+         let n = 8usize;
+         let input_f32: Vec<f32> = (0..k)
+@@ -23279,6 +23426,7 @@ mod tests {
+ 
+     #[test]
+     fn test_hip_backend_mul_mat_vec_q4_0_matches_cpu_graph_oracle() {
++        let _guard = crate::test_sync::guard();
+         let k = quants::QK4_0 * 8;
+         let n = 8usize;
+         let input_f32: Vec<f32> = (0..k)
+@@ -23312,6 +23460,7 @@ mod tests {
+ 
+     #[test]
+     fn test_hip_backend_mul_mat_vec_q8_0_matches_cpu_graph_oracle() {
++        let _guard = crate::test_sync::guard();
+         let k = quants::QK8_0 * 8;
+         let n = 8usize;
+         let input_f32: Vec<f32> = (0..k)
+@@ -23345,6 +23494,7 @@ mod tests {
+ 
+     #[test]
+     fn test_hip_backend_mul_mat_vec_q5_0_qwen_qproj_shape_matches_cpu_graph_oracle() {
++        let _guard = crate::test_sync::guard();
+         let k = 896usize;
+         let n = 896usize;
+         assert_eq!(k % quants::QK5_0, 0);
+@@ -23387,6 +23537,7 @@ mod tests {
+ 
+     #[test]
+     fn test_hip_backend_mul_mat_vec_bf16_f32() {
++        let _guard = crate::test_sync::guard();
+         let k = 32usize;
+         let n = 2usize;
+         let m = 1usize;
+@@ -23458,6 +23609,7 @@ mod tests {
+ 
+     #[test]
+     fn test_hip_backend_flash_attn_ext_decode_f32_d512() {
++        let _guard = crate::test_sync::guard();
+         // Gemma-4 latent attention uses head dim 512.
+         let d_head: i64 = 512;
+         let n_head: i64 = 2;
+@@ -23673,6 +23825,7 @@ mod tests {
+ 
+     #[test]
+     fn test_hip_backend_flash_attn_ext_decode_f16_d256_gqa() {
++        let _guard = crate::test_sync::guard();
+         // Controls first: d=128 f16 (the shape every passing model uses) and
+         // d=256 f32 (same head dim, no f16 loads).
+         let (d128_diff, _) = run_flash_f16_case(128, 16, 2, 10, true);
+@@ -23705,6 +23858,7 @@ mod tests {
+ 
+     #[test]
+     fn test_hip_backend_l2_norm_strided_view_regression() {
++        let _guard = crate::test_sync::guard();
+         let mut ctx = GgmlContextState::new(0, false);
+         let parent = ctx.new_tensor_2d(GgmlType::F32, 1024, 20);
+         {
+@@ -23829,6 +23983,7 @@ mod tests {
+     // =========================================================================
+     #[test]
+     fn test_hip_backend_get_rows_f32_matches_cpu_oracle() {
++        let _guard = crate::test_sync::guard();
+         let nc = 8usize; // row width (small but > warp-reduction noise floor)
+         let nrows = 5usize; // src0 rows available for gathering
+         let n_ids = 4usize; // gather 4 rows (incl. duplicates + out-of-order)
+@@ -23926,6 +24081,7 @@ mod tests {
+     /// is preserved. A GPU-only turbo4 defect flips this ordering.
+     #[test]
+     fn test_hip_get_rows_turbo_dequant_matches_cpu_d128() {
++        let _guard = crate::test_sync::guard();
+         let nc = 128usize; // real qwen2.5-0.5b V row width (4 Turbo blocks)
+         let nrows = 8usize;
+         let n_ids = 8usize;
+@@ -24025,6 +24181,7 @@ mod tests {
+     /// host mirror, and every V-Turbo decode was garbage fleet-wide.
+     #[test]
+     fn test_hip_backend_get_rows_turbo3_matches_cpu_oracle() {
++        let _guard = crate::test_sync::guard();
+         let nc = 64usize; // two Turbo blocks per row
+         let nrows = 6usize;
+         let n_ids = 5usize;
+@@ -24125,6 +24282,7 @@ mod tests {
+     /// 2-byte cache as 4-byte f32), confirming it would have caught the bug.
+     #[test]
+     fn test_hip_f16_kv_set_rows_flash_readback_matches_written() {
++        let _guard = crate::test_sync::guard();
+         // GQA multi-slot decode shape so the test exercises: the K_F16 load
+         // (softmax over >1 KV slot actually depends on K·Q), the F16 cache row
+         // strides for n_head_kv>1, and multiple stored KV positions. d_head
+@@ -24330,6 +24488,7 @@ mod tests {
+     /// full reference magnitude, >> tolerance), confirming it catches the bug.
+     #[test]
+     fn test_hip_mul_mat_f16_src0_computes_on_gpu() {
++        let _guard = crate::test_sync::guard();
+         // src0 = [k, n] F16 "weight" (stands in for a contiguous F16 KV slab),
+         // src1 = [k, m] F32 activation. dst = [n, m] F32.
+         let k: i64 = 128;
+@@ -24467,6 +24626,7 @@ mod tests {
+     /// are written — the panic itself is the failing control.
+     #[test]
+     fn turbo_set_rows_gpu_matches_cpu() {
++        let _guard = crate::test_sync::guard();
+         use crate::turboquant::{quantize_row_to_vec, turbo_block_size};
+ 
+         let d_head: usize = 128; // 4 Turbo blocks of 32 elems
+@@ -24587,6 +24747,7 @@ mod tests {
+     /// the CPU `dequantize_row_q8_0` bit-for-bit.
+     #[test]
+     fn q8_0_set_rows_get_rows_gpu_matches_cpu() {
++        let _guard = crate::test_sync::guard();
+         use crate::quants::{dequantize_row_q8_0, quantize_row_q8_0_ref, BlockQ8_0, QK8_0};
+ 
+         let d_head: usize = 128; // 4 q8_0 blocks of 32 elems
+@@ -24754,6 +24915,7 @@ mod tests {
+     // =========================================================================
+     #[test]
+     fn test_hip_backend_get_rows_f32_expert_gather_batch_slices() {
++        let _guard = crate::test_sync::guard();
+         let nc = 1usize; // probs3 ne0 = 1 (scalar weight per expert)
+         let n_expert = 6usize; // src0 ne1
+         let n_tokens = 4usize; // src0 ne2 (batch dim) — the divergence axis
+@@ -24845,6 +25007,7 @@ mod tests {
+     /// Skips gracefully if the model file is not present at the standard path.
+     #[test]
+     fn test_hip_graph_replay_multi_step_coherence() {
++        let _guard = crate::test_sync::guard();
+         let model_path = "/home/feanor/Projects/models/Qwen2.5-0.5B.Q4_K_M.gguf";
+         if !std::path::Path::new(model_path).exists() {
+             eprintln!("[graph-replay-coherence] model not found at {model_path}, skipping");
+@@ -25063,6 +25226,7 @@ mod tests {
+     /// and therefore never touches the split-KV path at all).
+     #[test]
+     fn test_split_kv_attn_internal_graph_nongraph_coherence() {
++        let _guard = crate::test_sync::guard();
+         let model_path = "/home/feanor/Projects/models/Qwen2.5-0.5B.Q4_K_M.gguf";
+         if !std::path::Path::new(model_path).exists() {
+             eprintln!("[split-kv-coherence] model not found at {model_path}, skipping");
+@@ -25239,6 +25403,7 @@ mod tests {
+     /// tier case.
+     #[test]
+     fn test_pad_tier() {
++        let _guard = crate::test_sync::guard();
+         // n_ctx large enough that the cap never triggers.
+         let big_ctx = 4096;
+ 
+@@ -25314,6 +25479,7 @@ mod tests {
+     /// has a different node count and must be refused.
+     #[test]
+     fn test_try_update_in_place() {
++        let _guard = crate::test_sync::guard();
+         // GPU safety: skip if another process holds the device.
+         if let Ok(out) = std::process::Command::new("pgrep")
+             .arg("-fla")
+@@ -25419,6 +25585,7 @@ mod tests {
+     /// not a quality claim).
+     #[test]
+     fn qjl_ref_gpu_matches_cpu() {
++        let _guard = crate::test_sync::guard();
+         use crate::turboquant::{
+             ref_centroids, ref_fwht_unnorm, ref_layout, ref_proj_sign, ref_qjl_pack,
+             ref_qjl_quantize, ref_qjl_score,
+diff --git a/src/lib.rs b/src/lib.rs
+index 9fc409a..589cce1 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -197,3 +197,121 @@ pub mod bench_util;
+ /// producer half of the unified TUI architecture — pathseeker-monitor polls
+ /// `GET /telemetry`. Zero new crate deps.
+ pub mod telemetry;
++
++/// Test-only synchronization for cross-module process-global state
++/// (env vars the decode path reads, `model::set_n_gpu_layers`, dispatch
++/// counters) AND for the single physical HIP device's stream-capture
++/// exclusivity. `cargo test`'s default runner executes tests as threads in
++/// one process, and both classes of state are genuinely process/device
++/// wide, not per-test (t_74c4df84).
++///
++/// Two guards share one `RwLock`:
++///
++/// - `guard()` (write/exclusive): tests in `runner`, `backend_hip`, and
++///   `prefix_blocks` that mutate shared env vars or drive real HIP stream
++///   capture take this for their duration. Only one such test runs at a
++///   time, anywhere in the process.
++/// - `alloc_guard()` (read/shared): `HipBufferType::alloc_raw` (the single
++///   choke point for every real `hipMalloc`) takes this for the duration of
++///   the allocation call. HIP forbids `hipMalloc` while *any* stream on the
++///   device is mid-capture, device-wide, not just on the capturing stream —
++///   so any test that allocates device memory must wait out an in-progress
++///   capture on some other thread, even though it never touches capture
++///   state itself (`hipErrorStreamCaptureUnsupported` observed from
++///   `model::tests::test_from_loader_*`, which never took `guard()`,
++///   racing a guarded persistent-context test). Many allocating tests can
++///   still hold the read lock concurrently with each other — only an
++///   active writer excludes them.
++///
++/// The write side also resets `HIP_GRAPH_ARCH_DEFAULT`, `GRAPH_CACHE`, and
++/// `DECODE_CTX_CACHE` — those are `thread_local!`, and cargo test's thread
++/// pool reuses OS worker threads across *unrelated* tests. A guarded decode
++/// test that runs on an allowlisted arch leaves `HIP_GRAPH_ARCH_DEFAULT =
++/// true` on its worker thread after it returns; whichever test the pool
++/// schedules onto that same thread next — including a completely
++/// unguarded, HIP-graph-unaware op test — inherits that flag and can start
++/// issuing stream-capture-adjacent HIP calls it never intended to. Resetting
++/// these thread-locals both when the guard is acquired (so a guarded test
++/// never inherits stale state from an unguarded predecessor) and when it is
++/// released (so nothing inherits *this* test's state) closes that leak at
++/// its single source instead of auditing every call site that might touch
++/// it.
++#[cfg(test)]
++pub(crate) mod test_sync {
++    use std::cell::Cell;
++    #[cfg(feature = "hip")]
++    use std::sync::RwLockReadGuard;
++    use std::sync::{RwLock, RwLockWriteGuard};
++
++    static GLOBAL_STATE_LOCK: RwLock<()> = RwLock::new(());
++
++    thread_local! {
++        // std::sync::RwLock is not reentrant: a test holding the write
++        // guard that then allocates (constructing its own model before or
++        // around capture) must not also try to take the read lock, or it
++        // deadlocks against itself. Track write-ownership per thread so
++        // `alloc_guard()` can skip locking when this thread already holds
++        // exclusive access — it's already excluding every other thread.
++        static HOLDS_WRITE: Cell<bool> = const { Cell::new(false) };
++    }
++
++    #[cfg(feature = "hip")]
++    fn reset_thread_local_capture_state() {
++        crate::backend_hip::set_hip_graph_arch_default(false);
++        crate::runner::reset_decode_graph_caches();
++    }
++
++    #[cfg(not(feature = "hip"))]
++    fn reset_thread_local_capture_state() {}
++
++    /// `Owned` takes the real write lock and resets state on drop.
++    /// `Reentrant` is returned when this thread already holds the write
++    /// lock (e.g. a guarded test calling a helper that also calls
++    /// `guard()`, such as `with_env_var`) — `std::sync::RwLock::write` is
++    /// not reentrant, so a second `.write()` on the same thread would
++    /// deadlock. The outer `Owned` guard already excludes every other
++    /// thread and owns the reset-on-drop responsibility, so the inner
++    /// call is a no-op.
++    pub(crate) enum Guard {
++        Owned {
++            _lock: RwLockWriteGuard<'static, ()>,
++        },
++        Reentrant,
++    }
++
++    impl Drop for Guard {
++        fn drop(&mut self) {
++            if matches!(self, Guard::Owned { .. }) {
++                reset_thread_local_capture_state();
++                HOLDS_WRITE.with(|h| h.set(false));
++            }
++        }
++    }
++
++    pub(crate) fn guard() -> Guard {
++        if HOLDS_WRITE.with(|h| h.get()) {
++            return Guard::Reentrant;
++        }
++        let g = GLOBAL_STATE_LOCK
++            .write()
++            .unwrap_or_else(|poisoned| poisoned.into_inner());
++        HOLDS_WRITE.with(|h| h.set(true));
++        reset_thread_local_capture_state();
++        Guard::Owned { _lock: g }
++    }
++
++    /// Callers live exclusively in the HIP backend (alloc/free/dispatch
++    /// hooks), which only compiles with the `hip` feature — gate the same
++    /// way so non-hip test builds don't carry an unused fn.
++    #[cfg(feature = "hip")]
++    pub(crate) fn alloc_guard() -> Option<RwLockReadGuard<'static, ()>> {
++        if HOLDS_WRITE.with(|h| h.get()) {
++            return None;
++        }
++        Some(
++            GLOBAL_STATE_LOCK
++                .read()
++                .unwrap_or_else(|poisoned| poisoned.into_inner()),
++        )
++    }
++}
+diff --git a/src/prefix_blocks.rs b/src/prefix_blocks.rs
+index 3a0b9e4..b46340e 100644
+--- a/src/prefix_blocks.rs
++++ b/src/prefix_blocks.rs
+@@ -252,6 +252,7 @@ mod tests {
+ 
+     #[test]
+     fn reuse_plan_policy_arms() {
++        let _guard = crate::test_sync::guard();
+         let mut s = PrefixBlockStore::new();
+         let hist = toks(BS * 3 + 4); // 3 full blocks cached
+         s.retain(0, &hist);
+@@ -291,6 +292,7 @@ mod tests {
+ 
+     #[test]
+     fn block_reuse_never_exceeds_token_lcp() {
++        let _guard = crate::test_sync::guard();
+         // Subsumption property: block-granular n_past ≤ token-granular LCP
+         // for any divergence point (rounding down to a block boundary).
+         let mut s = PrefixBlockStore::new();
+@@ -312,8 +314,9 @@ mod tests {
+ 
+     #[test]
+     fn bogus_knob_inflates_past_true_match() {
+-        // Serialized via the env-mutating test convention (--test-threads=1
+-        // in the gate script); assert the knob's arithmetic here.
++        // Serialized via crate::test_sync::guard() (t_74c4df84) instead of
++        // requiring the whole suite to run with --test-threads=1.
++        let _guard = crate::test_sync::guard();
+         let mut s = PrefixBlockStore::new();
+         s.retain(0, &toks(BS * 3));
+         let mut p = toks(BS * 3 + 8);
+diff --git a/src/runner.rs b/src/runner.rs
+index 62ebbdf..258fbf0 100644
+--- a/src/runner.rs
++++ b/src/runner.rs
+@@ -4267,6 +4267,7 @@ mod tests {
+ 
+     #[test]
+     fn test_persistent_context_identity() {
++        let _guard = crate::test_sync::guard();
+         use crate::runner::{decode_step, KvSlot, SamplerChain};
+         use crate::sampling::SamplingParams;
+ 
+@@ -4485,6 +4486,7 @@ mod tests {
+     #[cfg(feature = "hip")]
+     #[test]
+     fn test_persistent_context_reuse_refills_logits_hip() {
++        let _guard = crate::test_sync::guard();
+         // Regression test (batch-3 Story 3 review): decode_step_pass moves the
+         // logits tensor's host data out of the context for the sampler.  Under
+         // LLAMA_RS_PERSISTENT_CTX that context is cached and REUSED by the next
+@@ -4595,6 +4597,7 @@ mod tests {
+     #[cfg(feature = "hip")]
+     #[test]
+     fn test_hip_build_ngl0_routes_cpu_reference_executor() {
++        let _guard = crate::test_sync::guard();
+         // P1 layer-2 regression (t_d4904288): a HIP-feature binary run at
+         // --n-gpu-layers 0 (pure-CPU forward) must execute through the CPU
+         // reference executor (compute::graph_compute), NOT the HIP scheduler.
+@@ -4689,6 +4692,7 @@ mod tests {
+     #[cfg(not(feature = "hip"))]
+     #[test]
+     fn test_persistent_context_reuse_cpu_forward_coherent() {
++        let _guard = crate::test_sync::guard();
+         // P1 regression (t_d4904288): the CPU-only forward path (no hip
+         // feature => flash_attn_enabled==false => NON-flash per-head attention)
+         // collapsed under default-on persistent decode-ctx reuse. Root cause:
+@@ -5024,6 +5028,7 @@ mod tests {
+ 
+     #[test]
+     fn persistent_ctx_reuse_denied_for_different_seq_id() {
++        let _guard = crate::test_sync::guard();
+         use std::sync::atomic::Ordering;
+ 
+         // Predicate level: a step carrying a different seq_id than the
+@@ -5187,6 +5192,7 @@ mod tests {
+ 
+     #[test]
+     fn prefix_cache_enabled_env() {
++        let _guard = crate::test_sync::guard();
+         // Opt-in: unset means OFF (unlike the default-on persistent ctx).
+         std::env::remove_var("LLAMA_RS_PREFIX_CACHE");
+         assert!(!super::prefix_cache_enabled(), "unset must default to off");
+@@ -5315,6 +5321,7 @@ mod tests {
+ 
+     #[test]
+     fn test_prefix_cache_byte_identical_continuation() {
++        let _guard = crate::test_sync::guard();
+         let model = prefix_test_model();
+         pin_prefix_test_env();
+ 
+@@ -5360,6 +5367,7 @@ mod tests {
+ 
+     #[test]
+     fn test_prefix_cache_first_token_mismatch_recomputes() {
++        let _guard = crate::test_sync::guard();
+         let model = prefix_test_model();
+         pin_prefix_test_env();
+ 
+@@ -5422,6 +5430,7 @@ mod tests {
+ 
+     #[test]
+     fn test_prefix_cache_n_ctx_boundary_behaves() {
++        let _guard = crate::test_sync::guard();
+         let model = prefix_test_model();
+         pin_prefix_test_env();
+ 

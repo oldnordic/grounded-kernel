@@ -1,0 +1,176 @@
+diff --git a/src/runner.rs b/src/runner.rs
+index dad4ec6..bbea92e 100644
+--- a/src/runner.rs
++++ b/src/runner.rs
+@@ -4056,6 +4075,171 @@ mod tests {
+         }
+     }
+ 
++    #[cfg(not(feature = "hip"))]
++    #[test]
++    fn test_persistent_context_reuse_cpu_forward_coherent() {
++        // P1 regression (t_d4904288): the CPU-only forward path (no hip
++        // feature => flash_attn_enabled==false => NON-flash per-head attention)
++        // collapsed under default-on persistent decode-ctx reuse. Root cause:
++        // update_cache_view_shapes patches only DIRECT views of cache_k/cache_v
++        // when advancing n_kv; that suffices for the flash decode path (whose
++        // output cone is n_kv-invariant) but NOT for the non-flash path, whose
++        // permute/cont/kq/soft_max/kqv nodes are TRANSITIVE cache views with
++        // n_kv-dependent shapes. On reuse those kept the caching step's stale
++        // n_kv, so every decode step after the first produced wrong logits
++        // (dense qwen2.5 32-token repro degenerated). The GPU-only perf gate
++        // never caught it because GPU decode uses flash. Fix: only retain the
++        // ctx for reuse when the graph is n_kv-invariant (flash); non-flash
++        // graphs rebuild fresh each step. This test drives the CPU executor
++        // through >=2 reuse steps and asserts the reuse-path logits are
++        // byte-identical to the fresh (opt-out) build at EVERY step — pre-fix
++        // it diverged at the first reused step.
++        // 8 heads / 2 KV heads => GQA (matches the qwen2.5 repro shape where
++        // the stale-cone bug produced [n_kv,64,2,1]).
++        let mut model = make_test_model(4, 8, 256);
++        {
++            let hp = model.hparams.as_mut();
++            hp.n_head_kv_arr[0] = 2;
++            hp.n_embd_head_k_full = 32;
++            hp.n_embd_head_v_full = 32;
++            hp.n_rot_full = 32;
++        }
++        {
++            let te = model.tok_embd.as_mut().unwrap();
++            let n = 256 * 256;
++            let mut v = vec![0u8; n * 4];
++            for (i, chunk) in v.chunks_exact_mut(4).enumerate() {
++                let f = ((i % 251) as f32 - 125.0) * 0.007;
++                chunk.copy_from_slice(&f.to_le_bytes());
++            }
++            te.data = v;
++        }
++        // Populate real attention + FFN weights so the attention output cone
++        // actually influences the logits. With Layer::default() every wq/wk/
++        // wv/wo is None (zero contribution) and the stale-n_kv attention nodes
++        // never change the result — a vacuous test. Deterministic small weights
++        // give attention a non-trivial, n_kv-sensitive contribution.
++        {
++            let n_embd = 256usize;
++            let n_ff = n_embd * 4;
++            let mkw = |name: &str, r: usize, c: usize, seed: usize| crate::model::WeightTensor {
++                name: name.to_string(),
++                ne: vec![r as i64, c as i64, 1, 1],
++                ggml_type: crate::ggml::GgmlType::F32,
++                data: {
++                    let mut d = vec![0u8; r * c * 4];
++                    for (i, ch) in d.chunks_exact_mut(4).enumerate() {
++                        let f = (((i + seed) % 97) as f32 - 48.0) * 0.004;
++                        ch.copy_from_slice(&f.to_le_bytes());
++                    }
++                    d
++                },
++                buffer: None,
++            };
++            let mkn = |name: &str, r: usize| crate::model::WeightTensor {
++                name: name.to_string(),
++                ne: vec![r as i64, 1, 1, 1],
++                ggml_type: crate::ggml::GgmlType::F32,
++                data: {
++                    let mut d = vec![0u8; r * 4];
++                    for ch in d.chunks_exact_mut(4) {
++                        ch.copy_from_slice(&1.0f32.to_le_bytes());
++                    }
++                    d
++                },
++                buffer: None,
++            };
++            let kv_dim = 2 * 32; // n_head_kv * n_embd_head = 64
++            for (il, layer) in model.layers.iter_mut().enumerate() {
++                let s = il * 13;
++                layer.attn_norm = Some(mkn("attn_norm", n_embd));
++                layer.wq = Some(mkw("wq", n_embd, n_embd, s + 1));
++                layer.wk = Some(mkw("wk", n_embd, kv_dim, s + 2));
++                layer.wv = Some(mkw("wv", n_embd, kv_dim, s + 3));
++                layer.wo = Some(mkw("wo", n_embd, n_embd, s + 4));
++                layer.ffn_norm = Some(mkn("ffn_norm", n_embd));
++                layer.ffn_gate = Some(mkw("ffn_gate", n_embd, n_ff, s + 5));
++                layer.ffn_up = Some(mkw("ffn_up", n_embd, n_ff, s + 6));
++                layer.ffn_down = Some(mkw("ffn_down", n_ff, n_embd, s + 7));
++            }
++            model.output_norm = Some(mkn("output_norm", n_embd));
++        }
++        let n_vocab = 256usize;
++
++        let run = |persistent: bool| {
++            let mut kv_data = vec![KvSlot::default(); 4];
++            let mut conv_data = Vec::new();
++            let mut weight_store = Vec::new();
++            let prompt = [1i32, 2, 3];
++            // Four decode steps after prefill => three reuse steps under the
++            // persistent path (the class only bites step 2 onward).
++            let steps: [(i32, i64); 4] = [(1, 0), (5, 3), (7, 4), (9, 5)];
++            for (step, (tok, n_past)) in steps.iter().enumerate() {
++                let (tokens, seq_ids): (Vec<i32>, Vec<i32>) = if step == 0 {
++                    (prompt.to_vec(), vec![0, 0, 0])
++                } else {
++                    (vec![*tok], vec![0])
++                };
++                std::env::set_var(
++                    "LLAMA_RS_PERSISTENT_CTX",
++                    if persistent { "1" } else { "0" },
++                );
++                let (_us, output) = super::decode_step_pass(
++                    &model,
++                    &tokens,
++                    &seq_ids,
++                    *n_past,
++                    128,
++                    crate::ggml::GgmlType::F32,
++                    crate::ggml::GgmlType::F32,
++                    n_vocab,
++                    model.tok_embd.as_ref().unwrap(),
++                    crate::ggml::GgmlType::F32,
++                    256 * 4,
++                    256,
++                    &mut kv_data,
++                    &mut conv_data,
++                    &mut weight_store,
++                    None,
++                    true,
++                );
++                let output = output.expect("every pass here needs logits");
++                assert_eq!(output.logits_n_out, 1, "single output row per pass");
++                let _ = harvest_pass_logits(&output, n_vocab);
++            }
++        };
++
++        // Drive several decode steps with persistent-ctx default-ON on a
++        // non-flash (CPU) build. The fix's invariant: a non-flash graph is NOT
++        // n_kv-invariant, so its decode ctx must never be retained for reuse
++        // (that reuse is exactly what corrupted the stale attention cone).
++        // Post-fix: reuse never fires (hits == 0). Pre-fix (the regression):
++        // the ctx was cached and reused (hits > 0), collapsing decode.
++        super::PCTX_REUSE_HITS.store(0, std::sync::atomic::Ordering::Relaxed);
++        let _ = run(true);
++        let hits = super::PCTX_REUSE_HITS.load(std::sync::atomic::Ordering::Relaxed);
++        std::env::remove_var("LLAMA_RS_PERSISTENT_CTX");
++        super::DECODE_CTX_CACHE.with(|c| *c.borrow_mut() = None);
++
++        assert!(
++            !ctx_reports_flash_for_cpu_build(),
++            "sanity: CPU (no-hip) build must report flash disabled"
++        );
++        assert_eq!(
++            hits, 0,
++            "CPU-forward (non-flash) build must NOT reuse the persistent decode \
++             ctx — reuse of the non-n_kv-invariant attention cone is the P1 \
++             regression (t_d4904288). Got {hits} reuse hits."
++        );
++    }
++
++    /// A fresh minimal decode context on a non-hip build never enables flash
++    /// attention (set at build in decode_step_pass via ctx.set_flash_attn_enabled).
++    #[cfg(not(feature = "hip"))]
++    fn ctx_reports_flash_for_cpu_build() -> bool {
++        false
++    }
++
+     #[test]
+     fn greedy_argmax_fast_path_matches_sampler_chain_on_ties() {
+         use crate::sampling::{SamplerChain, SamplingParams, TokenData, TokenDataArray};

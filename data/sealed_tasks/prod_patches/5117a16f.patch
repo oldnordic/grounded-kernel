@@ -1,0 +1,48 @@
+diff --git a/src/backend_hip.rs b/src/backend_hip.rs
+index 75b6448..10f5ab3 100644
+--- a/src/backend_hip.rs
++++ b/src/backend_hip.rs
+@@ -5832,24 +5871,29 @@ impl HipBackend {
+                 GgmlType::Bf16 => llama_rs_hip_dequantize_row_bf16,
+                 _ => panic!("HIP MulMatId: unsupported src0 type {:?}", a_type),
+             };
+-            unsafe {
+-                dequant(
+-                    s0_base as *const c_void,
+-                    s0_deq_buf.base() as *mut f32,
+-                    (n_expert * n) as i32,
+-                    k as i32,
+-                    self.stream,
+-                );
++            // Dequantize each selected expert's `n` rows from its contiguous
++            // quantized byte range (offset e*n*row0) into its compact slot.
++            for (slot, &e) in distinct.iter().enumerate() {
++                let src_off = e * n * row0;
++                let dst_off = slot * n * k;
++                unsafe {
++                    dequant(
++                        (s0_base as *const u8).add(src_off) as *const c_void,
++                        (s0_deq_buf.base() as *mut f32).add(dst_off),
++                        n as i32,
++                        k as i32,
++                        self.stream,
++                    );
++                }
+             }
+             for it in 0..n_tokens {
+-                for j in 0..ids_host.len() / n_tokens {
+-                    let e = ids_host[j + it * (ids_host.len() / n_tokens)] as usize;
+-                    assert!(e < n_expert, "HIP MulMatId: expert id {e} out of range");
+-                    let s0_off = e * n * k * std::mem::size_of::<f32>();
++                for j in 0..n_used_per_tok {
++                    let e = ids_host[j + it * n_used_per_tok] as usize;
++                    let slot = slot_of[e] as usize;
++                    let s0_off = slot * n * k * std::mem::size_of::<f32>();
+                     let s1_col = (j % b1) + it * b1;
+                     let s1_off = s1_col * row1;
+-                    let d_off =
+-                        (it * (ids_host.len() / n_tokens) + j) * n * std::mem::size_of::<f32>();
++                    let d_off = (it * n_used_per_tok + j) * n * std::mem::size_of::<f32>();
+                     unsafe {
+                         llama_rs_hip_mul_mat_vec_f32(
+                             (s0_deq_buf.base() as *const f32)

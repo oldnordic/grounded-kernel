@@ -1,0 +1,399 @@
+diff --git a/scripts/vdump_analyze.py b/scripts/vdump_analyze.py
+new file mode 100644
+index 0000000..e036657
+--- /dev/null
++++ b/scripts/vdump_analyze.py
+@@ -0,0 +1,139 @@
++#!/usr/bin/env python3
++"""t_c74d1679 V-f16 store-side dump analyzer.
++
++Parses LLAMA_RS_VDUMP records written by HipBackend::vdump_set_rows and
++verifies, per record (one SetRows dispatch into a cache_v* buffer):
++  (a) STORE CORRECTNESS: fp16(src_row_j) == dst_prefix[ids[j]]  (conversion +
++      offset) — for type_tag==1 (F16 dst); byte-identity for F32 dst.
++  (b) PREFIX STABILITY: rows [0..min(ids)) are byte-identical to the previous
++      record for the same layer (decode-append must never clobber earlier
++      positions).
++  (c) POINTER IDENTITY: dst_buf_ptr is stable per layer across steps (report
++      any re-binds).
++
++Record format (LE): u32 magic 0x56444D50, u32 name_len, name, i64 node_idx,
++u64 dst_buf_ptr, u64 dst_off, u32 type_tag, u32 n_rows, u32 src_row_bytes,
++u32 dst_row_bytes, n_rows*i64 ids, n_rows*src_row_bytes src, u32 n_prefix,
++n_prefix*dst_row_bytes prefix.
++"""
++import struct
++import sys
++from collections import defaultdict
++
++import numpy as np
++
++MAGIC = 0x56444D50
++
++
++def parse(path):
++    recs = []
++    with open(path, "rb") as f:
++        data = f.read()
++    off = 0
++    while off < len(data):
++        (magic,) = struct.unpack_from("<I", data, off)
++        assert magic == MAGIC, f"bad magic at {off:#x}: {magic:#x}"
++        off += 4
++        (nl,) = struct.unpack_from("<I", data, off)
++        off += 4
++        name = data[off : off + nl].decode()
++        off += nl
++        node_idx, ptr, dst_off, tag, n_rows, srb, drb = struct.unpack_from(
++            "<qQQIIII", data, off
++        )
++        off += 8 + 8 + 8 + 4 + 4 + 4 + 4
++        ids = list(struct.unpack_from(f"<{n_rows}q", data, off))
++        off += 8 * n_rows
++        src = np.frombuffer(data, dtype=np.uint8, count=n_rows * srb, offset=off)
++        off += n_rows * srb
++        (n_prefix,) = struct.unpack_from("<I", data, off)
++        off += 4
++        prefix = np.frombuffer(data, dtype=np.uint8, count=n_prefix * drb, offset=off)
++        off += n_prefix * drb
++        recs.append(
++            dict(
++                name=name,
++                node=node_idx,
++                ptr=ptr,
++                dst_off=dst_off,
++                tag=tag,
++                ids=ids,
++                src=src.reshape(n_rows, srb),
++                srb=srb,
++                drb=drb,
++                prefix=prefix.reshape(n_prefix, drb),
++            )
++        )
++    return recs
++
++
++def main(path):
++    recs = parse(path)
++    print(f"parsed {len(recs)} records")
++    by_layer = defaultdict(list)
++    for r in recs:
++        by_layer[r["name"]].append(r)
++
++    store_bad = 0
++    stab_bad = 0
++    for name, rs in sorted(by_layer.items()):
++        ptrs = {r["ptr"] for r in rs}
++        offs = {r["dst_off"] for r in rs}
++        print(f"\n== {name}: {len(rs)} records, ptr(s)={len(ptrs)} dst_off(s)={offs}")
++        if len(ptrs) > 1:
++            print(f"  !! POINTER REBIND: {[hex(p) for p in sorted(ptrs)]}")
++        prev = None
++        for ri, r in enumerate(rs):
++            ids = r["ids"]
++            drb = r["drb"]
++            # (a) store correctness: fp16(src f32 row) == dst row at id
++            if r["tag"] == 1:
++                src_f32 = r["src"].view(np.float32).reshape(len(ids), -1)
++                expect = src_f32.astype(np.float16).view(np.uint8).reshape(len(ids), -1)
++                # numpy pads nothing: f16 row bytes = ncols*2 == drb
++                if expect.shape[1] != drb:
++                    print(f"  !! rec{ri}: row width mismatch exp={expect.shape[1]} drb={drb}")
++                    continue
++                for j, idx in enumerate(ids):
++                    got = r["prefix"][idx]
++                    if not np.array_equal(got, expect[j]):
++                        diff = np.nonzero(got != expect[j])[0]
++                        store_bad += 1
++                        first = diff[0]
++                        gv = got.view(np.float16)
++                        ev = expect[j].view(np.float16)
++                        print(
++                            f"  !! STORE MISMATCH rec{ri} id={idx} "
++                            f"{len(diff)}/{drb} bytes differ, first byte off={first} "
++                            f"(elem {first//2}): got={gv[first//2]} exp={ev[first//2]}"
++                        )
++                        if store_bad > 5:
++                            break
++            elif r["tag"] == 0:
++                for j, idx in enumerate(ids):
++                    if not np.array_equal(r["prefix"][idx], r["src"][j]):
++                        store_bad += 1
++                        print(f"  !! STORE MISMATCH (f32) rec{ri} id={idx}")
++            # (b) prefix stability vs previous record
++            if prev is not None:
++                lo = min(min(ids), prev["prefix"].shape[0], r["prefix"].shape[0])
++                if lo > 0:
++                    a = prev["prefix"][:lo]
++                    b = r["prefix"][:lo]
++                    if not np.array_equal(a, b):
++                        rows = np.nonzero((a != b).any(axis=1))[0]
++                        stab_bad += 1
++                        first_row = rows[0]
++                        d = np.nonzero(a[first_row] != b[first_row])[0]
++                        print(
++                            f"  !! PREFIX CLOBBER rec{ri} (ids={ids[:3]}...): "
++                            f"{len(rows)} earlier rows changed vs rec{ri-1}; "
++                            f"first row={first_row} byte_off={d[0]} "
++                            f"abs_byte={first_row*drb + d[0]}"
++                        )
++            prev = r
++    print(f"\n=== SUMMARY: store mismatches={store_bad} prefix clobbers={stab_bad}")
++
++
++if __name__ == "__main__":
++    main(sys.argv[1])
+diff --git a/src/backend_hip.rs b/src/backend_hip.rs
+index 020e8a5..c0fff5f 100644
+--- a/src/backend_hip.rs
++++ b/src/backend_hip.rs
+@@ -4590,6 +4590,158 @@ impl HipBackend {
+     /// `src0` is the row source, `src1` is the index tensor, and `node_idx` is
+     /// a view of the destination (the KV cache).  Each row `i` of the source is
+     /// copied device-to-device into destination row `ids[i]`.
++    /// t_c74d1679 V-f16 store-side dump (LLAMA_RS_VDUMP=<path>): after a
++    /// SetRows dispatch into a `cache_v*` dst, sync the stream and DtoH the
++    /// F32 src rows + the FULL dst prefix [0..max_id] so the offline
++    /// analyzer can verify (a) fp16(src) == dst@ids (conversion + offset),
++    /// (b) prefix stability across decode steps (decode-append clobber),
++    /// (c) dst device-pointer identity vs the flash-attention read side.
++    /// Record format (little-endian): u32 magic 0x56444D50, u32 name_len,
++    /// name bytes, i64 node_idx, u64 dst_buf_ptr, u64 dst_off, u32 type_tag
++    /// (0=F32,1=F16,2/3/4=Turbo bits), u32 n_rows, u32 src_row_bytes,
++    /// u32 dst_row_bytes, n_rows*i64 ids, n_rows*src_row_bytes src,
++    /// u32 n_prefix, n_prefix*dst_row_bytes prefix.
++    #[allow(clippy::too_many_arguments)]
++    fn vdump_set_rows(
++        &self,
++        ctx: &GgmlContextState,
++        node_idx: i64,
++        dst_base: i64,
++        rows_buf: &Arc<dyn BackendBuffer>,
++        dst_buf: &Arc<dyn BackendBuffer>,
++        rows_off: usize,
++        dst_off: usize,
++        row_bytes: usize,
++        dst_row_bytes: usize,
++        nr: usize,
++        rows_ne: [i64; 4],
++        rows_nb: [usize; 4],
++        ids_base: i64,
++        ids_off: usize,
++        ids_nb: [usize; 4],
++        ids_ne: [i64; 4],
++        ids_type: GgmlType,
++        dst_type: GgmlType,
++    ) {
++        static VDUMP_PATH: OnceLock<Option<String>> = OnceLock::new();
++        let path = VDUMP_PATH.get_or_init(|| std::env::var("LLAMA_RS_VDUMP").ok());
++        let Some(path) = path else { return };
++        let Some(dst_t) = ctx.get_tensor(dst_base) else { return };
++        if !dst_t.name.starts_with("cache_v") {
++            return;
++        }
++        let name = dst_t.name.clone();
++        let Some(ids_t) = ctx.get_tensor(ids_base) else { return };
++        let ids_data: &[u8] = &ids_t.data;
++        // Collect (idx, src_offset) exactly as the dispatch loops compute them.
++        let mut entries: Vec<(i64, usize)> = Vec::new();
++        for i03 in 0..rows_ne[3].max(1) as usize {
++            for i02 in 0..rows_ne[2].max(1) as usize {
++                for i in 0..nr {
++                    let c_off = ids_off
++                        + i * ids_nb[0] as usize
++                        + (i02 % ids_ne[1].max(1) as usize) * ids_nb[1] as usize
++                        + (i03 % ids_ne[2].max(1) as usize) * ids_nb[2] as usize;
++                    if c_off + std::mem::size_of::<i64>() > ids_data.len() {
++                        return;
++                    }
++                    let idx = unsafe {
++                        if ids_type == GgmlType::I64 {
++                            *(ids_data.as_ptr().add(c_off) as *const i64)
++                        } else {
++                            *(ids_data.as_ptr().add(c_off) as *const i32) as i64
++                        }
++                    };
++                    let src_offset = rows_off
++                        + i * row_bytes
++                        + i02 * rows_nb[2] as usize
++                        + i03 * rows_nb[3] as usize;
++                    entries.push((idx, src_offset));
++                }
++            }
++        }
++        let Some(max_id) = entries.iter().map(|e| e.0).max() else { return };
++        if max_id < 0 || max_id > 1_000_000 {
++            return;
++        }
++        let n_prefix = (max_id + 1) as usize;
++        if dst_off + n_prefix * dst_row_bytes > dst_buf.size() {
++            return;
++        }
++        // Sync so the just-dispatched store is complete, then DtoH.
++        unsafe {
++            hip_result(hip_runtime_sys::hipStreamSynchronize(self.stream))
++                .expect("vdump stream sync failed");
++        }
++        let mut src_host = vec![0u8; entries.len() * row_bytes];
++        for (j, (_, so)) in entries.iter().enumerate() {
++            unsafe {
++                hip_result(hip_runtime_sys::hipMemcpyAsync(
++                    src_host[j * row_bytes..].as_mut_ptr() as *mut c_void,
++                    (rows_buf.base() as *const u8).add(*so) as *const c_void,
++                    row_bytes,
++                    hip_runtime_sys::hipMemcpyKind::hipMemcpyDeviceToHost,
++                    self.stream,
++                ))
++                .expect("vdump src DtoH failed");
++            }
++        }
++        let mut prefix = vec![0u8; n_prefix * dst_row_bytes];
++        unsafe {
++            hip_result(hip_runtime_sys::hipMemcpyAsync(
++                prefix.as_mut_ptr() as *mut c_void,
++                (dst_buf.base() as *const u8).add(dst_off) as *const c_void,
++                prefix.len(),
++                hip_runtime_sys::hipMemcpyKind::hipMemcpyDeviceToHost,
++                self.stream,
++            ))
++            .expect("vdump dst DtoH failed");
++            hip_result(hip_runtime_sys::hipStreamSynchronize(self.stream))
++                .expect("vdump stream sync 2 failed");
++        }
++        static VDUMP_LOCK: Mutex<()> = Mutex::new(());
++        let _g = VDUMP_LOCK.lock().unwrap();
++        use std::io::Write;
++        let mut f = std::fs::OpenOptions::new()
++            .create(true)
++            .append(true)
++            .open(path)
++            .expect("vdump open failed");
++        let type_tag: u32 = match dst_type {
++            GgmlType::F32 => 0,
++            GgmlType::F16 => 1,
++            GgmlType::Turbo2_0 => 2,
++            GgmlType::Turbo3_0 => 3,
++            GgmlType::Turbo4_0 => 4,
++            _ => 9,
++        };
++        f.write_all(&0x56444D50u32.to_le_bytes()).unwrap();
++        f.write_all(&(name.len() as u32).to_le_bytes()).unwrap();
++        f.write_all(name.as_bytes()).unwrap();
++        f.write_all(&node_idx.to_le_bytes()).unwrap();
++        f.write_all(&(dst_buf.base() as u64).to_le_bytes()).unwrap();
++        f.write_all(&(dst_off as u64).to_le_bytes()).unwrap();
++        f.write_all(&type_tag.to_le_bytes()).unwrap();
++        f.write_all(&(entries.len() as u32).to_le_bytes()).unwrap();
++        f.write_all(&(row_bytes as u32).to_le_bytes()).unwrap();
++        f.write_all(&(dst_row_bytes as u32).to_le_bytes()).unwrap();
++        for (idx, _) in &entries {
++            f.write_all(&idx.to_le_bytes()).unwrap();
++        }
++        f.write_all(&src_host).unwrap();
++        f.write_all(&(n_prefix as u32).to_le_bytes()).unwrap();
++        f.write_all(&prefix).unwrap();
++        eprintln!(
++            "[vdump] {} node={} nr={} max_id={} dst_buf={:?} dst_off={}",
++            name,
++            node_idx,
++            entries.len(),
++            max_id,
++            dst_buf.base(),
++            dst_off
++        );
++    }
++
+     fn compute_set_rows(&self, ctx: &mut GgmlContextState, node_idx: i64) {
+         let t = ctx.get_tensor(node_idx).expect("missing SetRows node");
+         let src0 = t.src[0];
+@@ -4845,6 +4997,26 @@ impl HipBackend {
+                     self.stream,
+                 );
+             }
++            self.vdump_set_rows(
++                ctx,
++                node_idx,
++                dst_base,
++                &rows_buf,
++                &dst_buf,
++                rows_off,
++                dst_off,
++                row_bytes,
++                dst_row_bytes as usize,
++                nr,
++                rows_ne,
++                rows_nb,
++                ids_base,
++                ids_off,
++                ids_nb,
++                ids_ne,
++                ids_type,
++                dst_type,
++            );
+             return;
+         }
+ 
+@@ -4902,6 +5074,26 @@ impl HipBackend {
+                 }
+             }
+         }
++        self.vdump_set_rows(
++            ctx,
++            node_idx,
++            dst_base,
++            &rows_buf,
++            &dst_buf,
++            rows_off,
++            dst_off,
++            row_bytes,
++            dst_row_bytes as usize,
++            nr,
++            rows_ne,
++            rows_nb,
++            ids_base,
++            ids_off,
++            ids_nb,
++            ids_ne,
++            ids_type,
++            dst_type,
++        );
+     }
+ 
+     /// B6-kernel-3: dispatch two paired KV SetRows nodes (per-layer K and V
+@@ -6327,6 +6519,36 @@ impl HipBackend {
+         };
+         let dst_buf = self.tensor_buffer_dst(ctx, node_idx, dst_bytes);
+ 
++        // t_c74d1679 (LLAMA_RS_VDUMP): log the device pointers + view offsets
++        // the flash read side actually uses, for identity comparison against
++        // the set_rows store-side dump (dst_buf + dst_off).
++        if std::env::var_os("LLAMA_RS_VDUMP").is_some() {
++            let (k_base, k_off) = crate::compute::resolve_view(ctx, src_k)
++                .map(|(b, o)| (b, o as i64))
++                .unwrap_or((-1, -1));
++            let (v_base, v_off) = crate::compute::resolve_view(ctx, src_v)
++                .map(|(b, o)| (b, o as i64))
++                .unwrap_or((-1, -1));
++            let k_name = ctx.get_tensor(src_k).map(|t| t.name.clone());
++            let v_name = ctx.get_tensor(src_v).map(|t| t.name.clone());
++            let v_meta = ctx.get_tensor(src_v).map(|t| (t.ne, t.nb, t.type_));
++            eprintln!(
++                "[vdump flash] node={} n_kv={} d_head={} k={:?}(base={} off={} buf={:?}) v={:?}(base={} off={} buf={:?}) v_meta={:?}",
++                node_idx,
++                n_kv,
++                d_head,
++                k_name,
++                k_base,
++                k_off,
++                k_buf.base(),
++                v_name,
++                v_base,
++                v_off,
++                v_buf.base(),
++                v_meta,
++            );
++        }
++
+         // n_kv padding (Change A, plus split-KV's own independent padding
+         // below).  When HIP graph capture/replay is active and a real mask is
+         // present, pad the kernel's `n_kv` argument via pad_tier so the

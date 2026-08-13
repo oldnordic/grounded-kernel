@@ -1,0 +1,434 @@
+diff --git a/PORT_STATUS.md b/PORT_STATUS.md
+index 2bf0d12..b0ed096 100644
+--- a/PORT_STATUS.md
++++ b/PORT_STATUS.md
+@@ -7891,3 +7891,47 @@ faithful port of `llama.cpp/src/models/seed-oss.cpp` (loader :3-43, graph
+   scans on the diff both 0.
+ - E2E parity: BLOCKED — no seed_oss GGUF locally. The runner arm is wired;
+   end-to-end logits comparison against llama.cpp needs the model file.
++
++## Slice 46 (2026-07-12): RND1 — faithful port (rnd1.cpp)
++
++Replaced the `standard_rms_transformer` delegate for RND1 with a faithful
++port of `llama.cpp/src/models/rnd1.cpp` (hparams :3-14, loader :16-58,
++graph :64-177). RND1 is a Qwen3Moe AR model converted to a diffusion model
++(rnd1.cpp:64).
++
++- `model.rs`: rnd1 hparams block in from_loader — n_ff_exp optional (:4),
++  n_expert/n_expert_used required (upstream throws :44-49; the port errors
++  in the hparams block like qwen3moe), expert_weights_scale optional
++  (consumed at :147), and `causal_attn = false` set unconditionally (:13 —
++  the first arch in the port to record this; at graph level the shared
++  zero-init "kq_mask" input is all-allowed = bidirectional, same convention
++  as build_gemma_embedding_graph). `load_rnd1_weights` (:16-58) — the
++  loader body is IDENTICAL to qwen3moe's (verified by diffing the two
++  upstream files): tok_embd tie fallback (:23-27), create_tensor_qkv
++  flags=0 (:34), wo weight only (:35), per-head attn_k_norm/attn_q_norm
++  (:37-38), ffn_norm (:40), router + MoE trio (:42,54-56). Wired into
++  from_loader + from_gguf dispatch (both "implemented:" strings + doc
++  comment updated).
++- `models/part4.rs`: `build_rnd1_graph` (:64-177) — same skeleton as
++  build_qwen3_moe_graph with three faithful deltas: (1) NON-CAUSAL
++  attention, NO KV cache (build_attn_inp_no_cache, :80) — no *_graph_kv
++  runner variant exists for this arch (a no-cache diffusion model has
++  nothing to cache); (2) kq_scale = 1/sqrt(n_embd_head) UNCONDITIONALLY
++  (:123); (3) asserts n_embd_head_v == n_embd_head_k == n_rot (:68-69).
++  Q/K norms before rope (:99,108), MoE FFN SOFTMAX/norm_w/weights_scale
++  (:138-149).
++- Tests (4 new): loader fixture populates fields (incl. causal_attn=false
++  assert) + tie fallback + zero-expert error (TDD — watched all 3 fail
++  "not yet supported" before implementing);
++  `test_rnd1_graph_executes_moe_diffusion_path` pins per-layer
++  Mul(RmsNorm, q/k-norm leaf) feeding Rope, the live router chain
++  (MulMat -> SoftMax -> Argsort DESC), NO cache_k_/cache_v_ leaves
++  anywhere, and executes the full forward (unnamed inp_embd/inp_pos filled
++  by id; kq_mask left zero-init = non-causal) with finite non-zero logits.
++- Verified: `cargo test --release --lib -j 4 -- --test-threads=1` ->
++  1001 passed / 0 failed (997 + 4 new); `cargo fmt --all -- --check`
++  clean; `cargo build --release -j 4 --bins --examples` 0 warnings;
++  banned/allow scans on the diff both 0.
++- E2E parity: BLOCKED — no rnd1 GGUF locally, and no runner arm by design
++  (non-causal no-cache diffusion model; the AR KV runner does not apply).
++  Graph-level execution is covered by the fixture test above.
+diff --git a/src/model.rs b/src/model.rs
+index 0fb873b..0232281 100644
+--- a/src/model.rs
++++ b/src/model.rs
+@@ -1138,6 +1138,49 @@ impl LlamaModel {
+             }
+         }
+ 
++        // RND1 arch-specific hparams (llama.cpp/src/models/rnd1.cpp:3-14 +
++        // the generic expert reads in llama_model::load_hparams). RND1 is a
++        // Qwen3Moe AR model converted to a diffusion model (rnd1.cpp:64):
++        // - n_ff_exp from EXPERT_FEED_FORWARD_LENGTH, optional (:4) — the
++        //   graph falls back to n_ff / n_expert_used when 0 (:52).
++        // - n_expert / n_expert_used REQUIRED: upstream throws in
++        //   load_arch_tensors when either is 0 (:44-49). Erroring here, in
++        //   the hparams block, keeps the failure before any tensor read
++        //   (same shape as the qwen3moe block above).
++        // - f_norm_rms_eps is read generically above (same key as :5).
++        // - expert_weights_scale optional (consumed by build_moe_ffn's
++        //   w_scale, rnd1.cpp:147).
++        // - causal_attn = false UNCONDITIONALLY (:13) — non-causal
++        //   attention for diffusion. At this port's graph-builder level the
++        //   shared mask input is zero-initialized (all-allowed =
++        //   bidirectional), so the topology matches; the field records the
++        //   upstream setting faithfully.
++        if loader.arch == crate::arch::LlmArch::Rnd1 {
++            hparams.n_ff_exp = loader
++                .get_key_u32(&key(LlmKv::ExpertFeedForwardLength))
++                .unwrap_or(0);
++            hparams.n_expert = loader.get_key_u32(&key(LlmKv::ExpertCount)).unwrap_or(0);
++            hparams.n_expert_used = loader
++                .get_key_u32(&key(LlmKv::ExpertUsedCount))
++                .unwrap_or(0);
++            hparams.expert_weights_scale = loader
++                .get_key_f32(&key(LlmKv::ExpertWeightsScale))
++                .unwrap_or(0.0);
++            if hparams.n_expert == 0 {
++                return Err(std::io::Error::new(
++                    std::io::ErrorKind::InvalidData,
++                    "from_loader: rnd1 requires n_expert > 0 (rnd1.cpp:44-46)",
++                ));
++            }
++            if hparams.n_expert_used == 0 {
++                return Err(std::io::Error::new(
++                    std::io::ErrorKind::InvalidData,
++                    "from_loader: rnd1 requires n_expert_used > 0 (rnd1.cpp:47-49)",
++                ));
++            }
++            hparams.causal_attn = false;
++        }
++
+         // LFM2-MoE arch-specific hparams (llama.cpp/src/models/lfm2moe.cpp:
+         // 6-15):
+         // - n_shortconv_l_cache REQUIRED (:6 — upstream get_key with no
+@@ -1610,11 +1653,12 @@ impl LlamaModel {
+             crate::arch::LlmArch::Openelm => Self::load_openelm_weights(loader)?,
+             crate::arch::LlmArch::Granite => Self::load_granite_weights(loader)?,
+             crate::arch::LlmArch::SeedOss => Self::load_seed_oss_weights(loader)?,
++            crate::arch::LlmArch::Rnd1 => Self::load_rnd1_weights(loader)?,
+             _ => {
+                 return Err(std::io::Error::new(
+                     std::io::ErrorKind::InvalidData,
+                     format!(
+-                        "from_loader: architecture '{}' not yet supported (implemented: LLAMA, Qwen, Qwen2, Gptneox, Gpt2, Falcon, Bloom, Mpt, Phi2, Stablelm, Gemma2, Cohere2, Qwen3, Qwen3moe, Lfm2moe, Qwen35, Qwen35moe, Step35, Ernie45, Ernie45moe, Olmo2, Glm4, Exaone, Gemma3, Gemma4, Phi3, Gemma, Smollm3, Arcee, Openelm, Granite, SeedOss)",
++                        "from_loader: architecture '{}' not yet supported (implemented: LLAMA, Qwen, Qwen2, Gptneox, Gpt2, Falcon, Bloom, Mpt, Phi2, Stablelm, Gemma2, Cohere2, Qwen3, Qwen3moe, Lfm2moe, Qwen35, Qwen35moe, Step35, Ernie45, Ernie45moe, Olmo2, Glm4, Exaone, Gemma3, Gemma4, Phi3, Gemma, Smollm3, Arcee, Openelm, Granite, SeedOss, Rnd1)",
+                         loader.arch_name
+                     ),
+                 ));
+@@ -2749,6 +2793,99 @@ impl LlamaModel {
+         Ok(model)
+     }
+ 
++    // RND1 weight loader — translated from
++    // llama.cpp/src/models/rnd1.cpp:16-58 (`load_arch_tensors`). The loader
++    // body is IDENTICAL to qwen3moe's (verified by diffing the two upstream
++    // files; rnd1.cpp:64 documents RND1 as a Qwen3Moe conversion): tok_embd
++    // + output_norm required, output.weight NOT_REQUIRED with the tok_embd
++    // tie fallback (:23-27). Per layer, all required: attn_norm (:32), QKV
++    // via create_tensor_qkv (flags=0, :34 — fused attn_qkv preferred, else
++    // separate wq/wk/wv; no QKV biases on this arch), wo (:35 — weight
++    // only), per-head attn_k_norm/attn_q_norm ({n_embd_head_k}, :37-38),
++    // ffn_norm (:40), router ffn_gate_inp (:42), and the three expert
++    // matrices ffn_gate_exps/ffn_down_exps/ffn_up_exps (:54-56). The
++    // n_expert > 0 / n_expert_used > 0 throws (:44-49) live in
++    // from_loader's rnd1 hparams block. n_layer from `rnd1.block_count`.
++    fn load_rnd1_weights(loader: &crate::model_loader::ModelLoader) -> std::io::Result<Self> {
++        use crate::arch::LlmTensor;
++
++        let get =
++            |role: LlmTensor, suffix: &str, bid: i32| -> std::io::Result<Option<WeightTensor>> {
++                match loader.resolve_weight(role, suffix, bid, -1) {
++                    None => Ok(None),
++                    Some(tw) => {
++                        let data = loader.read_tensor_bytes(tw)?;
++                        Ok(Some(WeightTensor {
++                            name: tw.name.clone(),
++                            ne: tw.ne.clone(),
++                            ggml_type: tw.ggml_type,
++                            data,
++                        }))
++                    }
++                }
++            };
++
++        let need = |role: LlmTensor, suffix: &str, bid: i32| -> std::io::Result<WeightTensor> {
++            get(role, suffix, bid)?.ok_or_else(|| {
++                let name = crate::arch::LlmTn::new(loader.arch).build(role, Some(suffix), bid, -1);
++                std::io::Error::new(
++                    std::io::ErrorKind::InvalidData,
++                    format!("missing required tensor '{}'", name),
++                )
++            })
++        };
++
++        let mut model = LlamaModel::default();
++        model.arch = loader.arch;
++        model.name = loader.arch_name.clone();
++
++        model.tok_embd = Some(need(LlmTensor::TokenEmbd, "weight", -1)?);
++        model.output_norm = Some(need(LlmTensor::OutputNorm, "weight", -1)?);
++        // output.weight optional; absent -> tie to tok_embd (rnd1.cpp:23-27).
++        model.output = match get(LlmTensor::Output, "weight", -1)? {
++            Some(w) => Some(w),
++            None => Some(need(LlmTensor::TokenEmbd, "weight", -1)?),
++        };
++
++        let block_count_key = format!("{}.block_count", loader.arch_name);
++        let n_layer = loader.get_key_u32(&block_count_key).unwrap_or(0) as usize;
++        let mut layers = Vec::with_capacity(n_layer);
++        for i in 0..n_layer {
++            let bid = i as i32;
++            let mut layer = Layer::default();
++            layer.attn_norm = Some(need(LlmTensor::AttnNorm, "weight", bid)?);
++            // create_tensor_qkv flags=0 (rnd1.cpp:34): fused attn_qkv
++            // preferred; else separate wq/wk/wv required. Biases are
++            // NOT_REQUIRED — real RND1 GGUFs ship none.
++            if let Some(wqkv) = get(LlmTensor::AttnQkv, "weight", bid)? {
++                layer.wqkv = Some(wqkv);
++                layer.wqkv_b = get(LlmTensor::AttnQkv, "bias", bid)?;
++            } else {
++                layer.wq = Some(need(LlmTensor::AttnQ, "weight", bid)?);
++                layer.wk = Some(need(LlmTensor::AttnK, "weight", bid)?);
++                layer.wv = Some(need(LlmTensor::AttnV, "weight", bid)?);
++                layer.wq_b = get(LlmTensor::AttnQ, "bias", bid)?;
++                layer.wk_b = get(LlmTensor::AttnK, "bias", bid)?;
++                layer.wv_b = get(LlmTensor::AttnV, "bias", bid)?;
++            }
++            // wo weight only (rnd1.cpp:35) — the loader never creates wo_b.
++            layer.wo = Some(need(LlmTensor::AttnOut, "weight", bid)?);
++            // Per-head Q/K RMS norms (rnd1.cpp:37-38).
++            layer.attn_k_norm = Some(need(LlmTensor::AttnKNorm, "weight", bid)?);
++            layer.attn_q_norm = Some(need(LlmTensor::AttnQNorm, "weight", bid)?);
++            layer.ffn_norm = Some(need(LlmTensor::FfnNorm, "weight", bid)?);
++            // Router + expert matrices (rnd1.cpp:42,54-56).
++            layer.ffn_gate_inp = Some(need(LlmTensor::FfnGateInp, "weight", bid)?);
++            layer.ffn_gate_exps = Some(need(LlmTensor::FfnGateExps, "weight", bid)?);
++            layer.ffn_down_exps = Some(need(LlmTensor::FfnDownExps, "weight", bid)?);
++            layer.ffn_up_exps = Some(need(LlmTensor::FfnUpExps, "weight", bid)?);
++            layers.push(layer);
++        }
++        model.layers = layers;
++
++        Ok(model)
++    }
++
+     // LFM2-MoE weight loader — translated from
+     // llama.cpp/src/models/lfm2moe.cpp:23-76 (`load_arch_tensors`).
+     // Globals: tok_embd required; output_norm loads from
+@@ -4763,7 +4900,7 @@ impl LlamaModel {
+     /// Routes LLAMA, Qwen, Qwen2, Gptneox, Gpt2, Falcon, Bloom, Mpt, Phi2,
+     /// Stablelm, Gemma2, Cohere2, Qwen3, Qwen3moe, Olmo2, Glm4, Exaone,
+     /// Gemma3, Gemma4,
+-    /// Phi3, Gemma, Smollm3, Arcee, Openelm, Granite and SeedOss to
++    /// Phi3, Gemma, Smollm3, Arcee, Openelm, Granite, SeedOss and Rnd1 to
+     /// `from_loader`;
+     /// other architectures are rejected here with a clear error rather than a
+     /// confusing "missing required tensor" from a role that arch names
+@@ -4803,12 +4940,13 @@ impl LlamaModel {
+             | crate::arch::LlmArch::Step35
+             | crate::arch::LlmArch::Ernie45
+             | crate::arch::LlmArch::Ernie45Moe
+-            | crate::arch::LlmArch::SeedOss => {}
++            | crate::arch::LlmArch::SeedOss
++            | crate::arch::LlmArch::Rnd1 => {}
+             _ => {
+                 return Err(std::io::Error::new(
+                     std::io::ErrorKind::InvalidData,
+                     format!(
+-                        "from_gguf: unsupported architecture '{}' (implemented: LLAMA, Qwen, Qwen2, Gptneox, Gpt2, Falcon, Bloom, Mpt, Phi2, Stablelm, Gemma2, Cohere2, Qwen3, Qwen3moe, Lfm2moe, Qwen35, Qwen35moe, Step35, Ernie45, Ernie45moe, Olmo2, Glm4, Exaone, Gemma3, Gemma4, Phi3, Gemma, Smollm3, Arcee, Openelm, Granite, SeedOss; extend from_loader per-arch first)",
++                        "from_gguf: unsupported architecture '{}' (implemented: LLAMA, Qwen, Qwen2, Gptneox, Gpt2, Falcon, Bloom, Mpt, Phi2, Stablelm, Gemma2, Cohere2, Qwen3, Qwen3moe, Lfm2moe, Qwen35, Qwen35moe, Step35, Ernie45, Ernie45moe, Olmo2, Glm4, Exaone, Gemma3, Gemma4, Phi3, Gemma, Smollm3, Arcee, Openelm, Granite, SeedOss, Rnd1; extend from_loader per-arch first)",
+                         loader.arch_name
+                     ),
+                 ));
+diff --git a/src/models/part4.rs b/src/models/part4.rs
+index c8a8893..6c4f13d 100644
+--- a/src/models/part4.rs
++++ b/src/models/part4.rs
+@@ -1198,7 +1198,23 @@ pub fn build_seed_oss_graph(
+     super::build_out_ids_gather(ctx, logits, n_tokens, n_outputs)
+ }
+ 
+-// RND1: src/models/rnd1.cpp - RMS
++// RND1: src/models/rnd1.cpp:64-177 — a Qwen3Moe AR model converted to a
++// diffusion model (rnd1.cpp:64). Same skeleton as build_qwen3_moe_graph
++// (pre-attn norm, per-head Q/K norms BEFORE RoPE, MoE FFN with SOFTMAX
++// gating + norm_w=true + expert_weights_scale) with three deltas:
++// 1. NON-CAUSAL attention with NO KV cache (build_attn_inp_no_cache,
++//    rnd1.cpp:80; causal_attn=false set at load, :13). At this port's
++//    graph-builder level the shared "kq_mask" input is zero-initialized
++//    (all-allowed = bidirectional), so the topology matches — same
++//    convention as build_gemma_embedding_graph. NO *_graph_kv runner
++//    variant: a no-cache diffusion model has nothing to cache.
++// 2. kq_scale = 1/sqrt(n_embd_head) UNCONDITIONALLY (rnd1.cpp:123) — no
++//    f_attention_scale conditional.
++// 3. Upstream asserts n_embd_head_v == n_embd_head_k == n_rot (:68-69).
++// Per layer (:84-160): attn_norm RMS (:88-90) -> QKV via build_qkv (:96-97)
++// -> Q norm (:99) -> rope (:102-106), K norm (:108) -> rope (:111-115) ->
++// attention (:121-123) -> residual (:129) -> ffn_norm (:133-136) -> MoE
++// FFN (:138-149) -> residual (:153). Output norm + lm_head (:163-173).
+ pub fn build_rnd1_graph(
+     ctx: &mut GgmlContextState,
+     model: &LlamaModel,
+@@ -1206,7 +1222,158 @@ pub fn build_rnd1_graph(
+     n_outputs: i64,
+     n_vocab: i64,
+ ) -> i64 {
+-    let logits = standard_rms_transformer(ctx, model, n_tokens, n_vocab);
++    let hp = &model.hparams;
++    let a = extract_hp(hp);
++
++    // rnd1.cpp:68-69 (asserted once at graph construction, layer-0 dims).
++    let n_embd_head_k = hp.n_embd_head_k(0) as i64;
++    assert_eq!(
++        a.n_embd_head, n_embd_head_k,
++        "rnd1: n_embd_head_k != n_embd_head_v (rnd1.cpp:68)"
++    );
++    assert_eq!(
++        a.n_embd_head, a.n_rot,
++        "rnd1: n_embd_head != n_rot (rnd1.cpp:69) — partial rotary is not \
++         supported by this arch"
++    );
++
++    let inp_l = ctx.new_tensor_2d(GgmlType::F32, a.n_embd, n_tokens);
++    let inp_pos = ctx.new_tensor_1d(GgmlType::I32, n_tokens);
++    let mut current = inp_l;
++
++    for il in 0..a.n_layer as usize {
++        // Pre-attention norm — rnd1.cpp:88-90
++        let cur_norm = ctx.rms_norm(current, a.norm_eps);
++        let cur_norm = super::bind_norm(
++            ctx,
++            model.layers.get(il).and_then(|l| l.attn_norm.as_ref()),
++            cur_norm,
++        );
++
++        // Q/K/V via build_qkv (rnd1.cpp:96-97); no QKV biases
++        // (create_tensor_qkv flags=0, rnd1.cpp:34).
++        let q_w = super::bind_weight(
++            ctx,
++            model.layers[il].wq.as_ref(),
++            a.n_embd,
++            a.n_embd_head * a.n_head,
++        );
++        let k_w = super::bind_weight(
++            ctx,
++            model.layers[il].wk.as_ref(),
++            a.n_embd,
++            a.n_embd_head * a.n_head_kv,
++        );
++        let v_w = super::bind_weight(
++            ctx,
++            model.layers[il].wv.as_ref(),
++            a.n_embd,
++            a.n_embd_head * a.n_head_kv,
++        );
++
++        let q = ctx.mul_mat(q_w, cur_norm);
++        let k = ctx.mul_mat(k_w, cur_norm);
++        let v = ctx.mul_mat(v_w, cur_norm);
++
++        let q_r = ctx.reshape_3d(q, a.n_embd_head, a.n_head, n_tokens);
++        let k_r = ctx.reshape_3d(k, a.n_embd_head, a.n_head_kv, n_tokens);
++
++        // Per-head Q/K RMS norms BEFORE RoPE — rnd1.cpp:99 (attn_q_norm)
++        // and :108 (attn_k_norm), same order as qwen3moe.
++        let q_r = ctx.rms_norm(q_r, a.norm_eps);
++        let q_r = super::bind_norm(
++            ctx,
++            model.layers.get(il).and_then(|l| l.attn_q_norm.as_ref()),
++            q_r,
++        );
++        let k_r = ctx.rms_norm(k_r, a.norm_eps);
++        let k_r = super::bind_norm(
++            ctx,
++            model.layers.get(il).and_then(|l| l.attn_k_norm.as_ref()),
++            k_r,
++        );
++
++        // rnd1.cpp:102-115 (rope applied to the normed Q/K)
++        let q_rope = ctx.rope(
++            q_r,
++            inp_pos,
++            a.n_rot as i32,
++            a.rope_type,
++            a.n_ctx_orig,
++            a.freq_base,
++            a.freq_scale,
++            a.ext_factor,
++            a.attn_factor,
++            a.beta_fast,
++            a.beta_slow,
++        );
++        let k_rope = ctx.rope(
++            k_r,
++            inp_pos,
++            a.n_rot as i32,
++            a.rope_type,
++            a.n_ctx_orig,
++            a.freq_base,
++            a.freq_scale,
++            a.ext_factor,
++            a.attn_factor,
++            a.beta_fast,
++            a.beta_slow,
++        );
++
++        // rnd1.cpp:121-123: kq_scale = 1/sqrt(n_embd_head), unconditional.
++        // Non-causal: the shared zero-init "kq_mask" input allows every
++        // position (build_attn_inp_no_cache, :80).
++        let kq_scale = 1.0 / (a.n_embd_head as f32).sqrt();
++        let attn_out = super::build_attention_core(
++            ctx,
++            q_rope,
++            k_rope,
++            v,
++            kq_scale,
++            a.n_embd_head,
++            a.n_head,
++            a.n_head_kv,
++            n_tokens,
++            model,
++            il,
++        );
++
++        // rnd1.cpp:129: ffn_inp = cur + inpSA
++        let ffn_inp = ctx.add(attn_out, current);
++
++        // Pre-FFN norm — rnd1.cpp:133-136
++        let ffn_norm = ctx.rms_norm(ffn_inp, a.norm_eps);
++        let ffn_norm = super::bind_norm(
++            ctx,
++            model.layers.get(il).and_then(|l| l.ffn_norm.as_ref()),
++            ffn_norm,
++        );
++
++        // MoE FFN — rnd1.cpp:138-149 (build_moe_ffn: SOFTMAX gating,
++        // norm_w=true, expert_weights_scale, LLM_FFN_SILU).
++        let moe_out = super::build_moe_ffn(
++            ctx,
++            model,
++            ffn_norm,
++            il,
++            n_tokens,
++            crate::hparams::ExpertGatingFuncType::Softmax,
++            true,
++            model.hparams.expert_weights_scale,
++        );
++
++        // rnd1.cpp:153: cur = moe_out + ffn_inp
++        current = ctx.add(moe_out, ffn_inp);
++    }
++
++    // rnd1.cpp:163-168
++    let output_norm = ctx.rms_norm(current, a.norm_eps);
++    let output_norm = super::bind_norm(ctx, model.output_norm.as_ref(), output_norm);
++    // lm_head via bind_lm_head (mod.rs): Rnd1 takes the default IfMissing
++    // arm — output.weight when loaded, else tok_embd (rnd1.cpp:23-27,171).
++    let output_w = super::bind_lm_head(ctx, model, a.n_embd, n_vocab);
++    let logits = ctx.mul_mat(output_w, output_norm);
+     super::build_out_ids_gather(ctx, logits, n_tokens, n_outputs)
+ }
+ 

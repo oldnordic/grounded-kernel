@@ -1,0 +1,876 @@
+diff --git a/src/graft.rs b/src/graft.rs
+index d931940..8e0ae5f 100644
+--- a/src/graft.rs
++++ b/src/graft.rs
+@@ -216,7 +216,10 @@ mod tests {
+             }],
+         );
+ 
+-        assert_eq!(edges_by_origin(&graph, &dynamic_edges, Origin::Harvested), 3);
++        assert_eq!(
++            edges_by_origin(&graph, &dynamic_edges, Origin::Harvested),
++            3
++        );
+         assert_eq!(edges_by_origin(&graph, &dynamic_edges, Origin::Grafted), 1);
+     }
+ 
+@@ -262,8 +265,14 @@ mod tests {
+         log.record_prune(1, 3).unwrap();
+ 
+         let edges = log.replay().unwrap();
+-        let still_present = edges.get(&1).map(|v| v.iter().any(|e| e.dst == 3)).unwrap_or(false);
+-        assert!(!still_present, "pruned edge must not be resurrected by replay");
++        let still_present = edges
++            .get(&1)
++            .map(|v| v.iter().any(|e| e.dst == 3))
++            .unwrap_or(false);
++        assert!(
++            !still_present,
++            "pruned edge must not be resurrected by replay"
++        );
+     }
+ 
+     #[test]
+diff --git a/src/quiescence.rs b/src/quiescence.rs
+new file mode 100644
+index 0000000..2229fb2
+--- /dev/null
++++ b/src/quiescence.rs
+@@ -0,0 +1,210 @@
++//! Quiescence detection for the standalone graph training loop
++//! (STANDALONE_GRAPH_TRAINING_SPEC.md §5.4).
++//!
++//! A sliding window over the last K walker steps records the total |Δweight|
++//! applied by structural plasticity on each step and whether a graft or prune
++//! occurred. The network is declared quiescent when both the mean |Δweight|
++//! and the graft+prune rate fall below their thresholds — the graph-native
++//! analog of BGP convergence. Reaching or failing to reach quiescence is a
++//! reported metric, never a tuning trigger.
++
++use std::collections::VecDeque;
++
++/// Sliding-window length in walker steps.
++pub const QUIESCENCE_WINDOW_STEPS: usize = 1024;
++/// Mean per-step |Δweight| below which the window is considered stable.
++pub const QUIESCENCE_EPSILON: f32 = 1e-3;
++/// Maximum graft+prune rate (fraction of windowed steps) tolerated for quiescence.
++pub const QUIESCENCE_MAX_EVENT_RATE: f32 = 0.001;
++
++/// Snapshot of the quiescence sliding-window statistics.
++#[derive(Debug, Clone, Copy)]
++pub struct QuiescenceReport {
++    /// Steps currently in the window (at most `capacity`).
++    pub window_len: usize,
++    /// Window capacity in steps.
++    pub capacity: usize,
++    /// Mean per-step |Δweight| applied by plasticity over the window.
++    pub mean_abs_delta_weight: f32,
++    /// Graft+prune events observed in the window.
++    pub structural_events: u64,
++    /// Structural events as a fraction of windowed steps.
++    pub structural_event_rate: f32,
++    /// True when both quiescence thresholds are satisfied.
++    pub quiescent: bool,
++}
++
++/// Sliding-window quiescence detector over the last K walker steps.
++///
++/// Graft/prune events are buffered and attached to the next recorded step, so
++/// callers can report them as they happen and close the step later with
++/// [`QuiescenceWindow::record_step`].
++#[derive(Debug)]
++pub struct QuiescenceWindow {
++    capacity: usize,
++    deltas: VecDeque<f32>,
++    events: VecDeque<u32>,
++    delta_sum: f64,
++    event_sum: u64,
++    pending_events: u32,
++}
++
++impl QuiescenceWindow {
++    /// Create a window holding at most `capacity` steps.
++    pub fn new(capacity: usize) -> Self {
++        Self {
++            capacity,
++            deltas: VecDeque::with_capacity(capacity),
++            events: VecDeque::with_capacity(capacity),
++            delta_sum: 0.0,
++            event_sum: 0,
++            pending_events: 0,
++        }
++    }
++
++    /// Buffer a graft event; attached to the next recorded step.
++    pub fn record_graft(&mut self) {
++        self.pending_events += 1;
++    }
++
++    /// Buffer a prune (or budget eviction) event; attached to the next recorded step.
++    pub fn record_prune(&mut self) {
++        self.pending_events += 1;
++    }
++
++    /// Record one walker step with the total |Δweight| plasticity applied on it.
++    /// Steps beyond the capacity evict the oldest entry.
++    pub fn record_step(&mut self, abs_delta_weight: f32) {
++        self.deltas.push_back(abs_delta_weight);
++        self.events.push_back(self.pending_events);
++        self.delta_sum += abs_delta_weight as f64;
++        self.event_sum += self.pending_events as u64;
++        self.pending_events = 0;
++        if self.deltas.len() > self.capacity {
++            if let Some(evicted) = self.deltas.pop_front() {
++                self.delta_sum -= evicted as f64;
++            }
++            if let Some(evicted) = self.events.pop_front() {
++                self.event_sum -= evicted as u64;
++            }
++        }
++    }
++
++    /// True when mean |Δweight| < [`QUIESCENCE_EPSILON`] and the graft+prune
++    /// rate < [`QUIESCENCE_MAX_EVENT_RATE`] over the window. An empty window is
++    /// never quiescent.
++    pub fn is_quiescent(&self) -> bool {
++        self.report().quiescent
++    }
++
++    /// Snapshot of the current window statistics.
++    pub fn report(&self) -> QuiescenceReport {
++        let len = self.deltas.len();
++        let (mean, rate) = if len == 0 {
++            (0.0, 0.0)
++        } else {
++            (
++                (self.delta_sum / len as f64) as f32,
++                self.event_sum as f32 / len as f32,
++            )
++        };
++        QuiescenceReport {
++            window_len: len,
++            capacity: self.capacity,
++            mean_abs_delta_weight: mean,
++            structural_events: self.event_sum,
++            structural_event_rate: rate,
++            quiescent: len > 0 && mean < QUIESCENCE_EPSILON && rate < QUIESCENCE_MAX_EVENT_RATE,
++        }
++    }
++}
++
++impl Default for QuiescenceWindow {
++    fn default() -> Self {
++        Self::new(QUIESCENCE_WINDOW_STEPS)
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn quiescent_after_exactly_k_quiet_steps() {
++        let mut w = QuiescenceWindow::default();
++        for _ in 0..QUIESCENCE_WINDOW_STEPS {
++            w.record_step(0.0);
++        }
++        assert!(w.is_quiescent());
++        let r = w.report();
++        assert_eq!(r.window_len, QUIESCENCE_WINDOW_STEPS);
++        assert_eq!(r.capacity, QUIESCENCE_WINDOW_STEPS);
++        assert_eq!(r.mean_abs_delta_weight, 0.0);
++        assert_eq!(r.structural_events, 0);
++        assert_eq!(r.structural_event_rate, 0.0);
++    }
++
++    #[test]
++    fn empty_window_is_not_quiescent() {
++        assert!(!QuiescenceWindow::default().is_quiescent());
++    }
++
++    #[test]
++    fn not_quiescent_when_mean_delta_above_epsilon() {
++        let mut w = QuiescenceWindow::default();
++        for _ in 0..QUIESCENCE_WINDOW_STEPS {
++            w.record_step(2e-3);
++        }
++        let r = w.report();
++        assert!(r.mean_abs_delta_weight >= QUIESCENCE_EPSILON);
++        assert!(!r.quiescent);
++    }
++
++    #[test]
++    fn quiescence_flips_at_event_rate_threshold() {
++        // One graft in exactly K steps: 1/1024 < 0.1% -> quiescent.
++        let mut w = QuiescenceWindow::default();
++        w.record_graft();
++        for _ in 0..QUIESCENCE_WINDOW_STEPS {
++            w.record_step(0.0);
++        }
++        let r = w.report();
++        assert_eq!(r.structural_events, 1);
++        assert!(r.structural_event_rate < QUIESCENCE_MAX_EVENT_RATE);
++        assert!(r.quiescent, "1/1024 events must be below the 0.1% bar");
++
++        // Two events in exactly K steps: 2/1024 >= 0.1% -> not quiescent.
++        let mut w2 = QuiescenceWindow::default();
++        w2.record_graft();
++        w2.record_prune();
++        for _ in 0..QUIESCENCE_WINDOW_STEPS {
++            w2.record_step(0.0);
++        }
++        let r2 = w2.report();
++        assert_eq!(r2.structural_events, 2);
++        assert!(r2.structural_event_rate >= QUIESCENCE_MAX_EVENT_RATE);
++        assert!(!r2.quiescent);
++    }
++
++    #[test]
++    fn window_evicts_oldest_steps_beyond_k() {
++        let mut w = QuiescenceWindow::default();
++        for _ in 0..QUIESCENCE_WINDOW_STEPS {
++            w.record_graft();
++            w.record_step(1.0);
++        }
++        assert!(!w.is_quiescent());
++
++        for _ in 0..QUIESCENCE_WINDOW_STEPS {
++            w.record_step(0.0);
++        }
++        let r = w.report();
++        assert_eq!(r.window_len, QUIESCENCE_WINDOW_STEPS);
++        assert_eq!(
++            r.structural_events, 0,
++            "noisy steps must age out of the window"
++        );
++        assert_eq!(r.mean_abs_delta_weight, 0.0);
++        assert!(r.quiescent);
++    }
++}
+diff --git a/src/walker.rs b/src/walker.rs
+index 8ce5c32..93308f7 100644
+--- a/src/walker.rs
++++ b/src/walker.rs
+@@ -1580,9 +1731,7 @@ mod tests {
+ 
+     #[test]
+     fn test_bounded_blending_norm() {
+-        let graph: Vec<GraphNode4D> = (1..=4)
+-            .map(|i| make_node_with_features(i, 1.0))
+-            .collect();
++        let graph: Vec<GraphNode4D> = (1..=4).map(|i| make_node_with_features(i, 1.0)).collect();
+         let node_index = build_index(&graph);
+         let config = NdWalkerConfig {
+             safe_tube_threshold: 0.3,
+@@ -1594,7 +1743,7 @@ mod tests {
+         let walker = NdWalker::new(&graph[0], config, &graph);
+         let target = vec![1.1f32; 32]; // Slight perturbation
+         let blended = walker.blend_manifold_coordinates(&graph, &target, &node_index);
+-        
++
+         let mut norm = 0.0f32;
+         for &val in &blended {
+             norm += val * val;
+@@ -1608,7 +1757,12 @@ mod tests {
+         }
+         expected_norm = expected_norm.sqrt();
+ 
+-        assert!(norm > 0.0 && (norm - expected_norm).abs() < 1.0, "Norm collapsed or exploded: expected {}, got {}", expected_norm, norm);
++        assert!(
++            norm > 0.0 && (norm - expected_norm).abs() < 1.0,
++            "Norm collapsed or exploded: expected {}, got {}",
++            expected_norm,
++            norm
++        );
+     }
+ 
+     #[test]
+@@ -1644,7 +1798,7 @@ mod tests {
+         let mut walker_strict = NdWalker::new(&graph[0], config_strict, &graph);
+         let next_strict = walker_strict.step(&graph, &node_index, &edge_weights, None);
+         assert_eq!(next_strict, 2);
+-}
++    }
+     #[test]
+     fn test_tensor_walker_initialization() {
+         let config = NdWalkerConfig {
+@@ -1674,9 +1828,9 @@ mod tests {
+         let mut node_index = FastMap::default();
+         node_index.insert(1, 0);
+         node_index.insert(2, 1);
+-        
++
+         walker.prefill(&graph, &node_index, &[1, 2]);
+-        
++
+         assert_eq!(walker.context_tensor.ports.len(), 4);
+     }
+ 
+@@ -1688,10 +1842,30 @@ mod tests {
+         let n3 = make_node_with_features(3, 1.0);
+         let n5 = make_node_with_features(5, -1.0);
+ 
+-        n1.successors.push(TemporalEdge { dst: 2, weight: 1.0, begin_ts: 0, end_ts: 0 });
+-        n4.successors.push(TemporalEdge { dst: 2, weight: 1.0, begin_ts: 0, end_ts: 0 });
+-        n2.successors.push(TemporalEdge { dst: 3, weight: 1.0, begin_ts: 0, end_ts: 0 });
+-        n2.successors.push(TemporalEdge { dst: 5, weight: 1.0, begin_ts: 0, end_ts: 0 });
++        n1.successors.push(TemporalEdge {
++            dst: 2,
++            weight: 1.0,
++            begin_ts: 0,
++            end_ts: 0,
++        });
++        n4.successors.push(TemporalEdge {
++            dst: 2,
++            weight: 1.0,
++            begin_ts: 0,
++            end_ts: 0,
++        });
++        n2.successors.push(TemporalEdge {
++            dst: 3,
++            weight: 1.0,
++            begin_ts: 0,
++            end_ts: 0,
++        });
++        n2.successors.push(TemporalEdge {
++            dst: 5,
++            weight: 1.0,
++            begin_ts: 0,
++            end_ts: 0,
++        });
+ 
+         let graph = vec![n1, n2, n3, n4, n5];
+         let mut node_index = FastMap::default();
+@@ -1723,20 +1897,40 @@ mod tests {
+         };
+ 
+         let mut walker_a = NdWalker::new(&graph[0], config, &graph);
+-        
++
+         let mut t3 = CpTensorNode::new("3", vec![PortId(1), PortId(2)]);
+         let mut f1 = FactorVector::default();
+-        for (i, &val) in extract_features_for_node(&graph[1], config.feature_dim).iter().enumerate() { f1.values.insert(i as u32, val); }
++        for (i, &val) in extract_features_for_node(&graph[1], config.feature_dim)
++            .iter()
++            .enumerate()
++        {
++            f1.values.insert(i as u32, val);
++        }
+         let mut f2 = FactorVector::default();
+-        for (i, &val) in extract_features_for_node(&graph[0], config.feature_dim).iter().enumerate() { f2.values.insert(i as u32, val); }
++        for (i, &val) in extract_features_for_node(&graph[0], config.feature_dim)
++            .iter()
++            .enumerate()
++        {
++            f2.values.insert(i as u32, val);
++        }
+         t3.add_rank_component(1.0, vec![f1, f2]);
+         walker_a.node_tensors.insert(3, t3.clone());
+-        
++
+         let mut t5 = CpTensorNode::new("5", vec![PortId(1), PortId(2)]);
+         let mut f3 = FactorVector::default();
+-        for (i, &val) in extract_features_for_node(&graph[1], config.feature_dim).iter().enumerate() { f3.values.insert(i as u32, val); }
++        for (i, &val) in extract_features_for_node(&graph[1], config.feature_dim)
++            .iter()
++            .enumerate()
++        {
++            f3.values.insert(i as u32, val);
++        }
+         let mut f4 = FactorVector::default();
+-        for (i, &val) in extract_features_for_node(&graph[3], config.feature_dim).iter().enumerate() { f4.values.insert(i as u32, val); }
++        for (i, &val) in extract_features_for_node(&graph[3], config.feature_dim)
++            .iter()
++            .enumerate()
++        {
++            f4.values.insert(i as u32, val);
++        }
+         t5.add_rank_component(1.0, vec![f3, f4]);
+         walker_a.node_tensors.insert(5, t5.clone());
+ 
+@@ -1748,10 +1942,10 @@ mod tests {
+         walker_b.prefill(&graph, &node_index, &[4, 2]);
+ 
+         let edge_weights = FastMap::default();
+-        
++
+         let next_a = walker_a.step(&graph, &node_index, &edge_weights, None);
+         assert_eq!(next_a, 3);
+-        
++
+         let next_b = walker_b.step(&graph, &node_index, &edge_weights, None);
+         assert_eq!(next_b, 5);
+     }
+@@ -1793,24 +1987,24 @@ mod tests {
+         config.safe_tube_threshold = 1.0;
+         config.repetition_penalty = 1.0;
+         config.recent_window = 5;
+-        
++
+         let mut walker = NdWalker::new(&graph[0], config, &graph);
+         walker.prefill(&graph, &node_index, &[2, 1]);
+ 
+         let edge_weights = FastMap::default();
+         let next_id = walker.step(&graph, &node_index, &edge_weights, None);
+-        
++
+         assert_eq!(next_id, 3);
+-        
++
+         let dyn_edges = walker.dynamic_edges.get(&1).unwrap();
+         assert_eq!(dyn_edges.len(), 1);
+         assert_eq!(dyn_edges[0].dst, 3);
+-        
++
+         let mut walker2 = NdWalker::new(&graph[0], config, &graph);
+         walker2.dynamic_edges = walker.dynamic_edges.clone();
+-        walker2.prefill(&graph, &node_index, &[2, 1]); 
++        walker2.prefill(&graph, &node_index, &[2, 1]);
+         walker2.config.temperature = 0.001;
+-        
++
+         let next_id_2 = walker2.step(&graph, &node_index, &edge_weights, None);
+         assert_eq!(next_id_2, 3);
+     }
+@@ -1836,7 +2030,10 @@ mod tests {
+         for _ in 0..5 {
+             walker.apply_graft_plasticity(1, 2);
+             let w = walker.dynamic_edges.get(&1).unwrap()[0].weight;
+-            assert!(w > prev, "weight must increase monotonically toward w_max, got {w} after {prev}");
++            assert!(
++                w > prev,
++                "weight must increase monotonically toward w_max, got {w} after {prev}"
++            );
+             assert!(w <= 1.0);
+             prev = w;
+         }
+@@ -1852,8 +2049,18 @@ mod tests {
+         walker.dynamic_edges.insert(
+             1,
+             vec![
+-                TemporalEdge { dst: 2, weight: 0.2, begin_ts: 0, end_ts: 0 },
+-                TemporalEdge { dst: 3, weight: 0.5, begin_ts: 0, end_ts: 0 },
++                TemporalEdge {
++                    dst: 2,
++                    weight: 0.2,
++                    begin_ts: 0,
++                    end_ts: 0,
++                },
++                TemporalEdge {
++                    dst: 3,
++                    weight: 0.5,
++                    begin_ts: 0,
++                    end_ts: 0,
++                },
+             ],
+         );
+ 
+@@ -1885,15 +2092,28 @@ mod tests {
+         walker.dynamic_edges.insert(
+             1,
+             vec![
+-                TemporalEdge { dst: 2, weight: 0.2, begin_ts: 0, end_ts: 0 },
+-                TemporalEdge { dst: 3, weight: 0.052, begin_ts: 0, end_ts: 0 }, // decays below 0.05
++                TemporalEdge {
++                    dst: 2,
++                    weight: 0.2,
++                    begin_ts: 0,
++                    end_ts: 0,
++                },
++                TemporalEdge {
++                    dst: 3,
++                    weight: 0.052,
++                    begin_ts: 0,
++                    end_ts: 0,
++                }, // decays below 0.05
+             ],
+         );
+ 
+         walker.apply_graft_plasticity(1, 2);
+ 
+         let siblings = walker.dynamic_edges.get(&1).unwrap();
+-        assert!(siblings.iter().all(|e| e.dst != 3), "sibling below theta must be pruned");
++        assert!(
++            siblings.iter().all(|e| e.dst != 3),
++            "sibling below theta must be pruned"
++        );
+         assert_eq!(siblings.len(), 1);
+         // harvested edge on the same node, well below theta, must remain untouched
+         assert_eq!(graph[0].successors.len(), 1);
+@@ -1949,7 +2169,12 @@ mod tests {
+             let edge_weights = FastMap::default();
+             let next_id = walker.step(&graph, &node_index, &edge_weights, None);
+             assert_eq!(next_id, 3);
+-            assert!(walker.dynamic_edges.get(&1).unwrap().iter().any(|e| e.dst == 3));
++            assert!(walker
++                .dynamic_edges
++                .get(&1)
++                .unwrap()
++                .iter()
++                .any(|e| e.dst == 3));
+         } // walker + log dropped here — simulates process exit
+ 
+         let log2 = GraftLog::open(dir.path()).unwrap();
+@@ -1971,16 +2196,36 @@ mod tests {
+         let mut n1 = make_node_with_features(1, 1.0);
+         let mut n2 = make_node_with_features(2, 1.0);
+         let n3 = make_node_with_features(3, 1.0);
+-        
++
+         let mut n4 = make_node_with_features(4, -1.0);
+         let mut n5 = make_node_with_features(5, -1.0);
+         let n6 = make_node_with_features(6, -1.0);
+ 
+-        n1.successors.push(TemporalEdge { dst: 2, weight: 1.0, begin_ts: 0, end_ts: 0 });
+-        n4.successors.push(TemporalEdge { dst: 5, weight: 1.0, begin_ts: 0, end_ts: 0 });
+-        
+-        n2.successors.push(TemporalEdge { dst: 3, weight: 0.1, begin_ts: 0, end_ts: 0 });
+-        n5.successors.push(TemporalEdge { dst: 6, weight: 0.1, begin_ts: 0, end_ts: 0 });
++        n1.successors.push(TemporalEdge {
++            dst: 2,
++            weight: 1.0,
++            begin_ts: 0,
++            end_ts: 0,
++        });
++        n4.successors.push(TemporalEdge {
++            dst: 5,
++            weight: 1.0,
++            begin_ts: 0,
++            end_ts: 0,
++        });
++
++        n2.successors.push(TemporalEdge {
++            dst: 3,
++            weight: 0.1,
++            begin_ts: 0,
++            end_ts: 0,
++        });
++        n5.successors.push(TemporalEdge {
++            dst: 6,
++            weight: 0.1,
++            begin_ts: 0,
++            end_ts: 0,
++        });
+ 
+         let graph = vec![n1, n2, n3, n4, n5, n6];
+         let mut node_index = FastMap::default();
+@@ -1991,10 +2236,10 @@ mod tests {
+         let mut config = make_config(10);
+         config.enable_semantic_routing = true;
+         config.routing_threshold = 0.0;
+-        
++
+         let mut walker_a = NdWalker::new(&graph[0], config, &graph);
+         walker_a.prefill(&graph, &node_index, &[1, 2]);
+-        
++
+         let edge_weights = FastMap::default();
+         let next_a = walker_a.step(&graph, &node_index, &edge_weights, None);
+         assert_eq!(next_a, 3);
+@@ -2013,11 +2258,31 @@ mod tests {
+         let mut n4 = make_node_with_features(4, 0.0);
+         let n5 = make_node_with_features(5, 0.0);
+ 
+-        n1.successors.push(TemporalEdge { dst: 2, weight: 1.0, begin_ts: 0, end_ts: 0 });
+-        n2.successors.push(TemporalEdge { dst: 3, weight: 1.0, begin_ts: 0, end_ts: 0 });
+-        n3.successors.push(TemporalEdge { dst: 4, weight: 1.0, begin_ts: 0, end_ts: 0 });
+-        n4.successors.push(TemporalEdge { dst: 5, weight: 1.0, begin_ts: 0, end_ts: 0 });
+-        
++        n1.successors.push(TemporalEdge {
++            dst: 2,
++            weight: 1.0,
++            begin_ts: 0,
++            end_ts: 0,
++        });
++        n2.successors.push(TemporalEdge {
++            dst: 3,
++            weight: 1.0,
++            begin_ts: 0,
++            end_ts: 0,
++        });
++        n3.successors.push(TemporalEdge {
++            dst: 4,
++            weight: 1.0,
++            begin_ts: 0,
++            end_ts: 0,
++        });
++        n4.successors.push(TemporalEdge {
++            dst: 5,
++            weight: 1.0,
++            begin_ts: 0,
++            end_ts: 0,
++        });
++
+         let graph = vec![n1, n2, n3, n4, n5];
+         let mut node_index = FastMap::default();
+         for (i, n) in graph.iter().enumerate() {
+@@ -2028,13 +2293,267 @@ mod tests {
+         config.enable_semantic_routing = true;
+         config.routing_ttl = 2; // only up to 2 hops
+         config.routing_threshold = -1.0;
+-        
++
+         let mut walker = NdWalker::new(&graph[0], config, &graph);
+         walker.prefill(&graph, &node_index, &[1]);
+ 
+         let edge_weights = FastMap::default();
+         let next = walker.step(&graph, &node_index, &edge_weights, None);
+-        
++
+         assert!(next == 2 || next == 3);
+     }
++
++    #[test]
++    fn test_routing_flood_graft_is_recorded_and_survives_replay() {
++        use crate::graft::GraftLog;
++        use std::sync::Arc;
++
++        // Chain 1 -> 2 -> 3 with 2 recent: the flood must find 3 and graft 1 -> 3.
++        let mut n1 = make_node_with_features(1, 0.0);
++        let mut n2 = make_node_with_features(2, 0.5);
++        let n3 = make_node_with_features(3, 1.0);
++        n1.successors.push(TemporalEdge {
++            dst: 2,
++            weight: 1.0,
++            begin_ts: 0,
++            end_ts: 0,
++        });
++        n2.successors.push(TemporalEdge {
++            dst: 3,
++            weight: 1.0,
++            begin_ts: 0,
++            end_ts: 0,
++        });
++        let graph = vec![n1, n2, n3];
++        let node_index = build_index(&graph);
++
++        let mut config = make_config(10);
++        config.enable_semantic_routing = true;
++        config.enable_dynamic_grafting = true;
++        config.routing_threshold = -1.0;
++        config.repetition_penalty = 1.0;
++        config.recent_window = 5;
++
++        let dir = tempfile::tempdir().unwrap();
++        {
++            let log = Arc::new(GraftLog::open(dir.path()).unwrap());
++            let mut walker = NdWalker::new(&graph[0], config, &graph);
++            walker.attach_graft_log(log);
++            walker.prefill(&graph, &node_index, &[2, 1]);
++
++            let edge_weights = FastMap::default();
++            let next_id = walker.step(&graph, &node_index, &edge_weights, None);
++            assert_eq!(next_id, 3);
++            assert!(walker
++                .dynamic_edges
++                .get(&1)
++                .unwrap()
++                .iter()
++                .any(|e| e.dst == 3));
++
++            // D3: the graft and the plasticity step must land in the window.
++            let report = walker.quiescence_report();
++            assert_eq!(report.window_len, 3); // 2 prefill tokens + 1 step
++            assert_eq!(report.structural_events, 1, "one graft event expected");
++            assert!(!report.quiescent);
++        } // walker + log dropped here — simulates process exit
++
++        let log2 = GraftLog::open(dir.path()).unwrap();
++        let replayed = log2.replay().unwrap();
++        assert!(
++            replayed
++                .get(&1)
++                .map(|v| v.iter().any(|e| e.dst == 3))
++                .unwrap_or(false),
++            "routing-flood graft must survive replay"
++        );
++    }
++
++    #[test]
++    fn test_routing_flood_rejects_trajectory_candidate() {
++        // Chain 1 -> 2 -> 3 with 3 in the trajectory but aged out of the recent
++        // window: the flood must not admit, score, or graft it.
++        let mut n1 = make_node_with_features(1, 0.0);
++        let mut n2 = make_node_with_features(2, 0.5);
++        let mut n3 = make_node_with_features(3, 1.0);
++        n1.successors.push(TemporalEdge {
++            dst: 2,
++            weight: 1.0,
++            begin_ts: 0,
++            end_ts: 0,
++        });
++        n2.successors.push(TemporalEdge {
++            dst: 3,
++            weight: 1.0,
++            begin_ts: 0,
++            end_ts: 0,
++        });
++        n3.successors.push(TemporalEdge {
++            dst: 1,
++            weight: 1.0,
++            begin_ts: 0,
++            end_ts: 0,
++        });
++        let graph = vec![n1, n2, n3];
++        let node_index = build_index(&graph);
++
++        let mut config = make_config(10);
++        config.enable_semantic_routing = true;
++        config.enable_dynamic_grafting = true;
++        config.routing_threshold = -1.0;
++        config.grafting_threshold = 0.0; // admit any graft attempt, to prove rejection
++        config.repetition_penalty = 1.0;
++        config.recent_window = 2;
++
++        let mut walker = NdWalker::new(&graph[0], config, &graph);
++        walker.prefill(&graph, &node_index, &[3, 2, 1]); // trajectory [1,3,2,1]; recent {2,1}
++
++        let edge_weights = FastMap::default();
++        walker.step(&graph, &node_index, &edge_weights, None);
++
++        assert!(
++            !walker
++                .dynamic_edges
++                .get(&1)
++                .map(|v| v.iter().any(|e| e.dst == 3))
++                .unwrap_or(false),
++            "candidate in the trajectory must never be grafted"
++        );
++    }
++
++    #[test]
++    fn test_knn_graft_rejects_trajectory_candidate() {
++        // Same shape as test_b1_graft_persists_and_is_traversable_after_reopen,
++        // but node 3 is in the trajectory (aged out of the recent window): the
++        // KNN graft of 1 -> 3 must be rejected while the walk may still revisit 3.
++        let mut n1 = make_node_with_features(1, 0.0);
++        let mut n2 = make_node_with_features(2, 10.0);
++        let mut n3 = make_node_with_features(3, 0.5);
++        n1.successors.push(TemporalEdge {
++            dst: 2,
++            weight: 1.0,
++            begin_ts: 0,
++            end_ts: 0,
++        });
++        n2.successors.push(TemporalEdge {
++            dst: 1,
++            weight: 1.0,
++            begin_ts: 0,
++            end_ts: 0,
++        });
++        n3.successors.push(TemporalEdge {
++            dst: 1,
++            weight: 1.0,
++            begin_ts: 0,
++            end_ts: 0,
++        });
++        let graph = vec![n1, n2, n3];
++        let node_index = build_index(&graph);
++
++        let mut config = make_config(10);
++        config.enable_dynamic_grafting = true;
++        config.grafting_threshold = 0.0;
++        config.safe_tube_threshold = 1.0;
++        config.repetition_penalty = 1.0;
++        config.recent_window = 2;
++
++        let mut walker = NdWalker::new(&graph[0], config, &graph);
++        walker.prefill(&graph, &node_index, &[3, 2, 1]); // trajectory [1,3,2,1]; recent {2,1}
++
++        let edge_weights = FastMap::default();
++        let next_id = walker.step(&graph, &node_index, &edge_weights, None);
++        assert_eq!(next_id, 3, "walking may revisit a trajectory node");
++        assert!(
++            !walker
++                .dynamic_edges
++                .get(&1)
++                .map(|v| v.iter().any(|e| e.dst == 3))
++                .unwrap_or(false),
++            "KNN graft of a trajectory candidate must be rejected"
++        );
++    }
++
++    #[test]
++    fn test_dynamic_edge_budget_evicts_lowest_weight_and_tombstones() {
++        use crate::graft::GraftLog;
++        use std::sync::Arc;
++
++        let mut n1 = make_node_with_features(1, 0.0);
++        n1.successors.push(TemporalEdge {
++            dst: 9,
++            weight: 0.01, // harvested, below theta; must never be touched
++            begin_ts: 0,
++            end_ts: 0,
++        });
++        let graph = vec![
++            n1,
++            make_node_with_features(2, 1.0),
++            make_node_with_features(3, 2.0),
++            make_node_with_features(4, 3.0),
++        ];
++
++        let dir = tempfile::tempdir().unwrap();
++        let log = Arc::new(GraftLog::open(dir.path()).unwrap());
++        log.record_graft(1, 2, 0.9).unwrap();
++        log.record_graft(1, 3, 0.04).unwrap(); // below THETA_EVICTION
++
++        let mut config = make_config(10);
++        config.enable_dynamic_grafting = true;
++        let mut walker = NdWalker::new(&graph[0], config, &graph);
++        walker.attach_graft_log(Arc::clone(&log));
++        walker.policy.dynamic_edge_budget = 2;
++        walker.dynamic_edges.insert(
++            1,
++            vec![
++                TemporalEdge {
++                    dst: 2,
++                    weight: 0.9,
++                    begin_ts: 0,
++                    end_ts: 0,
++                },
++                TemporalEdge {
++                    dst: 3,
++                    weight: 0.04,
++                    begin_ts: 0,
++                    end_ts: 0,
++                },
++            ],
++        );
++
++        // A third graft exceeds the budget: the lowest-weight edge (1->3, below
++        // theta) must be evicted before anything above theta.
++        assert!(walker.graft_dynamic_edge(1, 4, 0.2));
++
++        let edges = walker.dynamic_edges.get(&1).unwrap();
++        assert!(edges.iter().any(|e| e.dst == 2));
++        assert!(edges.iter().any(|e| e.dst == 4));
++        assert!(
++            !edges.iter().any(|e| e.dst == 3),
++            "lowest-weight edge must be evicted first"
++        );
++        assert_eq!(
++            walker
++                .dynamic_edges
++                .values()
++                .map(|v| v.len())
++                .sum::<usize>(),
++            2
++        );
++        assert_eq!(graph[0].successors.len(), 1, "harvested skeleton untouched");
++        assert_eq!(graph[0].successors[0].weight, 0.01);
++
++        drop(walker);
++        drop(log);
++
++        // Tombstone recorded: replay must not resurrect the evicted edge.
++        let log2 = GraftLog::open(dir.path()).unwrap();
++        let replayed = log2.replay().unwrap();
++        let replayed_from_1 = replayed.get(&1).unwrap();
++        assert!(
++            !replayed_from_1.iter().any(|e| e.dst == 3),
++            "evicted edge must stay tombstoned"
++        );
++        assert!(replayed_from_1.iter().any(|e| e.dst == 2));
++        assert!(replayed_from_1.iter().any(|e| e.dst == 4));
++    }
+ }

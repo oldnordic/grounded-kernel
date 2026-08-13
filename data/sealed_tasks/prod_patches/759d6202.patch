@@ -1,0 +1,312 @@
+diff --git a/src/backend_hip.rs b/src/backend_hip.rs
+index 10f5ab3..34f87e0 100644
+--- a/src/backend_hip.rs
++++ b/src/backend_hip.rs
+@@ -1395,6 +1395,48 @@ pub fn allocate_device_buffer(size: usize) -> Box<dyn BackendBuffer> {
+     buft.alloc_buffer(size)
+ }
+ 
++/// Dequantize one expert's quantized rows (`host_src`, `n*k` bytes of the
++/// source type) into the f32 device slot `dev_dst` (`n*k*4` bytes), issuing the
++/// kernel on `stream`. Used by the expert-residency manager (B8-S3) to fill a
++/// VRAM slot from its pinned host slice. The kernel/operands match the S2
++/// in-place dequant exactly, so the resulting f32 slot is byte-identical to the
++/// scratch S2 would build — the residency layer only changes WHERE the bytes
++/// land (a stable slot vs a transient scratch buffer).
++#[cfg(feature = "hip")]
++pub fn residency_dequant_into(
++    a_type: crate::ggml::GgmlType,
++    host_src: *const u8,
++    dev_dst: *mut u8,
++    n: i32,
++    k: i32,
++    stream: hip_runtime_sys::hipStream_t,
++) {
++    if host_src.is_null() {
++        return;
++    }
++    let dequant: unsafe extern "C" fn(
++        *const c_void,
++        *mut f32,
++        i32,
++        i32,
++        hip_runtime_sys::hipStream_t,
++    ) = match a_type {
++        crate::ggml::GgmlType::Q4_0 => llama_rs_hip_dequantize_row_q4_0,
++        crate::ggml::GgmlType::Q4_1 => llama_rs_hip_dequantize_row_q4_1,
++        crate::ggml::GgmlType::Q5_0 => llama_rs_hip_dequantize_row_q5_0,
++        crate::ggml::GgmlType::Q5_1 => llama_rs_hip_dequantize_row_q5_1,
++        crate::ggml::GgmlType::Q8_0 => llama_rs_hip_dequantize_row_q8_0,
++        crate::ggml::GgmlType::Q4K => llama_rs_hip_dequantize_row_q4_k,
++        crate::ggml::GgmlType::Q5K => llama_rs_hip_dequantize_row_q5_k,
++        crate::ggml::GgmlType::Q6K => llama_rs_hip_dequantize_row_q6_k,
++        crate::ggml::GgmlType::Bf16 => llama_rs_hip_dequantize_row_bf16,
++        _ => panic!("residency_dequant_into: unsupported src0 type {:?}", a_type),
++    };
++    unsafe {
++        dequant(host_src as *const c_void, dev_dst as *mut f32, n, k, stream);
++    }
++}
++
+ /// Convert a HIP error enum to a Rust `Result`.
+ fn hip_result(err: hip_runtime_sys::hipError_t) -> Result<(), HipError> {
+     if err == hip_runtime_sys::hipError_t::hipSuccess {
+@@ -2109,6 +2151,20 @@ impl HipBackend {
+             GgmlOp::SoftMax,
+             GgmlOp::Rope,
+         ]);
++        // Dedicated stream for expert-weight H2D prefetch (B8-S3). Overlaps the
++        // dequant-into-VRAM copies with compute on `stream`. A null/blocking
++        // stream would serialize the prefetch behind every compute step.
++        let mut async_stream = std::ptr::null_mut();
++        unsafe {
++            hip_result(hip_runtime_sys::hipStreamCreateWithFlags(
++                &mut async_stream,
++                0,
++            ))
++            .expect("hipStreamCreateWithFlags (async) failed");
++        }
++        // Register both streams with the expert-residency manager so its
++        // on-demand slot loads target the right lanes.
++        crate::expert_residency::cache().set_streams(stream, async_stream);
+         Self {
+             buft: HipBufferType::new(device),
+             guid: [1; 16],
+@@ -5733,10 +5789,32 @@ impl HipBackend {
+         let bs1 = crate::ggml_compute::ggml_blck_size(b_type) as usize;
+         let row1 = crate::ggml_compute::ggml_type_size(b_type) * k / bs1;
+ 
+-        let s0_buf = self.tensor_buffer_or_upload(ctx, src0);
+         let s1_buf = self.tensor_buffer_or_upload(ctx, src1);
+         let dst_buf = self.tensor_buffer_dst(ctx, node_idx, dst_bytes);
+ 
++        // B8-S3: when src0 is an expert tensor registered with the residency
++        // manager, its host bytes live ONLY in the pinned residency store (see
++        // model.rs::upload_to_gpu), NOT in a device buffer. Do NOT upload the
++        // whole bank here — that would re-hold ~18.4 GB in VRAM and defeat the
++        // OOM fix; the residency path streams only the selected experts into
++        // VRAM slots on demand. The residency key is derived from the tensor
++        // name + expert id.
++        let s0_name: String = {
++            let t = ctx.get_tensor(src0).expect("missing src0");
++            t.name.clone()
++        };
++        let s0_is_expert = crate::model::is_expert_tensor_pub(&s0_name)
++            && crate::expert_residency::cache()
++                .is_registered(&crate::expert_residency::expert_key(&s0_name, 0));
++        // Only non-expert src0 tensors get a monolithic device buffer via
++        // tensor_buffer_or_upload. For residency-managed expert tensors this is
++        // left null; the residency path never reads s0_base.
++        let s0_base: *mut u8 = if s0_is_expert {
++            std::ptr::null_mut()
++        } else {
++            self.tensor_buffer_or_upload(ctx, src0).base()
++        };
++
+         let ids_host: Vec<i32> = {
+             let ids = ctx.get_tensor(src2).expect("missing ids");
+             let n_ids = ids.nelements() as usize;
+@@ -5744,7 +5822,6 @@ impl HipBackend {
+             unsafe { std::slice::from_raw_parts(ids.data.as_ptr() as *const i32, n_ids).to_vec() }
+         };
+ 
+-        let s0_base = s0_buf.base();
+         let s1_base = s1_buf.base();
+         let dst_base = dst_buf.base();
+ 
+@@ -5813,20 +5890,27 @@ impl HipBackend {
+                 }
+             }
+         } else if b_type == GgmlType::F32 {
+-            // Expert-granular quantized path: dequantize ONLY the distinct
+-            // selected expert slices (never the whole 256-expert bank), then
+-            // run the same f32 GEMV per selected expert.
++            // Expert-granular quantized path. Two source layouts are possible:
++            //
++            //  (A) Residency-managed expert tensor (B8-S3): the per-expert
++            //      quantized bytes live in pinned RAM owned by the
++            //      expert-residency cache. We route each selected expert
++            //      through `cache.ensure_resident(key)`, which dequantizes the
++            //      expert's rows into a stable VRAM slot on the async H2D
++            //      stream and returns the slot base. The GEMV then reads that
++            //      slot. Byte-identity with the S2 path is preserved BY
++            //      CONSTRUCTION: the dequant kernel runs on the SAME quantized
++            //      bytes (the cache's pinned host copy == the former bank
++            //      bytes) into f32, in the SAME order; only the destination
++            //      address changes (a persistent slot vs a transient scratch).
++            //
++            //  (B) Non-residency tensor (e.g. a unit-test bank not registered
++            //      with the cache, or a non-MoE model): fall back to the S2
++            //      slice-dequant into a transient scratch buffer, exactly as
++            //      before.
+             //
+-            // Byte-identity with the whole-bank dequant path is preserved BY
+-            // CONSTRUCTION: the dequant kernel is row-local and deterministic,
+-            // so dequantizing expert e's `n` rows from the exact same
+-            // quantized bytes produces the exact same f32 values it would in a
+-            // whole-bank dequant; the f32 GEMV then runs on identical inputs
+-            // in identical order. Only the SET of experts materialized (and
+-            // their scratch layout) changes — the arithmetic does not. For the
+-            // 35B (256 experts, 8 active/token) this drops per-call scratch
+-            // from n_expert*n*k*4 (~1.0 GiB) to n_distinct*n*k*4 (~32 MiB).
+-            // See specs/moe_expert_offload_design_v2.md §3.
++            // See specs/moe_expert_offload_design_v2.md §3 (byte-identity) and
++            // the residency module header (address-only placement).
+             assert!(
+                 k % bs0 == 0,
+                 "HIP MulMatId: k {k} not aligned to {:?} block size",
+diff --git a/src/lib.rs b/src/lib.rs
+index cab90f3..a2ef8ee 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -73,6 +73,11 @@ pub mod backend;
+ #[cfg(feature = "hip")]
+ pub mod backend_hip;
+ 
++/// Expert-residency manager (B8-S3): VRAM LRU + pinned RAM + async H2D for MoE
++/// expert weights. Always compiled (the pure-Rust LRU core is unit-tested in
++/// the dev profile); the HIP device-side machinery is feature-gated.
++pub mod expert_residency;
++
+ /// Graph allocator: assigns backend buffers to compute-graph tensors.
+ /// Ported from: ggml/include/ggml-alloc.h + ggml/src/ggml-alloc.c
+ pub mod allocator;
+diff --git a/src/model.rs b/src/model.rs
+index e4f0824..d5fff4d 100644
+--- a/src/model.rs
++++ b/src/model.rs
+@@ -45,6 +45,19 @@ fn blk_layer_index(name: &str) -> Option<i64> {
+     rest[..end].parse().ok()
+ }
+ 
++/// True for MoE expert-weight tensors (`blk.N.ffn_{gate,up,down}_exps.weight`).
++/// These are managed by the expert-residency cache (B8-S3) rather than uploaded
++/// whole-tensor.
++fn is_expert_tensor(name: &str) -> bool {
++    name.contains("_exps.weight")
++}
++
++/// Public wrapper used by the HIP backend's MulMatId path to detect expert
++/// tensors without coupling backend_hip to model.rs internals.
++pub fn is_expert_tensor_pub(name: &str) -> bool {
++    is_expert_tensor(name)
++}
++
+ // ============================================================================
+ // Model size type enum
+ // ============================================================================
+@@ -366,6 +379,48 @@ impl WeightTensor {
+                 return;
+             }
+         }
++        // B8-S3: LARGE MoE expert tensors are NOT uploaded whole-tensor. Instead
++        // their per-expert slices are registered with the expert-residency
++        // manager (pinned host + VRAM LRU slots), which keeps the ~18.4 GB of
++        // expert weights from ever being copied into a monolithic device buffer
++        // that OOMs the 20 GiB VRAM budget. Only the small set of selected
++        // experts is streamed into VRAM on demand, byte-identically to the S2
++        // path.
++        //
++        // The size threshold keeps small MoE models (and the synthetic loader
++        // unit tests) on the classic whole-tensor upload path: residency only
++        // pays for banks large enough that whole-bank VRAM residency is the OOM
++        // driver (ornith-35B: ~150 MB per expert tensor). Recorded design
++        // choice per design v2 §4's open point.
++        const RESIDENCY_MIN_TENSOR_BYTES: usize = 64 * 1024 * 1024;
++        if is_expert_tensor(&self.name) && self.data.len() >= RESIDENCY_MIN_TENSOR_BYTES {
++            if let (Some(&n), Some(&k), Some(&ne2)) =
++                (self.ne.get(1), self.ne.get(0), self.ne.get(2))
++            {
++                if n > 0 && k > 0 && ne2 > 0 {
++                    let reserve = crate::expert_residency::residency_vram_reserve_bytes();
++                    crate::expert_residency::cache().register_tensor(
++                        &self.name,
++                        &self.data,
++                        self.ggml_type,
++                        n as usize,
++                        k as usize,
++                        ne2 as usize,
++                        reserve,
++                    );
++                }
++            }
++            // The residency store now owns the bytes (pinned copy). Release the
++            // pageable mirror: keeping it would re-hold ~18.4 GB of pageable
++            // RAM on top of the pinned store and blow the 40G host cap (design
++            // v2 §4: "pageable mirror for expert tensors released"). No device
++            // buffer is attached, so the runner's per-step weight-leaf swap
++            // skips this tensor (see runner.rs weight-leaf bind/restore, which
++            // excludes `*_exps.weight`), and the HIP MulMatId residency path
++            // reads bytes exclusively from the residency store.
++            self.data = Vec::new();
++            return;
++        }
+         use crate::backend::{BackendBufferType, BufferUsage};
+         use crate::backend_hip::HipBufferType;
+         let buft = HipBufferType::new(0);
+diff --git a/src/runner.rs b/src/runner.rs
+index 6719bc3..0769804 100644
+--- a/src/runner.rs
++++ b/src/runner.rs
+@@ -1747,15 +1747,38 @@ fn decode_step_pass(
+     };
+ 
+     // Bind the persistent weight buffers (zero-copy move into the leaves).
++    // B8-S3: expert-weight leaves are excluded — their host bytes live only in
++    // the pinned expert-residency store and must not be swapped into a
++    // pageable per-step mirror (which would re-hold an 18.4 GB copy and defeat
++    // the residency OOM fix).
+     let wids = ctx.weight_leaf_ids().to_vec();
++    let wids_swap: Vec<i64> = wids
++        .iter()
++        .copied()
++        .filter(|&id| {
++            let n = ctx
++                .get_tensor(id)
++                .map(|t| t.name.clone())
++                .unwrap_or_default();
++            !crate::model::is_expert_tensor_pub(&n)
++        })
++        .collect();
+     if !weight_store.is_empty() {
+         assert_eq!(
+-            wids.len(),
++            wids_swap.len(),
+             weight_store.len(),
+             "weight leaf count changed between decode steps"
+         );
+-        for (k, &id) in wids.iter().enumerate() {
++        for (k, &id) in wids_swap.iter().enumerate() {
+             let t_ = ctx.get_tensor_mut(id).unwrap();
++            // B8-S3: expert-weight leaves are NOT part of the per-step
++            // weight_store swap. Their host bytes live only in the pinned
++            // expert-residency store (see model.rs::upload_to_gpu); the
++            // runner's pageable mirror would otherwise re-hold an 18.4 GB copy
++            // and defeat the residency OOM fix. Skip them here and at restore.
++            if crate::model::is_expert_tensor_pub(&t_.name) {
++                continue;
++            }
+             assert_eq!(
+                 weight_store[k].host.len(),
+                 t_.nbytes(),
+@@ -2469,16 +2492,17 @@ fn decode_step_pass(
+         })
+         .collect();
+ 
+-    // Take the weight buffers back out for the next pass.
++    // Take the weight buffers back out for the next pass. Expert leaves are
++    // skipped (their bytes are owned by the residency store, not weight_store).
+     if weight_store.is_empty() {
+-        for &id in &wids {
++        for &id in &wids_swap {
+             let t_ = ctx.get_tensor_mut(id).unwrap();
+             let host = std::mem::take(&mut t_.data);
+             let gpu = t_.buffer.take();
+             weight_store.push(WeightSlot { host, gpu });
+         }
+     } else {
+-        for (k, &id) in wids.iter().enumerate() {
++        for (k, &id) in wids_swap.iter().enumerate() {
+             let t_ = ctx.get_tensor_mut(id).unwrap();
+             std::mem::swap(&mut t_.data, &mut weight_store[k].host);
+             std::mem::swap(&mut t_.buffer, &mut weight_store[k].gpu);

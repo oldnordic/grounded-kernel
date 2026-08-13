@@ -1,0 +1,1478 @@
+diff --git a/src/model.rs b/src/model.rs
+index 7ec8d77..1bbc8bc 100644
+--- a/src/model.rs
++++ b/src/model.rs
+@@ -16612,9 +16614,10 @@ mod tests {
+ 
+         let mut path = std::env::temp_dir();
+         path.push(format!(
+-            "llama_rs_fromloader_{}_{}.bin",
++            "llama_rs_fromloader_{}_{}_{}.bin",
+             std::process::id(),
+-            tag
++            tag,
++            FIXTURE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+         ));
+         std::fs::write(&path, &file_bytes).unwrap();
+ 
+@@ -16766,9 +16769,10 @@ mod tests {
+ 
+         let mut path = std::env::temp_dir();
+         path.push(format!(
+-            "llama_rs_gguf_{}_{}.gguf",
++            "llama_rs_gguf_{}_{}_{}.gguf",
+             std::process::id(),
+-            tensors.len()
++            tensors.len(),
++            FIXTURE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+         ));
+         std::fs::write(&path, &out).unwrap();
+         path
+@@ -16849,9 +16853,10 @@ mod tests {
+         }
+         let mut path = std::env::temp_dir();
+         path.push(format!(
+-            "llama_rs_gguf_full_{}_{}.gguf",
++            "llama_rs_gguf_full_{}_{}_{}.gguf",
+             std::process::id(),
+-            tensors.len()
++            tensors.len(),
++            FIXTURE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+         ));
+         std::fs::write(&path, &out).unwrap();
+         path
+@@ -17261,7 +17266,12 @@ mod tests {
+         }
+ 
+         let mut path = std::env::temp_dir();
+-        path.push(format!("llama_rs_qwen2_{}_{}.bin", std::process::id(), tag));
++        path.push(format!(
++            "llama_rs_qwen2_{}_{}_{}.bin",
++            std::process::id(),
++            tag,
++            FIXTURE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
++        ));
+         std::fs::write(&path, &file_bytes).unwrap();
+ 
+         let mut metadata = GgufContext::new();
+@@ -17437,9 +17447,10 @@ mod tests {
+ 
+         let mut path = std::env::temp_dir();
+         path.push(format!(
+-            "llama_rs_gptneox_{}_{}.bin",
++            "llama_rs_gptneox_{}_{}_{}.bin",
+             std::process::id(),
+-            tag
++            tag,
++            FIXTURE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+         ));
+         std::fs::write(&path, &file_bytes).unwrap();
+ 
+@@ -17644,7 +17655,12 @@ mod tests {
+         }
+ 
+         let mut path = std::env::temp_dir();
+-        path.push(format!("llama_rs_gpt2_{}_{}.bin", std::process::id(), tag));
++        path.push(format!(
++            "llama_rs_gpt2_{}_{}_{}.bin",
++            std::process::id(),
++            tag,
++            FIXTURE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
++        ));
+         std::fs::write(&path, &file_bytes).unwrap();
+ 
+         let mut metadata = GgufContext::new();
+@@ -17742,9 +17758,10 @@ mod tests {
+ 
+         let mut path = std::env::temp_dir();
+         path.push(format!(
+-            "llama_rs_starcoder_{}_{}.bin",
++            "llama_rs_starcoder_{}_{}_{}.bin",
+             std::process::id(),
+-            tag
++            tag,
++            FIXTURE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+         ));
+         std::fs::write(&path, &file_bytes).unwrap();
+ 
+@@ -18108,9 +18125,10 @@ mod tests {
+ 
+         let mut path = std::env::temp_dir();
+         path.push(format!(
+-            "llama_rs_falcon_{}_{}.bin",
++            "llama_rs_falcon_{}_{}_{}.bin",
+             std::process::id(),
+-            tag
++            tag,
++            FIXTURE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+         ));
+         std::fs::write(&path, &file_bytes).unwrap();
+ 
+@@ -18326,7 +18344,12 @@ mod tests {
+         }
+ 
+         let mut path = std::env::temp_dir();
+-        path.push(format!("llama_rs_bloom_{}_{}.bin", std::process::id(), tag));
++        path.push(format!(
++            "llama_rs_bloom_{}_{}_{}.bin",
++            std::process::id(),
++            tag,
++            FIXTURE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
++        ));
+         std::fs::write(&path, &file_bytes).unwrap();
+ 
+         let mut metadata = GgufContext::new();
+@@ -18569,7 +18592,12 @@ mod tests {
+         }
+ 
+         let mut path = std::env::temp_dir();
+-        path.push(format!("llama_rs_mpt_{}_{}.bin", std::process::id(), tag));
++        path.push(format!(
++            "llama_rs_mpt_{}_{}_{}.bin",
++            std::process::id(),
++            tag,
++            FIXTURE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
++        ));
+         std::fs::write(&path, &file_bytes).unwrap();
+ 
+         let mut metadata = GgufContext::new();
+@@ -18836,7 +18864,12 @@ mod tests {
+         }
+ 
+         let mut path = std::env::temp_dir();
+-        path.push(format!("llama_rs_phi2_{}_{}.bin", std::process::id(), tag));
++        path.push(format!(
++            "llama_rs_phi2_{}_{}_{}.bin",
++            std::process::id(),
++            tag,
++            FIXTURE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
++        ));
+         std::fs::write(&path, &file_bytes).unwrap();
+ 
+         let mut metadata = GgufContext::new();
+@@ -19094,9 +19127,10 @@ mod tests {
+ 
+         let mut path = std::env::temp_dir();
+         path.push(format!(
+-            "llama_rs_stablelm_{}_{}.bin",
++            "llama_rs_stablelm_{}_{}_{}.bin",
+             std::process::id(),
+-            tag
++            tag,
++            FIXTURE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+         ));
+         std::fs::write(&path, &file_bytes).unwrap();
+ 
+@@ -19336,7 +19370,12 @@ mod tests {
+         }
+ 
+         let mut path = std::env::temp_dir();
+-        path.push(format!("llama_rs_qwen1_{}_{}.bin", std::process::id(), tag));
++        path.push(format!(
++            "llama_rs_qwen1_{}_{}_{}.bin",
++            std::process::id(),
++            tag,
++            FIXTURE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
++        ));
+         std::fs::write(&path, &file_bytes).unwrap();
+ 
+         let mut metadata = GgufContext::new();
+@@ -19534,9 +19573,10 @@ mod tests {
+ 
+         let mut path = std::env::temp_dir();
+         path.push(format!(
+-            "llama_rs_gemma2_{}_{}.bin",
++            "llama_rs_gemma2_{}_{}_{}.bin",
+             std::process::id(),
+-            tag
++            tag,
++            FIXTURE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+         ));
+         std::fs::write(&path, &file_bytes).unwrap();
+ 
+@@ -19773,9 +19813,10 @@ mod tests {
+ 
+         let mut path = std::env::temp_dir();
+         path.push(format!(
+-            "llama_rs_cohere2_{}_{}.bin",
++            "llama_rs_cohere2_{}_{}_{}.bin",
+             std::process::id(),
+-            tag
++            tag,
++            FIXTURE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+         ));
+         std::fs::write(&path, &file_bytes).unwrap();
+ 
+@@ -20010,7 +20051,12 @@ mod tests {
+         }
+ 
+         let mut path = std::env::temp_dir();
+-        path.push(format!("llama_rs_qwen3_{}_{}.bin", std::process::id(), tag));
++        path.push(format!(
++            "llama_rs_qwen3_{}_{}_{}.bin",
++            std::process::id(),
++            tag,
++            FIXTURE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
++        ));
+         std::fs::write(&path, &file_bytes).unwrap();
+ 
+         let mut metadata = GgufContext::new();
+@@ -20270,9 +20316,10 @@ mod tests {
+ 
+         let mut path = std::env::temp_dir();
+         path.push(format!(
+-            "llama_rs_qwen3moe_{}_{}.bin",
++            "llama_rs_qwen3moe_{}_{}_{}.bin",
+             std::process::id(),
+-            tag
++            tag,
++            FIXTURE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+         ));
+         std::fs::write(&path, &file_bytes).unwrap();
+ 
+@@ -20478,9 +20525,10 @@ mod tests {
+ 
+         let mut path = std::env::temp_dir();
+         path.push(format!(
+-            "llama_rs_lfm2moe_{}_{}.bin",
++            "llama_rs_lfm2moe_{}_{}_{}.bin",
+             std::process::id(),
+-            tag
++            tag,
++            FIXTURE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+         ));
+         std::fs::write(&path, &file_bytes).unwrap();
+ 
+@@ -20734,7 +20782,12 @@ mod tests {
+         }
+ 
+         let mut path = std::env::temp_dir();
+-        path.push(format!("llama_rs_lfm2_{}_{}.bin", std::process::id(), tag));
++        path.push(format!(
++            "llama_rs_lfm2_{}_{}_{}.bin",
++            std::process::id(),
++            tag,
++            FIXTURE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
++        ));
+         std::fs::write(&path, &file_bytes).unwrap();
+ 
+         let mut kvs: Vec<(&str, GgufValue)> = vec![
+@@ -21021,9 +21074,10 @@ mod tests {
+ 
+         let mut path = std::env::temp_dir();
+         path.push(format!(
+-            "llama_rs_dflash_{}_{}.bin",
++            "llama_rs_dflash_{}_{}_{}.bin",
+             std::process::id(),
+-            tag
++            tag,
++            FIXTURE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+         ));
+         std::fs::write(&path, &file_bytes).unwrap();
+ 
+@@ -21280,9 +21334,10 @@ mod tests {
+ 
+         let mut path = std::env::temp_dir();
+         path.push(format!(
+-            "llama_rs_falcon_h1_{}_{}.bin",
++            "llama_rs_falcon_h1_{}_{}_{}.bin",
+             std::process::id(),
+-            tag
++            tag,
++            FIXTURE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+         ));
+         std::fs::write(&path, &file_bytes).unwrap();
+ 
+@@ -21586,9 +21641,10 @@ mod tests {
+ 
+         let mut path = std::env::temp_dir();
+         path.push(format!(
+-            "llama_rs_eagle3_{}_{}.bin",
++            "llama_rs_eagle3_{}_{}_{}.bin",
+             std::process::id(),
+-            tag
++            tag,
++            FIXTURE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+         ));
+         std::fs::write(&path, &file_bytes).unwrap();
+ 
+@@ -21874,9 +21930,10 @@ mod tests {
+ 
+         let mut path = std::env::temp_dir();
+         path.push(format!(
+-            "llama_rs_nomic_bert_{}_{}.bin",
++            "llama_rs_nomic_bert_{}_{}_{}.bin",
+             std::process::id(),
+-            tag
++            tag,
++            FIXTURE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+         ));
+         std::fs::write(&path, &file_bytes).unwrap();
+ 
+@@ -22180,9 +22237,10 @@ mod tests {
+ 
+         let mut path = std::env::temp_dir();
+         path.push(format!(
+-            "llama_rs_nomic_bert_moe_{}_{}.bin",
++            "llama_rs_nomic_bert_moe_{}_{}_{}.bin",
+             std::process::id(),
+-            tag
++            tag,
++            FIXTURE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+         ));
+         std::fs::write(&path, &file_bytes).unwrap();
+ 
+@@ -22501,9 +22559,10 @@ mod tests {
+ 
+         let mut path = std::env::temp_dir();
+         path.push(format!(
+-            "llama_rs_jina_bert_v2_{}_{}.bin",
++            "llama_rs_jina_bert_v2_{}_{}_{}.bin",
+             std::process::id(),
+-            tag
++            tag,
++            FIXTURE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+         ));
+         std::fs::write(&path, &file_bytes).unwrap();
+ 
+@@ -22761,9 +22820,10 @@ mod tests {
+ 
+         let mut path = std::env::temp_dir();
+         path.push(format!(
+-            "llama_rs_jina_bert_v3_{}_{}.bin",
++            "llama_rs_jina_bert_v3_{}_{}_{}.bin",
+             std::process::id(),
+-            tag
++            tag,
++            FIXTURE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+         ));
+         std::fs::write(&path, &file_bytes).unwrap();
+ 
+@@ -23056,7 +23116,12 @@ mod tests {
+         }
+ 
+         let mut path = std::env::temp_dir();
+-        path.push(format!("llama_rs_bert_{}_{}.bin", std::process::id(), tag));
++        path.push(format!(
++            "llama_rs_bert_{}_{}_{}.bin",
++            std::process::id(),
++            tag,
++            FIXTURE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
++        ));
+         std::fs::write(&path, &file_bytes).unwrap();
+ 
+         let mut kvs: Vec<(&str, GgufValue)> = vec![
+@@ -23357,14 +23422,12 @@ mod tests {
+             weights_map.insert(name.clone(), w);
+         }
+ 
+-        static MODERN_BERT_FIXTURE_SEQ: std::sync::atomic::AtomicU64 =
+-            std::sync::atomic::AtomicU64::new(0);
+-        let seq = MODERN_BERT_FIXTURE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+         let mut path = std::env::temp_dir();
+         path.push(format!(
+-            "llama_rs_modern_bert_{}_{}.bin",
++            "llama_rs_modern_bert_{}_{}_{}.bin",
+             std::process::id(),
+-            seq
++            tag,
++            FIXTURE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+         ));
+         std::fs::write(&path, &file_bytes).unwrap();
+ 
+@@ -23698,14 +23761,12 @@ mod tests {
+             weights_map.insert(name.clone(), w);
+         }
+ 
+-        static NEO_BERT_FIXTURE_SEQ: std::sync::atomic::AtomicU64 =
+-            std::sync::atomic::AtomicU64::new(0);
+-        let seq = NEO_BERT_FIXTURE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+         let mut path = std::env::temp_dir();
+         path.push(format!(
+-            "llama_rs_neo_bert_{}_{}.bin",
++            "llama_rs_neo_bert_{}_{}_{}.bin",
+             std::process::id(),
+-            seq
++            tag,
++            FIXTURE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+         ));
+         std::fs::write(&path, &file_bytes).unwrap();
+ 
+@@ -24009,9 +24070,10 @@ mod tests {
+ 
+         let mut path = std::env::temp_dir();
+         path.push(format!(
+-            "llama_rs_wavtokenizer_dec_{}_{}.bin",
++            "llama_rs_wavtokenizer_dec_{}_{}_{}.bin",
+             std::process::id(),
+-            tag
++            tag,
++            FIXTURE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+         ));
+         std::fs::write(&path, &file_bytes).unwrap();
+ 
+@@ -24365,9 +24427,10 @@ mod tests {
+ 
+         let mut path = std::env::temp_dir();
+         path.push(format!(
+-            "llama_rs_talkie_{}_{}.bin",
++            "llama_rs_talkie_{}_{}_{}.bin",
+             std::process::id(),
+-            tag
++            tag,
++            FIXTURE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+         ));
+         std::fs::write(&path, &file_bytes).unwrap();
+ 
+@@ -24664,9 +24727,10 @@ mod tests {
+ 
+         let mut path = std::env::temp_dir();
+         path.push(format!(
+-            "llama_rs_minimax_m2_{}_{}.bin",
++            "llama_rs_minimax_m2_{}_{}_{}.bin",
+             std::process::id(),
+-            tag
++            tag,
++            FIXTURE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+         ));
+         std::fs::write(&path, &file_bytes).unwrap();
+ 
+@@ -25036,7 +25100,12 @@ mod tests {
+         }
+ 
+         let mut path = std::env::temp_dir();
+-        path.push(format!("llama_rs_afmoe_{}_{}.bin", std::process::id(), tag));
++        path.push(format!(
++            "llama_rs_afmoe_{}_{}_{}.bin",
++            std::process::id(),
++            tag,
++            FIXTURE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
++        ));
+         std::fs::write(&path, &file_bytes).unwrap();
+ 
+         let mut kvs: Vec<(&str, GgufValue)> = vec![
+@@ -25583,10 +25652,11 @@ mod tests {
+ 
+         let mut path = std::env::temp_dir();
+         path.push(format!(
+-            "llama_rs_{}_{}_{}.bin",
++            "llama_rs_{}_{}_{}_{}.bin",
+             arch_name,
+             std::process::id(),
+-            tag
++            tag,
++            FIXTURE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+         ));
+         std::fs::write(&path, &file_bytes).unwrap();
+ 
+@@ -26040,7 +26110,12 @@ mod tests {
+         }
+ 
+         let mut path = std::env::temp_dir();
+-        path.push(format!("llama_rs_plm_{}_{}.bin", std::process::id(), tag));
++        path.push(format!(
++            "llama_rs_plm_{}_{}_{}.bin",
++            std::process::id(),
++            tag,
++            FIXTURE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
++        ));
+         std::fs::write(&path, &file_bytes).unwrap();
+ 
+         let mut kvs: Vec<(&str, GgufValue)> = vec![
+@@ -26268,9 +26343,10 @@ mod tests {
+ 
+         let mut path = std::env::temp_dir();
+         path.push(format!(
+-            "llama_rs_plamo3_{}_{}.bin",
++            "llama_rs_plamo3_{}_{}_{}.bin",
+             std::process::id(),
+-            tag
++            tag,
++            FIXTURE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+         ));
+         std::fs::write(&path, &file_bytes).unwrap();
+ 
+@@ -26528,9 +26604,10 @@ mod tests {
+ 
+         let mut path = std::env::temp_dir();
+         path.push(format!(
+-            "llama_rs_deepseek_{}_{}.bin",
++            "llama_rs_deepseek_{}_{}_{}.bin",
+             std::process::id(),
+-            tag
++            tag,
++            FIXTURE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+         ));
+         std::fs::write(&path, &file_bytes).unwrap();
+ 
+@@ -26864,9 +26941,10 @@ mod tests {
+ 
+         let mut path = std::env::temp_dir();
+         path.push(format!(
+-            "llama_rs_deepseek2_{}_{}.bin",
++            "llama_rs_deepseek2_{}_{}_{}.bin",
+             std::process::id(),
+-            tag
++            tag,
++            FIXTURE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+         ));
+         std::fs::write(&path, &file_bytes).unwrap();
+ 
+@@ -27365,9 +27443,10 @@ mod tests {
+ 
+         let mut path = std::env::temp_dir();
+         path.push(format!(
+-            "llama_rs_deepseek32_{}_{}.bin",
++            "llama_rs_deepseek32_{}_{}_{}.bin",
+             std::process::id(),
+-            tag
++            tag,
++            FIXTURE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+         ));
+         std::fs::write(&path, &file_bytes).unwrap();
+ 
+@@ -27922,14 +28001,12 @@ mod tests {
+             weights_map.insert(name.clone(), w);
+         }
+ 
+-        static GLM_DSA_FIXTURE_SEQ: std::sync::atomic::AtomicU64 =
+-            std::sync::atomic::AtomicU64::new(0);
+-        let seq = GLM_DSA_FIXTURE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+         let mut path = std::env::temp_dir();
+         path.push(format!(
+-            "llama_rs_glm_dsa_{}_{}.bin",
++            "llama_rs_glm_dsa_{}_{}_{}.bin",
+             std::process::id(),
+-            seq
++            tag,
++            FIXTURE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+         ));
+         std::fs::write(&path, &file_bytes).unwrap();
+ 
+@@ -28506,14 +28583,12 @@ mod tests {
+             weights_map.insert(name.clone(), w);
+         }
+ 
+-        static KIMI_LINEAR_FIXTURE_SEQ: std::sync::atomic::AtomicU64 =
+-            std::sync::atomic::AtomicU64::new(0);
+-        let seq = KIMI_LINEAR_FIXTURE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+         let mut path = std::env::temp_dir();
+         path.push(format!(
+-            "llama_rs_kimi_linear_{}_{}.bin",
++            "llama_rs_kimi_linear_{}_{}_{}.bin",
+             std::process::id(),
+-            seq
++            tag,
++            FIXTURE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+         ));
+         std::fs::write(&path, &file_bytes).unwrap();
+ 
+@@ -29081,9 +29156,10 @@ mod tests {
+ 
+         let mut path = std::env::temp_dir();
+         path.push(format!(
+-            "llama_rs_deepseek4_{}_{}.bin",
++            "llama_rs_deepseek4_{}_{}_{}.bin",
+             std::process::id(),
+-            tag
++            tag,
++            FIXTURE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+         ));
+         std::fs::write(&path, &file_bytes).unwrap();
+ 
+@@ -29333,7 +29409,12 @@ mod tests {
+         }
+ 
+         let mut path = std::env::temp_dir();
+-        path.push(format!("llama_rs_rwkv6_{}_{}.bin", std::process::id(), tag));
++        path.push(format!(
++            "llama_rs_rwkv6_{}_{}_{}.bin",
++            std::process::id(),
++            tag,
++            FIXTURE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
++        ));
+         std::fs::write(&path, &file_bytes).unwrap();
+ 
+         let mut kvs: Vec<(&str, GgufValue)> = vec![
+@@ -29635,7 +29716,12 @@ mod tests {
+         }
+ 
+         let mut path = std::env::temp_dir();
+-        path.push(format!("llama_rs_rwkv7_{}_{}.bin", std::process::id(), tag));
++        path.push(format!(
++            "llama_rs_rwkv7_{}_{}_{}.bin",
++            std::process::id(),
++            tag,
++            FIXTURE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
++        ));
+         std::fs::write(&path, &file_bytes).unwrap();
+ 
+         let mut kvs: Vec<(&str, GgufValue)> = vec![
+@@ -29966,9 +30052,10 @@ mod tests {
+ 
+         let mut path = std::env::temp_dir();
+         path.push(format!(
+-            "llama_rs_rwkv6qwen2_{}_{}.bin",
++            "llama_rs_rwkv6qwen2_{}_{}_{}.bin",
+             std::process::id(),
+-            tag
++            tag,
++            FIXTURE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+         ));
+         std::fs::write(&path, &file_bytes).unwrap();
+ 
+@@ -30284,9 +30371,10 @@ mod tests {
+ 
+         let mut path = std::env::temp_dir();
+         path.push(format!(
+-            "llama_rs_arwkv7_{}_{}.bin",
++            "llama_rs_arwkv7_{}_{}_{}.bin",
+             std::process::id(),
+-            tag
++            tag,
++            FIXTURE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+         ));
+         std::fs::write(&path, &file_bytes).unwrap();
+ 
+@@ -30594,7 +30682,12 @@ mod tests {
+         }
+ 
+         let mut path = std::env::temp_dir();
+-        path.push(format!("llama_rs_mamba_{}_{}.bin", std::process::id(), tag));
++        path.push(format!(
++            "llama_rs_mamba_{}_{}_{}.bin",
++            std::process::id(),
++            tag,
++            FIXTURE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
++        ));
+         std::fs::write(&path, &file_bytes).unwrap();
+ 
+         let mut kvs: Vec<(&str, GgufValue)> = vec![
+@@ -30862,9 +30955,10 @@ mod tests {
+ 
+         let mut path = std::env::temp_dir();
+         path.push(format!(
+-            "llama_rs_mamba2_{}_{}.bin",
++            "llama_rs_mamba2_{}_{}_{}.bin",
+             std::process::id(),
+-            tag
++            tag,
++            FIXTURE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+         ));
+         std::fs::write(&path, &file_bytes).unwrap();
+ 
+@@ -31630,9 +31724,10 @@ mod tests {
+ 
+         let mut path = std::env::temp_dir();
+         path.push(format!(
+-            "llama_rs_qwen35_{}_{}.bin",
++            "llama_rs_qwen35_{}_{}_{}.bin",
+             std::process::id(),
+-            tag
++            tag,
++            FIXTURE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+         ));
+         std::fs::write(&path, &file_bytes).unwrap();
+ 
+@@ -31936,9 +32031,10 @@ mod tests {
+ 
+         let mut path = std::env::temp_dir();
+         path.push(format!(
+-            "llama_rs_qwen35moe_{}_{}.bin",
++            "llama_rs_qwen35moe_{}_{}_{}.bin",
+             std::process::id(),
+-            tag
++            tag,
++            FIXTURE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+         ));
+         std::fs::write(&path, &file_bytes).unwrap();
+ 
+@@ -32263,9 +32359,10 @@ mod tests {
+ 
+         let mut path = std::env::temp_dir();
+         path.push(format!(
+-            "llama_rs_qwen3next_{}_{}.bin",
++            "llama_rs_qwen3next_{}_{}_{}.bin",
+             std::process::id(),
+-            tag
++            tag,
++            FIXTURE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+         ));
+         std::fs::write(&path, &file_bytes).unwrap();
+ 
+@@ -32588,9 +32685,10 @@ mod tests {
+ 
+         let mut path = std::env::temp_dir();
+         path.push(format!(
+-            "llama_rs_step35_{}_{}.bin",
++            "llama_rs_step35_{}_{}_{}.bin",
+             std::process::id(),
+-            tag
++            tag,
++            FIXTURE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+         ));
+         std::fs::write(&path, &file_bytes).unwrap();
+ 
+@@ -32930,9 +33028,10 @@ mod tests {
+ 
+         let mut path = std::env::temp_dir();
+         path.push(format!(
+-            "llama_rs_ernie45moe_{}_{}.bin",
++            "llama_rs_ernie45moe_{}_{}_{}.bin",
+             std::process::id(),
+-            tag
++            tag,
++            FIXTURE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+         ));
+         std::fs::write(&path, &file_bytes).unwrap();
+ 
+@@ -33200,9 +33299,10 @@ mod tests {
+ 
+         let mut path = std::env::temp_dir();
+         path.push(format!(
+-            "llama_rs_ernie45_{}_{}.bin",
++            "llama_rs_ernie45_{}_{}_{}.bin",
+             std::process::id(),
+-            tag
++            tag,
++            FIXTURE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+         ));
+         std::fs::write(&path, &file_bytes).unwrap();
+ 
+@@ -33380,9 +33480,10 @@ mod tests {
+ 
+         let mut path = std::env::temp_dir();
+         path.push(format!(
+-            "llama_rs_seed_oss_{}_{}.bin",
++            "llama_rs_seed_oss_{}_{}_{}.bin",
+             std::process::id(),
+-            tag
++            tag,
++            FIXTURE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+         ));
+         std::fs::write(&path, &file_bytes).unwrap();
+ 
+@@ -33568,7 +33669,12 @@ mod tests {
+         }
+ 
+         let mut path = std::env::temp_dir();
+-        path.push(format!("llama_rs_rnd1_{}_{}.bin", std::process::id(), tag));
++        path.push(format!(
++            "llama_rs_rnd1_{}_{}_{}.bin",
++            std::process::id(),
++            tag,
++            FIXTURE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
++        ));
+         std::fs::write(&path, &file_bytes).unwrap();
+ 
+         let kvs: Vec<(&str, GgufValue)> = vec![
+@@ -33748,9 +33854,10 @@ mod tests {
+ 
+         let mut path = std::env::temp_dir();
+         path.push(format!(
+-            "llama_rs_maincoder_{}_{}.bin",
++            "llama_rs_maincoder_{}_{}_{}.bin",
+             std::process::id(),
+-            tag
++            tag,
++            FIXTURE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+         ));
+         std::fs::write(&path, &file_bytes).unwrap();
+ 
+@@ -33947,7 +34054,12 @@ mod tests {
+         }
+ 
+         let mut path = std::env::temp_dir();
+-        path.push(format!("llama_rs_llada_{}_{}.bin", std::process::id(), tag));
++        path.push(format!(
++            "llama_rs_llada_{}_{}_{}.bin",
++            std::process::id(),
++            tag,
++            FIXTURE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
++        ));
+         std::fs::write(&path, &file_bytes).unwrap();
+ 
+         let kvs: Vec<(&str, GgufValue)> = vec![
+@@ -34156,10 +34268,11 @@ mod tests {
+ 
+         let mut path = std::env::temp_dir();
+         path.push(format!(
+-            "llama_rs_{}_{}_{}.bin",
++            "llama_rs_{}_{}_{}_{}.bin",
+             arch_name,
+             std::process::id(),
+-            tag
++            tag,
++            FIXTURE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+         ));
+         std::fs::write(&path, &file_bytes).unwrap();
+ 
+@@ -34434,10 +34547,11 @@ mod tests {
+ 
+         let mut path = std::env::temp_dir();
+         path.push(format!(
+-            "llama_rs_{}_{}_{}.bin",
++            "llama_rs_{}_{}_{}_{}.bin",
+             arch_name,
+             std::process::id(),
+-            tag
++            tag,
++            FIXTURE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+         ));
+         std::fs::write(&path, &file_bytes).unwrap();
+ 
+@@ -34687,9 +34801,10 @@ mod tests {
+ 
+         let mut path = std::env::temp_dir();
+         path.push(format!(
+-            "llama_rs_paddleocr_{}_{}.bin",
++            "llama_rs_paddleocr_{}_{}_{}.bin",
+             std::process::id(),
+-            tag
++            tag,
++            FIXTURE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+         ));
+         std::fs::write(&path, &file_bytes).unwrap();
+ 
+@@ -34906,14 +35021,12 @@ mod tests {
+             weights_map.insert(name.clone(), w);
+         }
+ 
+-        static QWEN2_VL_FIXTURE_SEQ: std::sync::atomic::AtomicU64 =
+-            std::sync::atomic::AtomicU64::new(0);
+-        let seq = QWEN2_VL_FIXTURE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+         let mut path = std::env::temp_dir();
+         path.push(format!(
+-            "llama_rs_qwen2_vl_{}_{}.bin",
++            "llama_rs_qwen2_vl_{}_{}_{}.bin",
+             std::process::id(),
+-            seq
++            tag,
++            FIXTURE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+         ));
+         std::fs::write(&path, &file_bytes).unwrap();
+ 
+@@ -35184,14 +35297,12 @@ mod tests {
+             weights_map.insert(name.clone(), w);
+         }
+ 
+-        static QWEN3_VL_FIXTURE_SEQ: std::sync::atomic::AtomicU64 =
+-            std::sync::atomic::AtomicU64::new(0);
+-        let seq = QWEN3_VL_FIXTURE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+         let mut path = std::env::temp_dir();
+         path.push(format!(
+-            "llama_rs_qwen3_vl_{}_{}.bin",
++            "llama_rs_qwen3_vl_{}_{}_{}.bin",
+             std::process::id(),
+-            seq
++            tag,
++            FIXTURE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+         ));
+         std::fs::write(&path, &file_bytes).unwrap();
+ 
+@@ -35509,14 +35620,12 @@ mod tests {
+             weights_map.insert(name.clone(), w);
+         }
+ 
+-        static QWEN3_VL_MOE_FIXTURE_SEQ: std::sync::atomic::AtomicU64 =
+-            std::sync::atomic::AtomicU64::new(0);
+-        let seq = QWEN3_VL_MOE_FIXTURE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+         let mut path = std::env::temp_dir();
+         path.push(format!(
+-            "llama_rs_qwen3_vl_moe_{}_{}.bin",
++            "llama_rs_qwen3_vl_moe_{}_{}_{}.bin",
+             std::process::id(),
+-            seq
++            tag,
++            FIXTURE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+         ));
+         std::fs::write(&path, &file_bytes).unwrap();
+ 
+@@ -35871,14 +35980,12 @@ mod tests {
+             weights_map.insert(name.clone(), w);
+         }
+ 
+-        static COGVLM_FIXTURE_SEQ: std::sync::atomic::AtomicU64 =
+-            std::sync::atomic::AtomicU64::new(0);
+-        let seq = COGVLM_FIXTURE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+         let mut path = std::env::temp_dir();
+         path.push(format!(
+-            "llama_rs_cogvlm_{}_{}.bin",
++            "llama_rs_cogvlm_{}_{}_{}.bin",
+             std::process::id(),
+-            seq
++            tag,
++            FIXTURE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+         ));
+         std::fs::write(&path, &file_bytes).unwrap();
+ 
+@@ -36150,14 +36257,12 @@ mod tests {
+             weights_map.insert(name.clone(), w);
+         }
+ 
+-        static DEEPSEEK2_OCR_FIXTURE_SEQ: std::sync::atomic::AtomicU64 =
+-            std::sync::atomic::AtomicU64::new(0);
+-        let seq = DEEPSEEK2_OCR_FIXTURE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+         let mut path = std::env::temp_dir();
+         path.push(format!(
+-            "llama_rs_deepseek2_ocr_{}_{}.bin",
++            "llama_rs_deepseek2_ocr_{}_{}_{}.bin",
+             std::process::id(),
+-            seq
++            tag,
++            FIXTURE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+         ));
+         std::fs::write(&path, &file_bytes).unwrap();
+ 
+@@ -36506,14 +36611,12 @@ mod tests {
+             weights_map.insert(name.clone(), w);
+         }
+ 
+-        static BAICHUAN_FIXTURE_SEQ: std::sync::atomic::AtomicU64 =
+-            std::sync::atomic::AtomicU64::new(0);
+-        let seq = BAICHUAN_FIXTURE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+         let mut path = std::env::temp_dir();
+         path.push(format!(
+-            "llama_rs_baichuan_{}_{}.bin",
++            "llama_rs_baichuan_{}_{}_{}.bin",
+             std::process::id(),
+-            seq
++            tag,
++            FIXTURE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+         ));
+         std::fs::write(&path, &file_bytes).unwrap();
+ 
+@@ -36771,14 +36874,12 @@ mod tests {
+             weights_map.insert(name.clone(), w);
+         }
+ 
+-        static INTERNLM2_FIXTURE_SEQ: std::sync::atomic::AtomicU64 =
+-            std::sync::atomic::AtomicU64::new(0);
+-        let seq = INTERNLM2_FIXTURE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+         let mut path = std::env::temp_dir();
+         path.push(format!(
+-            "llama_rs_internlm2_{}_{}.bin",
++            "llama_rs_internlm2_{}_{}_{}.bin",
+             std::process::id(),
+-            seq
++            tag,
++            FIXTURE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+         ));
+         std::fs::write(&path, &file_bytes).unwrap();
+ 
+@@ -37063,14 +37164,12 @@ mod tests {
+             weights_map.insert(name.clone(), w);
+         }
+ 
+-        static STARCODER2_FIXTURE_SEQ: std::sync::atomic::AtomicU64 =
+-            std::sync::atomic::AtomicU64::new(0);
+-        let seq = STARCODER2_FIXTURE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+         let mut path = std::env::temp_dir();
+         path.push(format!(
+-            "llama_rs_starcoder2_{}_{}.bin",
++            "llama_rs_starcoder2_{}_{}_{}.bin",
+             std::process::id(),
+-            seq
++            tag,
++            FIXTURE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+         ));
+         std::fs::write(&path, &file_bytes).unwrap();
+ 
+@@ -37371,14 +37470,12 @@ mod tests {
+             weights_map.insert(name.clone(), w);
+         }
+ 
+-        static COMMAND_R_FIXTURE_SEQ: std::sync::atomic::AtomicU64 =
+-            std::sync::atomic::AtomicU64::new(0);
+-        let seq = COMMAND_R_FIXTURE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+         let mut path = std::env::temp_dir();
+         path.push(format!(
+-            "llama_rs_command_r_{}_{}.bin",
++            "llama_rs_command_r_{}_{}_{}.bin",
+             std::process::id(),
+-            seq
++            tag,
++            FIXTURE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+         ));
+         std::fs::write(&path, &file_bytes).unwrap();
+ 
+@@ -37694,11 +37791,13 @@ mod tests {
+             weights_map.insert(name.clone(), w);
+         }
+ 
+-        static GROK_FIXTURE_SEQ: std::sync::atomic::AtomicU64 =
+-            std::sync::atomic::AtomicU64::new(0);
+-        let seq = GROK_FIXTURE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+         let mut path = std::env::temp_dir();
+-        path.push(format!("llama_rs_grok_{}_{}.bin", std::process::id(), seq));
++        path.push(format!(
++            "llama_rs_grok_{}_{}_{}.bin",
++            std::process::id(),
++            tag,
++            FIXTURE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
++        ));
+         std::fs::write(&path, &file_bytes).unwrap();
+ 
+         let mut kvs: Vec<(&str, GgufValue)> = vec![
+@@ -37969,11 +38068,13 @@ mod tests {
+             weights_map.insert(name.clone(), w);
+         }
+ 
+-        static DBRX_FIXTURE_SEQ: std::sync::atomic::AtomicU64 =
+-            std::sync::atomic::AtomicU64::new(0);
+-        let seq = DBRX_FIXTURE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+         let mut path = std::env::temp_dir();
+-        path.push(format!("llama_rs_dbrx_{}_{}.bin", std::process::id(), seq));
++        path.push(format!(
++            "llama_rs_dbrx_{}_{}_{}.bin",
++            std::process::id(),
++            tag,
++            FIXTURE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
++        ));
+         std::fs::write(&path, &file_bytes).unwrap();
+ 
+         let mut kvs: Vec<(&str, GgufValue)> = vec![
+@@ -38238,14 +38339,12 @@ mod tests {
+             weights_map.insert(name.clone(), w);
+         }
+ 
+-        static BITNET_FIXTURE_SEQ: std::sync::atomic::AtomicU64 =
+-            std::sync::atomic::AtomicU64::new(0);
+-        let seq = BITNET_FIXTURE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+         let mut path = std::env::temp_dir();
+         path.push(format!(
+-            "llama_rs_bitnet_{}_{}.bin",
++            "llama_rs_bitnet_{}_{}_{}.bin",
+             std::process::id(),
+-            seq
++            tag,
++            FIXTURE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+         ));
+         std::fs::write(&path, &file_bytes).unwrap();
+ 
+@@ -38521,14 +38620,12 @@ mod tests {
+             weights_map.insert(name.clone(), w);
+         }
+ 
+-        static LLAMA4_FIXTURE_SEQ: std::sync::atomic::AtomicU64 =
+-            std::sync::atomic::AtomicU64::new(0);
+-        let seq = LLAMA4_FIXTURE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+         let mut path = std::env::temp_dir();
+         path.push(format!(
+-            "llama_rs_llama4_{}_{}.bin",
++            "llama_rs_llama4_{}_{}_{}.bin",
+             std::process::id(),
+-            seq
++            tag,
++            FIXTURE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+         ));
+         std::fs::write(&path, &file_bytes).unwrap();
+ 
+@@ -38882,9 +38979,10 @@ mod tests {
+ 
+         let mut path = std::env::temp_dir();
+         path.push(format!(
+-            "llama_rs_minicpm3_{}_{}.bin",
++            "llama_rs_minicpm3_{}_{}_{}.bin",
+             std::process::id(),
+-            tag
++            tag,
++            FIXTURE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+         ));
+         std::fs::write(&path, &file_bytes).unwrap();
+ 
+@@ -39110,9 +39208,10 @@ mod tests {
+ 
+         let mut path = std::env::temp_dir();
+         path.push(format!(
+-            "llama_rs_exaone_moe_{}_{}.bin",
++            "llama_rs_exaone_moe_{}_{}_{}.bin",
+             std::process::id(),
+-            tag
++            tag,
++            FIXTURE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+         ));
+         std::fs::write(&path, &file_bytes).unwrap();
+ 
+@@ -39450,9 +39549,10 @@ mod tests {
+ 
+         let mut path = std::env::temp_dir();
+         path.push(format!(
+-            "llama_rs_exaone4_{}_{}.bin",
++            "llama_rs_exaone4_{}_{}_{}.bin",
+             std::process::id(),
+-            tag
++            tag,
++            FIXTURE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+         ));
+         std::fs::write(&path, &file_bytes).unwrap();
+ 
+@@ -39704,9 +39804,10 @@ mod tests {
+ 
+         let mut path = std::env::temp_dir();
+         path.push(format!(
+-            "llama_rs_pangu_embed_{}_{}.bin",
++            "llama_rs_pangu_embed_{}_{}_{}.bin",
+             std::process::id(),
+-            tag
++            tag,
++            FIXTURE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+         ));
+         std::fs::write(&path, &file_bytes).unwrap();
+ 
+@@ -39944,10 +40045,11 @@ mod tests {
+ 
+         let mut path = std::env::temp_dir();
+         path.push(format!(
+-            "llama_rs_{}_{}_{}.bin",
++            "llama_rs_{}_{}_{}_{}.bin",
+             arch_name,
+             std::process::id(),
+-            tag
++            tag,
++            FIXTURE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+         ));
+         std::fs::write(&path, &file_bytes).unwrap();
+ 
+@@ -40151,10 +40253,11 @@ mod tests {
+ 
+         let mut path = std::env::temp_dir();
+         path.push(format!(
+-            "llama_rs_{}_{}_{}.bin",
++            "llama_rs_{}_{}_{}_{}.bin",
+             arch_name,
+             std::process::id(),
+-            tag
++            tag,
++            FIXTURE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+         ));
+         std::fs::write(&path, &file_bytes).unwrap();
+ 
+@@ -40400,10 +40503,11 @@ mod tests {
+ 
+         let mut path = std::env::temp_dir();
+         path.push(format!(
+-            "llama_rs_{}_{}_{}.bin",
++            "llama_rs_{}_{}_{}_{}.bin",
+             arch_name,
+             std::process::id(),
+-            tag
++            tag,
++            FIXTURE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+         ));
+         std::fs::write(&path, &file_bytes).unwrap();
+ 
+@@ -40692,10 +40796,11 @@ mod tests {
+ 
+         let mut path = std::env::temp_dir();
+         path.push(format!(
+-            "llama_rs_{}_{}_{}.bin",
++            "llama_rs_{}_{}_{}_{}.bin",
+             arch_name,
+             std::process::id(),
+-            tag
++            tag,
++            FIXTURE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+         ));
+         std::fs::write(&path, &file_bytes).unwrap();
+ 
+@@ -40985,7 +41090,12 @@ mod tests {
+         }
+ 
+         let mut path = std::env::temp_dir();
+-        path.push(format!("llama_rs_olmo2_{}_{}.bin", std::process::id(), tag));
++        path.push(format!(
++            "llama_rs_olmo2_{}_{}_{}.bin",
++            std::process::id(),
++            tag,
++            FIXTURE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
++        ));
+         std::fs::write(&path, &file_bytes).unwrap();
+ 
+         let mut metadata = GgufContext::new();
+@@ -41230,7 +41340,12 @@ mod tests {
+         }
+ 
+         let mut path = std::env::temp_dir();
+-        path.push(format!("llama_rs_glm4_{}_{}.bin", std::process::id(), tag));
++        path.push(format!(
++            "llama_rs_glm4_{}_{}_{}.bin",
++            std::process::id(),
++            tag,
++            FIXTURE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
++        ));
+         std::fs::write(&path, &file_bytes).unwrap();
+ 
+         let mut metadata = GgufContext::new();
+@@ -41467,13 +41582,12 @@ mod tests {
+         // Unique per call: two tests build the same (n_layer, with_output,
+         // with_rope_freqs) combination, and `tag` alone collides under
+         // parallel test execution.
+-        static EXAONE_FIXTURE_SEQ: std::sync::atomic::AtomicU64 =
+-            std::sync::atomic::AtomicU64::new(0);
++
+         path.push(format!(
+             "llama_rs_fromloader_exaone_{}_{}_{}.bin",
+             std::process::id(),
+             tag,
+-            EXAONE_FIXTURE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
++            FIXTURE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+         ));
+         std::fs::write(&path, &file_bytes).unwrap();
+ 
+@@ -41700,9 +41814,10 @@ mod tests {
+ 
+         let mut path = std::env::temp_dir();
+         path.push(format!(
+-            "llama_rs_fromloader_gemma3_{}_{}.bin",
++            "llama_rs_fromloader_gemma3_{}_{}_{}.bin",
+             std::process::id(),
+-            tag
++            tag,
++            FIXTURE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+         ));
+         std::fs::write(&path, &file_bytes).unwrap();
+ 
+@@ -41961,9 +42076,10 @@ mod tests {
+ 
+         let mut path = std::env::temp_dir();
+         path.push(format!(
+-            "llama_rs_fromloader_phi3_{}_{}.bin",
++            "llama_rs_fromloader_phi3_{}_{}_{}.bin",
+             std::process::id(),
+-            tag
++            tag,
++            FIXTURE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+         ));
+         std::fs::write(&path, &file_bytes).unwrap();
+ 
+@@ -42212,9 +42328,10 @@ mod tests {
+ 
+         let mut path = std::env::temp_dir();
+         path.push(format!(
+-            "llama_rs_fromloader_gemma_{}_{}.bin",
++            "llama_rs_fromloader_gemma_{}_{}_{}.bin",
+             std::process::id(),
+-            tag
++            tag,
++            FIXTURE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+         ));
+         std::fs::write(&path, &file_bytes).unwrap();
+ 
+@@ -42407,13 +42524,12 @@ mod tests {
+         // Unique per call: two tests build the same (n_layer, with_output)
+         // combination, and `tag` alone collides under parallel test
+         // execution.
+-        static SMOLLM3_FIXTURE_SEQ: std::sync::atomic::AtomicU64 =
+-            std::sync::atomic::AtomicU64::new(0);
++
+         path.push(format!(
+             "llama_rs_fromloader_smollm3_{}_{}_{}.bin",
+             std::process::id(),
+             tag,
+-            SMOLLM3_FIXTURE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
++            FIXTURE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+         ));
+         std::fs::write(&path, &file_bytes).unwrap();
+ 
+@@ -42624,13 +42740,12 @@ mod tests {
+         // Unique per call: two tests build the same (n_layer, with_output,
+         // with_rope_freqs) combination, and `tag` alone collides under
+         // parallel test execution.
+-        static ARCEE_FIXTURE_SEQ: std::sync::atomic::AtomicU64 =
+-            std::sync::atomic::AtomicU64::new(0);
++
+         path.push(format!(
+             "llama_rs_fromloader_arcee_{}_{}_{}.bin",
+             std::process::id(),
+             tag,
+-            ARCEE_FIXTURE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
++            FIXTURE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+         ));
+         std::fs::write(&path, &file_bytes).unwrap();
+ 
+@@ -42842,9 +42957,10 @@ mod tests {
+ 
+         let mut path = std::env::temp_dir();
+         path.push(format!(
+-            "llama_rs_fromloader_openelm_{}_{}.bin",
++            "llama_rs_fromloader_openelm_{}_{}_{}.bin",
+             std::process::id(),
+-            tag
++            tag,
++            FIXTURE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+         ));
+         std::fs::write(&path, &file_bytes).unwrap();
+ 
+@@ -43108,10 +43224,11 @@ mod tests {
+ 
+         let mut path = std::env::temp_dir();
+         path.push(format!(
+-            "llama_rs_fromloader_{}_{}_{}.bin",
++            "llama_rs_fromloader_{}_{}_{}_{}.bin",
+             prefix,
+             std::process::id(),
+-            tag
++            tag,
++            FIXTURE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+         ));
+         std::fs::write(&path, &file_bytes).unwrap();
+ 
+@@ -43561,8 +43678,10 @@ mod tests {
+ 
+         let mut path = std::env::temp_dir();
+         path.push(format!(
+-            "llama_rs_fromloader_deci_{}.bin",
+-            std::process::id()
++            "llama_rs_fromloader_deci_{}_{}_{}.bin",
++            std::process::id(),
++            tag,
++            FIXTURE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+         ));
+         std::fs::write(&path, &file_bytes).unwrap();
+ 
+@@ -43770,8 +43889,10 @@ mod tests {
+ 
+         let mut path = std::env::temp_dir();
+         path.push(format!(
+-            "llama_rs_fromloader_dream_{}.bin",
+-            std::process::id()
++            "llama_rs_fromloader_dream_{}_{}_{}.bin",
++            std::process::id(),
++            tag,
++            FIXTURE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+         ));
+         std::fs::write(&path, &file_bytes).unwrap();
+ 
+@@ -43957,8 +44078,10 @@ mod tests {
+ 
+         let mut path = std::env::temp_dir();
+         path.push(format!(
+-            "llama_rs_fromloader_xverse_{}.bin",
+-            std::process::id()
++            "llama_rs_fromloader_xverse_{}_{}_{}.bin",
++            std::process::id(),
++            tag,
++            FIXTURE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+         ));
+         std::fs::write(&path, &file_bytes).unwrap();
+ 
+@@ -44145,8 +44268,10 @@ mod tests {
+ 
+         let mut path = std::env::temp_dir();
+         path.push(format!(
+-            "llama_rs_fromloader_plamo_{}.bin",
+-            std::process::id()
++            "llama_rs_fromloader_plamo_{}_{}_{}.bin",
++            std::process::id(),
++            tag,
++            FIXTURE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+         ));
+         std::fs::write(&path, &file_bytes).unwrap();
+ 
+@@ -44338,9 +44463,10 @@ mod tests {
+ 
+         let mut path = std::env::temp_dir();
+         path.push(format!(
+-            "llama_rs_fromloader_smallthinker_{}_{}.bin",
++            "llama_rs_fromloader_smallthinker_{}_{}_{}.bin",
+             std::process::id(),
+-            with_swa as u8
++            with_swa as u8,
++            FIXTURE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+         ));
+         std::fs::write(&path, &file_bytes).unwrap();
+ 
+@@ -44593,9 +44719,10 @@ mod tests {
+ 
+         let mut path = std::env::temp_dir();
+         path.push(format!(
+-            "llama_rs_fromloader_apertus_{}_{}.bin",
++            "llama_rs_fromloader_apertus_{}_{}_{}.bin",
+             std::process::id(),
+-            (with_output as u8) << 1 | (with_xielu as u8)
++            (with_output as u8) << 1 | (with_xielu as u8),
++            FIXTURE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+         ));
+         std::fs::write(&path, &file_bytes).unwrap();
+ 
+@@ -44851,9 +44978,10 @@ mod tests {
+ 
+         let mut path = std::env::temp_dir();
+         path.push(format!(
+-            "llama_rs_fromloader_mimo2_{}_{}.bin",
++            "llama_rs_fromloader_mimo2_{}_{}_{}.bin",
+             std::process::id(),
+-            (with_output as u8) << 1 | (with_pattern as u8)
++            (with_output as u8) << 1 | (with_pattern as u8),
++            FIXTURE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+         ));
+         std::fs::write(&path, &file_bytes).unwrap();
+ 
+@@ -45108,9 +45236,10 @@ mod tests {
+ 
+         let mut path = std::env::temp_dir();
+         path.push(format!(
+-            "llama_rs_fromloader_arctic_{}_{}.bin",
++            "llama_rs_fromloader_arctic_{}_{}_{}.bin",
+             std::process::id(),
+-            (with_output as u8) << 1 | (type35 as u8)
++            (with_output as u8) << 1 | (type35 as u8),
++            FIXTURE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+         ));
+         std::fs::write(&path, &file_bytes).unwrap();
+ 
+@@ -45349,13 +45478,12 @@ mod tests {
+         // Per-process counter — a (pid, arg-bits) path shape raced when two
+         // tests built identical argument combos under parallel `cargo test`
+         // (same fix as the exaone/smollm3/arcee fixtures).
+-        static COHERE2MOE_FIXTURE_SEQ: std::sync::atomic::AtomicU64 =
+-            std::sync::atomic::AtomicU64::new(0);
+-        let seq = COHERE2MOE_FIXTURE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++
+         path.push(format!(
+-            "llama_rs_fromloader_cohere2moe_{}_{}.bin",
++            "llama_rs_fromloader_cohere2moe_{}_{}_{}.bin",
+             std::process::id(),
+-            seq
++            tag,
++            FIXTURE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+         ));
+         std::fs::write(&path, &file_bytes).unwrap();
+ 
+@@ -45641,13 +45769,12 @@ mod tests {
+         let mut path = std::env::temp_dir();
+         // Per-process counter — unique temp paths under parallel
+         // `cargo test` (same fix as the cohere2moe fixture).
+-        static PLAMO2_FIXTURE_SEQ: std::sync::atomic::AtomicU64 =
+-            std::sync::atomic::AtomicU64::new(0);
+-        let seq = PLAMO2_FIXTURE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++
+         path.push(format!(
+-            "llama_rs_fromloader_plamo2_{}_{}.bin",
++            "llama_rs_fromloader_plamo2_{}_{}_{}.bin",
+             std::process::id(),
+-            seq
++            tag,
++            FIXTURE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+         ));
+         std::fs::write(&path, &file_bytes).unwrap();
+ 
+@@ -46011,13 +46138,12 @@ mod tests {
+ 
+         let mut path = std::env::temp_dir();
+         // Per-process counter — unique temp paths under parallel `cargo test`.
+-        static GRANITE_HYBRID_FIXTURE_SEQ: std::sync::atomic::AtomicU64 =
+-            std::sync::atomic::AtomicU64::new(0);
+-        let seq = GRANITE_HYBRID_FIXTURE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++
+         path.push(format!(
+-            "llama_rs_fromloader_granitehybrid_{}_{}.bin",
++            "llama_rs_fromloader_granitehybrid_{}_{}_{}.bin",
+             std::process::id(),
+-            seq
++            tag,
++            FIXTURE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+         ));
+         std::fs::write(&path, &file_bytes).unwrap();
+ 

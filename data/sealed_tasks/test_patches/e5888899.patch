@@ -1,0 +1,100 @@
+diff --git a/src/backend_hip.rs b/src/backend_hip.rs
+index 942b7c2..01a7a48 100644
+--- a/src/backend_hip.rs
++++ b/src/backend_hip.rs
+@@ -10618,6 +10759,95 @@ mod tests {
+         }
+     }
+ 
++    /// B8-S4 regression: the cross-split strided-view refresh OOB that reset
++    /// the GPU twice (T1 page fault) and, when "fixed" by a silent clamp,
++    /// truncated the MoE router views and collapsed the hidden state to
++    /// degenerate logits (all tokens = n_vocab-1).
++    ///
++    /// Root cause (delegation transcript deleg_6c653cb7): the CPU backend
++    /// materializes a cross-split VIEW *contiguously* into its host `.data`
++    /// (larger extent), while the device buffer sized from the view's *strided*
++    /// `nbytes()` is smaller.  `tensor_buffer_or_upload` refreshed the full
++    /// contiguous `data` into the smaller buffer → device write past the end.
++    ///
++    /// This reproduces it at TINY sizes on the real HIP backend without a
++    /// model: a tensor whose strided `nbytes()` (16 B, via `nb[1]=0`) is
++    /// smaller than its contiguous host `data` (64 B).  With the fix, the
++    /// device buffer is sized to `nbytes.max(data_len)` and the full 64 B
++    /// round-trips intact.  NEGATIVE CONTROL: on the unfixed code (buffer sized
++    /// to strided `nbytes()` + `upload_len = data.len().min(buf.size())`), the
++    /// upload truncated to 16 B and this readback assert fails — stash-verified.
++    #[test]
++    fn test_strided_view_refresh_no_oob_no_truncation() {
++        let hip = HipBackend::new(0);
++        let mut ctx = GgmlContextState::new(1024 * 1024, false);
++
++        // A [4 x 4] F32 tensor whose row stride nb[1]=0 (broadcast-style
++        // strided view): logical nbytes() collapses to one row (16 B), but the
++        // CPU materialization produced all 16 contiguous elements (64 B).
++        let idx = ctx.new_tensor_2d(GgmlType::F32, 4, 4);
++        let contiguous: Vec<f32> = (0..16).map(|i| i as f32 + 1.0).collect();
++        {
++            let t = ctx.get_tensor_mut(idx).unwrap();
++            // Contiguous host materialization (what the CPU backend produced).
++            t.data.resize(64, 0);
++            let f: &mut [f32] =
++                unsafe { std::slice::from_raw_parts_mut(t.data.as_mut_ptr() as *mut f32, 16) };
++            f.copy_from_slice(&contiguous);
++            // Impose the strided layout: row stride 0 shrinks nbytes() to 16 B.
++            t.nb[0] = 4;
++            t.nb[1] = 0;
++            t.nb[2] = 0;
++            t.nb[3] = 0;
++            // Flag CpuComputed so the refresh path uploads the host bytes.
++            t.flags |= crate::ggml::GgmlTensorFlag::CpuComputed as i32;
++        }
++
++        // Confirm the reproduction precondition: strided nbytes < data.len().
++        let (nbytes, data_len) = {
++            let t = ctx.get_tensor(idx).unwrap();
++            (t.nbytes(), t.data.len())
++        };
++        assert_eq!(nbytes, 16, "strided nbytes precondition");
++        assert_eq!(data_len, 64, "contiguous data precondition");
++        assert!(
++            nbytes < data_len,
++            "reproduction requires strided nbytes < contiguous data.len()"
++        );
++
++        // Pre-attach a device buffer sized to the STRIDED nbytes (16 B) — this
++        // is what the reuse path did on the unfixed code, and what triggers the
++        // OOB / clamp.  The fix must grow this to nbytes.max(data_len).
++        {
++            let small = hip.buft.alloc_buffer(nbytes);
++            ctx.get_tensor_mut(idx).unwrap().buffer = Some(Arc::from(small));
++        }
++
++        // Refresh: on the FIXED code this sizes/reallocates to 64 B and uploads
++        // the full contiguous data; on the unfixed code it either OOB-writes or
++        // silently truncates to 16 B.
++        let buf = hip.tensor_buffer_or_upload(&mut ctx, idx);
++        assert!(
++            buf.size() >= data_len,
++            "device buffer must be sized to the contiguous extent ({} B), got {} B \
++             — the fix sizes required = nbytes.max(data_len)",
++            data_len,
++            buf.size()
++        );
++
++        // Read the whole buffer back and assert the full contiguous payload
++        // survived (no truncation, no OOB corruption).
++        let mut readback = vec![0u8; data_len];
++        buf.get_tensor(&mut readback, 0);
++        let got: &[f32] =
++            unsafe { std::slice::from_raw_parts(readback.as_ptr() as *const f32, 16) };
++        assert_eq!(
++            got,
++            &contiguous[..],
++            "full contiguous view must round-trip; a clamp would zero elements 4..16"
++        );
++    }
++
+     #[test]
+     fn test_hip_backend_mul_mat_id_q4_0_f32() {
+         // Q4_0 expert weights, F32 activation, n_tokens=1, n_used=2.

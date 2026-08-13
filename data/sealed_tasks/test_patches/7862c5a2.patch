@@ -1,0 +1,259 @@
+diff --git a/src/backend_hip.rs b/src/backend_hip.rs
+index f68df2c..8ed2f1b 100644
+--- a/src/backend_hip.rs
++++ b/src/backend_hip.rs
+@@ -19751,7 +19826,11 @@ mod tests {
+     fn f32_ulp_dist(a: f32, b: f32) -> i64 {
+         let ord = |x: f32| -> i64 {
+             let i = x.to_bits() as i32;
+-            if i < 0 { i64::from(i32::MIN) - i64::from(i) } else { i64::from(i) }
++            if i < 0 {
++                i64::from(i32::MIN) - i64::from(i)
++            } else {
++                i64::from(i)
++            }
+         };
+         (ord(a) - ord(b)).abs()
+     }
+@@ -19797,7 +19876,10 @@ mod tests {
+                     let mut max_abs_small = 0.0f32;
+                     let mut exact = 0usize;
+                     for (idx, (&g, &w)) in got.iter().zip(want.iter()).enumerate() {
+-                        assert!(g.is_finite(), "mmq wmma non-finite at {idx} (n{n} k{k} m{m})");
++                        assert!(
++                            g.is_finite(),
++                            "mmq wmma non-finite at {idx} (n{n} k{k} m{m})"
++                        );
+                         if g.to_bits() == w.to_bits() {
+                             exact += 1;
+                             continue;
+@@ -19938,6 +20020,171 @@ mod tests {
+             "mmq wmma generic acts vs mmq oracle: max abs {max_oracle} exceeds 1e-2"
+         );
+     }
++
++    // ====================================================================
++    // MMQ Phase 2: dispatch wiring in compute_mul_mat.
++
++    /// The dispatch predicate mirrors ggml_cuda_should_use_mmq (Q4_K, batch
++    /// > 8) plus the flash_attn_decode_ok Turbo-KV guard.
++    #[test]
++    fn test_mmq_wmma_prefill_ok_predicate() {
++        assert!(mmq_wmma_prefill_ok(
++            GgmlType::Q4K,
++            9,
++            GgmlType::F16,
++            GgmlType::F16
++        ));
++        assert!(mmq_wmma_prefill_ok(
++            GgmlType::Q4K,
++            640,
++            GgmlType::F32,
++            GgmlType::F32
++        ));
++        // m <= 8 stays on the existing path (decode unchanged).
++        assert!(!mmq_wmma_prefill_ok(
++            GgmlType::Q4K,
++            8,
++            GgmlType::F16,
++            GgmlType::F16
++        ));
++        assert!(!mmq_wmma_prefill_ok(
++            GgmlType::Q4K,
++            1,
++            GgmlType::F16,
++            GgmlType::F16
++        ));
++        // Q6_K is Phase 3; Q5_K has no WMMA kernel.
++        assert!(!mmq_wmma_prefill_ok(
++            GgmlType::Q6K,
++            640,
++            GgmlType::F16,
++            GgmlType::F16
++        ));
++        assert!(!mmq_wmma_prefill_ok(
++            GgmlType::Q5K,
++            640,
++            GgmlType::F16,
++            GgmlType::F16
++        ));
++        // Turbo KV guard.
++        assert!(!mmq_wmma_prefill_ok(
++            GgmlType::Q4K,
++            640,
++            GgmlType::Turbo3_0,
++            GgmlType::F16
++        ));
++        assert!(!mmq_wmma_prefill_ok(
++            GgmlType::Q4K,
++            640,
++            GgmlType::F16,
++            GgmlType::Turbo4_0
++        ));
++    }
++
++    /// Drive one Q4_K mul_mat with an m>1 activation through the real
++    /// compute_mul_mat (Scheduler + graph) and return the output.
++    fn run_mulmat_q4k_prefill_gpu(
++        weights: &[BlockQ4K],
++        act: &[f32],
++        n: usize,
++        k: usize,
++        m: usize,
++        kv_turbo: bool,
++    ) -> Vec<f32> {
++        let w_bytes = unsafe {
++            std::slice::from_raw_parts(
++                weights.as_ptr() as *const u8,
++                std::mem::size_of_val(weights),
++            )
++        };
++        let mut ctx = GgmlContextState::new(1024 * 1024, false);
++        if kv_turbo {
++            ctx.set_kv_cache_types(GgmlType::Turbo3_0, GgmlType::Turbo3_0);
++        }
++        let w = ctx.weight_tensor("w", &[k as i64, n as i64], GgmlType::Q4K, w_bytes, None);
++        let b = ctx.new_tensor_2d(GgmlType::F32, k as i64, m as i64);
++        {
++            let t = ctx.get_tensor_mut(b).unwrap();
++            let f: &mut [f32] =
++                unsafe { std::slice::from_raw_parts_mut(t.data.as_mut_ptr() as *mut f32, k * m) };
++            f.copy_from_slice(act);
++        }
++        let r = ctx.mul_mat(w, b);
++        let out_size = ggml_nbytes(
++            &ctx.get_tensor(r).unwrap().ne,
++            &ctx.get_tensor(r).unwrap().nb,
++            GgmlType::F32,
++        );
++        ctx.get_tensor_mut(r).unwrap().data.resize(out_size, 0);
++
++        let hip = Box::new(HipBackend::new(0));
++        let cpu = Box::new(CpuBackend::new());
++        let mut sched = Scheduler::new(vec![hip, cpu]);
++        let mut cgraph = Cgraph::default_new();
++        build_forward_expand(&ctx, &mut cgraph, r);
++        sched.graph_compute(&mut ctx, &cgraph);
++        assert!(
++            sched.splits().iter().any(|s| {
++                s.backend_id == 0 && (s.i_start..s.i_end).any(|i| cgraph.nodes[i] == r)
++            }),
++            "MulMat Q4K m={m} node was not scheduled on HIP"
++        );
++        unsafe {
++            std::slice::from_raw_parts(
++                ctx.get_tensor(r).unwrap().data.as_ptr() as *const f32,
++                m * n,
++            )
++            .to_vec()
++        }
++    }
++
++    /// Phase-2 acceptance: a Q4_K mul_mat with m > 8 through compute_mul_mat
++    /// must produce output BIT-IDENTICAL to the Phase-1 WMMA pipeline invoked
++    /// directly (same two kernels, same inputs — the dispatch is the only
++    /// thing being tested). Guards: m = 8 must stay on the in-register
++    /// dequant f32 GEMM (bit-identical to kernel_mul_mat_q4_k), and Turbo KV
++    /// must keep the f32 GEMM even at m > 8.
++    #[test]
++    fn test_hip_mmq_dispatch_compute_mul_mat() {
++        let _guard = crate::test_sync::guard();
++        const N: usize = 1000; // non-multiple of 128: exercises tile tail
++        const K: usize = 2048;
++        let weights = build_mmq_q4_k_blocks(N, K / QK_K, 999);
++
++        // m > 8 => WMMA dispatch, bit-identical to the direct FFI pipeline.
++        const M: usize = 93;
++        let acts = build_lossless_q8_acts(M, K, 4242);
++        let via_dispatch = run_mulmat_q4k_prefill_gpu(&weights, &acts, N, K, M, false);
++        let via_ffi = gpu_mmq_q4_k_wmma(&weights, &acts, N, M);
++        let diff = via_dispatch
++            .iter()
++            .zip(via_ffi.iter())
++            .filter(|(a, b)| a.to_bits() != b.to_bits())
++            .count();
++        assert_eq!(diff, 0, "m=93 dispatch output differs from WMMA pipeline");
++
++        // m = 8 => NOT dispatched: bit-identical to kernel_mul_mat_q4_k.
++        const M8: usize = 8;
++        let acts8 = build_lossless_q8_acts(M8, K, 777);
++        let via_dispatch8 = run_mulmat_q4k_prefill_gpu(&weights, &acts8, N, K, M8, false);
++        let via_ref8 = gpu_mul_mat_q4_k_ref(&weights, &acts8, N, M8);
++        let diff8 = via_dispatch8
++            .iter()
++            .zip(via_ref8.iter())
++            .filter(|(a, b)| a.to_bits() != b.to_bits())
++            .count();
++        assert_eq!(diff8, 0, "m=8 must stay on kernel_mul_mat_q4_k");
++
++        // Turbo KV => NOT dispatched even at m > 8.
++        let via_turbo = run_mulmat_q4k_prefill_gpu(&weights, &acts, N, K, M, true);
++        let via_ref = gpu_mul_mat_q4_k_ref(&weights, &acts, N, M);
++        let diff_turbo = via_turbo
++            .iter()
++            .zip(via_ref.iter())
++            .filter(|(a, b)| a.to_bits() != b.to_bits())
++            .count();
++        assert_eq!(diff_turbo, 0, "Turbo KV must keep kernel_mul_mat_q4_k");
++    }
+     fn gpu_mul_mat_vec_q6_k_f32act(
+         weights: &[BlockQ6K],
+         input_f32: &[f32],
+@@ -22998,6 +23245,10 @@ mod tests {
+     ///      refs byte-identical);
+     ///   2. the CPU oracle (dequantized weights + f64 reference GEMM) at
+     ///      1e-2, as in earlier stories.
++    /// MMQ Phase 2: when the Q4_K WMMA dispatch is active (m > 8, non-Turbo
++    /// KV), reference 1 is the Phase-1 WMMA pipeline invoked directly
++    /// (bit-identical), and reference 2 relaxes to the documented Q8_1
++    /// activation-quantization noise band (relative 1e-2).
+     fn prefill_gemm_parity_case(
+         label: &str,
+         a_type: GgmlType,
+@@ -23057,6 +23308,46 @@ mod tests {
+         // mul_mat_f32 — so the honest reference is the dequant-f32 path below
+         // (Reference 1b/2), exactly as before cont-11. Non-K-quant types
+         // always use the dequant path.
++        //
++        // MMQ Phase 2: DENSE Q4_K with m > 8 and non-Turbo KV (this test's
++        // ctx uses the default F32 types) routes through the Phase-1 WMMA
++        // pipeline instead — the honest reference is that pipeline invoked
++        // directly (bit-identical), plus the f64 CPU oracle at the Q8_1
++        // quantization noise band.
++        if mmq_wmma_prefill_ok(a_type, m, GgmlType::F32, GgmlType::F32) {
++            let blocks: &[BlockQ4K] = unsafe {
++                std::slice::from_raw_parts(weight_bytes.as_ptr() as *const _, n * (k / QK_K))
++            };
++            let mmq_ref = gpu_mmq_q4_k_wmma(blocks, &input_f32, n, m);
++            for (i, (&g, &r)) in gpu.iter().zip(mmq_ref.iter()).enumerate() {
++                assert_eq!(
++                    g.to_bits(),
++                    r.to_bits(),
++                    "{label}: prefill GEMM (MMQ WMMA dispatch) not bit-identical to \
++                     the direct WMMA pipeline at [{i}]: {g} vs {r}"
++                );
++            }
++
++            let mut expected = vec![0.0f32; n * m];
++            ref_mul_mat_f32_f32_par(&mut expected, deq, &input_f32, n, m, k);
++            let max_abs_e = expected.iter().fold(0.0f32, |a, &e| a.max(e.abs()));
++            let mut max_diff = 0.0f32;
++            for (&g, &e) in gpu.iter().zip(expected.iter()) {
++                max_diff = max_diff.max((g - e).abs());
++            }
++            let rel = max_diff / max_abs_e.max(1.0);
++            println!(
++                "{label} m={m}: MMQ dispatch vs f64 oracle max_diff={max_diff} \
++                 max_abs_e={max_abs_e} rel={rel}"
++            );
++            assert!(
++                rel < 5e-3,
++                "{label}: prefill GEMM (MMQ WMMA dispatch) vs f64 oracle {max_diff} \
++                 ({rel} of output scale) exceeds the Q8_1 noise band"
++            );
++            return;
++        }
++
+         let is_f32act = matches!(a_type, GgmlType::Q4K | GgmlType::Q6K) && mmvq_arch_is_qwen35moe();
+         if is_f32act {
+             // Reference 1: the CPU Q8_K-activation oracle. Since cont-11/12 the GPU

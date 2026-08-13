@@ -1,0 +1,64 @@
+diff --git a/src/walker.rs b/src/walker.rs
+index 1b959d4..8ce5c32 100644
+--- a/src/walker.rs
++++ b/src/walker.rs
+@@ -1671,11 +1682,11 @@ mod tests {
+ 
+     #[test]
+     fn test_tensor_context_disambiguation() {
+-        let mut n1 = make_node(1);
+-        let mut n4 = make_node(4);
+-        let mut n2 = make_node(2);
+-        let n3 = make_node(3);
+-        let n5 = make_node(5);
++        let mut n1 = make_node_with_features(1, 1.0);
++        let mut n4 = make_node_with_features(4, -1.0);
++        let mut n2 = make_node_with_features(2, 1.0);
++        let n3 = make_node_with_features(3, 1.0);
++        let n5 = make_node_with_features(5, -1.0);
+ 
+         n1.successors.push(TemporalEdge { dst: 2, weight: 1.0, begin_ts: 0, end_ts: 0 });
+         n4.successors.push(TemporalEdge { dst: 2, weight: 1.0, begin_ts: 0, end_ts: 0 });
+@@ -1714,14 +1725,18 @@ mod tests {
+         let mut walker_a = NdWalker::new(&graph[0], config, &graph);
+         
+         let mut t3 = CpTensorNode::new("3", vec![PortId(1), PortId(2)]);
+-        let mut f1 = FactorVector::default(); f1.values.insert(2, 1.0);
+-        let mut f2 = FactorVector::default(); f2.values.insert(1, 1.0);
++        let mut f1 = FactorVector::default();
++        for (i, &val) in extract_features_for_node(&graph[1], config.feature_dim).iter().enumerate() { f1.values.insert(i as u32, val); }
++        let mut f2 = FactorVector::default();
++        for (i, &val) in extract_features_for_node(&graph[0], config.feature_dim).iter().enumerate() { f2.values.insert(i as u32, val); }
+         t3.add_rank_component(1.0, vec![f1, f2]);
+         walker_a.node_tensors.insert(3, t3.clone());
+         
+         let mut t5 = CpTensorNode::new("5", vec![PortId(1), PortId(2)]);
+-        let mut f3 = FactorVector::default(); f3.values.insert(2, 1.0);
+-        let mut f4 = FactorVector::default(); f4.values.insert(4, 1.0);
++        let mut f3 = FactorVector::default();
++        for (i, &val) in extract_features_for_node(&graph[1], config.feature_dim).iter().enumerate() { f3.values.insert(i as u32, val); }
++        let mut f4 = FactorVector::default();
++        for (i, &val) in extract_features_for_node(&graph[3], config.feature_dim).iter().enumerate() { f4.values.insert(i as u32, val); }
+         t5.add_rank_component(1.0, vec![f3, f4]);
+         walker_a.node_tensors.insert(5, t5.clone());
+ 
+@@ -1953,13 +1968,13 @@ mod tests {
+ 
+     #[test]
+     fn test_semantic_routing_resolves_gap() {
+-        let mut n1 = make_node_with_features(1, 0.0);
+-        let mut n2 = make_node_with_features(2, 0.0);
+-        let n3 = make_node_with_features(3, 0.0);
++        let mut n1 = make_node_with_features(1, 1.0);
++        let mut n2 = make_node_with_features(2, 1.0);
++        let n3 = make_node_with_features(3, 1.0);
+         
+-        let mut n4 = make_node_with_features(4, 0.0);
+-        let mut n5 = make_node_with_features(5, 0.0);
+-        let n6 = make_node_with_features(6, 0.0);
++        let mut n4 = make_node_with_features(4, -1.0);
++        let mut n5 = make_node_with_features(5, -1.0);
++        let n6 = make_node_with_features(6, -1.0);
+ 
+         n1.successors.push(TemporalEdge { dst: 2, weight: 1.0, begin_ts: 0, end_ts: 0 });
+         n4.successors.push(TemporalEdge { dst: 5, weight: 1.0, begin_ts: 0, end_ts: 0 });

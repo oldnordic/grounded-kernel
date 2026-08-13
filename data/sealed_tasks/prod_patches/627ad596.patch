@@ -1,0 +1,460 @@
+diff --git a/src/backend_hip.rs b/src/backend_hip.rs
+index 7b1c821..edff7b6 100644
+--- a/src/backend_hip.rs
++++ b/src/backend_hip.rs
+@@ -162,6 +162,79 @@ fn split_kv_attn_active() -> bool {
+     std::env::var_os("LLAMA_RS_SPLIT_KV_ATTN").is_some()
+ }
+ 
++/// Gate predicate for the paged-attention read path (S-kernel-1,
++/// `specs/paged-attention-kernel-design.md` §5). Opt-in only:
++/// `LLAMA_RS_PAGED_KV` set (to anything other than "0") routes the fused
++/// flash-attention through `llama_rs_hip_flash_attn_ext_paged_f32` with a
++/// block table. Default (unset) behavior is completely unaffected — the
++/// contiguous kernel path is byte-identical and must never regress. Like
++/// `split_kv_attn_active`, deliberately independent of graph mode so the paged
++/// path can be exercised on both graph and non-graph decode.
++fn paged_kv_active() -> bool {
++    match std::env::var_os("LLAMA_RS_PAGED_KV") {
++        Some(v) if v.as_os_str() == "0" => false,
++        Some(_) => true,
++        None => false,
++    }
++}
++
++/// Paged-attention BLOCK_SIZE. MUST match `LLAMA_RS_PAGED_BLOCK_SIZE` in
++/// `src/hip_kernels/ops.cpp`. Power of two (design §0 constraint 4).
++pub(crate) const PAGED_BLOCK_SIZE: i64 = 16;
++
++/// Number of block-table entries per sequence for a given context length:
++/// `ceil(n_ctx / BS)`. Fixed shape (design §3, G6): keeps the block-table
++/// leaf's shape invariant across decode steps so `compute_graph_shape_uid`
++/// is unchanged.
++pub(crate) fn paged_blocks_per_seq(n_ctx: i64) -> i64 {
++    (n_ctx + PAGED_BLOCK_SIZE - 1) / PAGED_BLOCK_SIZE
++}
++
++/// Host mirror of the device `paged_phys_row` address transform
++/// (`ops.cpp`): logical KV row `j` -> physical pool row via the per-sequence
++/// block table. `block_table` is the per-sequence slice
++/// (`[blocks_per_seq]` i32). Kept in Rust so the address math has a
++/// CPU-testable definition — the unit tests (identity + permuted-table cases)
++/// pin exactly the arithmetic the kernel performs. Not called on the hot path
++/// (the device kernel computes this inline), so it is dead code outside tests.
++#[cfg_attr(not(test), allow(dead_code))]
++pub(crate) fn paged_phys_row(block_table: &[i32], j: i64) -> i64 {
++    let block_idx = (j >> 4) as usize; // j / 16
++    let phys_block = block_table[block_idx] as i64;
++    phys_block * PAGED_BLOCK_SIZE + (j & (PAGED_BLOCK_SIZE - 1))
++}
++
++/// Build the identity block table for a sequence of `blocks_per_seq` blocks:
++/// `bt[i] == i`. Under the identity table `paged_phys_row(bt, j) == j` for all
++/// `j` in range, so the paged gather reads exactly the contiguous kernel's
++/// bytes => byte-identical output (S-kernel-1 gate, design §0).
++pub(crate) fn paged_identity_block_table(blocks_per_seq: i64) -> Vec<i32> {
++    (0..blocks_per_seq).map(|i| i as i32).collect()
++}
++
++thread_local! {
++    /// Test/harness override of the paged block table (S-kernel-4 negative
++    /// control + S-kernel-2 permuted-table proof). When `Some`, the paged
++    /// dispatch uploads THIS table instead of the identity table. The
++    /// negative-control harness sets a deliberately-wrong (corrupted /
++    /// permuted-physical) table and asserts the decode DIVERGES from master —
++    /// proving the byte-check can actually detect a mis-addressed gather (so
++    /// the identity PASS is not vacuous). Cleared with `None`.
++    pub(crate) static PAGED_BLOCK_TABLE_OVERRIDE: std::cell::RefCell<Option<Vec<i32>>> =
++        const { std::cell::RefCell::new(None) };
++}
++
++/// Set (or clear with `None`) the paged block-table override for the current
++/// thread. Used by the negative-control harness and permuted-table tests
++/// (S-kernel-2/4) that drive a FULL decode through the paged dispatch (as
++/// opposed to the kernel-level GPU harness test which calls the extern
++/// directly). Wired for the S2 permuted-table full-decode proof; retained as
++/// the stable harness entry point.
++#[allow(dead_code)]
++pub(crate) fn paged_block_table_override(table: Option<Vec<i32>>) {
++    PAGED_BLOCK_TABLE_OVERRIDE.with(|c| *c.borrow_mut() = table);
++}
++
+ /// Number of KV-range splits for split-KV flash-attention, given the (already
+ /// tier-padded, when applicable) `n_kv` value the kernel will see. A pure
+ /// function of `n_kv_for_split` so that the graph path (padded n_kv) and the
+@@ -1034,6 +1107,36 @@ extern "C" {
+         stream: hip_runtime_sys::hipStream_t,
+     );
+ 
++    /// Paged flash-attention (S-kernel-1, LLAMA_RS_PAGED_KV opt-in). Same
++    /// contract as `llama_rs_hip_flash_attn_ext_f32` plus a per-sequence block
++    /// table: logical KV row `j` is gathered from physical pool row
++    /// `block_table[b*blocks_per_seq + (j>>4)]*16 + (j&15)` (BLOCK_SIZE=16,
++    /// see `specs/paged-attention-kernel-design.md` §0/§4c). When
++    /// `block_table` is null it forwards to the non-paged (contiguous) path,
++    /// byte-identical to `llama_rs_hip_flash_attn_ext_f32`. With an identity
++    /// block table (`block_table[i]==i`) the paged path is byte-identical to
++    /// contiguous BY CONSTRUCTION (address-only transform, no FP reassociation
++    /// since the kernel folds one logical row per iteration in ascending order).
++    fn llama_rs_hip_flash_attn_ext_paged_f32(
++        q: *const f32,
++        k: *const f32,
++        v: *const f32,
++        mask: *const f32,
++        dst: *mut f32,
++        d_head: i32,
++        n_head: i32,
++        n_head_kv: i32,
++        n_kv: i32,
++        n_tokens: i32,
++        n_batches: i32,
++        scale: f32,
++        k_f16: i32,
++        v_f16: i32,
++        block_table: *const i32,
++        blocks_per_seq: i32,
++        stream: hip_runtime_sys::hipStream_t,
++    );
++
+     /// Split-KV flash-attention: split kernel (LLAMA_RS_SPLIT_KV_ATTN opt-in).
+     /// Writes `n_splits` partial `(d_head + 2)`-float records per
+     /// `(token, head, batch)` into `partials`; a following call to
+@@ -2177,6 +2280,13 @@ pub struct HipBackend {
+     /// pointers match and the old arena views are released as intended.
+     graph_assigned: Mutex<HashMap<i64, usize>>,
+     activation_quant_buffers: Mutex<HashMap<usize, Arc<dyn BackendBuffer>>>,
++    /// Device-resident paged-attention block tables, keyed by
++    /// `blocks_per_seq`. S-kernel-1 uploads the identity table (`bt[i]==i`)
++    /// once per shape and reuses it across decode steps (fixed shape, design
++    /// §3/G6 — no per-step H2D churn, no new capture point). Populated lazily
++    /// on first paged dispatch. The negative-control harness overwrites the
++    /// entry with a corrupted/permuted table via `paged_block_table_override`.
++    paged_block_tables: Mutex<HashMap<i64, Arc<dyn BackendBuffer>>>,
+     graph_buffer_cache: Mutex<Option<PositionalGraphBufferCache>>,
+     stream: hip_runtime_sys::hipStream_t,
+ }
+@@ -2236,6 +2346,7 @@ impl HipBackend {
+             graph_alloc: Mutex::new(graph_alloc),
+             graph_assigned: Mutex::new(HashMap::new()),
+             activation_quant_buffers: Mutex::new(HashMap::new()),
++            paged_block_tables: Mutex::new(HashMap::new()),
+             graph_buffer_cache: Mutex::new(None),
+             stream,
+         }
+@@ -5026,23 +5137,59 @@ impl HipBackend {
+         }
+ 
+         unsafe {
+-            llama_rs_hip_flash_attn_ext_f32(
+-                q_buf.base() as *const f32,
+-                k_buf.base() as *const f32,
+-                v_buf.base() as *const f32,
+-                m_base as *const f32,
+-                dst_buf.base() as *mut f32,
+-                d_head as i32,
+-                n_head as i32,
+-                n_head_kv as i32,
+-                n_kv_arg as i32,
+-                n_tokens as i32,
+-                n_batches as i32,
+-                scale,
+-                k_is_f16,
+-                v_is_f16,
+-                self.stream,
+-            );
++            if paged_kv_active() {
++                // Paged read path (S-kernel-1). Resolve the block table:
++                // a per-thread override (negative-control / permuted-table
++                // harness) takes precedence over the default identity table.
++                // With the identity table the gather is byte-identical to the
++                // contiguous kernel (design §0). blocks_per_seq is fixed by
++                // n_ctx (design §3/G6); fall back to covering n_kv_arg when the
++                // graph cache n_ctx is unknown (non-graph path).
++                let n_ctx_for_bt = if n_ctx_from_cache > 0 {
++                    n_ctx_from_cache
++                } else {
++                    n_kv_arg.max(1)
++                };
++                let blocks_per_seq = paged_blocks_per_seq(n_ctx_for_bt);
++                let bt_buf = self.paged_block_table_buffer(blocks_per_seq);
++                llama_rs_hip_flash_attn_ext_paged_f32(
++                    q_buf.base() as *const f32,
++                    k_buf.base() as *const f32,
++                    v_buf.base() as *const f32,
++                    m_base as *const f32,
++                    dst_buf.base() as *mut f32,
++                    d_head as i32,
++                    n_head as i32,
++                    n_head_kv as i32,
++                    n_kv_arg as i32,
++                    n_tokens as i32,
++                    n_batches as i32,
++                    scale,
++                    k_is_f16,
++                    v_is_f16,
++                    bt_buf.base() as *const i32,
++                    blocks_per_seq as i32,
++                    self.stream,
++                );
++            } else {
++                llama_rs_hip_flash_attn_ext_f32(
++                    q_buf.base() as *const f32,
++                    k_buf.base() as *const f32,
++                    v_buf.base() as *const f32,
++                    m_base as *const f32,
++                    dst_buf.base() as *mut f32,
++                    d_head as i32,
++                    n_head as i32,
++                    n_head_kv as i32,
++                    n_kv_arg as i32,
++                    n_tokens as i32,
++                    n_batches as i32,
++                    scale,
++                    k_is_f16,
++                    v_is_f16,
++                    self.stream,
++                );
++            }
+         }
+ 
+         if write_back {
+@@ -5051,6 +5198,46 @@ impl HipBackend {
+         }
+     }
+ 
++    /// Fetch (or lazily build + upload) the device-resident paged-attention
++    /// block table for `blocks_per_seq` blocks. Default is the identity table
++    /// (`bt[i]==i`, byte-identical gather, design §0). When the per-thread
++    /// `PAGED_BLOCK_TABLE_OVERRIDE` is set (S-kernel-2 permuted / S-kernel-4
++    /// negative-control harness) that table is uploaded FRESH each call (so a
++    /// harness can flip the addressing mid-run), truncated/padded to
++    /// `blocks_per_seq`. The identity table is cached by `blocks_per_seq` and
++    /// reused across steps (fixed shape, no per-step H2D churn — design §3/G6).
++    fn paged_block_table_buffer(&self, blocks_per_seq: i64) -> Arc<dyn BackendBuffer> {
++        let n = blocks_per_seq.max(1) as usize;
++        let bytes = n * std::mem::size_of::<i32>();
++        let override_table = PAGED_BLOCK_TABLE_OVERRIDE.with(|c| c.borrow().clone());
++        if let Some(mut table) = override_table {
++            // Normalize to exactly `blocks_per_seq` entries so the kernel's
++            // `block_table[b*blocks_per_seq + block_idx]` read stays in-bounds
++            // regardless of the harness's table length (short => zero-padded
++            // tail, long => truncated). Uploaded FRESH each call so a harness
++            // can flip the addressing between runs; not cached.
++            table.resize(n, 0);
++            let host_bytes: &[u8] =
++                unsafe { std::slice::from_raw_parts(table.as_ptr() as *const u8, bytes) };
++            let mut owned = self.alloc_buffer(bytes);
++            owned.set_tensor(host_bytes, 0);
++            Arc::from(owned)
++        } else {
++            let mut cache = self.paged_block_tables.lock().unwrap();
++            if let Some(buf) = cache.get(&blocks_per_seq) {
++                return Arc::clone(buf);
++            }
++            let table = paged_identity_block_table(blocks_per_seq);
++            let host_bytes: &[u8] =
++                unsafe { std::slice::from_raw_parts(table.as_ptr() as *const u8, bytes) };
++            let mut owned = self.alloc_buffer(bytes);
++            owned.set_tensor(host_bytes, 0);
++            let buf: Arc<dyn BackendBuffer> = Arc::from(owned);
++            cache.insert(blocks_per_seq, Arc::clone(&buf));
++            buf
++        }
++    }
++
+     /// Build a fresh (uncached) `-inf`-padded attention mask for split-KV's
+     /// non-graph path. Mirrors `padded_mask_buffer`'s fill logic exactly
+     /// (bug #5's -inf-padding requirement: rows `[n_kv_actual, n_kv_padded)`
+diff --git a/src/hip_kernels/ops.cpp b/src/hip_kernels/ops.cpp
+index 0b1f22a..93cf612 100644
+--- a/src/hip_kernels/ops.cpp
++++ b/src/hip_kernels/ops.cpp
+@@ -5028,12 +5028,38 @@ static __device__ __forceinline__ float kv_load(const float* base, int idx) {
+     }
+ }
+ 
+-template <int D_HEAD, bool K_F16, bool V_F16>
++// Paged-attention BLOCK_SIZE. Power of two (design §3, §0 constraint 4) so the
++// logical->physical address transform is exact integer shift/mask with no
++// tail-block division surprise. BS is IRRELEVANT to byte-identity (design §0):
++// our kernel folds one logical KV row per iteration in ascending j order with
++// no KV tiling, so paging is a pure address-only transform. BS is fixed at 16
++// (design §3 rationale 2: aligns HIP_GRAPH_NKV_TIERS = [16,32,64,128,256]).
++#define LLAMA_RS_PAGED_BLOCK_SIZE 16
++#define LLAMA_RS_PAGED_BLOCK_SHIFT 4  // log2(16)
++#define LLAMA_RS_PAGED_BLOCK_MASK 15  // 16 - 1
++
++// Logical->physical KV row for the paged path (design §0, §4c). Reads the
++// per-sequence block table slice and maps logical row `j` to its physical pool
++// row: phys_row(j) = block_table[b*blocks_per_seq + (j>>shift)] * BS + (j&mask).
++// With an identity block table (bt[i]==i) this reduces to `j` exactly, so the
++// gathered bytes equal the contiguous kernel's bytes for logical row j =>
++// byte-identical output BY CONSTRUCTION (S-kernel-1 gate). Kept as a __device__
++// helper so the address math has ONE definition mirrored by the Rust unit test
++// `paged_phys_row` (address-transform coverage incl. the permuted-table case).
++static __device__ __forceinline__ int paged_phys_row(
++    const int* __restrict__ block_table, int b, int blocks_per_seq, int j) {
++    int block_idx = j >> LLAMA_RS_PAGED_BLOCK_SHIFT;
++    int phys_block = block_table[b * blocks_per_seq + block_idx];
++    return phys_block * LLAMA_RS_PAGED_BLOCK_SIZE + (j & LLAMA_RS_PAGED_BLOCK_MASK);
++}
++
++template <int D_HEAD, bool K_F16, bool V_F16, bool PAGED>
+ __global__ void kernel_flash_attn_ext_f32(
+     const float* __restrict__ q, const float* __restrict__ k,
+     const float* __restrict__ v, const float* __restrict__ mask,
+     float* __restrict__ dst, int n_head, int n_head_kv,
+-    int n_kv, int n_tokens, int n_batches, float scale) {
++    int n_kv, int n_tokens, int n_batches, float scale,
++    const int* __restrict__ block_table, int blocks_per_seq) {
+     // Shared memory: reduction scratchpad only (q is read once per thread, so
+     // the original q_shared staging added a barrier without adding value).
+     __shared__ float sdata[D_HEAD];
+@@ -5067,9 +5093,25 @@ __global__ void kernel_flash_attn_ext_f32(
+     // KV cache layout is [d_head, n_head_kv, n_kv, n_batches] (row-major),
+     // matching the CPU reference fallback in compute.rs.
+     const int kv_stride = n_head_kv * D_HEAD;
+-    const int kv_off = ((b * n_kv + 0) * n_head_kv + kv_h) * D_HEAD + tid;
++    // Per-thread head channel base within a KV row (kv_head slab + channel).
++    // The contiguous offset kv_off is byte-identical to the original
++    // ((b*n_kv + 0)*n_head_kv + kv_h)*D_HEAD + tid = (b*n_kv)*kv_stride +
++    // head_base.
++    const int head_base = kv_h * D_HEAD + tid;
++    const int kv_off = (b * n_kv) * kv_stride + head_base;
+     const float* mp = (mask != nullptr) ? mask + t * n_kv : nullptr;
+ 
++    // Logical row j -> global element offset. PAGED is a compile-time bool so
++    // the ternary folds at instantiation: the non-paged path emits exactly the
++    // original `kv_off + j*kv_stride` (zero-cost template split, design §4c),
++    // the paged path emits the block-table gather. With an identity block
++    // table (bt[i]==i, single-flight b=0) paged_phys_row(j)==j so KV_OFF paged
++    // == KV_OFF contiguous element-for-element => byte-identical (design §0).
++#define KV_OFF(J)                                                           \
++    (PAGED ? (paged_phys_row(block_table, b, blocks_per_seq, (J)) * kv_stride \
++              + head_base)                                                   \
++           : (kv_off + (J) * kv_stride))
++
+     // Software-pipelined K/V prefetch, PD rows deep. Loads for masked rows
+     // are in-bounds (j < n_kv, the padded kernel argument) and their values
+     // are discarded unused, exactly as the original discarded the computed
+@@ -5084,8 +5126,8 @@ __global__ void kernel_flash_attn_ext_f32(
+     for (int p = 0; p < PD; ++p) {
+         bool ld = p < n_kv && tid < D_HEAD &&
+                   !(mp != nullptr && mp[p] == -INFINITY);
+-        k_pf[p] = ld ? kv_load<K_F16>(k, kv_off + p * kv_stride) : 0.0f;
+-        v_pf[p] = ld ? kv_load<V_F16>(v, kv_off + p * kv_stride) : 0.0f;
++        k_pf[p] = ld ? kv_load<K_F16>(k, KV_OFF(p)) : 0.0f;
++        v_pf[p] = ld ? kv_load<V_F16>(v, KV_OFF(p)) : 0.0f;
+     }
+ 
+     for (int j = 0; j < n_kv; ++j) {
+@@ -5100,8 +5142,8 @@ __global__ void kernel_flash_attn_ext_f32(
+             int jn = j + PD;
+             bool ld = jn < n_kv && tid < D_HEAD &&
+                       !(mp != nullptr && mp[jn] == -INFINITY);
+-            k_pf[PD - 1] = ld ? kv_load<K_F16>(k, kv_off + jn * kv_stride) : 0.0f;
+-            v_pf[PD - 1] = ld ? kv_load<V_F16>(v, kv_off + jn * kv_stride) : 0.0f;
++            k_pf[PD - 1] = ld ? kv_load<K_F16>(k, KV_OFF(jn)) : 0.0f;
++            v_pf[PD - 1] = ld ? kv_load<V_F16>(v, KV_OFF(jn)) : 0.0f;
+         }
+ 
+         // Mask-first skip: a -inf mask slot marks an out-of-range (padded)
+@@ -5163,13 +5205,42 @@ __global__ void kernel_flash_attn_ext_f32(
+     if (tid < D_HEAD) {
+         dst[q_base + tid] = acc / run_sum;
+     }
++#undef KV_OFF
+ }
+ 
++extern "C" void llama_rs_hip_flash_attn_ext_paged_f32(
++    const float* q, const float* k, const float* v, const float* mask,
++    float* dst, int d_head, int n_head, int n_head_kv, int n_kv,
++    int n_tokens, int n_batches, float scale, int k_f16, int v_f16,
++    const int* block_table, int blocks_per_seq, hipStream_t stream);
++
+ extern "C" void llama_rs_hip_flash_attn_ext_f32(
+     const float* q, const float* k, const float* v, const float* mask,
+     float* dst, int d_head, int n_head, int n_head_kv, int n_kv,
+     int n_tokens, int n_batches, float scale, int k_f16, int v_f16,
+     hipStream_t stream) {
++    // Non-paged entry point (unchanged public ABI). Forwards to the templated
++    // launcher with PAGED=false, block_table=nullptr — the {..., false}
++    // instantiation is byte-identical to the pre-paging code path (design §4c,
++    // zero-cost template split). See llama_rs_hip_flash_attn_ext_paged_f32 for
++    // the opt-in paged path.
++    llama_rs_hip_flash_attn_ext_paged_f32(
++        q, k, v, mask, dst, d_head, n_head, n_head_kv, n_kv, n_tokens,
++        n_batches, scale, k_f16, v_f16, /*block_table=*/nullptr,
++        /*blocks_per_seq=*/0, stream);
++}
++
++// Paged flash-attention entry point (S-kernel-1). When `block_table` is
++// non-null the PAGED=true instantiation is launched: each logical KV row j is
++// gathered via block_table[b*blocks_per_seq + (j>>4)]*16 + (j&15) (design §0,
++// §4c). When `block_table` is null it forwards to the PAGED=false path,
++// byte-identical to the contiguous kernel. `blocks_per_seq` is the fixed
++// per-sequence block-table stride (n_ctx/BS, design §3).
++extern "C" void llama_rs_hip_flash_attn_ext_paged_f32(
++    const float* q, const float* k, const float* v, const float* mask,
++    float* dst, int d_head, int n_head, int n_head_kv, int n_kv,
++    int n_tokens, int n_batches, float scale, int k_f16, int v_f16,
++    const int* block_table, int blocks_per_seq, hipStream_t stream) {
+     // d_head must be a multiple of the wavefront size and <= 512.
+     if (d_head <= 0 || d_head > 512 || (d_head % 64) != 0) {
+         // This kernel is designed for the common head dimensions (64, 128, 256, 512).
+@@ -5178,24 +5249,35 @@ extern "C" void llama_rs_hip_flash_attn_ext_f32(
+     }
+     dim3 grid(n_tokens, n_head, n_batches);
+     dim3 block(d_head, 1, 1);
+-    // Dispatch over (D_HEAD, K_F16, V_F16).  The four F16 combinations are
+-    // instantiated so an F16 (or mixed F16/F32) KV cache dequantizes at load;
+-    // the {false,false} instantiation is the original f32/f32 code path,
+-    // byte-identical to before this change.
+-#define LAUNCH_FA(DH, KF, VF)                                                \
+-    hipLaunchKernelGGL((kernel_flash_attn_ext_f32<DH, KF, VF>), grid, block, \
+-                       0, stream, q, k, v, mask, dst, n_head, n_head_kv,     \
+-                       n_kv, n_tokens, n_batches, scale)
++    const bool paged = (block_table != nullptr);
++    // Dispatch over (D_HEAD, K_F16, V_F16, PAGED).  The four F16 combinations
++    // are instantiated so an F16 (or mixed F16/F32) KV cache dequantizes at
++    // load; the {false,false,false} instantiation is the original f32/f32 code
++    // path, byte-identical to before this change.  PAGED is a compile-time
++    // bool: the {..., false} instantiations carry zero paging overhead.
++#define LAUNCH_FA(DH, KF, VF, PG)                                              \
++    hipLaunchKernelGGL((kernel_flash_attn_ext_f32<DH, KF, VF, PG>), grid,      \
++                       block, 0, stream, q, k, v, mask, dst, n_head,           \
++                       n_head_kv, n_kv, n_tokens, n_batches, scale,            \
++                       block_table, blocks_per_seq)
++#define DISPATCH_PAGED(DH, KF, VF)                      \
++    do {                                                \
++        if (paged) {                                    \
++            LAUNCH_FA(DH, KF, VF, true);                \
++        } else {                                        \
++            LAUNCH_FA(DH, KF, VF, false);               \
++        }                                               \
++    } while (0)
+ #define DISPATCH_KV(DH)                                 \
+     do {                                                \
+         if (k_f16 && v_f16) {                           \
+-            LAUNCH_FA(DH, true, true);                  \
++            DISPATCH_PAGED(DH, true, true);             \
+         } else if (k_f16) {                             \
+-            LAUNCH_FA(DH, true, false);                 \
++            DISPATCH_PAGED(DH, true, false);            \
+         } else if (v_f16) {                             \
+-            LAUNCH_FA(DH, false, true);                 \
++            DISPATCH_PAGED(DH, false, true);            \
+         } else {                                        \
+-            LAUNCH_FA(DH, false, false);                \
++            DISPATCH_PAGED(DH, false, false);           \
+         }                                               \
+     } while (0)
+     if (d_head == 64) {
+@@ -5208,6 +5290,7 @@ extern "C" void llama_rs_hip_flash_attn_ext_f32(
+         DISPATCH_KV(512);
+     }
+ #undef DISPATCH_KV
++#undef DISPATCH_PAGED
+ #undef LAUNCH_FA
+ }
+ 

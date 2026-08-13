@@ -1,0 +1,416 @@
+diff --git a/examples/tq_rabitq.rs b/examples/tq_rabitq.rs
+new file mode 100644
+index 0000000..708e400
+--- /dev/null
++++ b/examples/tq_rabitq.rs
+@@ -0,0 +1,122 @@
++//! R2/R3 evidence harness: RaBitQ length-renorm + QJL residual on REAL dumped
++//! qwen2.5-0.5b KV rows (tests/fixtures/tq_real_kv_rows_d64.f32 — captured via
++//! LLAMA_RS_TQ_DUMP, K rows from a --cache-type-v turbo3_0 run so rows_F16_128
++//! is K-only; V rows from rows_Turbo3_0_128; both sliced to d=64 head width).
++//!
++//! For bits in {2,3,4} this prints, for each K-score estimator:
++//!   Mse        = <q_rot, x_hat_rot>                      (today's form)
++//!   Renorm     = alpha * Mse                             (R3 RaBitQ scalar)
++//!   Qjl        = Mse + sqrt(pi/2)*||r||/d * <Sq,signSr>  (R2 paper two-stage)
++//!   RenormQjl  = alpha*Mse + QJL(post-renorm residual)   (R3+R2 composed)
++//! the mean signed error (BIAS), mean relative error, and RMSE vs the exact
++//! <q,k> over (64 real K-row queries) x (512 real K-row keys).
++//!
++//! Run: cargo run --release --example tq_rabitq
++
++use llama_rs::turboquant::{k_score_encode, k_score_rotated, rotate_row_forward, KScoreMode};
++
++fn load_rows(path: &str, d: usize) -> Vec<Vec<f32>> {
++    let bytes = std::fs::read(path).expect("fixture rows file");
++    let n = bytes.len() / (d * 4);
++    (0..n)
++        .map(|r| {
++            (0..d)
++                .map(|i| {
++                    let o = (r * d + i) * 4;
++                    f32::from_le_bytes([bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3]])
++                })
++                .collect()
++        })
++        .collect()
++}
++
++fn dot(a: &[f32], b: &[f32]) -> f64 {
++    a.iter()
++        .zip(b.iter())
++        .map(|(x, y)| (*x as f64) * (*y as f64))
++        .sum()
++}
++
++fn main() {
++    let d = 64usize;
++    let path = std::env::var("LLAMA_RS_TQ_FIXTURE")
++        .unwrap_or_else(|_| "tests/fixtures/tq_real_kv_rows_d64.f32".into());
++    let rows = load_rows(&path, d);
++    let keys = &rows[..512];
++    // Queries: a strided subset of REAL K rows (cross-position pairs).
++    let queries: Vec<&Vec<f32>> = keys.iter().step_by(8).take(64).collect();
++    println!(
++        "rows={} keys={} queries={} d={d} fixture={path} (REAL qwen2.5-0.5b KV rows)",
++        rows.len(),
++        keys.len(),
++        queries.len()
++    );
++
++    for bits in [2u8, 3, 4] {
++        // Encode all keys: renorm=false payload (paper two-stage) and
++        // renorm=true payload (RaBitQ composition).
++        let enc_plain: Vec<_> = keys
++            .iter()
++            .map(|k| k_score_encode(bits, k, false).unwrap())
++            .collect();
++        let enc_rn: Vec<_> = keys
++            .iter()
++            .map(|k| k_score_encode(bits, k, true).unwrap())
++            .collect();
++        let mean_alpha: f64 =
++            enc_rn.iter().map(|e| e.renorm as f64).sum::<f64>() / enc_rn.len() as f64;
++        let mean_rn_post: f64 =
++            enc_rn.iter().map(|e| e.resid_norm as f64).sum::<f64>() / enc_rn.len() as f64;
++        let mean_rn_pre: f64 =
++            enc_plain.iter().map(|e| e.resid_norm as f64).sum::<f64>() / enc_plain.len() as f64;
++
++        // accumulators per mode: [signed_err, sq_err, est*exact]
++        let modes = [
++            KScoreMode::Mse,
++            KScoreMode::Renorm,
++            KScoreMode::Qjl,
++            KScoreMode::RenormQjl,
++        ];
++        let mut acc = vec![[0.0f64; 3]; modes.len()];
++        let mut exact_sq = 0.0f64;
++        let mut n_pairs = 0u64;
++        for q in &queries {
++            let q_rot = rotate_row_forward(q);
++            for (j, k) in keys.iter().enumerate() {
++                let exact = dot(q, k);
++                n_pairs += 1;
++                exact_sq += exact * exact;
++                let ests = [
++                    k_score_rotated(&q_rot, &enc_plain[j], KScoreMode::Mse).unwrap() as f64,
++                    k_score_rotated(&q_rot, &enc_rn[j], KScoreMode::Renorm).unwrap() as f64,
++                    k_score_rotated(&q_rot, &enc_plain[j], KScoreMode::Qjl).unwrap() as f64,
++                    k_score_rotated(&q_rot, &enc_rn[j], KScoreMode::RenormQjl).unwrap() as f64,
++                ];
++                for (m, est) in ests.iter().enumerate() {
++                    let err = est - exact;
++                    acc[m][0] += err;
++                    acc[m][1] += err * err;
++                    acc[m][2] += est * exact;
++                }
++            }
++        }
++        let nf = n_pairs as f64;
++        let rms_exact = (exact_sq / nf).sqrt();
++        let names = ["Mse", "Renorm", "Qjl", "RenormQjl"];
++        println!(
++            "bits={bits}: mean renorm alpha={mean_alpha:.6}, mean ||r|| pre-renorm={mean_rn_pre:.4} post-renorm={mean_rn_post:.4}, rms(exact)={rms_exact:.2}"
++        );
++        for (m, name) in names.iter().enumerate() {
++            // beta = least-squares gain (1.0 = multiplicatively unbiased);
++            // bias = mean signed error; both also relative to rms(exact).
++            println!(
++                "bits={bits} {name:10}: beta={:.6}  bias={:+.6} ({:+.4}% of rms)  rmse={:.6} ({:.4}% of rms)",
++                acc[m][2] / exact_sq,
++                acc[m][0] / nf,
++                100.0 * acc[m][0] / nf / rms_exact,
++                (acc[m][1] / nf).sqrt(),
++                100.0 * (acc[m][1] / nf).sqrt() / rms_exact
++            );
++        }
++    }
++}
+diff --git a/src/turboquant.rs b/src/turboquant.rs
+index 911fc02..bdc8fbc 100644
+--- a/src/turboquant.rs
++++ b/src/turboquant.rs
+@@ -1334,6 +1334,283 @@ pub fn ref_qjl_unpack(
+     Ok((RefQjlEnc { rms, idx, qjl_sign }, rms_v))
+ }
+ 
++// ============================================================================
++// R2/R3: RaBitQ length-renorm + QJL residual payload (host reference, K path)
++// ============================================================================
++//
++// Host-reference implementation of the two K-side score-path corrections from
++// the TurboQuant roadmap (docs/TURBOQUANT_GAP_ANALYSIS.md R2/R3). This is a
++// *measurement* module on top of the SHIPPED codec (Beta Lloyd-Max codebook +
++// full-row WHT rotation + per-32-block MaxNorm) — it does NOT change
++// quantize_row/dequantize_row behavior and is NOT wired into any runtime path
++// yet (GPU kernel wiring is a later story; prove the math on the host first).
++//
++// R3 — RaBitQ length-renorm (turbovec encode.rs `scale = ||v||/<u_rot,x_hat>`):
++// Lloyd-Max quantization shrinks the reconstruction along the source vector,
++// so the MSE-only score <q,x_hat> is a systematically SHRUNK estimate of
++// <q,x>. Storing one extra per-vector scalar
++//     alpha = ||x||^2 / <x_rot, x_hat_rot>
++// and scoring with alpha * <q_rot, x_hat_rot> removes that shrinkage bias
++// exactly along x (alpha * <x_rot, x_hat_rot> == ||x||^2 by construction).
++// The rotation is orthogonal (normalized WHT), so <q,k> == <q_rot, x_rot> and
++// the whole correction happens in the rotated domain — rotate the query once,
++// renorm per stored vector.
++//
++// R2 — QJL 1-bit residual payload (paper §3.2 Algorithm 2, line 572):
++// store sign(S r) of the residual r = x_rot - alpha*x_hat_rot under a
++// deterministic pseudo-random ±1 projection S, plus gamma = ||r||. The
++// unbiased inner-product estimator of the residual is
++//     <q,r> ~= sqrt(pi/2) * gamma / d * sum_i (S q_rot)_i * sign(S r)_i
++// (E_S[(Sq)_i sign((Sr)_i)] = sqrt(2/pi) <q,r>/||r|| per coordinate for a
++// random sign matrix; the sum over d coordinates gives the form above).
++// Composing: score = alpha * <q_rot, x_hat_rot> + qjl_residual_estimate.
++//
++// The B14-QJL study (module docs near `ref_qjl_score`) found the MEMORIA
++// reference's *literal* QJL form (rms/sqrt(d) * sum of sign products, no 1/d
++// factor, Gaussian codebook, unnorm FWHT) degrades scores at KV head_dim. The
++// estimator here is the RaBitQ-correct sqrt(pi/2)*||r||/d form on the shipped
++// codec with a properly pseudo-random S (see `qjl_sign_from_hash`). Measured
++// on real dumped qwen2.5-0.5b rows (tests below + examples/tq_rabitq.rs):
++// renorm cuts signed bias 1.75-3.2x and RMSE 7-35% at ALL bit widths; QJL
++// cuts bias further and is a net RMSE win at 2-bit (renorm+QJL drives bias to
++// ~zero), but at 3/4-bit its sign variance dominates the small residual and
++// renorm-alone is the RMSE-best score path.
++
++/// Seed for the QJL projection sign matrix S. Distinct from
++/// `TURBOQUANT_SIGN_SEED` so the projection is statistically independent of
++/// the codec rotation.
++pub const TURBOQUANT_QJL_PROJ_SEED: u64 = 0xC011_EE11_5EED_5EED;
++
++/// Splitmix64-style finalizer + bit extract for QJL signs. The raw
++/// golden-ratio product's bit 0 is just the parity of the index (GOLDEN_RATIO
++/// is odd), which would make S a degenerate checkerboard; the finalizer gives
++/// real pseudo-randomness while staying fully deterministic.
++fn qjl_sign_from_hash(mut h: u64) -> f32 {
++    h ^= h >> 30;
++    h = h.wrapping_mul(0xBF58_476D_1CE4_E5B9);
++    h ^= h >> 27;
++    h = h.wrapping_mul(0x94D0_49BB_1331_11EB);
++    h ^= h >> 31;
++    if h & 1 == 0 {
++        1.0
++    } else {
++        -1.0
++    }
++}
++
++/// Element `(i,j)` of the deterministic QJL projection sign matrix S (±1).
++///
++/// S is never materialized; rows are regenerated on the fly at encode/score
++/// time from the hashed sign function.
++pub fn qjl_proj_sign(i: usize, j: usize, dim: usize) -> f32 {
++    qjl_sign_from_hash(golden_ratio_hash(TURBOQUANT_QJL_PROJ_SEED, i * dim + j))
++}
++
++/// Project `v` through S row `i`: `(S v)_i = sum_j S_ij * v_j`.
++fn qjl_project_row(i: usize, v: &[f32]) -> f32 {
++    let d = v.len();
++    let mut acc = 0.0f32;
++    for (j, &x) in v.iter().enumerate() {
++        acc += qjl_proj_sign(i, j, d) * x;
++    }
++    acc
++}
++
++/// Dequantize packed TurboQuant blocks into the ROTATED domain (no inverse
++/// rotation). This is the first half of `dequantize_row`, factored out so the
++/// K score path can score against x_hat without paying for / needing the
++/// inverse WHT.
++fn dequantize_blocks_rotated(
++    bits: u8,
++    src: &[u8],
++    dim: usize,
++) -> Result<Vec<f32>, TurboQuantError> {
++    let block_size = turbo_block_size(bits)?;
++    if !src.len().is_multiple_of(block_size) || src.len() / block_size * QK_TURBO != dim {
++        return Err(TurboQuantError::InvalidLength {
++            expected_multiple: block_size,
++            actual: src.len(),
++        });
++    }
++    let span = rotation_span(dim);
++    let (centroids, _) = get_codebook_for_span(bits, span)?;
++    let nb = dim / QK_TURBO;
++    let mut out = vec![0.0f32; dim];
++    for i in 0..nb {
++        let block_src = &src[i * block_size..(i + 1) * block_size];
++        let scale = fp16_to_fp32(u16::from_le_bytes([block_src[0], block_src[1]]));
++        let indices = unpack_block_indices(bits, &block_src[2..])?;
++        let out_block = &mut out[i * QK_TURBO..(i + 1) * QK_TURBO];
++        if scale != 0.0 {
++            for (r, &idx) in out_block.iter_mut().zip(indices.iter()) {
++                *r = centroids[idx as usize] * scale;
++            }
++        }
++    }
++    Ok(out)
++}
++
++/// Rotate a row into the codec's rotated domain (full-row sign+WHT, same as
++/// `quantize_row` applies internally). Exposed for the K score path: rotate
++/// the query once, then score against many stored vectors.
++pub fn rotate_row_forward(row: &[f32]) -> Vec<f32> {
++    let span = rotation_span(row.len());
++    let signs = generate_sign_pattern(span, TURBOQUANT_SIGN_SEED);
++    let mut out = row.to_vec();
++    for chunk in out.chunks_exact_mut(span) {
++        rotate_forward(chunk, &signs);
++    }
++    out
++}
++
++/// K-side score-path payload: the shipped MSE payload plus the R3 renorm
++/// scalar and the R2 QJL residual plane.
++#[derive(Debug, Clone, PartialEq)]
++pub struct KScorePayload {
++    /// Packed MSE blocks, identical byte layout to `quantize_row` output.
++    pub mse: Vec<u8>,
++    /// R3 renorm scalar: `||x||^2 / <x_rot, x_hat_rot>` (1.0 when the payload
++    /// was encoded with `renorm=false` or the row degenerated).
++    pub renorm: f32,
++    /// R2 residual norm: `||x_rot - renorm * x_hat_rot||`.
++    pub resid_norm: f32,
++    /// R2 QJL sign plane: `ceil(dim/8)` bytes, bit `i` = `sign((S r)_i)`
++    /// (LSB-first within each byte, matching `ref_qjl_pack` bit order).
++    pub qjl_signs: Vec<u8>,
++    /// Bit width of the MSE stage (2/3/4).
++    pub bits: u8,
++    /// Row width (elements).
++    pub dim: usize,
++}
++
++/// Byte size of a self-contained K score payload for `(dim, bits)`:
++/// MSE blocks + 2 f32 scalars + ceil(dim/8) QJL sign bytes.
++pub fn k_score_payload_len(dim: usize, bits: u8) -> Result<usize, TurboQuantError> {
++    Ok(dim / QK_TURBO * turbo_block_size(bits)? + 8 + dim.div_ceil(8))
++}
++
++/// Encode a K row for the score path.
++///
++/// With `renorm=true` (RaBitQ composition) the residual is taken against the
++/// RENORMED reconstruction `alpha * x_hat`; with `renorm=false` the payload is
++/// the paper's plain two-stage form (alpha = 1.0, residual against `x_hat`).
++pub fn k_score_encode(
++    bits: u8,
++    row: &[f32],
++    renorm: bool,
++) -> Result<KScorePayload, TurboQuantError> {
++    if !row.len().is_multiple_of(QK_TURBO) {
++        return Err(TurboQuantError::InvalidLength {
++            expected_multiple: QK_TURBO,
++            actual: row.len(),
++        });
++    }
++    let dim = row.len();
++    let mut mse = vec![0u8; dim / QK_TURBO * turbo_block_size(bits)?];
++    quantize_row(bits, row, &mut mse)?;
++
++    let x_rot = rotate_row_forward(row);
++    let x_hat_rot = dequantize_blocks_rotated(bits, &mse, dim)?;
++
++    let norm2: f32 = x_rot.iter().map(|v| v * v).sum();
++    let dot: f32 = x_rot.iter().zip(x_hat_rot.iter()).map(|(a, b)| a * b).sum();
++    let alpha = if renorm && dot.abs() > MIN_NORM {
++        norm2 / dot
++    } else {
++        1.0
++    };
++
++    let mut qjl_signs = vec![0u8; dim.div_ceil(8)];
++    let mut resid_sq = 0.0f32;
++    let mut resid = vec![0.0f32; dim];
++    for i in 0..dim {
++        let r = x_rot[i] - alpha * x_hat_rot[i];
++        resid[i] = r;
++        resid_sq += r * r;
++    }
++    for (i, byte) in qjl_signs.iter_mut().enumerate() {
++        for b in 0..8 {
++            let idx = i * 8 + b;
++            if idx < dim && qjl_project_row(idx, &resid) >= 0.0 {
++                *byte |= 1 << b;
++            }
++        }
++    }
++
++    Ok(KScorePayload {
++        mse,
++        renorm: alpha,
++        resid_norm: resid_sq.sqrt(),
++        qjl_signs,
++        bits,
++        dim,
++    })
++}
++
++/// Score-path correction mode.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub enum KScoreMode {
++    /// MSE-only: `<q_rot, x_hat_rot>` (today's biased form).
++    Mse,
++    /// R3 only: `renorm * <q_rot, x_hat_rot>` (RaBitQ shrinkage correction).
++    Renorm,
++    /// R2 only (paper two-stage): `<q_rot, x_hat_rot> + QJL residual estimate`.
++    /// Pair with a `renorm=false` payload.
++    Qjl,
++    /// R3+R2: `renorm * <q_rot, x_hat_rot> + QJL residual estimate` (residual
++    /// taken against the renormed reconstruction). Pair with a `renorm=true`
++    /// payload.
++    RenormQjl,
++}
++
++/// K-side attention score `<q, k>` (pre-softmax-scale) against an encoded row.
++///
++/// `q` is the raw (unrotated) query row; it is rotated internally with the
++/// same codec rotation (`rotate_row_forward`). Hot loops should rotate the
++/// query once and call `k_score_rotated` instead.
++pub fn k_score(q: &[f32], enc: &KScorePayload, mode: KScoreMode) -> Result<f32, TurboQuantError> {
++    if q.len() != enc.dim {
++        return Err(TurboQuantError::InvalidLength {
++            expected_multiple: enc.dim,
++            actual: q.len(),
++        });
++    }
++    let q_rot = rotate_row_forward(q);
++    k_score_rotated(&q_rot, enc, mode)
++}
++
++/// As `k_score`, but takes an already-rotated query (rotate once, score many).
++pub fn k_score_rotated(
++    q_rot: &[f32],
++    enc: &KScorePayload,
++    mode: KScoreMode,
++) -> Result<f32, TurboQuantError> {
++    if q_rot.len() != enc.dim {
++        return Err(TurboQuantError::InvalidLength {
++            expected_multiple: enc.dim,
++            actual: q_rot.len(),
++        });
++    }
++    let d = enc.dim;
++    let x_hat_rot = dequantize_blocks_rotated(enc.bits, &enc.mse, d)?;
++    let base: f32 = q_rot.iter().zip(x_hat_rot.iter()).map(|(a, b)| a * b).sum();
++    let mut score = base;
++    if matches!(mode, KScoreMode::Renorm | KScoreMode::RenormQjl) {
++        score *= enc.renorm;
++    }
++    if matches!(mode, KScoreMode::Qjl | KScoreMode::RenormQjl) {
++        // sqrt(pi/2) * ||r||/d * sum_i (S q)_i * sign((S r)_i)
++        let mut corr = 0.0f32;
++        for i in 0..d {
++            let bit = (enc.qjl_signs[i / 8] >> (i % 8)) & 1;
++            let k_s = if bit != 0 { 1.0f32 } else { -1.0f32 };
++            corr += qjl_project_row(i, q_rot) * k_s;
++        }
++        score += (std::f32::consts::FRAC_PI_2).sqrt() * enc.resid_norm / d as f32 * corr;
++    }
++    Ok(score)
++}
++
+ // ============================================================================
+ // Tests
+ // ============================================================================

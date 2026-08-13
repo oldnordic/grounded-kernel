@@ -1,0 +1,561 @@
+diff --git a/src/lib.rs b/src/lib.rs
+index 9de3280..3711abe 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -6,22 +6,24 @@ mod graft;
+ mod graph;
+ mod manifest;
+ mod prop_store;
++mod quiescence;
+ mod spatial;
+ mod storage;
+ mod storage_data_structures;
+ mod storage_manager;
++mod tensor_network;
+ mod trace;
+ mod wal;
+ mod walker;
+-mod tensor_network;
+ 
+ pub use graft::*;
+ pub use graph::*;
+ pub use prop_store::*;
++pub use quiescence::*;
+ pub use spatial::*;
+ pub use storage::*;
+ pub use storage_data_structures::*;
+ pub use storage_manager::*;
++pub use tensor_network::*;
+ pub use trace::*;
+ pub use walker::*;
+-pub use tensor_network::*;
+diff --git a/src/walker.rs b/src/walker.rs
+index 8ce5c32..93308f7 100644
+--- a/src/walker.rs
++++ b/src/walker.rs
+@@ -21,7 +21,10 @@
+ //!   so the prefix is the highest-probability mass.
+ 
+ use crate::graft::{GraftLog, ETA_STRUCT, GAMMA_DECAY, THETA_EVICTION, W_MAX};
+-use crate::graph::{FastMap, FastSet, GraphNode4D, TemporalEdge, articulation_points_4d, TraversalContext4D};
++use crate::graph::{
++    articulation_points_4d, FastMap, FastSet, GraphNode4D, TemporalEdge, TraversalContext4D,
++};
++use crate::quiescence::{QuiescenceReport, QuiescenceWindow};
+ use crate::tensor_network::{CpTensorNode, FactorVector, PortId};
+ use glam::FloatExt;
+ use std::collections::{HashMap, VecDeque};
+@@ -36,7 +39,6 @@ pub enum TransitionMode {
+     #[default]
+     Geometric,
+     Semantic,
+-
+ }
+ 
+ /// Configuration for N-dimensional walker.
+@@ -76,6 +78,25 @@ pub struct NdWalkerConfig {
+     pub routing_threshold: f32,
+ }
+ 
++/// Routing-policy knobs owned by the walker rather than `NdWalkerConfig`, so
++/// existing explicit `NdWalkerConfig` construction sites keep compiling.
++/// Constructed with library-side defaults in `NdWalker::new`.
++#[derive(Debug, Clone, Copy)]
++pub struct RoutingPolicy {
++    /// Global cap on grafted (dynamic) edges across all source nodes (spec D4).
++    /// Overflow evicts the lowest-weight grafted edges first; the harvested
++    /// skeleton is never touched.
++    pub dynamic_edge_budget: usize,
++}
++
++impl Default for RoutingPolicy {
++    fn default() -> Self {
++        Self {
++            dynamic_edge_budget: 10_000,
++        }
++    }
++}
++
+ /// N-dimensional graph walker for transformer-style text generation.
+ ///
+ /// Uses high-dimensional feature space traversal instead of 3-D spatial coordinates.
+@@ -109,6 +130,12 @@ pub struct NdWalker {
+     /// Durable graft log. When attached, new grafts are appended to its WAL and
+     /// plasticity reinforcement/pruning updates its metrics. `None` = RAM-only.
+     graft_log: Option<Arc<GraftLog>>,
++    /// Routing policy: global dynamic-edge budget (spec D4). Loop prevention
++    /// (spec D2) is unconditional and needs no flag.
++    pub policy: RoutingPolicy,
++    /// Sliding-window quiescence detector over per-step plasticity deltas and
++    /// graft/prune events (spec D3).
++    quiescence: QuiescenceWindow,
+ }
+ 
+ impl NdWalker {
+@@ -157,8 +184,12 @@ impl NdWalker {
+             },
+             node_tensors: build_node_tensors(graph, config.history_depth, dim),
+             dynamic_edges: FastMap::default(),
+-            articulation_hubs: articulation_points_4d(graph, &TraversalContext4D::default()).into_iter().collect(),
++            articulation_hubs: articulation_points_4d(graph, &TraversalContext4D::default())
++                .into_iter()
++                .collect(),
+             graft_log: None,
++            policy: RoutingPolicy::default(),
++            quiescence: QuiescenceWindow::default(),
+         }
+     }
+ 
+@@ -172,20 +203,26 @@ impl NdWalker {
+     /// untraversed grafted siblings by `GAMMA_DECAY`, and prune (+ tombstone) any
+     /// sibling that falls below `THETA_EVICTION`. No-op if `src -> dst` isn't a
+     /// grafted edge — harvested successors are never touched here.
+-    fn apply_graft_plasticity(&mut self, src: u32, dst: u32) {
++    /// Returns the total |Δweight| applied, for the quiescence window (spec D3).
++    fn apply_graft_plasticity(&mut self, src: u32, dst: u32) -> f32 {
+         let Some(edges) = self.dynamic_edges.get_mut(&src) else {
+-            return;
++            return 0.0;
+         };
+         if !edges.iter().any(|e| e.dst == dst) {
+-            return;
++            return 0.0;
+         }
+ 
++        let mut abs_delta = 0.0f32;
+         let mut to_prune = Vec::new();
+         for edge in edges.iter_mut() {
+             if edge.dst == dst {
+-                edge.weight += ETA_STRUCT * (W_MAX - edge.weight);
++                let delta = ETA_STRUCT * (W_MAX - edge.weight);
++                edge.weight += delta;
++                abs_delta += delta.abs();
+             } else {
++                let before = edge.weight;
+                 edge.weight *= 1.0 - GAMMA_DECAY;
++                abs_delta += (edge.weight - before).abs();
+                 if edge.weight < THETA_EVICTION {
+                     to_prune.push(edge.dst);
+                 }
+@@ -194,6 +231,9 @@ impl NdWalker {
+         if !to_prune.is_empty() {
+             edges.retain(|e| !to_prune.contains(&e.dst));
+         }
++        for _ in &to_prune {
++            self.quiescence.record_prune();
++        }
+ 
+         if let Some(log) = &self.graft_log {
+             log.record_reinforce();
+@@ -205,6 +245,91 @@ impl NdWalker {
+                 }
+             }
+         }
++        abs_delta
++    }
++
++    /// D2 loop prevention (AS-path analog): a candidate already in the walker's
++    /// current trajectory or recent window must never be grafted.
++    fn is_loop_candidate(&self, dst: u32) -> bool {
++        self.trajectory.contains(&dst)
++            || self
++                .recent_tokens
++                .iter()
++                .rev()
++                .take(self.config.recent_window)
++                .any(|&t| t == dst)
++    }
++
++    /// Create a grafted edge `src -> dst`: reject loop candidates (spec D2),
++    /// enforce the global dynamic-edge budget (spec D4), persist to the graft
++    /// log when attached (spec D1), and count the event for quiescence (spec
++    /// D3). Returns true when the edge was created.
++    fn graft_dynamic_edge(&mut self, src: u32, dst: u32, weight: f32) -> bool {
++        if self.is_loop_candidate(dst) {
++            return false;
++        }
++        self.enforce_dynamic_edge_budget(1);
++        self.dynamic_edges
++            .entry(src)
++            .or_default()
++            .push(TemporalEdge {
++                dst,
++                weight,
++                begin_ts: 0,
++                end_ts: 0,
++            });
++        self.quiescence.record_graft();
++        if let Some(log) = &self.graft_log {
++            if let Err(e) = log.record_graft(src, dst, weight) {
++                eprintln!("graft persistence failed: {e}");
++            } else {
++                println!("[graft] created edge {src} -> {dst} (weight={weight:.3})");
++            }
++        }
++        true
++    }
++
++    /// D4: keep total grafted edges within `policy.dynamic_edge_budget` given
++    /// `incoming` new grafts, evicting the lowest-weight grafted edges first
++    /// (everything below `THETA_EVICTION` goes before anything above it).
++    /// Harvested successors are never touched. Evictions of log-attached edges
++    /// are tombstoned so replay cannot resurrect them.
++    fn enforce_dynamic_edge_budget(&mut self, incoming: usize) {
++        let budget = self.policy.dynamic_edge_budget;
++        let total: usize = self.dynamic_edges.values().map(Vec::len).sum();
++        if total + incoming <= budget {
++            return;
++        }
++        let mut by_weight: Vec<(f32, u32, u32)> = self
++            .dynamic_edges
++            .iter()
++            .flat_map(|(&src, edges)| edges.iter().map(move |e| (e.weight, src, e.dst)))
++            .collect();
++        by_weight.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
++        let evictions = total + incoming - budget;
++        for (_, src, dst) in by_weight.into_iter().take(evictions) {
++            if let Some(edges) = self.dynamic_edges.get_mut(&src) {
++                edges.retain(|e| e.dst != dst);
++            }
++            self.quiescence.record_prune();
++            if let Some(log) = &self.graft_log {
++                if let Err(e) = log.record_prune(src, dst) {
++                    eprintln!("graft prune persistence failed: {e}");
++                } else {
++                    println!("[graft] evicted edge {src} -> {dst} over budget (tombstoned)");
++                }
++            }
++        }
++    }
++
++    /// True when the plasticity window satisfies the quiescence criteria (spec D3).
++    pub fn is_quiescent(&self) -> bool {
++        self.quiescence.is_quiescent()
++    }
++
++    /// Snapshot of the quiescence sliding-window statistics (spec D3).
++    pub fn quiescence_report(&self) -> QuiescenceReport {
++        self.quiescence.report()
+     }
+     /// Load a precomputed KNN table from a flat binary file (n_nodes × k × u32 LE).
+     /// When loaded, find_nearest_candidates returns in O(1) instead of O(N).
+@@ -292,7 +417,12 @@ impl NdWalker {
+         let successors: Vec<(u32, i32)> = current_node
+             .successors
+             .iter()
+-            .chain(self.dynamic_edges.get(&self.current_node).into_iter().flatten())
++            .chain(
++                self.dynamic_edges
++                    .get(&self.current_node)
++                    .into_iter()
++                    .flatten(),
++            )
+             .filter_map(|edge| {
+                 let ternary = ternary_weight(edge.weight, self.config.ternary_threshold);
+                 if ternary != 0 {
+@@ -329,10 +459,19 @@ impl NdWalker {
+         }
+ 
+         let mut is_inside_tube = false;
+-        let has_successors = !current_node.successors.is_empty() || self.dynamic_edges.get(&self.current_node).is_some_and(|e| !e.is_empty());
++        let has_successors = !current_node.successors.is_empty()
++            || self
++                .dynamic_edges
++                .get(&self.current_node)
++                .is_some_and(|e| !e.is_empty());
+         if has_successors {
+             let mut best_drift = f32::MAX;
+-            for edge in current_node.successors.iter().chain(self.dynamic_edges.get(&self.current_node).into_iter().flatten()) {
++            for edge in current_node.successors.iter().chain(
++                self.dynamic_edges
++                    .get(&self.current_node)
++                    .into_iter()
++                    .flatten(),
++            ) {
+                 if let Some(&idx) = node_index.get(&edge.dst) {
+                     let successor_coords = &self.coord_cache[idx * feat_dim..(idx + 1) * feat_dim];
+                     let dist = nd_distance(&next_pos, successor_coords);
+@@ -357,8 +496,18 @@ impl NdWalker {
+             const SEQ_CAP: usize = 2048;
+             let mut sequential_candidates = Vec::new();
+             let mut has_positive_score = false;
+-            
+-            for edge in current_node.successors.iter().chain(self.dynamic_edges.get(&self.current_node).into_iter().flatten()).take(SEQ_CAP * 2) {
++
++            for edge in current_node
++                .successors
++                .iter()
++                .chain(
++                    self.dynamic_edges
++                        .get(&self.current_node)
++                        .into_iter()
++                        .flatten(),
++                )
++                .take(SEQ_CAP * 2)
++            {
+                 if !recent_set.contains(&edge.dst) {
+                     let score = self.score_candidate(
+                         node_index,
+@@ -381,7 +530,7 @@ impl NdWalker {
+             if has_positive_score && !sequential_candidates.is_empty() {
+                 // Keep only candidates with score > 0.0 to filter out mismatched context paths
+                 sequential_candidates.retain(|&(_, s)| s > 0.0);
+-                
++
+                 let selected = softmax_sample(&sequential_candidates, self.config.temperature);
+                 self.last_score = sequential_candidates
+                     .iter()
+@@ -395,6 +544,9 @@ impl NdWalker {
+ 
+         // Semantic Routing Protocol (BGP/DHT Hybrid)
+         if self.config.enable_semantic_routing {
++            // D2 loop prevention: candidates already in the trajectory are
++            // rejected at admission time and never scored or grafted.
++            let trajectory_set: FastSet<u32> = self.trajectory.iter().copied().collect();
+             let mut visited = FastSet::default();
+             let mut queue = std::collections::VecDeque::new();
+             queue.push_back((self.current_node, 0));
+@@ -407,7 +559,10 @@ impl NdWalker {
+                     continue;
+                 }
+ 
+-                if node_id != self.current_node && !recent_set.contains(&node_id) {
++                if node_id != self.current_node
++                    && !recent_set.contains(&node_id)
++                    && !trajectory_set.contains(&node_id)
++                {
+                     if let Some(c_tensor) = self.node_tensors.get(&node_id) {
+                         let contraction = self.context_tensor.contract(c_tensor, "temp");
+                         let mut score = 0.0;
+@@ -423,10 +578,19 @@ impl NdWalker {
+                 if depth < self.config.routing_ttl {
+                     if let Some(&idx) = node_index.get(&node_id) {
+                         let node = &graph[idx];
+-                        let mut next_nodes: Vec<u32> = node.successors.iter().map(|e| e.dst)
+-                            .chain(self.dynamic_edges.get(&node_id).into_iter().flatten().map(|e| e.dst))
++                        let mut next_nodes: Vec<u32> = node
++                            .successors
++                            .iter()
++                            .map(|e| e.dst)
++                            .chain(
++                                self.dynamic_edges
++                                    .get(&node_id)
++                                    .into_iter()
++                                    .flatten()
++                                    .map(|e| e.dst),
++                            )
+                             .collect();
+-                        
++
+                         next_nodes.sort_by_key(|dst| !self.articulation_hubs.contains(dst));
+ 
+                         for next_id in next_nodes {
+@@ -440,17 +604,15 @@ impl NdWalker {
+ 
+             if !candidates.is_empty() {
+                 let selected = softmax_sample(&candidates, self.config.temperature);
+-                
+-                self.dynamic_edges
+-                    .entry(self.current_node)
+-                    .or_default()
+-                    .push(TemporalEdge {
+-                        dst: selected,
+-                        weight: self.config.grafting_initial_weight,
+-                        begin_ts: 0,
+-                        end_ts: 0,
+-                    });
+-                
++
++                // D1: routing-flood grafts persist via the graft log exactly like
++                // the KNN path. The winner passed admission-time loop prevention.
++                self.graft_dynamic_edge(
++                    self.current_node,
++                    selected,
++                    self.config.grafting_initial_weight,
++                );
++
+                 self.last_score = candidates
+                     .iter()
+                     .find(|(id, _)| *id == selected)
+@@ -519,32 +681,20 @@ impl NdWalker {
+         let is_static_successor = current_node.successors.iter().any(|e| e.dst == next_id);
+         if !is_static_successor && self.config.enable_dynamic_grafting {
+             if let Some(&candidate_idx) = node_index.get(&next_id) {
+-                let candidate_coords = &self.coord_cache[candidate_idx * feat_dim..(candidate_idx + 1) * feat_dim];
+-                let sim = 1.0 / (nd_distance(&next_pos, candidate_coords) + 1.0);
++                let sim = {
++                    let candidate_coords =
++                        &self.coord_cache[candidate_idx * feat_dim..(candidate_idx + 1) * feat_dim];
++                    1.0 / (nd_distance(&next_pos, candidate_coords) + 1.0)
++                };
+                 if sim >= self.config.grafting_threshold {
+-                    self.dynamic_edges
+-                        .entry(self.current_node)
+-                        .or_default()
+-                        .push(TemporalEdge {
+-                            dst: next_id,
+-                            weight: self.config.grafting_initial_weight,
+-                            begin_ts: 0,
+-                            end_ts: 0,
+-                        });
+-                    if let Some(log) = &self.graft_log {
+-                        if let Err(e) = log.record_graft(
+-                            self.current_node,
+-                            next_id,
+-                            self.config.grafting_initial_weight,
+-                        ) {
+-                            eprintln!("graft persistence failed: {e}");
+-                        } else {
+-                            println!(
+-                                "[graft] created edge {} -> {} (weight={:.3})",
+-                                self.current_node, next_id, self.config.grafting_initial_weight
+-                            );
+-                        }
+-                    }
++                    // D2: graft_dynamic_edge rejects candidates already in the
++                    // trajectory or recent window; D1: persists when a log is
++                    // attached; D4: enforces the global edge budget.
++                    self.graft_dynamic_edge(
++                        self.current_node,
++                        next_id,
++                        self.config.grafting_initial_weight,
++                    );
+                 }
+             }
+         }
+@@ -651,7 +801,7 @@ impl NdWalker {
+ 
+         let mut score = 0.0;
+         let mut has_tensor = false;
+-        
++
+         // Context tensor contraction
+         if let Some(c_tensor) = self.node_tensors.get(&candidate_id) {
+             if !self.context_tensor.components.is_empty() {
+@@ -675,7 +825,7 @@ impl NdWalker {
+             score = 1.0 / (dist + 1e-6);
+         } else {
+             // Scale contraction score to dominate
+-            score *= 100.0; 
++            score *= 100.0;
+         }
+ 
+         if let Some(&weight) = edge_weights.get(&(self.current_node, candidate_id)) {
+@@ -757,7 +907,10 @@ impl NdWalker {
+         let mut sum_exp = 0.0f32;
+ 
+         // Shift distances to prevent exp underflow/overflow
+-        let min_dist = neighbors.iter().map(|&(_, d)| d).fold(f32::INFINITY, f32::min);
++        let min_dist = neighbors
++            .iter()
++            .map(|&(_, d)| d)
++            .fold(f32::INFINITY, f32::min);
+ 
+         for &(_, dist) in &neighbors {
+             let exponent = -(dist - min_dist) / bandwidth;
+@@ -796,7 +949,10 @@ impl NdWalker {
+         next_id: u32,
+     ) {
+         if self.config.enable_dynamic_grafting {
+-            self.apply_graft_plasticity(self.current_node, next_id);
++            let plasticity_delta = self.apply_graft_plasticity(self.current_node, next_id);
++            self.quiescence.record_step(plasticity_delta);
++        } else {
++            self.quiescence.record_step(0.0);
+         }
+         self.previous_node = Some(self.current_node);
+         self.current_node = next_id;
+@@ -832,7 +988,7 @@ impl NdWalker {
+             comp.factors.insert(0, new_factor);
+         }
+         self.context_tensor.truncate(self.config.max_rank);
+-        
++
+         if let Some(&idx) = node_index.get(&next_id) {
+             let feat_dim = self.feat_dim;
+             self.position = self.coord_cache[idx * feat_dim..(idx + 1) * feat_dim].to_vec();
+@@ -847,7 +1003,6 @@ impl NdWalker {
+         // Extend trajectory
+         self.trajectory.push(next_id);
+     }
+-
+ }
+ 
+ /// Extract N-dimensional feature vector from a graph node, suitable for external callers.
+@@ -855,7 +1010,6 @@ impl NdWalker {
+ /// Internally delegates to [`extract_features`] so quantization-aware behavior is consistent.
+ pub fn extract_features_for_node(node: &GraphNode4D, dim: usize) -> Vec<f32> {
+     extract_features(node, dim)
+-
+ }
+ 
+ /// Extract N-dimensional feature vector from a graph node.
+@@ -887,7 +1041,6 @@ pub(crate) fn extract_features(node: &GraphNode4D, dim: usize) -> Vec<f32> {
+     feats[1] = node.y;
+     feats[2] = node.z;
+     feats
+-
+ }
+ 
+ /// Calculate "alpha" scaling factor for BitNet accumulation.
+@@ -895,7 +1048,6 @@ fn extract_alpha(node: &GraphNode4D) -> f32 {
+     // Simple heuristic: scale by visit count (inverse relationship)
+     let visits = node.id as f32; // Placeholder: would use actual visit count
+     1.0 / (visits.sqrt() + 1e-6)
+-
+ }
+ 
+ /// Convert continuous weight to ternary {-1, 0, +1}.
+@@ -907,7 +1059,6 @@ fn ternary_weight(weight: f32, threshold: f32) -> i32 {
+     } else {
+         -1
+     }
+-
+ }
+ 
+ /// Horizontal sum of an AVX2 8-lane float register by storing to the stack.
+@@ -917,7 +1068,6 @@ unsafe fn horizontal_sum_f32x8(v: __m256) -> f32 {
+     let mut parts = [0.0_f32; 8];
+     _mm256_storeu_ps(parts.as_mut_ptr(), v);
+     parts.iter().sum()
+-
+ }
+ 
+ /// AVX2 vectorized Euclidean distance.
+@@ -945,7 +1095,6 @@ unsafe fn nd_distance_avx2(a: &[f32], b: &[f32]) -> f32 {
+         i += 1;
+     }
+     sum.sqrt()
+-
+ }
+ 
+ /// Scalar Euclidean distance; used as the portable fallback.
+@@ -956,7 +1105,6 @@ fn nd_distance_scalar(a: &[f32], b: &[f32]) -> f32 {
+         sum += diff * diff;
+     }
+     sum.sqrt()
+-
+ }
+ 
+ /// Calculate Euclidean distance in N-D feature space.
+@@ -968,7 +1116,6 @@ fn nd_distance(a: &[f32], b: &[f32]) -> f32 {
+         return unsafe { nd_distance_avx2(a, b) };
+     }
+     nd_distance_scalar(a, b)
+-
+ }
+ 
+ /// Softmax sampling with temperature control.
+@@ -1005,7 +1152,11 @@ fn softmax_sample(candidates: &[(u32, f32)], temperature: f32) -> u32 {
+ 
+ /// Dynamically builds context-pinned tensor representations for every node in the graph
+ /// by tracing historical predecessor paths up to `history_depth`.
+-fn build_node_tensors(graph: &[GraphNode4D], history_depth: usize, feat_dim: usize) -> HashMap<u32, CpTensorNode> {
++fn build_node_tensors(
++    graph: &[GraphNode4D],
++    history_depth: usize,
++    feat_dim: usize,
++) -> HashMap<u32, CpTensorNode> {
+     let mut node_tensors = HashMap::new();
+     if history_depth == 0 {
+         return node_tensors;

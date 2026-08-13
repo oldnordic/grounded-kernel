@@ -1,0 +1,55 @@
+diff --git a/src/training.rs b/src/training.rs
+index a3ce0c6..898ff68 100644
+--- a/src/training.rs
++++ b/src/training.rs
+@@ -1887,6 +1903,50 @@ mod tests {
+         assert_eq!(out_a1ce.final_effective_rank, None);
+     }
+ 
++    /// M2.8 placebo instrument check (the assertion the original test
++    /// missing): reassignment must actually destroy the candidate↔target
++    /// pairing. With 4 candidates and a fixed seed, the positive target must
++    /// land on the originally-correct candidate in only a minority of draws
++    /// (~25% expected; the 5–45% band is >5σ from either broken extreme —
++    /// "always" for struct-swap, "never" for an exclusion shuffle).
++    #[test]
++    fn placebo_reassign_destroys_pairing() {
++        let correct: u32 = 2;
++        let mut rng = StdRng::seed_from_u64(42);
++        let mut hits = 0usize;
++        for _ in 0..200 {
++            let mut rewards: Vec<CandidateReward> = (1..=4u32)
++                .map(|id| CandidateReward {
++                    candidate: id,
++                    target: if id == correct { 1.0 } else { 0.0 },
++                    magnitude: 0.05,
++                })
++                .collect();
++            placebo_reassign_candidates(&mut rewards, &mut rng);
++            // Multiset invariants: same candidates, same targets.
++            let mut ids: Vec<u32> = rewards.iter().map(|r| r.candidate).collect();
++            ids.sort_unstable();
++            assert_eq!(ids, vec![1, 2, 3, 4]);
++            assert_eq!(
++                rewards.iter().filter(|r| r.target > 0.5).count(),
++                1,
++                "exactly one positive target survives reassignment"
++            );
++            if rewards
++                .iter()
++                .find(|r| r.target > 0.5)
++                .map(|r| r.candidate == correct)
++                .unwrap_or(false)
++            {
++                hits += 1;
++            }
++        }
++        assert!(
++            hits > 10 && hits < 90,
++            "positive target landed on the correct candidate {hits}/200 times — pairing not destroyed"
++        );
++    }
++
+     /// M2.8 placebo (M2_8_SPEC.md §2/§5): A1CE-SHUFFLE runs the identical
+     /// reward loop with shuffled candidate-target pairs — deterministic under
+     /// the run seed, and diverging from the real contrastive arm (the

@@ -1,0 +1,442 @@
+diff --git a/src/model.rs b/src/model.rs
+index 0232281..a132d29 100644
+--- a/src/model.rs
++++ b/src/model.rs
+@@ -10864,6 +10963,184 @@ mod tests {
+         let _ = std::fs::remove_file(&path);
+     }
+ 
++    // Maincoder loader fixture — maincoder.cpp:12-41. tok_embd + output_norm
++    // required; output NOT_REQUIRED -> tie to tok_embd (:19-23). Per layer:
++    // attn_norm (:28), create_tensor_qkv (:30, flags=0), wo (:31 — weight
++    // only), per-head attn_k_norm/attn_q_norm ({n_embd_head_k}, :33-34),
++    // ffn_norm (:36), dense trio (:37-39). hparams (:3-10): only
++    // f_norm_rms_eps (read generically) — NO arch-specific block.
++    fn build_maincoder_loader(
++        with_output: bool,
++    ) -> (
++        crate::model_loader::ModelLoader,
++        std::path::PathBuf,
++        std::collections::HashMap<String, Vec<u8>>,
++    ) {
++        use crate::model_loader::{GgufContext, GgufKvPair, GgufValue, TensorWeight};
++
++        let mut names: Vec<String> = ["token_embd.weight", "output_norm.weight"]
++            .iter()
++            .map(|s| s.to_string())
++            .collect();
++        if with_output {
++            names.push("output.weight".into());
++        }
++        for i in 0..2 {
++            for n in [
++                "attn_norm.weight",
++                "attn_q.weight",
++                "attn_k.weight",
++                "attn_v.weight",
++                "attn_output.weight",
++                "attn_q_norm.weight",
++                "attn_k_norm.weight",
++                "ffn_norm.weight",
++                "ffn_gate.weight",
++                "ffn_up.weight",
++                "ffn_down.weight",
++            ] {
++                names.push(format!("blk.{i}.{n}"));
++            }
++        }
++
++        let mut file_bytes: Vec<u8> = Vec::new();
++        let mut weights_map = std::collections::HashMap::new();
++        let mut expected: std::collections::HashMap<String, Vec<u8>> =
++            std::collections::HashMap::new();
++        let mut tag: u8 = 1;
++        for name in &names {
++            let offs = file_bytes.len() as u64;
++            let bytes = vec![tag; 4];
++            tag = tag.wrapping_add(1);
++            file_bytes.extend_from_slice(&bytes);
++            expected.insert(name.clone(), bytes);
++            let w = TensorWeight {
++                idx: 0,
++                offs,
++                name: name.clone(),
++                ne: vec![1],
++                ggml_type: GgmlType::F32,
++                n_bytes: 4,
++            };
++            weights_map.insert(name.clone(), w);
++        }
++
++        let mut path = std::env::temp_dir();
++        path.push(format!(
++            "llama_rs_maincoder_{}_{}.bin",
++            std::process::id(),
++            tag
++        ));
++        std::fs::write(&path, &file_bytes).unwrap();
++
++        let kvs: Vec<(&str, GgufValue)> = vec![
++            ("maincoder.block_count", GgufValue::U32(2)),
++            ("maincoder.context_length", GgufValue::U32(256)),
++            ("maincoder.embedding_length", GgufValue::U32(64)),
++            ("maincoder.feed_forward_length", GgufValue::U32(256)),
++            ("maincoder.attention.head_count", GgufValue::U32(4)),
++            ("maincoder.attention.head_count_kv", GgufValue::U32(2)),
++            ("maincoder.attention.key_length", GgufValue::U32(8)),
++            ("maincoder.attention.value_length", GgufValue::U32(8)),
++            (
++                "maincoder.attention.layer_norm_rms_epsilon",
++                GgufValue::F32(1e-6),
++            ),
++            ("maincoder.rope.dimension_count", GgufValue::U32(8)),
++            ("maincoder.rope.freq_base", GgufValue::F32(10000.0)),
++        ];
++        let mut metadata = GgufContext::new();
++        for (i, (k, v)) in kvs.iter().enumerate() {
++            metadata.kv_index.insert(k.to_string(), i);
++            metadata.kv_pairs.push(GgufKvPair {
++                key: k.to_string(),
++                value: v.clone(),
++            });
++        }
++
++        let loader = crate::model_loader::ModelLoader {
++            metadata,
++            fver: crate::model_loader::FileVersion::V3,
++            ftype: crate::ggml::GgmlFtype::AllF32,
++            arch_name: "maincoder".to_string(),
++            arch: LlmArch::Maincoder,
++            llm_kv: crate::arch::LlmKvBuilder::new(LlmArch::Maincoder),
++            weights_map,
++            kv_overrides: std::collections::HashMap::new(),
++            n_tensors: names.len() as i32,
++            n_kv: kvs.len() as i32,
++            n_elements: names.len() as u64,
++            n_bytes: file_bytes.len() as u64,
++            use_mmap: false,
++            check_tensors: false,
++            no_alloc: true,
++            file_paths: vec![path.to_string_lossy().to_string()],
++        };
++        (loader, path, expected)
++    }
++
++    #[test]
++    fn test_from_loader_maincoder_populates_fields() {
++        let (loader, path, expected) = build_maincoder_loader(true);
++        let model = LlamaModel::from_loader(&loader).expect("from_loader ok");
++
++        assert_eq!(model.arch, LlmArch::Maincoder);
++        assert_eq!(model.layers.len(), 2);
++        assert_eq!(model.hparams.rope_type, crate::hparams::RopeType::NeoX);
++        // Causal AR model — only rnd1 flips this so far.
++        assert!(model.hparams.causal_attn);
++
++        for i in 0..2 {
++            let l = &model.layers[i];
++            for (slot, name) in [
++                (&l.attn_norm, format!("blk.{i}.attn_norm.weight")),
++                (&l.wq, format!("blk.{i}.attn_q.weight")),
++                (&l.wk, format!("blk.{i}.attn_k.weight")),
++                (&l.wv, format!("blk.{i}.attn_v.weight")),
++                (&l.wo, format!("blk.{i}.attn_output.weight")),
++                (&l.attn_q_norm, format!("blk.{i}.attn_q_norm.weight")),
++                (&l.attn_k_norm, format!("blk.{i}.attn_k_norm.weight")),
++                (&l.ffn_norm, format!("blk.{i}.ffn_norm.weight")),
++                (&l.ffn_gate, format!("blk.{i}.ffn_gate.weight")),
++                (&l.ffn_up, format!("blk.{i}.ffn_up.weight")),
++                (&l.ffn_down, format!("blk.{i}.ffn_down.weight")),
++            ] {
++                assert_eq!(
++                    slot.as_ref()
++                        .unwrap_or_else(|| panic!("{name} not loaded"))
++                        .data,
++                    *expected.get(&name).unwrap(),
++                    "{name} bytes"
++                );
++            }
++            assert!(
++                l.wo_b.is_none(),
++                "loader never creates wo_b (maincoder.cpp:31)"
++            );
++        }
++        assert_eq!(
++            model.output.as_ref().unwrap().data,
++            *expected.get("output.weight").unwrap()
++        );
++
++        let _ = std::fs::remove_file(&path);
++    }
++
++    #[test]
++    fn test_from_loader_maincoder_ties_output_when_absent() {
++        // output.weight NOT_REQUIRED; absent -> TENSOR_DUPLICATED tok_embd
++        // (maincoder.cpp:19-23).
++        let (loader, path, expected) = build_maincoder_loader(false);
++        let model = LlamaModel::from_loader(&loader).expect("from_loader ok");
++
++        assert_eq!(
++            model.output.as_ref().unwrap().data,
++            *expected.get("token_embd.weight").unwrap()
++        );
++
++        let _ = std::fs::remove_file(&path);
++    }
++
+     fn build_olmo2_loader(
+         fused_qkv: bool,
+     ) -> (
+diff --git a/src/models/part4.rs b/src/models/part4.rs
+index 6c4f13d..f724883 100644
+--- a/src/models/part4.rs
++++ b/src/models/part4.rs
+@@ -11418,6 +11641,248 @@ mod tests {
+         }
+     }
+ 
++    // Maincoder ground truth (maincoder.cpp:47-151): 2 layers, dense SiLU
++    // FFN gated by ffn_norm (:114-117); single kq_mask (build_attn_inp_kv,
++    // :61); the distinctive wiring is RoPE on Q/K FIRST (:80-90) and the
++    // per-head Q/K norms AFTER (:92-96) — the reverse of qwen3moe/rnd1. The
++    // old standard_rms_transformer delegate dropped the Q/K norms entirely
++    // (and would have normed before rope had it kept them). Pins:
++    // Rope -> RmsNorm -> Mul(RmsNorm, norm leaf) per layer per kind, 4 rope
++    // ops, dense trio live, caches written, finite non-zero logits.
++    #[test]
++    fn test_maincoder_kv_builder_executes_rope_then_qk_norm_path() {
++        use crate::ggml::GgmlOp;
++        use crate::ggml::GgmlType;
++        use crate::model::WeightTensor;
++
++        const N_VOCAB: i64 = 64;
++        let f32_bytes = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|f| f.to_ne_bytes()).collect() };
++
++        let mut model = make_test_model(2, 4, 64);
++        model.arch = crate::arch::LlmArch::Maincoder;
++        model.hparams.n_head_arr[..2].copy_from_slice(&[4, 4]);
++        model.hparams.n_head_kv_arr[..2].copy_from_slice(&[2, 2]);
++        model.hparams.n_ff_arr[..2].copy_from_slice(&[256, 256]);
++        // Head dims 8 == n_rot (maincoder.cpp:50-51 asserts all equal).
++        model.hparams.n_embd_head_k_full = 8;
++        model.hparams.n_embd_head_v_full = 8;
++        model.hparams.n_rot_full = 8;
++        model.hparams.rope_freq_base_train = 10000.0;
++        model.hparams.rope_freq_scale_train = 1.0;
++        model.hparams.rope_type = crate::hparams::RopeType::NeoX;
++
++        for (il, layer) in model.layers.iter_mut().enumerate() {
++            let bias = il as f32;
++            let gen = |n: usize, scale: f32| -> Vec<u8> {
++                let v: Vec<f32> = (0..n)
++                    .map(|i| (((i % 97) as f32 - 48.0) / 48.0) * scale + bias * 0.01)
++                    .collect();
++                f32_bytes(&v)
++            };
++            let wt = |name: &str, ne: Vec<i64>, n: usize, scale: f32| WeightTensor {
++                name: format!("blk.{il}.{name}"),
++                ne,
++                ggml_type: GgmlType::F32,
++                data: gen(n, scale),
++            };
++            layer.attn_norm = Some(wt("attn_norm.weight", vec![64], 64, 0.1));
++            // Per-head Q/K norms are LOADED on this arch (maincoder.cpp:33-34)
++            // and applied AFTER rope (:92-96).
++            layer.attn_q_norm = Some(wt("attn_q_norm.weight", vec![8], 8, 0.1));
++            layer.attn_k_norm = Some(wt("attn_k_norm.weight", vec![8], 8, 0.1));
++            layer.wq = Some(wt("attn_q.weight", vec![64, 32], 64 * 32, 0.02));
++            layer.wk = Some(wt("attn_k.weight", vec![64, 16], 64 * 16, 0.02));
++            layer.wv = Some(wt("attn_v.weight", vec![64, 16], 64 * 16, 0.02));
++            layer.wo = Some(wt("attn_output.weight", vec![32, 64], 32 * 64, 0.02));
++            layer.ffn_norm = Some(wt("ffn_norm.weight", vec![64], 64, 0.1));
++            // Dense trio on EVERY layer (maincoder.cpp:37-39,119-124).
++            layer.ffn_gate = Some(wt("ffn_gate.weight", vec![64, 256], 64 * 256, 0.02));
++            layer.ffn_up = Some(wt("ffn_up.weight", vec![64, 256], 64 * 256, 0.02));
++            layer.ffn_down = Some(wt("ffn_down.weight", vec![256, 64], 256 * 64, 0.02));
++        }
++        model.output_norm = Some(WeightTensor {
++            name: "output_norm.weight".into(),
++            ne: vec![64],
++            ggml_type: GgmlType::F32,
++            data: f32_bytes(&vec![0.5f32; 64]),
++        });
++        model.output = Some(WeightTensor {
++            name: "output.weight".into(),
++            ne: vec![64, N_VOCAB],
++            ggml_type: GgmlType::F32,
++            data: f32_bytes(
++                &(0..64 * N_VOCAB as usize)
++                    .map(|i| ((i % 53) as f32 - 26.0) / 260.0)
++                    .collect::<Vec<f32>>(),
++            ),
++        });
++
++        let (n_tokens, n_kv, n_ctx) = (2i64, 2i64, 16i64);
++        let mut ctx = GgmlContextState::new(1024 * 1024 * 1024, false);
++        let (logits, _norm, stores, caches) =
++            build_maincoder_graph_kv(&mut ctx, &model, n_tokens, n_kv, n_ctx, N_VOCAB);
++
++        // Runner contract: 2 cache pairs + 4 stores; single "kq_mask" input,
++        // no "kq_mask_swa" (build_attn_inp_kv, maincoder.cpp:61).
++        assert_eq!(caches.len(), 2, "one cache pair per layer");
++        assert_eq!(stores.len(), 4, "store_k/store_v per layer");
++        for name in ["inp_embd", "inp_pos", "kv_idxs", "kq_mask"] {
++            assert!(
++                ctx.tensors.iter().any(|t| t.name == name),
++                "missing runner input leaf {name}"
++            );
++        }
++        assert!(
++            !ctx.tensors.iter().any(|t| t.name == "kq_mask_swa"),
++            "maincoder has no SWA — kq_mask_swa must not exist"
++        );
++
++        // Structural pins: RoPE on Q AND K per layer -> 4 rope ops (:80-90);
++        // dense trio live on BOTH layers (:119-124); and the signature
++        // ordering: a live Rope feeding a RmsNorm feeding
++        // Mul(RmsNorm, q/k-norm leaf) — rope BEFORE norm (:80-96), the
++        // reverse of qwen3moe/rnd1.
++        let mut live = live_tensors(&ctx, logits);
++        for &s in &stores {
++            live.extend(live_tensors(&ctx, s));
++        }
++        let n_rope = ctx
++            .tensors
++            .iter()
++            .enumerate()
++            .filter(|(id, t)| live.contains(&(*id as i64)) && t.op == GgmlOp::Rope)
++            .count();
++        assert_eq!(
++            n_rope, 4,
++            "Q and K roped on each of 2 layers (maincoder.cpp:80-90)"
++        );
++        for il in 0..2 {
++            for role in ["ffn_gate.weight", "ffn_up.weight", "ffn_down.weight"] {
++                let name = format!("blk.{il}.{role}");
++                let leaf = ctx
++                    .tensors
++                    .iter()
++                    .position(|t| t.name == name)
++                    .unwrap_or_else(|| panic!("fixture populates {name}"))
++                    as i64;
++                assert!(
++                    ctx.tensors.iter().enumerate().any(|(id, t)| {
++                        live.contains(&(id as i64)) && t.op == GgmlOp::MulMat && t.src[0] == leaf
++                    }),
++                    "dense trio must be live on layer {il} (maincoder.cpp:119-124)"
++                );
++            }
++            for kind in ["attn_q_norm", "attn_k_norm"] {
++                let want = format!("blk.{il}.{kind}.weight");
++                let norm_mul = ctx.tensors.iter().enumerate().find(|(id, t)| {
++                    if !live.contains(&(*id as i64)) || t.op != GgmlOp::Mul {
++                        return false;
++                    }
++                    if let (Some(n), Some(w)) = (ctx.get_tensor(t.src[0]), ctx.get_tensor(t.src[1]))
++                    {
++                        n.op == GgmlOp::RmsNorm && w.name == want
++                    } else {
++                        false
++                    }
++                });
++                let norm_mul = norm_mul.unwrap_or_else(|| {
++                    panic!(
++                        "layer {il}: {kind} must multiply its RmsNorm output by \
++                         the `{want}` leaf on the live path (maincoder.cpp:92-96)"
++                    )
++                });
++                let rms_id = norm_mul.1.src[0];
++                let rms_src = ctx.tensors[rms_id as usize].src[0];
++                let fed_by_rope = ctx.tensors.iter().enumerate().any(|(id, t)| {
++                    live.contains(&(id as i64)) && t.op == GgmlOp::Rope && id as i64 == rms_src
++                });
++                assert!(
++                    fed_by_rope,
++                    "layer {il}: {kind}'s RmsNorm must read the ROPE output \
++                     (maincoder.cpp:80-96: rope BEFORE norm, the reverse of \
++                     qwen3moe/rnd1)"
++                );
++            }
++        }
++
++        // Fill the runner inputs (single causal mask: pos 0 attends to
++        // itself only, pos 1 to both).
++        {
++            let inp = ctx
++                .tensors
++                .iter()
++                .position(|t| t.name == "inp_embd")
++                .expect("inp_embd leaf") as i64;
++            let t = ctx.get_tensor_mut(inp).unwrap();
++            let f: &mut [f32] =
++                unsafe { std::slice::from_raw_parts_mut(t.data.as_mut_ptr() as *mut f32, 64 * 2) };
++            for (i, v) in f.iter_mut().enumerate() {
++                *v = ((i % 31) as f32 - 15.0) / 75.0;
++            }
++            let pos = ctx
++                .tensors
++                .iter()
++                .position(|t| t.name == "inp_pos")
++                .unwrap() as i64;
++            let t = ctx.get_tensor_mut(pos).unwrap();
++            let p: &mut [i32] =
++                unsafe { std::slice::from_raw_parts_mut(t.data.as_mut_ptr() as *mut i32, 2) };
++            p.copy_from_slice(&[0, 1]);
++            let kvi = ctx
++                .tensors
++                .iter()
++                .position(|t| t.name == "kv_idxs")
++                .unwrap() as i64;
++            let t = ctx.get_tensor_mut(kvi).unwrap();
++            let k: &mut [i64] =
++                unsafe { std::slice::from_raw_parts_mut(t.data.as_mut_ptr() as *mut i64, 2) };
++            k.copy_from_slice(&[0, 1]);
++            let mask = ctx
++                .tensors
++                .iter()
++                .position(|t| t.name == "kq_mask")
++                .unwrap() as i64;
++            let t = ctx.get_tensor_mut(mask).unwrap();
++            let m: &mut [f32] =
++                unsafe { std::slice::from_raw_parts_mut(t.data.as_mut_ptr() as *mut f32, 4) };
++            m.copy_from_slice(&[0.0, f32::NEG_INFINITY, 0.0, 0.0]);
++        }
++
++        // Expand stores FIRST (caches populated before the attention reads),
++        // then logits — the runner's order.
++        let mut cgraph = Cgraph::new(8192);
++        for &s in &stores {
++            build_forward_expand(&ctx, &mut cgraph, s);
++        }
++        build_forward_expand(&ctx, &mut cgraph, logits);
++        crate::compute::graph_compute(&mut ctx, &cgraph);
++
++        let t = ctx.get_tensor(logits).unwrap();
++        assert_eq!(t.ne, [N_VOCAB, n_tokens, 1, 1], "logits shape");
++        let out: &[f32] = unsafe {
++            std::slice::from_raw_parts(t.data.as_ptr() as *const f32, (N_VOCAB * n_tokens) as usize)
++        };
++        assert!(
++            out.iter().all(|v| v.is_finite()),
++            "logits must be finite after a full maincoder forward"
++        );
++        assert!(
++            out.iter().any(|v| v.abs() > 1e-6),
++            "logits all zero — the maincoder path did not carry signal"
++        );
++        // The caches must have been WRITTEN by the stores.
++        for (name, n) in [("cache_k_0", 16 * 16usize), ("cache_v_1", 16 * 16)] {
++            let id = ctx.tensors.iter().position(|t| t.name == name).unwrap() as i64;
++            let st = ctx.get_tensor(id).unwrap();
++            let sv: &[f32] =
++                unsafe { std::slice::from_raw_parts(st.data.as_ptr() as *const f32, n) };
++            assert!(
++                sv.iter().any(|v| v.abs() > 1e-9),
++                "{name} all zero — the set_rows store did not land in the cache"
++            );
++        }
++    }
++
+     // Llada-MoE ground truth (llada-moe.cpp:54-162). Same skeleton as
+     // qwen3moe EXCEPT: no weight renormalization (norm_w=false,
+     // llada-moe.cpp:133) and tie=Never lm_head (llada-moe.cpp:23). The old

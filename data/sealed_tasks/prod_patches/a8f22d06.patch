@@ -1,0 +1,114 @@
+diff --git a/src/backend_hip.rs b/src/backend_hip.rs
+index 4ca71a3..58e8f5b 100644
+--- a/src/backend_hip.rs
++++ b/src/backend_hip.rs
+@@ -7008,6 +7008,75 @@ impl Backend for HipBackend {
+                         }
+                     }
+ 
++                    // 3a. IMROPE rope-dst aliasing (qwen35 bit-identity).
++                    //     `kernel_rope_f32` only rotates for mode 0 (NORMAL)
++                    //     and mode 2 (NEOX); for IMROPE (mode 40, qwen35's
++                    //     rope_type) it writes only the tail channels
++                    //     [n_dims, ne0) and leaves [0, n_dims) of the dst
++                    //     buffer untouched.  On the default (non-graph) path
++                    //     the rope dst is arena/pool-aliased onto the norm
++                    //     chain's rms output buffer (dead after the norm
++                    //     weight mul), so the untouched channels carry the
++                    //     rms values into the KV-cache SetRows — verified by
++                    //     device readback (rope dst base == rms dst base on
++                    //     both the HIP and CPU paths).  Graph mode's
++                    //     per-tensor activation buffers would instead leave
++                    //     those channels zeroed, producing all-zero K rows
++                    //     and diverging from the reference within ~10 tokens.
++                    //     Reproduce the aliasing here: bind the rope dst to
++                    //     the rms node's activation buffer, so the captured
++                    //     kernel leaves the rms values in [0, n_dims) exactly
++                    //     like the default path.  Only the norm-chain
++                    //     (rope <- mul <- rms) pattern is aliased; anything
++                    //     else keeps its dedicated buffer.
++                    let rope_aliases: Vec<(i64, i64)> = (0..cgraph.n_nodes)
++                        .filter_map(|i| {
++                            let node_idx = cgraph.nodes[i];
++                            if node_idx < 0 {
++                                return None;
++                            }
++                            let t = ctx.get_tensor(node_idx)?;
++                            if t.op != GgmlOp::Rope {
++                                return None;
++                            }
++                            let mode = t.op_params[1];
++                            if mode == 0 || mode == 2 {
++                                return None;
++                            }
++                            let mul_idx = t.src[0];
++                            if mul_idx < 0 {
++                                return None;
++                            }
++                            let mul_t = ctx.get_tensor(mul_idx)?;
++                            if mul_t.op != GgmlOp::Mul || mul_t.src[0] < 0 {
++                                return None;
++                            }
++                            let rms_idx = mul_t.src[0];
++                            let rms_t = ctx.get_tensor(rms_idx)?;
++                            if rms_t.op != GgmlOp::RmsNorm {
++                                return None;
++                            }
++                            // The alias is only valid when the rms buffer
++                            // covers the rope dst extent.
++                            if rms_t.nbytes() != t.nbytes() {
++                                return None;
++                            }
++                            Some((node_idx, rms_idx))
++                        })
++                        .collect();
++                    for (rope_idx, rms_idx) in rope_aliases {
++                        let buf = match cache.activation_buffers.get(&rms_idx) {
++                            Some(b) => Arc::clone(b),
++                            None => continue,
++                        };
++                        cache
++                            .activation_buffers
++                            .insert(rope_idx, Arc::clone(&buf));
++                        if let Some(t) = ctx.get_tensor_mut(rope_idx) {
++                            t.buffer = Some(buf);
++                        }
++                    }
++
+                     // 4. (mask pre-alloc moved to item 0 above, before item 1.)
+ 
+                     // 5. Bind any remaining input leaves that carry host data
+diff --git a/src/runner.rs b/src/runner.rs
+index 2533f2d..9dfe759 100644
+--- a/src/runner.rs
++++ b/src/runner.rs
+@@ -136,17 +136,22 @@ thread_local! {
+ /// `docs/big_model_decode_perf_design.md`).  Replay may engage only for archs
+ /// whose temp=0 decode output was measured byte-identical between
+ /// `LLAMA_RS_HIP_GRAPH=1` and the no-flags path: `Qwen2` (Qwen2.5-7B), `Llama`
+-/// (shares `build_qwen2_graph_kv` with Qwen2), and `Gemma4` (replay identity
+-/// measured 2026-07-19, `specs/full_stack_reprofiling_findings.md`).  Every
+-/// other arch — notably the hybrid GatedDeltaNet archs (`Qwen35` /
+-/// `Qwen35moe`, ornith-9B), whose per-step recurrent state the capture
+-/// machinery does not cover and which diverges within 10 tokens under replay —
+-/// is denied until replay is proven bit-identical for that arch.
++/// (shares `build_qwen2_graph_kv` with Qwen2), `Gemma4` (replay identity
++/// measured 2026-07-19, `specs/full_stack_reprofiling_findings.md`), and
++/// `Qwen35` (ornith-9B, identity proven over 200 tokens after the IMROPE
++/// rope-dst aliasing fix in `backend_hip.rs` — see Story 4 of
++/// `specs/big_model_decode_perf_plan.md`).  `Qwen35moe` stays denied: no
++/// model on disk to verify it with, and allowlisting without evidence would
++/// repeat the original bug.  Every other arch is denied until replay is
++/// proven bit-identical for that arch.
+ #[cfg(feature = "hip")]
+ pub(crate) fn hip_graph_replay_arch_allowed(arch: crate::arch::LlmArch) -> bool {
+     matches!(
+         arch,
+-        crate::arch::LlmArch::Qwen2 | crate::arch::LlmArch::Llama | crate::arch::LlmArch::Gemma4
++        crate::arch::LlmArch::Qwen2
++            | crate::arch::LlmArch::Llama
++            | crate::arch::LlmArch::Gemma4
++            | crate::arch::LlmArch::Qwen35
+     )
+ }
+ 

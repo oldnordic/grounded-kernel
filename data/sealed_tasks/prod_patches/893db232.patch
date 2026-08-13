@@ -1,0 +1,262 @@
+diff --git a/src/backend_hip.rs b/src/backend_hip.rs
+index 7b1c821..fa2bada 100644
+--- a/src/backend_hip.rs
++++ b/src/backend_hip.rs
+@@ -1432,6 +1432,60 @@ pub fn allocate_device_buffer(size: usize) -> Box<dyn BackendBuffer> {
+     buft.alloc_buffer(size)
+ }
+ 
++/// Allocate one owning device chunk to back a KV pool (paged-KV plan S2, G2).
++///
++/// The pool is a single stable device reservation (like vLLM's pre-allocated
++/// block pool, plan §1/§3.2): allocated once at first decode and carried across
++/// passes, so its base address never moves — exactly the property HIP-graph
++/// replay needs. The chunk is zero-filled here so the padded-row invariant
++/// (previously the per-pass `clear(0)` at the swap-in / harvest sites) moves to
++/// pool init: every byte the flash-attn kernel may read past `n_kv_actual`
++/// reads as `+0.0` (finite), which the `-inf` mask relies on
++/// (plan §2 G2, runner.rs zero-fill invariant). Returns the chunk as an
++/// `Arc` so per-layer views can borrow sub-ranges of it via
++/// [`kv_pool_view`] while the chunk stays alive.
++#[cfg(feature = "hip")]
++pub fn allocate_kv_pool_chunk(size: usize) -> Arc<dyn BackendBuffer> {
++    let buft = HipBufferType::new(0);
++    let mut chunk = buft.alloc_buffer(size);
++    chunk.set_usage(BufferUsage::KvCache);
++    // Zero the whole pool once (moves the per-pass KV zero-fill invariant to
++    // pool init — see doc comment). Byte-identical to the old per-buffer
++    // `new.clear(0)` because the same bytes end up zeroed; only the number of
++    // memsets (one, not one-per-layer-per-realloc) changes.
++    chunk.clear(0);
++    Arc::from(chunk)
++}
++
++/// Borrow a non-owning sub-range `[offset, offset+size)` of a KV pool chunk as
++/// a `BackendBuffer` (paged-KV plan S2: pool OWNS, sequences BORROW).
++///
++/// The returned view holds an `Arc` clone of `chunk`, keeping the owning pool
++/// alive for the view's lifetime; it never frees device memory on drop. This is
++/// the idiomatic Rust zero-copy framing the plan calls for: the pool is the
++/// single owner, each layer's K/V cache tensor is a cheap borrow into it. The
++/// view's `base()` is `chunk.base() + offset`, so binding it to a cache tensor
++/// is a pure address-only change vs. the old per-layer owned allocation —
++/// byte-identical reads/writes, different base pointer.
++#[cfg(feature = "hip")]
++pub fn kv_pool_view(
++    chunk: &Arc<dyn BackendBuffer>,
++    offset: usize,
++    size: usize,
++) -> Box<dyn BackendBuffer> {
++    assert!(
++        offset + size <= chunk.size(),
++        "kv_pool_view out of bounds: offset={} size={} chunk={}",
++        offset,
++        size,
++        chunk.size()
++    );
++    let ptr = unsafe { chunk.base().add(offset) } as *mut c_void;
++    let mut view = HipBufferView::new(HipBufferType::new(0), ptr, size, chunk.clone());
++    view.set_usage(BufferUsage::KvCache);
++    Box::new(view)
++}
++
+ /// Dequantize one expert's quantized rows (`host_src`, `n*k` bytes of the
+ /// source type) into the f32 device slot `dev_dst` (`n*k*4` bytes), issuing the
+ /// kernel on `stream`. Used by the expert-residency manager (B8-S3) to fill a
+@@ -1907,6 +1961,12 @@ struct HipBufferView {
+     ptr: *mut c_void,
+     size: usize,
+     usage: BufferUsage,
++    /// Per-view KV-dirty flag. Each view tracks its OWN "a GPU SetRows wrote
++    /// this KvCache region" state — it must NOT be delegated to the shared
++    /// `_chunk`, or every layer borrowing the same KV pool chunk would alias
++    /// one flag and the per-buffer KV upload/refresh discipline
++    /// (backend `kv_gpu_dirty` invariant) would corrupt cross-layer KV state.
++    kv_gpu_dirty: std::sync::atomic::AtomicBool,
+     _chunk: Arc<dyn BackendBuffer>,
+ }
+ 
+@@ -1922,6 +1982,7 @@ impl HipBufferView {
+             ptr,
+             size,
+             usage: BufferUsage::Any,
++            kv_gpu_dirty: std::sync::atomic::AtomicBool::new(false),
+             _chunk: chunk,
+         }
+     }
+@@ -1963,11 +2024,11 @@ impl BackendBuffer for HipBufferView {
+     }
+ 
+     fn kv_gpu_dirty(&self) -> bool {
+-        self._chunk.kv_gpu_dirty()
++        self.kv_gpu_dirty.load(Ordering::Relaxed)
+     }
+ 
+     fn set_kv_gpu_dirty(&self, dirty: bool) {
+-        self._chunk.set_kv_gpu_dirty(dirty);
++        self.kv_gpu_dirty.store(dirty, Ordering::Relaxed);
+     }
+ 
+     fn set_tensor(&mut self, data: &[u8], offset: usize) {
+diff --git a/src/runner.rs b/src/runner.rs
+index f9e21ad..5896485 100644
+--- a/src/runner.rs
++++ b/src/runner.rs
+@@ -806,6 +806,128 @@ pub fn reset_kv_cells() {
+     KV_CELLS.with(|c| c.borrow_mut().reset());
+ }
+ 
++// ============================================================================
++// KV pool (paged-KV plan S2, G2) — the single owning device reservation that
++// backs every layer's K/V cache. The pool OWNS; each layer's cache tensor
++// BORROWS a sub-range view (Rust zero-copy framing, plan §3 user directive).
++//
++// Before S2 each layer (re)allocated its own `k_gpu`/`v_gpu` device buffer
++// inside the per-pass swap-in/harvest, zero-filling each new buffer. S2
++// replaces that with ONE pool chunk allocated once at first decode, zero-filled
++// once (the padded-row invariant moves to pool init), sliced into per-layer
++// views. Because the pool is sized at the max from the first pass and carried
++// across passes, the old "size < max ⇒ realloc + clear + D2D copy-forward"
++// branches never fire again — so the only change vs. the contiguous path is
++// WHICH base address each view points at (address-only ⇒ byte-identical).
++// ============================================================================
++
++#[cfg(feature = "hip")]
++thread_local! {
++    /// The owning KV pool chunk for this run, carried across decode steps like
++    /// the KV cells / graph caches. `None` until the first decode allocates it;
++    /// reset at the sequence boundary (`reset_kv_pool`). The per-layer views in
++    /// `KvSlot::{k_gpu,v_gpu}` also hold Arc clones of this chunk, so it stays
++    /// alive as long as any layer borrows it.
++    static KV_POOL: std::cell::RefCell<Option<std::sync::Arc<dyn crate::backend::BackendBuffer>>> =
++        const { std::cell::RefCell::new(None) };
++}
++
++/// Reset the per-run KV pool (sequence boundary). Idempotent. Dropping the
++/// chunk here does NOT free device memory while any layer view still borrows
++/// it; the next decode rebuilds the pool + views together.
++#[cfg(feature = "hip")]
++pub fn reset_kv_pool() {
++    KV_POOL.with(|p| *p.borrow_mut() = None);
++}
++
++#[cfg(not(feature = "hip"))]
++pub fn reset_kv_pool() {}
++
++/// Pure layout for the KV pool: given per-layer `(k_bytes, v_bytes)`, return the
++/// total pool size and each layer's `(k_offset, v_offset)` within it. Kept a
++/// free function with no device dependency so the offset math (the only part
++/// that can be wrong independently of the GPU) is unit-testable. Layout is
++/// `[k0, v0, k1, v1, ...]` — K then V per layer, layers in order.
++#[cfg(any(feature = "hip", test))]
++fn kv_pool_layout(sizes: &[(usize, usize)]) -> (usize, Vec<(usize, usize)>) {
++    let mut off = 0usize;
++    let mut offsets = Vec::with_capacity(sizes.len());
++    for (kb, vb) in sizes {
++        let k_off = off;
++        off += *kb;
++        let v_off = off;
++        off += *vb;
++        offsets.push((k_off, v_off));
++    }
++    (off, offsets)
++}
++
++/// Ensure the KV pool + per-layer views exist and are correctly sized before
++/// the swap-in binds them (paged-KV plan S2).
++///
++/// Computes each layer's K/V max byte size from the cache tensors and, if the
++/// pool is absent or any layer's carried buffer is missing/too small, allocates
++/// ONE owning pool chunk of `Σ_il (k_max_il + v_max_il)` bytes (zero-filled
++/// once) and assigns each layer a borrowing view. After this returns, every
++/// `kv_data[il].{k_gpu,v_gpu}` is a pool view of exactly its max size, so the
++/// per-pass realloc branches in swap-in/harvest are dead — byte-identical to
++/// the contiguous path by the address-only argument.
++#[cfg(feature = "hip")]
++fn ensure_kv_pool(
++    kv_data: &mut [KvSlot],
++    ctx: &GgmlContextState,
++    caches: &[(i64, i64)],
++) {
++    if crate::model::n_gpu_layers() == 0 {
++        return;
++    }
++    // Per-layer (k_bytes, v_bytes) from the cache leaf tensor sizes.
++    let sizes: Vec<(usize, usize)> = caches
++        .iter()
++        .map(|(ck, cv)| {
++            (
++                ctx.get_tensor(*ck).unwrap().nbytes(),
++                ctx.get_tensor(*cv).unwrap().nbytes(),
++            )
++        })
++        .collect();
++
++    // Is every layer already backed by a correctly-sized pool view? If so the
++    // pool is stable — nothing to do (the common steady-state case).
++    //
++    // NOTE: `caches` has one entry per KV-bearing layer, which for hybrid
++    // recurrent/attention models (qwen35, ornith) is FEWER than `kv_data.len()`
++    // (sized `n_layer`). The swap-in loop indexes `kv_data[il]` by cache index,
++    // so only the first `sizes.len()` slots are pool-backed — the check must
++    // look at exactly those, not require `kv_data.len() == sizes.len()`, or the
++    // pool would be rebuilt every pass and wipe the KV history.
++    let all_present = kv_data.len() >= sizes.len()
++        && kv_data.iter().zip(&sizes).all(|(slot, (kb, vb))| {
++            slot.k_gpu.as_ref().map_or(false, |b| b.size() >= *kb)
++                && slot.v_gpu.as_ref().map_or(false, |b| b.size() >= *vb)
++        });
++    let pool_present = KV_POOL.with(|p| p.borrow().is_some());
++    if all_present && pool_present {
++        return;
++    }
++
++    // (Re)build the whole pool as one owning chunk, then hand out views.
++    let (total, offsets) = kv_pool_layout(&sizes);
++    if total == 0 {
++        return;
++    }
++    let chunk = crate::backend_hip::allocate_kv_pool_chunk(total);
++    for (il, ((kb, vb), (k_off, v_off))) in sizes.iter().zip(&offsets).enumerate() {
++        kv_data[il].k_gpu = Some(std::sync::Arc::from(crate::backend_hip::kv_pool_view(
++            &chunk, *k_off, *kb,
++        )));
++        kv_data[il].v_gpu = Some(std::sync::Arc::from(crate::backend_hip::kv_pool_view(
++            &chunk, *v_off, *vb,
++        )));
++    }
++    KV_POOL.with(|p| *p.borrow_mut() = Some(chunk));
++}
++
+ /// Apply the positions written by this pass into the cells layer. Mirrors the
+ /// contiguous single-owner semantics of `record_kv_seq_ids`: position
+ /// `n_past + i` is (re)set to hold sequence `seq_ids[i]`. Grows the cells to
+@@ -1901,6 +2023,15 @@ fn decode_step_pass(
+         }
+     }
+ 
++    // Paged-KV S2: ensure the single owning KV pool + per-layer borrowing
++    // views exist and are sized before binding (pool OWNS, sequences BORROW).
++    // First decode allocates + zero-fills the pool once; later passes reuse it.
++    // This makes the per-layer realloc/clear branches in the swap-in bind loop
++    // below dead in steady state — the views are already max-sized — so the
++    // only difference vs. the contiguous path is the shared base address.
++    #[cfg(feature = "hip")]
++    ensure_kv_pool(kv_data, &ctx, &caches);
++
+     // Swap in the carried cache buffers (zero-copy).
+     for (il, (ck, cv)) in caches.iter().enumerate() {
+         if !kv_data[il].k_host.is_empty() {
+@@ -2721,6 +2852,12 @@ pub fn decode_step(
+     // the reused positions 0..n_past, exactly as it retains the KV slots.
+     if step == 0 && n_past == 0 {
+         reset_kv_cells();
++        // Paged-KV S2: drop the owning pool at the same sequence boundary the
++        // cells layer resets on. A fresh sequence gets fresh `kv_data`, so the
++        // per-layer views drop with it and the pool is rebuilt on the next
++        // decode. Prefix-reuse resume (n_past > 0) retains `kv_data` and its
++        // views, so the pool is retained too — same contract as the cells.
++        reset_kv_pool();
+     }
+ 
+     let __pt = std::env::var_os("LLAMA_RS_PHASE_TIMING").is_some();

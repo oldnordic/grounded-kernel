@@ -1,0 +1,626 @@
+diff --git a/src/bin/kv_rollback_probe.rs b/src/bin/kv_rollback_probe.rs
+index 02903b1..c97f87f 100644
+--- a/src/bin/kv_rollback_probe.rs
++++ b/src/bin/kv_rollback_probe.rs
+@@ -72,7 +72,10 @@ fn main() {
+     };
+     let model_path = get("--model", "");
+     let prompt = get("--prompt", "The capital of France is");
+-    assert!(!model_path.is_empty(), "usage: kv_rollback_probe --model M.gguf");
++    assert!(
++        !model_path.is_empty(),
++        "usage: kv_rollback_probe --model M.gguf"
++    );
+ 
+     let model = LlamaModel::from_gguf(&model_path).expect("failed to load GGUF");
+     let hp = &model.hparams;
+@@ -133,9 +136,24 @@ fn main() {
+                 vec![*reference.last().unwrap()]
+             };
+             let tok = step(
+-                &model, &toks, n_past, n_ctx, cache_type_k, cache_type_v, n_vocab, tok_embd,
+-                embd_ty, row_bytes, n_embd, &mut kv_data, &mut conv_data, &mut weight_store,
+-                &mut smpl, &prompt_ids, s as u64, n_ubatch,
++                &model,
++                &toks,
++                n_past,
++                n_ctx,
++                cache_type_k,
++                cache_type_v,
++                n_vocab,
++                tok_embd,
++                embd_ty,
++                row_bytes,
++                n_embd,
++                &mut kv_data,
++                &mut conv_data,
++                &mut weight_store,
++                &mut smpl,
++                &prompt_ids,
++                s as u64,
++                n_ubatch,
+             );
+             n_past += toks.len() as i64;
+             reference.push(tok);
+@@ -165,9 +183,24 @@ fn main() {
+                 vec![*rolled.last().unwrap()]
+             };
+             let tok = step(
+-                &model, &toks, n_past, n_ctx, cache_type_k, cache_type_v, n_vocab, tok_embd,
+-                embd_ty, row_bytes, n_embd, &mut kv_data, &mut conv_data, &mut weight_store,
+-                &mut smpl, &prompt_ids, s as u64, n_ubatch,
++                &model,
++                &toks,
++                n_past,
++                n_ctx,
++                cache_type_k,
++                cache_type_v,
++                n_vocab,
++                tok_embd,
++                embd_ty,
++                row_bytes,
++                n_embd,
++                &mut kv_data,
++                &mut conv_data,
++                &mut weight_store,
++                &mut smpl,
++                &prompt_ids,
++                s as u64,
++                n_ubatch,
+             );
+             n_past += toks.len() as i64;
+             rolled.push(tok);
+diff --git a/src/bin/pathseeker_host.rs b/src/bin/pathseeker_host.rs
+index 314ece5..12dc204 100644
+--- a/src/bin/pathseeker_host.rs
++++ b/src/bin/pathseeker_host.rs
+@@ -460,6 +460,19 @@ fn main() {
+     let trust_threshold: f32 = get("--trust-threshold", "0.70")
+         .parse()
+         .expect("--trust-threshold must be a float");
++    // harvest-f2-gate: library walker arms (src/pathseeker_gate.rs).
++    // Defaults reproduce the shipped mechanism exactly (entry-only gate,
++    // static cosine — the A/B control). Non-default values (or --gate-lib)
++    // route teach/recall through the library: per-step walk verification
++    // (accept-prefix + KV rollback) and/or the displacement gate input.
++    let gate_mode_str = get("--gate-mode", "entry");
++    let gate_input_str = get("--gate-input", "static");
++    let verify_chunk: usize = get("--verify-chunk", "8")
++        .parse()
++        .expect("--verify-chunk must be an integer");
++    let gate_lib = args.iter().any(|a| a == "--gate-lib")
++        || gate_mode_str != "entry"
++        || gate_input_str != "static";
+     let n_gpu_layers: i64 = get("--n-gpu-layers", &i64::MAX.to_string())
+         .parse()
+         .expect("--n-gpu-layers must be an integer");
+@@ -553,6 +566,109 @@ fn main() {
+     assert!(!prompt_ids.is_empty(), "prompt produced zero tokens");
+     eprintln!("prompt: {} tokens {:?}", prompt_ids.len(), prompt_ids);
+ 
++    // harvest-f2-gate: library walker path (per-step verification /
++    // displacement gate input / same-harness control via --gate-lib).
++    if gate_lib {
++        use llama_rs::pathseeker_gate as pg;
++        let gate_mode = match gate_mode_str.as_str() {
++            "entry" => pg::GateMode::Entry,
++            "per-step" | "per_step" => pg::GateMode::PerStep,
++            other => panic!("--gate-mode must be entry|per-step, got {other}"),
++        };
++        let gate_input = match gate_input_str.as_str() {
++            "static" => pg::GateInput::Static,
++            "displacement" => pg::GateInput::Displacement,
++            other => panic!("--gate-input must be static|displacement, got {other}"),
++        };
++        eprintln!(
++            "gate-lib walker: mode={gate_mode:?} input={gate_input:?} verify_chunk={verify_chunk} live={live}"
++        );
++        let mut be = pg::RunnerBackend::new(&model, n_ctx, n_ubatch, probe_layer);
++        let mut graph = pg::TrustGraph::load(&graph_path);
++        if graph_path.is_empty() {
++            eprintln!(
++                "no --graph given: running with an empty graph (gate can never fire — pure decline path)"
++            );
++        } else {
++            eprintln!(
++                "graph {}: {} edges, {} coords, {} trajectories",
++                graph_path,
++                graph.edges.values().map(|v| v.len()).sum::<usize>(),
++                graph.coord_cache.len(),
++                graph.trajectories.len()
++            );
++        }
++        let mut emit_tok = |t: LlamaToken| {
++            let piece = model.vocab.token_to_piece_bytes(t, true);
++            use std::io::Write;
++            let mut out = std::io::stdout();
++            let _ = out.write_all(&piece);
++            let _ = out.flush();
++        };
++        if live {
++            pg::teach_prompt(&mut be, &mut graph, &prompt_ids, n_gen, &mut emit_tok);
++            println!();
++            if !graph_path.is_empty() {
++                graph.save(&graph_path).expect("failed to save graph");
++                eprintln!(
++                    "graph saved (gate-lib): {} edges, {} coords, {} trajectories -> {}",
++                    graph.edges.values().map(|v| v.len()).sum::<usize>(),
++                    graph.coord_cache.len(),
++                    graph.trajectories.len(),
++                    graph_path
++                );
++            }
++            return;
++        }
++        let cfg = pg::WalkConfig {
++            gate_mode,
++            gate_input,
++            trust_threshold,
++            verify_chunk,
++            n_gen,
++        };
++        let report = pg::run_recall(&mut be, &graph, &prompt_ids, &cfg, &mut emit_tok);
++        println!();
++        let gen_total = report.generated.len() as u32;
++        let skipped = report.served_idx.len() as u32;
++        let tok_s = gen_total as f32 / report.elapsed_secs.max(1e-9);
++        let delta_live = if report.delta_den_live > 0 {
++            report.delta_num_live as f32 / report.delta_den_live as f32
++        } else {
++            0.0
++        };
++        if std::env::var_os("PATHSEEKER_DEBUG").is_some() {
++            eprintln!("generated ids: {:?}", report.generated);
++            eprintln!("served idx: {:?}", report.served_idx);
++        }
++        eprintln!(
++            "done (gate-lib {gate_mode:?}/{gate_input:?}): {gen_total} tokens in {:.3}s \
++             ({tok_s:.1} tok/s), {skipped} served by walk ({:.1}% skip), {} gen fwd passes, \
++             gate_fires={}, walk_aborts={}, live delta {}/{} = {delta_live:.4}, entry_sim={:.4}",
++            report.elapsed_secs,
++            100.0 * skipped as f32 / gen_total.max(1) as f32,
++            report.gen_forward_passes,
++            report.gate_fires,
++            report.walk_aborts,
++            report.delta_num_live,
++            report.delta_den_live,
++            report.entry_sim
++        );
++        if monitor.enabled() {
++            let mut m = monitor;
++            m.gen_forward_passes = report.gen_forward_passes;
++            m.write_metrics(
++                &format!("{:?}", model.arch),
++                prompt_ids.len() as u32,
++                gen_total,
++                report.elapsed_secs,
++                skipped,
++                report.entry_sim,
++            );
++        }
++        return;
++    }
++
+     let sparams = llama_rs::sampling::SamplingParams {
+         temp: 0.0,
+         ..Default::default()
+diff --git a/src/lib.rs b/src/lib.rs
+index daa70c0..e791f64 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -177,6 +177,13 @@ pub mod models;
+ /// it without duplicating the loop.
+ pub mod runner;
+ 
++/// Pathseeker/Memoria h_t trust-gate walker — library core (harvest-f2-gate):
++/// per-step walk verification (accept-prefix + KV rollback) and the
++/// displacement gate input, harvested from the F2 (rho,delta) gate sweep
++/// (atheneum 716588). `GateMode::Entry` + `GateInput::Static` reproduces the
++/// pre-harvest walker (the A/B control arm).
++pub mod pathseeker_gate;
++
+ pub mod bench_util;
+ 
+ /// Live telemetry snapshot (schema v1) + hand-rolled HTTP exposure. The
+diff --git a/src/pathseeker_gate.rs b/src/pathseeker_gate.rs
+index 5b7e430..26b370c 100644
+--- a/src/pathseeker_gate.rs
++++ b/src/pathseeker_gate.rs
+@@ -288,12 +288,8 @@ impl TrustGraph {
+             Some(f32::from_le_bytes(b))
+         };
+         let read_coords = |c: &mut std::io::Cursor<&Vec<u8>>,
+-                           u64b: &dyn Fn(
+-            &mut std::io::Cursor<&Vec<u8>>,
+-        ) -> Option<u64>,
+-                           f32b: &dyn Fn(
+-            &mut std::io::Cursor<&Vec<u8>>,
+-        ) -> Option<f32>|
++                           u64b: &dyn Fn(&mut std::io::Cursor<&Vec<u8>>) -> Option<u64>,
++                           f32b: &dyn Fn(&mut std::io::Cursor<&Vec<u8>>) -> Option<f32>|
+          -> Option<Vec<f32>> {
+             let dim = u64b(c)?;
+             let mut v = Vec::with_capacity(dim as usize);
+@@ -489,7 +485,7 @@ pub struct KvSnapshot {
+     kv_data: Vec<KvSlot>,
+     conv_data: Vec<RecurrentSlot>,
+     n_past: i64,
+-    n_sample: u64,
++    n_sample: i32,
+ }
+ 
+ impl<'m> RunnerBackend<'m> {
+@@ -562,10 +558,16 @@ impl<'m> RunnerBackend<'m> {
+ 
+     /// One decode_step over `tokens` at the current cursor; advances
+     /// n_past and the step counter. `prompt_ids` is only consumed by the
+-    /// sampler-accept path on step 0.
+-    pub fn decode(&mut self, tokens: &[LlamaToken], prompt_ids: &[LlamaToken]) -> DecodeStepResult {
++    /// sampler-accept path on step 0. `all_rows` requests per-row logits
++    /// (row_argmax) for multi-token verify/commit passes.
++    pub fn decode(
++        &mut self,
++        tokens: &[LlamaToken],
++        prompt_ids: &[LlamaToken],
++        all_rows: bool,
++    ) -> DecodeStepResult {
+         let seq_ids: Vec<crate::batch::LlamaSeqId> = vec![0; tokens.len()];
+-        let r = crate::runner::decode_step(
++        let r = crate::runner::decode_step_ex(
+             self.model,
+             tokens,
+             &seq_ids,
+@@ -586,6 +588,7 @@ impl<'m> RunnerBackend<'m> {
+             self.step_idx,
+             Some(self.probe_layer),
+             self.n_ubatch,
++            all_rows,
+         );
+         self.n_past += tokens.len() as i64;
+         self.step_idx += 1;
+@@ -631,7 +634,9 @@ pub fn probe_rows(res: &DecodeStepResult, n_embd: usize) -> Vec<&[f32]> {
+         .expect("probe_layer produced no h_t output — trust gate disabled");
+     let rows = h_t.len() / n_embd;
+     debug_assert_eq!(rows * n_embd, h_t.len());
+-    (0..rows).map(|r| &h_t[r * n_embd..(r + 1) * n_embd]).collect()
++    (0..rows)
++        .map(|r| &h_t[r * n_embd..(r + 1) * n_embd])
++        .collect()
+ }
+ 
+ /// Teach `graph` one greedy trajectory for `prompt_ids` (upstream Memoria
+@@ -655,7 +660,7 @@ pub fn teach_prompt(
+         graph.start_trajectory();
+     }
+     let n_embd = be.n_embd();
+-    let res = be.decode(prompt_ids, prompt_ids);
++    let res = be.decode(prompt_ids, prompt_ids, false);
+     let rows = probe_rows(&res, n_embd);
+     assert_eq!(
+         rows.len(),
+@@ -693,7 +698,7 @@ pub fn teach_prompt(
+         if be.model.vocab.is_eog(token) || taught >= n_gen {
+             break;
+         }
+-        let res = be.decode(&[token], prompt_ids);
++        let res = be.decode(&[token], prompt_ids, false);
+         let h_new = last_probe_row(&res, n_embd).to_vec();
+         graph.update_node_coord(token as u64, &h_new);
+         h_prev = Some(h_t);
+@@ -759,7 +764,7 @@ pub fn run_recall(
+     let mut delta_den_live = 0u32;
+ 
+     // Prefill (step 0).
+-    let res = be.decode(prompt_ids, prompt_ids);
++    let res = be.decode(prompt_ids, prompt_ids, false);
+     let mut h_t: Vec<f32> = last_probe_row(&res, n_embd).to_vec();
+     let mut h_prev: Option<Vec<f32>> = {
+         let rows = probe_rows(&res, n_embd);
+@@ -772,12 +777,11 @@ pub fn run_recall(
+     let mut prev_token: LlamaToken = *prompt_ids.last().unwrap();
+     let mut token = res.token;
+ 
+-    let mut do_emit = |t: LlamaToken,
+-                       generated: &mut Vec<LlamaToken>,
+-                       emit: &mut dyn FnMut(LlamaToken)| {
+-        emit(t);
+-        generated.push(t);
+-    };
++    let do_emit =
++        |t: LlamaToken, generated: &mut Vec<LlamaToken>, emit: &mut dyn FnMut(LlamaToken)| {
++            emit(t);
++            generated.push(t);
++        };
+ 
+     loop {
+         let gen_pos = generated.len();
+@@ -791,13 +795,9 @@ pub fn run_recall(
+             // keeps the arms comparable.
+             let walk = graph.find_walk(gen_pos, token as u64);
+             let entry_sim = match cfg.gate_input {
+-                GateInput::Static => gate_score(
+-                    cfg.gate_input,
+-                    &h_t,
+-                    h_prev.as_deref(),
+-                    coord,
+-                    None,
+-                ),
++                GateInput::Static => {
++                    gate_score(cfg.gate_input, &h_t, h_prev.as_deref(), coord, None)
++                }
+                 GateInput::Displacement => match walk {
+                     Some((tidx, _)) => gate_score(
+                         cfg.gate_input,
+@@ -857,17 +857,15 @@ pub fn run_recall(
+                                         .verify_chunk
+                                         .min(tail.len() - tail_off)
+                                         .min(cfg.n_gen - generated.len());
+-                                    let chunk: Vec<u64> =
+-                                        tail[tail_off..tail_off + m].to_vec();
++                                    let chunk: Vec<u64> = tail[tail_off..tail_off + m].to_vec();
+                                     // Verify pass input: [predecessor, c_0..c_{m-2}].
+-                                    let mut inputs: Vec<LlamaToken> =
+-                                        Vec::with_capacity(m);
++                                    let mut inputs: Vec<LlamaToken> = Vec::with_capacity(m);
+                                     inputs.push(pred_token);
+                                     for &c in &chunk[..m - 1] {
+                                         inputs.push(c as LlamaToken);
+                                     }
+                                     let snap = be.snapshot();
+-                                    let vres = be.decode(&inputs, prompt_ids);
++                                    let vres = be.decode(&inputs, prompt_ids, true);
+                                     report.gen_forward_passes += 1;
+                                     let rows = probe_rows(&vres, n_embd);
+                                     assert_eq!(
+@@ -877,9 +875,10 @@ pub fn run_recall(
+                                         rows.len(),
+                                         m
+                                     );
+-                                    let varg = vres.row_argmax.as_ref().expect(
+-                                        "verify pass must produce per-row argmax",
+-                                    );
++                                    let varg = vres
++                                        .row_argmax
++                                        .as_ref()
++                                        .expect("verify pass must produce per-row argmax");
+                                     assert_eq!(varg.len(), m);
+                                     // Per-step verification: serving chunk[i]
+                                     // (trajectory position k_i = gen_pos + 1 +
+@@ -888,17 +887,15 @@ pub fn run_recall(
+                                     let mut accept = m;
+                                     for i in 0..m {
+                                         let k_i = gen_pos + 1 + tail_off + i;
+-                                        let pred_of_ci =
+-                                            graph.trajectories[tidx][k_i - 1];
++                                        let pred_of_ci = graph.trajectories[tidx][k_i - 1];
+                                         let live_h: &[f32] = rows[i];
+                                         let live_h_prev: Option<&[f32]> = if i == 0 {
+                                             Some(pred_h.as_slice())
+                                         } else {
+                                             Some(rows[i - 1])
+                                         };
+-                                        let stored_coord = graph
+-                                            .get_node_coord(pred_of_ci)
+-                                            .unwrap_or(&[]);
++                                        let stored_coord =
++                                            graph.get_node_coord(pred_of_ci).unwrap_or(&[]);
+                                         let sim = if stored_coord.is_empty()
+                                             && cfg.gate_input == GateInput::Static
+                                         {
+@@ -912,9 +909,7 @@ pub fn run_recall(
+                                                 graph.displacement(tidx, k_i),
+                                             )
+                                         };
+-                                        if std::env::var_os("PATHSEEKER_DEBUG")
+-                                            .is_some()
+-                                        {
++                                        if std::env::var_os("PATHSEEKER_DEBUG").is_some() {
+                                             eprintln!(
+                                                 "  [verify chunk+{i}] serve {} sim={sim:.4} threshold={}",
+                                                 chunk[i], cfg.trust_threshold
+@@ -938,11 +933,7 @@ pub fn run_recall(
+                                         // Whole chunk verified: emit, chain.
+                                         for &c in &chunk {
+                                             served.push(generated.len());
+-                                            do_emit(
+-                                                c as LlamaToken,
+-                                                &mut generated,
+-                                                emit,
+-                                            );
++                                            do_emit(c as LlamaToken, &mut generated, emit);
+                                             if be.model.vocab.is_eog(c as LlamaToken) {
+                                                 aborted = true; // run ends below
+                                                 break;
+@@ -955,8 +946,7 @@ pub fn run_recall(
+                                         // The last chunk token is now the
+                                         // pending predecessor (NOT yet in KV:
+                                         // inputs ended at c_{m-2}).
+-                                        pred_token =
+-                                            *chunk.last().unwrap() as LlamaToken;
++                                        pred_token = *chunk.last().unwrap() as LlamaToken;
+                                         // h after c_{m-2} = rows[m-1] is the
+                                         // state that PRODUCES the next pass's
+                                         // h; for the next chunk's dS_0 we
+@@ -991,7 +981,7 @@ pub fn run_recall(
+                                         token = {
+                                             // Real pass over the predecessor
+                                             // to obtain the next token.
+-                                            let r = be.decode(&[pred_token], prompt_ids);
++                                            let r = be.decode(&[pred_token], prompt_ids, false);
+                                             report.gen_forward_passes += 1;
+                                             h_prev = Some(pred_h.clone());
+                                             h_t = last_probe_row(&r, n_embd).to_vec();
+@@ -1002,10 +992,20 @@ pub fn run_recall(
+                                     let mut prefix: Vec<LlamaToken> =
+                                         Vec::with_capacity(accept + 1);
+                                     prefix.push(pred_token);
+-                                    for &c in &chunk[..accept - 1] {
++                                    // Commit ALL accepted served tokens to KV:
++                                    // [pred, c_0..c_{accept-1}] (accept+1
++                                    // tokens). The salvaged code stopped at
++                                    // c_{accept-2}, leaving the last accepted
++                                    // token out of KV and taking the
++                                    // replacement argmax one position early
++                                    // (off-by-one, caught on wiring review).
++                                    // With the full accepted prefix the last
++                                    // row's argmax is the verifier's token at
++                                    // the FAILED position — the replacement.
++                                    for &c in &chunk[..accept] {
+                                         prefix.push(c as LlamaToken);
+                                     }
+-                                    let pres = be.decode(&prefix, prompt_ids);
++                                    let pres = be.decode(&prefix, prompt_ids, true);
+                                     report.gen_forward_passes += 1;
+                                     let parg = pres
+                                         .row_argmax
+@@ -1019,27 +1019,23 @@ pub fn run_recall(
+                                     // after the accepted prefix (last row).
+                                     let repl = *parg.last().unwrap();
+                                     do_emit(repl, &mut generated, emit);
+-                                    if be.model.vocab.is_eog(repl)
+-                                        || generated.len() >= cfg.n_gen
+-                                    {
++                                    if be.model.vocab.is_eog(repl) || generated.len() >= cfg.n_gen {
+                                         report.generated = generated;
+                                         report.served_idx = served;
+                                         report.delta_num_live = delta_num_live;
+                                         report.delta_den_live = delta_den_live;
+-                                        report.elapsed_secs =
+-                                            t_start.elapsed().as_secs_f32();
++                                        report.elapsed_secs = t_start.elapsed().as_secs_f32();
+                                         return report;
+                                     }
+                                     // Continue real decode from the
+                                     // replacement token.
+                                     prev_token = repl;
+-                                    let r = be.decode(&[repl], prompt_ids);
++                                    let r = be.decode(&[repl], prompt_ids, false);
+                                     report.gen_forward_passes += 1;
+                                     // h_prev for the NEXT gate: h after the
+                                     // accepted prefix's last token — the
+                                     // prefix pass's last probe row.
+-                                    h_prev =
+-                                        Some(last_probe_row(&pres, n_embd).to_vec());
++                                    h_prev = Some(last_probe_row(&pres, n_embd).to_vec());
+                                     h_t = last_probe_row(&r, n_embd).to_vec();
+                                     token = r.token;
+                                     aborted = true;
+@@ -1062,7 +1058,7 @@ pub fn run_recall(
+                                 // taught trajectory is spent; continue real
+                                 // decode from the last served token.
+                                 prev_token = pred_token;
+-                                let r = be.decode(&[pred_token], prompt_ids);
++                                let r = be.decode(&[pred_token], prompt_ids, false);
+                                 report.gen_forward_passes += 1;
+                                 h_prev = Some(pred_h);
+                                 h_t = last_probe_row(&r, n_embd).to_vec();
+@@ -1084,7 +1080,7 @@ pub fn run_recall(
+         if be.model.vocab.is_eog(token) || generated.len() >= cfg.n_gen {
+             break;
+         }
+-        let r = be.decode(&[token], prompt_ids);
++        let r = be.decode(&[token], prompt_ids, false);
+         report.gen_forward_passes += 1;
+         h_prev = Some(h_t);
+         h_t = last_probe_row(&r, n_embd).to_vec();
+diff --git a/src/runner.rs b/src/runner.rs
+index 785a856..fd507f2 100644
+--- a/src/runner.rs
++++ b/src/runner.rs
+@@ -1375,6 +1375,11 @@ fn decode_step_pass(
+     probe_layer: Option<u32>,
+     need_logits: bool,
+     argmax_only: bool,
++    // harvest-f2-gate: when true (and need_logits), do NOT subset the lm
++    // head to the last row — the pass's logits carry all `t` rows so
++    // per-step walk verification gets the verifier argmax at EVERY served
++    // position. False reproduces the pre-harvest single-row path exactly.
++    all_row_logits: bool,
+ ) -> (u128, Option<DecodePassOutput>) {
+     #[cfg(not(feature = "hip"))]
+     let _ = argmax_only; // consumed only by the HIP publish site below
+@@ -2215,7 +2220,11 @@ fn decode_step_pass(
+     }
+ 
+     let logits = if need_logits {
+-        crate::models::build_out_ids_gather(&mut ctx, logits, t, 1)
++        // harvest-f2-gate: all_row_logits requests every row (n_outputs >=
++        // n_tokens -> build_out_ids_gather returns the ungathered output);
++        // the default subsets to the last row as before.
++        let n_outputs = if all_row_logits { t } else { 1 };
++        crate::models::build_out_ids_gather(&mut ctx, logits, t, n_outputs)
+     } else {
+         logits
+     };
+@@ -3398,6 +3407,63 @@ pub fn decode_step(
+     step: u64,
+     probe_layer: Option<u32>,
+     n_ubatch: usize,
++) -> DecodeStepResult {
++    decode_step_ex(
++        model,
++        step_tokens,
++        seq_ids,
++        n_past,
++        n_ctx,
++        kv_type_k,
++        kv_type_v,
++        n_vocab,
++        tok_embd,
++        embd_ty,
++        row_bytes,
++        n_embd,
++        kv_data,
++        conv_data,
++        weight_store,
++        smpl,
++        prompt_ids,
++        step,
++        probe_layer,
++        n_ubatch,
++        false,
++    )
++}
++
++/// `decode_step` + `all_row_logits` (harvest-f2-gate): when true, the last
++/// micro-batch's logits carry EVERY output row (no last-row gather) so
++/// `DecodeStepResult::row_argmax` is populated for multi-token passes —
++/// per-step walk verification needs the verifier argmax at every served
++/// position. `false` is byte-identical to the pre-harvest path.
++#[allow(
++    clippy::too_many_arguments,
++    reason = "mirrors llama.cpp decode_step signature"
++)]
++pub fn decode_step_ex(
++    model: &LlamaModel,
++    step_tokens: &[LlamaToken],
++    seq_ids: &[LlamaSeqId],
++    n_past: i64,
++    n_ctx: i64,
++    kv_type_k: GgmlType,
++    kv_type_v: GgmlType,
++    n_vocab: usize,
++    tok_embd: &crate::model::WeightTensor,
++    embd_ty: GgmlType,
++    row_bytes: usize,
++    n_embd: usize,
++    kv_data: &mut [KvSlot],
++    conv_data: &mut Vec<RecurrentSlot>,
++    weight_store: &mut Vec<WeightSlot>,
++    smpl: &mut SamplerChain,
++    prompt_ids: &[LlamaToken],
++    step: u64,
++    probe_layer: Option<u32>,
++    n_ubatch: usize,
++    all_row_logits: bool,
+ ) -> DecodeStepResult {
+     let ranges = ubatch_ranges(step_tokens.len(), n_ubatch);
+     assert!(
+@@ -3489,6 +3555,7 @@ pub fn decode_step(
+             probe_layer,
+             is_last,
+             gpu_argmax,
++            all_row_logits,
+         );
+         total_compute_us += compute_us;
+         #[cfg(feature = "debug-diag")]

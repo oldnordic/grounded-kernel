@@ -1,0 +1,190 @@
+diff --git a/scratch/coherence.sh b/scratch/coherence.sh
+new file mode 100644
+index 0000000..d0aded1
+--- /dev/null
++++ b/scratch/coherence.sh
+@@ -0,0 +1,31 @@
++#!/usr/bin/env bash
++# t_634c9605 4-config GPU coherence gate.
++# Oracle: GPU f32/f32 (flash-attn path, known-good). All F16-involving configs
++# must produce byte-identical generated text over 32 greedy tokens.
++# (CPU is NOT the oracle: CPU has no flash-attn kernel — runner.rs gates
++#  set_flash_attn_enabled on cfg!(feature="hip"), so CPU uses a different
++#  attention math path and legitimately diverges.)
++set -u
++M=/home/feanor/Projects/models/qwen2.5-0.5b-instruct-q4_k_m.gguf
++BIN=target-gpu/release/llama-rs
++P="The capital of France is"
++N=32
++run() { flock /tmp/llama-rs-gpu.lock systemd-run --user --scope -q \
++  -p MemoryMax=16G -p MemorySwapMax=16G -- \
++  "$BIN" --model "$M" --prompt "$P" -n "$N" \
++  --cache-type-k "$1" --cache-type-v "$2" --temp 0 --seed 0 2>/dev/null; }
++
++REF=$(run f32 f32)
++echo "REF (GPU f32/f32): $REF"
++fail=0
++for kv in "f16 f16" "f16 f32" "f32 f16"; do
++  set -- $kv
++  OUT=$(run "$1" "$2")
++  if [ "$OUT" = "$REF" ]; then
++    echo "PASS K=$1 V=$2"
++  else
++    echo "FAIL K=$1 V=$2 : $OUT"
++    fail=1
++  fi
++done
++exit $fail
+diff --git a/src/backend_hip.rs b/src/backend_hip.rs
+index 38e6e36..a435fd2 100644
+--- a/src/backend_hip.rs
++++ b/src/backend_hip.rs
+@@ -705,6 +705,16 @@ extern "C" {
+         stream: hip_runtime_sys::hipStream_t,
+     );
+ 
++    /// F16 -> F32 row dequant (t_634c9605): stages an F16 KV-cache read into
++    /// F32 for the existing F32 GEMV/GEMM mul_mat kernels.
++    fn llama_rs_hip_dequantize_row_f16(
++        src: *const c_void,
++        dst: *mut f32,
++        n_rows: i32,
++        k: i32,
++        stream: hip_runtime_sys::hipStream_t,
++    );
++
+     /// Fused Q4_K dequantization + matrix-vector multiplication.
+     #[allow(dead_code)]
+     fn llama_rs_hip_mul_mat_vec_q4_k(
+@@ -5649,6 +5659,83 @@ impl HipBackend {
+                     }
+                 }
+             }
++            (GgmlType::F16, GgmlType::F32) => {
++                // F16 src0 (t_634c9605): dequantize the F16 operand to F32 into
++                // a scratch buffer, then run the existing F32 GEMV/GEMM.  This
++                // is the non-flash prefill attention mul_mat when the KV cache
++                // is --cache-type f16 (K·Q and scores·V).  Without this arm the
++                // node was unsupported on HIP and the scheduler fell back to
++                // CPU mul_mat, but cross-backend copies are not implemented, so
++                // CPU read stale host data and every F16 KV config produced
++                // garbage after multi-token prefill.  Layout matches the
++                // Q*/Bf16 dequant arm above: dequant produces a contiguous
++                // [k, n] per-batch F32 slab (n*k floats), fed to the same F32
++                // kernels with s0_batch_stride = n*k.
++                let s0_f16_buf = self.tensor_buffer_or_upload(ctx, src0);
++                let s0_f16_base = s0_f16_buf.base();
++
++                let s0_deq_bytes = a2 * a3 * s0_batch_stride * std::mem::size_of::<f32>();
++                let s0_deq_buf = self.alloc_buffer(s0_deq_bytes);
++
++                unsafe {
++                    llama_rs_hip_dequantize_row_f16(
++                        s0_f16_base as *const c_void,
++                        s0_deq_buf.base() as *mut f32,
++                        (a2 * a3 * n) as i32,
++                        k as i32,
++                        self.stream,
++                    );
++                }
++
++                if m == 1 {
++                    for i3 in 0..b3 {
++                        for i2 in 0..b2 {
++                            let s0_batch = (i3 / r3) * a2 + (i2 / r2);
++                            let s0_off = s0_batch * s0_batch_stride * std::mem::size_of::<f32>();
++                            let s1_off = (i3 * b2 + i2) * bsz;
++                            let d_off = (i3 * b2 + i2) * n * std::mem::size_of::<f32>();
++
++                            unsafe {
++                                llama_rs_hip_mul_mat_vec_f32(
++                                    (s0_deq_buf.base() as *const f32)
++                                        .add(s0_off / std::mem::size_of::<f32>()),
++                                    (s1_buf.base() as *const f32)
++                                        .add(s1_off / std::mem::size_of::<f32>()),
++                                    (dst_buf.base() as *mut f32)
++                                        .add(d_off / std::mem::size_of::<f32>()),
++                                    n as i32,
++                                    k as i32,
++                                    self.stream,
++                                );
++                            }
++                        }
++                    }
++                } else {
++                    for i3 in 0..b3 {
++                        for i2 in 0..b2 {
++                            let s0_batch = (i3 / r3) * a2 + (i2 / r2);
++                            let s0_off = s0_batch * s0_batch_stride * std::mem::size_of::<f32>();
++                            let s1_off = (i3 * b2 + i2) * bsz;
++                            let d_off = (i3 * b2 + i2) * n * m * std::mem::size_of::<f32>();
++
++                            unsafe {
++                                llama_rs_hip_mul_mat_f32(
++                                    (s0_deq_buf.base() as *const f32)
++                                        .add(s0_off / std::mem::size_of::<f32>()),
++                                    (s1_buf.base() as *const f32)
++                                        .add(s1_off / std::mem::size_of::<f32>()),
++                                    (dst_buf.base() as *mut f32)
++                                        .add(d_off / std::mem::size_of::<f32>()),
++                                    n as i32,
++                                    m as i32,
++                                    k as i32,
++                                    self.stream,
++                                );
++                            }
++                        }
++                    }
++                }
++            }
+             (GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K | GgmlType::Bf16, GgmlType::F32) => {
+                 if a_type != GgmlType::Bf16 {
+                     assert!(
+@@ -9859,6 +9946,7 @@ impl Backend for HipBackend {
+                 matches!(
+                     ty0,
+                     GgmlType::F32
++                        | GgmlType::F16
+                         | GgmlType::Q4_0
+                         | GgmlType::Q4_1
+                         | GgmlType::Q5_0
+diff --git a/src/hip_kernels/ops.cpp b/src/hip_kernels/ops.cpp
+index 1786ad0..8ee638e 100644
+--- a/src/hip_kernels/ops.cpp
++++ b/src/hip_kernels/ops.cpp
+@@ -1144,6 +1144,35 @@ extern "C" void llama_rs_hip_dequantize_row_bf16(const void* src, float* dst,
+                        stream, static_cast<const uint16_t*>(src), dst, n_rows, k);
+ }
+ 
++// F16 -> F32 row dequant (t_634c9605).  Mirrors the bf16 dequant above but
++// uses the IEEE half decode (ggml_fp16_to_fp32) since F16 has a 10-bit
++// mantissa / 5-bit exponent, unlike bf16's truncated-f32 layout.  Used to
++// stage an F16 KV-cache read (the non-flash prefill attention mul_mat, whose
++// K/V operands come from an --cache-type f16 cache) into F32 so the existing
++// F32 GEMV/GEMM kernels can consume it — the HIP mul_mat had no F16 src0 path,
++// so F16 KV configs fell back to CPU mul_mat with no cross-backend copy,
++// reading stale host data and producing PAD-token garbage.
++__global__ void kernel_dequantize_row_f16(const uint16_t* __restrict__ src,
++                                          float* __restrict__ dst,
++                                          int n_rows, int k) {
++    int total = n_rows * k;
++    int idx = blockIdx.x * blockDim.x + threadIdx.x;
++    if (idx >= total) {
++        return;
++    }
++    dst[idx] = __half2float(*reinterpret_cast<const __half*>(&src[idx]));
++}
++
++extern "C" void llama_rs_hip_dequantize_row_f16(const void* src, float* dst,
++                                                int n_rows, int k,
++                                                hipStream_t stream) {
++    int total = n_rows * k;
++    constexpr int block = 256;
++    int grid = (total + block - 1) / block;
++    hipLaunchKernelGGL(kernel_dequantize_row_f16, dim3(grid), dim3(block), 0,
++                       stream, static_cast<const uint16_t*>(src), dst, n_rows, k);
++}
++
+ // ============================================================================
+ // TurboQuant dequantization (must match src/turboquant.rs bit-for-bit)
+ // ============================================================================

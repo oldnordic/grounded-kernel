@@ -1,0 +1,48 @@
+diff --git a/src/backend_hip.rs b/src/backend_hip.rs
+index dbf3998..df9c3c1 100644
+--- a/src/backend_hip.rs
++++ b/src/backend_hip.rs
+@@ -5641,6 +5641,15 @@ impl HipBackend {
+         // re-locks `graph_buffer_cache` (entry_fits / attach_graph_view_buffers
+         // / tensor_buffer_or_upload touch only the buffer pool), so holding
+         // the guard across it is deadlock-free.
++        //
++        // LOCK ORDERING: while this guard is held, callees may take the buffer
++        // POOL lock (tensor_buffer_or_upload -> alloc_buffer -> pool) — cache
++        // before pool is the established order. The reverse (taking
++        // `graph_buffer_cache` while the pool lock is held) must never be
++        // introduced: any future pool-holding caller that needs the cache must
++        // drop the pool guard first. The full-alloc path below re-takes this
++        // lock only after `cache_guard` is dropped, and the stream sync at the
++        // end of the hit path performs no Rust locking at all.
+         let mut cache_guard = self.graph_buffer_cache.lock().unwrap();
+         let topo_matches = cache_guard
+             .as_ref()
+diff --git a/src/runner.rs b/src/runner.rs
+index 07b64c0..9bfd510 100644
+--- a/src/runner.rs
++++ b/src/runner.rs
+@@ -2088,10 +2088,21 @@ fn decode_step_pass(
+     let output = if need_logits {
+         // Move (not clone) the logits tensor's host mirror out of the context:
+         // the D2H writeback already refreshed it, and the sampler is its only
+-        // consumer. The context itself dies with this pass.
++        // consumer. The context itself dies with this pass — EXCEPT under
++        // LLAMA_RS_PERSISTENT_CTX, where it is cached below and REUSED by the
++        // next pass. A reused context needs the logits mirror intact: the D2H
++        // writeback clamps to the destination Vec length and silently skips an
++        // emptied Vec (batch-3 Story 3 review), so in that config the sampler
++        // gets a clone and the tensor keeps its data (refilled in place by the
++        // next pass's writeback).
++        let keep_ctx = persistent_ctx_enabled && step_tokens.len() == 1;
+         let lt = ctx.get_tensor_mut(logits).unwrap();
+         let logits_n_out = lt.ne[1] as usize;
+-        let logits_data = std::mem::take(&mut lt.data);
++        let logits_data = if keep_ctx {
++            lt.data.clone()
++        } else {
++            std::mem::take(&mut lt.data)
++        };
+         Some(DecodePassOutput {
+             logits_data,
+             logits_n_out,

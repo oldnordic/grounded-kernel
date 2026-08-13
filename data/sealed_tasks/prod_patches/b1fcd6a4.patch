@@ -1,0 +1,224 @@
+diff --git a/scripts/paged_kv_s4_gate.sh b/scripts/paged_kv_s4_gate.sh
+new file mode 100755
+index 0000000..ce0c467
+--- /dev/null
++++ b/scripts/paged_kv_s4_gate.sh
+@@ -0,0 +1,129 @@
++#!/usr/bin/env bash
++# paged_kv_s4_gate.sh — Gate S4 (specs/paged-kv-implementation-plan.md §5) for
++# the per-block LCP prefix generalization (G8, no cross-tenant sharing).
++#
++# Pre-registered gate legs:
++#   (1) hermes-style repeated-prefix workload (the b9 853-token CLAUDE.md
++#       anchor): two prompts sharing the CLAUDE.md prefix in one
++#       --prefix-cache session.
++#       - HIT RATE: matched full blocks >= 80% of the full blocks contained
++#         in the token-granular LCP (measured, not assumed).
++#       - PREFILL WIN: (cold prefill wall - warm prefill wall) >=
++#         0.9 * matched_tokens * (cold prefill ms/token).
++#   (2) BYTE-IDENTITY (HARD): the warm second-request continuation token ids
++#       (LLAMA_RS_DEBUG_TOKENS) must equal a COLD fresh-process run of the
++#       same prompt, greedy.
++#   (3) NEGATIVE CONTROL: LLAMA_RS_PREFIX_BLOCKS_BOGUS=1 (reuse inflated one
++#       block past the true match) MUST diverge from the cold run — proves
++#       the identity harness can detect over-reuse.
++#   (4) Unit tests: cargo test --lib prefix_blocks (block granularity, only
++#       full blocks cached, hash chain, policy arms, LCP subsumption).
++# The FULL scripts/perf_gate.sh (9/9 text rows) is run separately and is part
++# of the story's gate: the default path (prefix cache OFF) must be untouched.
++#
++# Run under the GPU lock, from anywhere:
++#   flock -w 900 /tmp/llama-rs-gpu.lock scripts/paged_kv_s4_gate.sh
++set -uo pipefail
++SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
++REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
++BIN="$REPO_ROOT/target/release/llama-rs"
++MODELS_DIR=/home/feanor/Projects/models
++LOG=/tmp/s4_gate
++mkdir -p "$LOG"
++N=32
++
++export SCCACHE_DISABLE=1
++cd "$REPO_ROOT"
++
++echo "== build =="
++cargo build --release --features 'hip,opt-gemv' 2>&1 | tail -2 || exit 1
++
++echo "== S4 unit tests (prefix_blocks) =="
++cargo test --release --features 'hip,opt-gemv' --lib prefix_blocks -- --test-threads=1 2>&1 \
++    | grep -E "^test .*prefix_blocks|test result" || exit 1
++
++# The b9 anchor: CLAUDE.md flattened to one line (the stdin protocol is
++# one prompt per line). ~853 tokens under the qwen2.5 tokenizer.
++PREFIX="$(tr '\n' ' ' < "$REPO_ROOT/CLAUDE.md")"
++P1="$PREFIX Question one: what is the perf gate?"
++P2="$PREFIX Question two: what does the display-GPU noise caveat say?"
++
++last_tokens() { grep '^\[debug-tokens\]' "$1" | tail -1; }
++
++run_warm() { # <log> <model> <env...>: session P1 then P2 via stdin
++    local log="$1" model="$2"; shift 2
++    printf '%s\n' "$P2" | timeout -s KILL 600 env LLAMA_RS_DEBUG_TOKENS=1 "$@" \
++        "$BIN" --model "$model" --prompt "$P1" -n "$N" --temp 0 \
++        --n-gpu-layers 999 --prefix-cache >"$log" 2>&1
++    echo "   exit=$? ($(basename "$log"))"
++}
++run_cold() { # <log> <model>: fresh process, P2 only
++    local log="$1" model="$2"
++    timeout -s KILL 600 env LLAMA_RS_DEBUG_TOKENS=1 \
++        "$BIN" --model "$model" --prompt "$P2" -n "$N" --temp 0 \
++        --n-gpu-layers 999 >"$log" 2>&1
++    echo "   exit=$? ($(basename "$log"))"
++}
++
++fail=0
++for name in qwen25_05b ornith_9b; do
++    case $name in
++        qwen25_05b) M="$MODELS_DIR/qwen2.5-0.5b-instruct-q4_k_m.gguf" ;;
++        ornith_9b)  M="$MODELS_DIR/ornith-1.0-9b-Q4_K_M.gguf" ;;
++    esac
++    echo "== $name =="
++    run_warm "$LOG/$name.warm.log"  "$M"
++    run_warm "$LOG/$name.lcp.log"   "$M" LLAMA_RS_PREFIX_BLOCKS=0
++    run_warm "$LOG/$name.bogus.log" "$M" LLAMA_RS_PREFIX_BLOCKS_BOGUS=1
++    run_cold "$LOG/$name.cold.log"  "$M"
++
++    warm_toks="$(last_tokens "$LOG/$name.warm.log")"
++    cold_toks="$(last_tokens "$LOG/$name.cold.log")"
++    bogus_toks="$(last_tokens "$LOG/$name.bogus.log")"
++
++    echo "-- $name checks --"
++    if [ -n "$warm_toks" ] && [ "$warm_toks" = "$cold_toks" ]; then
++        echo "PASS byte-identity: warm block-reuse continuation == cold run"
++    else
++        echo "FAIL byte-identity: warm != cold"; fail=1
++    fi
++    if [ -n "$bogus_toks" ] && [ "$bogus_toks" != "$cold_toks" ]; then
++        echo "PASS negative control: bogus over-reuse diverged from cold"
++    else
++        echo "FAIL negative control: bogus over-reuse did NOT diverge (vacuous harness)"; fail=1
++    fi
++
++    python3 - "$LOG/$name.warm.log" "$LOG/$name.lcp.log" <<'EOF' || fail=1
++import re, sys
++def dur_ms(s):
++    m = re.match(r'([\d.]+)(ms|s|us|µs)', s)
++    v = float(m.group(1)); u = m.group(2)
++    return v * {'ms':1, 's':1000, 'us':0.001, 'µs':0.001}[u]
++warm = open(sys.argv[1]).read(); lcp = open(sys.argv[2]).read()
++mb = int(re.search(r'\[prefix-blocks\] run 1: matched (\d+) full blocks', warm).group(1))
++walls = re.findall(r'prefill wall: (\S+) \((\d+) reused, (\d+) computed\)', warm)
++(c_wall, c_re, c_comp), (w_wall, w_re, w_comp) = walls[0], walls[1]
++cold_ms, warm_ms = dur_ms(c_wall), dur_ms(w_wall)
++cold_tokens = int(c_re) + int(c_comp)
++mspt = cold_ms / cold_tokens
++matched_tokens = int(w_re)
++# token-granular LCP from the legacy-path session (run 1 reused count)
++lcp_walls = re.findall(r'prefill wall: \S+ \((\d+) reused', lcp)
++lcp_tokens = int(lcp_walls[1])
++lcp_blocks = lcp_tokens // 16
++hit = mb / lcp_blocks if lcp_blocks else 0.0
++need = 0.9 * matched_tokens * mspt
++won = cold_ms - warm_ms
++print(f"   matched_blocks={mb} lcp_tokens={lcp_tokens} lcp_full_blocks={lcp_blocks} hit_rate={hit:.1%}")
++print(f"   cold_prefill={cold_ms:.1f}ms ({cold_tokens} tok, {mspt:.3f} ms/tok) warm_prefill={warm_ms:.1f}ms")
++print(f"   reduction={won:.1f}ms required>={need:.1f}ms (0.9 x {matched_tokens} matched tok)")
++ok = True
++if hit < 0.8: print("FAIL hit rate < 80% of LCP full blocks"); ok = False
++else: print("PASS hit rate >= 80%")
++if won < need: print("FAIL prefill reduction below 0.9 x matched-token cost"); ok = False
++else: print("PASS prefill reduction >= 0.9 x matched-token cost")
++sys.exit(0 if ok else 1)
++EOF
++done
++if [ $fail -eq 0 ]; then echo "GATE_RESULT=PASS"; else echo "GATE_RESULT=FAIL"; fi
++exit $fail
+diff --git a/src/lib.rs b/src/lib.rs
+index a2ef8ee..93ff7c7 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -97,6 +97,7 @@ pub mod chat;
+ /// KV cache cells: position and sequence tracking.
+ /// Ported from: llama.cpp/src/llama-kv-cells.h
+ pub mod kv_cells;
++pub mod prefix_blocks;
+ 
+ /// Tokenizer vocabulary types and tokenization logic.
+ /// Ported from: llama.cpp/src/llama-vocab.h + llama-vocab.cpp
+diff --git a/src/main.rs b/src/main.rs
+index 228f5b2..7cb9ca9 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -306,6 +306,13 @@ fn main() {
+     // one prompt, one generation, exit.
+     let prefix_cache =
+         args.iter().any(|a| a == "--prefix-cache") || llama_rs::runner::prefix_cache_enabled();
++    // Paged-KV S4 (specs/paged-kv-implementation-plan.md §5): when prefix
++    // caching is on, the reuse decision defaults to per-slot retained BLOCK
++    // CHAINS (full 16-token blocks only, vLLM "only full blocks cached").
++    // LLAMA_RS_PREFIX_BLOCKS=0 opts back into the legacy token-granular LCP
++    // path (runner::prefix_reuse_n_past) it subsumes.
++    let prefix_blocks_mode =
++        prefix_cache && !matches!(std::env::var("LLAMA_RS_PREFIX_BLOCKS").as_deref(), Ok("0"));
+ 
+     let mut sparams = llama_rs::sampling::SamplingParams {
+         seed: resolved_seed,
+@@ -377,6 +384,9 @@ fn main() {
+     // cache positions [0, retained_tokens.len()). Empty = nothing retained.
+     // Only populated/consulted when prefix caching is enabled.
+     let mut retained_tokens: Vec<llama_rs::vocab::LlamaToken> = Vec::new();
++    // S4 block-chain store (slot 0 = the single CLI slot). Populated and
++    // consulted only in prefix_blocks_mode.
++    let mut prefix_store = llama_rs::prefix_blocks::PrefixBlockStore::new();
+     let t_start = std::time::Instant::now();
+ 
+     let mut run_idx: u64 = 0;
+@@ -422,13 +432,29 @@ fn main() {
+         // n_past). 0 = full recompute. Recurrent/hybrid models (conv_data
+         // non-empty) can never resume mid-sequence, and a full recompute
+         // must cold-start their state exactly like a fresh process would.
+-        let reuse = llama_rs::runner::prefix_reuse_n_past(
+-            prefix_cache,
+-            &retained_tokens,
+-            !conv_data.is_empty(),
+-            &prompt_ids,
+-            n_ctx,
+-        );
++        let reuse = if prefix_blocks_mode {
++            // S4 block-granular reuse: leading FULL 16-token blocks only.
++            let plan =
++                prefix_store.reuse_plan(prefix_cache, 0, !conv_data.is_empty(), &prompt_ids, n_ctx);
++            if prefix_cache {
++                eprintln!(
++                    "[prefix-blocks] run {}: matched {} full blocks (chain {} blocks), n_past {}",
++                    run_idx,
++                    plan.matched_full_blocks,
++                    prefix_store.chain_len(0),
++                    plan.n_past
++                );
++            }
++            plan.n_past
++        } else {
++            llama_rs::runner::prefix_reuse_n_past(
++                prefix_cache,
++                &retained_tokens,
++                !conv_data.is_empty(),
++                &prompt_ids,
++                n_ctx,
++            )
++        };
+         let mut n_past: i64 = reuse;
+         if prefix_cache {
+             if run_idx > 0 && reuse == 0 {
+@@ -565,6 +591,11 @@ fn main() {
+                 .copied()
+                 .chain(generated.iter().copied())
+                 .collect();
++            if prefix_blocks_mode {
++                // S4: retain the history as a full-block chain (partial
++                // tail dropped — vLLM "only full blocks cached").
++                prefix_store.retain(0, &retained_tokens);
++            }
+         }
+         run_idx += 1;
+         if !prefix_cache {

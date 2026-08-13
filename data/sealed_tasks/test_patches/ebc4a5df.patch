@@ -1,0 +1,425 @@
+diff --git a/src/model.rs b/src/model.rs
+index 0fb873b..0232281 100644
+--- a/src/model.rs
++++ b/src/model.rs
+@@ -10545,6 +10683,187 @@ mod tests {
+         let _ = std::fs::remove_file(&path);
+     }
+ 
++    // RND1 loader fixture — rnd1.cpp:16-58. The loader body is IDENTICAL to
++    // qwen3moe's (verified by diffing the two upstream files): tok_embd +
++    // output_norm required; output NOT_REQUIRED -> tie (:23-27); per layer
++    // attn_norm (:32), create_tensor_qkv (:34, flags=0), wo (:35), per-head
++    // attn_k_norm/attn_q_norm ({n_embd_head_k}, :37-38), ffn_norm (:40),
++    // router ffn_gate_inp (:42), MoE trio (:54-56). hparams (:3-14):
++    // n_ff_exp optional (:4), n_expert/n_expert_used required (throws
++    // :44-49), causal_attn = false (:13 — diffusion model).
++    fn build_rnd1_loader(
++        with_output: bool,
++        n_expert: u32,
++    ) -> (
++        crate::model_loader::ModelLoader,
++        std::path::PathBuf,
++        std::collections::HashMap<String, Vec<u8>>,
++    ) {
++        use crate::model_loader::{GgufContext, GgufKvPair, GgufValue, TensorWeight};
++
++        let mut names: Vec<String> = ["token_embd.weight", "output_norm.weight"]
++            .iter()
++            .map(|s| s.to_string())
++            .collect();
++        if with_output {
++            names.push("output.weight".into());
++        }
++        for n in &[
++            "blk.0.attn_norm.weight",
++            "blk.0.attn_q.weight",
++            "blk.0.attn_k.weight",
++            "blk.0.attn_v.weight",
++            "blk.0.attn_output.weight",
++            "blk.0.attn_q_norm.weight",
++            "blk.0.attn_k_norm.weight",
++            "blk.0.ffn_norm.weight",
++            "blk.0.ffn_gate_inp.weight",
++            "blk.0.ffn_gate_exps.weight",
++            "blk.0.ffn_down_exps.weight",
++            "blk.0.ffn_up_exps.weight",
++        ] {
++            names.push((*n).to_string());
++        }
++
++        let mut file_bytes: Vec<u8> = Vec::new();
++        let mut weights_map = std::collections::HashMap::new();
++        let mut expected: std::collections::HashMap<String, Vec<u8>> =
++            std::collections::HashMap::new();
++        let mut tag: u8 = 1;
++        for name in &names {
++            let offs = file_bytes.len() as u64;
++            let bytes = vec![tag; 4];
++            tag = tag.wrapping_add(1);
++            file_bytes.extend_from_slice(&bytes);
++            expected.insert(name.clone(), bytes);
++            let w = TensorWeight {
++                idx: 0,
++                offs,
++                name: name.clone(),
++                ne: vec![1],
++                ggml_type: GgmlType::F32,
++                n_bytes: 4,
++            };
++            weights_map.insert(name.clone(), w);
++        }
++
++        let mut path = std::env::temp_dir();
++        path.push(format!("llama_rs_rnd1_{}_{}.bin", std::process::id(), tag));
++        std::fs::write(&path, &file_bytes).unwrap();
++
++        let kvs: Vec<(&str, GgufValue)> = vec![
++            ("rnd1.block_count", GgufValue::U32(1)),
++            ("rnd1.expert_count", GgufValue::U32(n_expert)),
++            ("rnd1.expert_used_count", GgufValue::U32(2)),
++            ("rnd1.expert_feed_forward_length", GgufValue::U32(768)),
++        ];
++        let mut metadata = GgufContext::new();
++        for (i, (k, v)) in kvs.iter().enumerate() {
++            metadata.kv_index.insert(k.to_string(), i);
++            metadata.kv_pairs.push(GgufKvPair {
++                key: k.to_string(),
++                value: v.clone(),
++            });
++        }
++
++        let loader = crate::model_loader::ModelLoader {
++            metadata,
++            fver: crate::model_loader::FileVersion::V3,
++            ftype: crate::ggml::GgmlFtype::AllF32,
++            arch_name: "rnd1".to_string(),
++            arch: LlmArch::Rnd1,
++            llm_kv: crate::arch::LlmKvBuilder::new(LlmArch::Rnd1),
++            weights_map,
++            kv_overrides: std::collections::HashMap::new(),
++            n_tensors: names.len() as i32,
++            n_kv: kvs.len() as i32,
++            n_elements: names.len() as u64,
++            n_bytes: file_bytes.len() as u64,
++            use_mmap: false,
++            check_tensors: false,
++            no_alloc: true,
++            file_paths: vec![path.to_string_lossy().to_string()],
++        };
++        (loader, path, expected)
++    }
++
++    #[test]
++    fn test_from_loader_rnd1_populates_fields() {
++        let (loader, path, expected) = build_rnd1_loader(true, 8);
++        let model = LlamaModel::from_loader(&loader).expect("from_loader ok");
++
++        assert_eq!(model.arch, LlmArch::Rnd1);
++        assert_eq!(model.n_layers(), 1);
++        // Expert hparams (rnd1.cpp:3-14 reads + generic expert reads).
++        assert_eq!(model.hparams.n_expert, 8);
++        assert_eq!(model.hparams.n_expert_used, 2);
++        assert_eq!(model.hparams.n_ff_exp, 768);
++        // Diffusion model: non-causal attention (rnd1.cpp:13).
++        assert!(!model.hparams.causal_attn, "rnd1 sets causal_attn=false");
++        // output.weight present -> used directly, not the tie (:23-27).
++        assert_eq!(
++            model.output.as_ref().unwrap().data,
++            *expected.get("output.weight").unwrap()
++        );
++        let layer = &model.layers[0];
++        for (slot, name) in [
++            (&layer.attn_norm, "blk.0.attn_norm.weight"),
++            (&layer.attn_q_norm, "blk.0.attn_q_norm.weight"),
++            (&layer.attn_k_norm, "blk.0.attn_k_norm.weight"),
++            (&layer.ffn_norm, "blk.0.ffn_norm.weight"),
++            (&layer.ffn_gate_inp, "blk.0.ffn_gate_inp.weight"),
++            (&layer.ffn_gate_exps, "blk.0.ffn_gate_exps.weight"),
++            (&layer.ffn_down_exps, "blk.0.ffn_down_exps.weight"),
++            (&layer.ffn_up_exps, "blk.0.ffn_up_exps.weight"),
++        ] {
++            assert_eq!(
++                slot.as_ref()
++                    .unwrap_or_else(|| panic!("{name} not loaded"))
++                    .data,
++                *expected.get(name).unwrap(),
++                "{name} bytes"
++            );
++        }
++        // Separate QKV, no biases on this arch (create_tensor_qkv flags=0,
++        // rnd1.cpp:34) — real GGUFs ship no q/k/v bias tensors.
++        assert!(layer.wq.is_some() && layer.wk.is_some() && layer.wv.is_some());
++        assert!(
++            layer.wo_b.is_none(),
++            "loader never creates wo_b (rnd1.cpp:35)"
++        );
++
++        let _ = std::fs::remove_file(&path);
++    }
++
++    #[test]
++    fn test_from_loader_rnd1_tied_output_fallback() {
++        // output.weight absent -> tie to tok_embd (rnd1.cpp:23-27).
++        let (loader, path, _expected) = build_rnd1_loader(false, 8);
++        let model = LlamaModel::from_loader(&loader).expect("from_loader ok");
++        assert_eq!(
++            model.output.as_ref().unwrap().data,
++            model.tok_embd.as_ref().unwrap().data
++        );
++        let _ = std::fs::remove_file(&path);
++    }
++
++    #[test]
++    fn test_from_loader_rnd1_zero_expert_errors() {
++        // n_expert must be > 0 (rnd1.cpp:44-46 — upstream throws).
++        let (loader, path, _expected) = build_rnd1_loader(true, 0);
++        let err = match LlamaModel::from_loader(&loader) {
++            Err(e) => e,
++            Ok(_) => panic!("n_expert == 0 must error (rnd1.cpp:44-46)"),
++        };
++        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
++        assert!(
++            err.to_string().contains("n_expert"),
++            "error must name n_expert, got: {}",
++            err
++        );
++        let _ = std::fs::remove_file(&path);
++    }
++
+     fn build_olmo2_loader(
+         fused_qkv: bool,
+     ) -> (
+diff --git a/src/models/part4.rs b/src/models/part4.rs
+index c8a8893..6c4f13d 100644
+--- a/src/models/part4.rs
++++ b/src/models/part4.rs
+@@ -9324,6 +9491,228 @@ mod tests {
+         );
+     }
+ 
++    // RND1 ground truth (rnd1.cpp:64-177): a Qwen3Moe AR model converted to
++    // a diffusion model — per-head Q/K norms BEFORE rope (:99,108), MoE FFN
++    // with SOFTMAX gating + norm_w + expert_weights_scale (:138-149),
++    // NON-CAUSAL attention with NO KV cache (build_attn_inp_no_cache, :80).
++    // The old standard_rms_transformer delegate dropped the Q/K norms and
++    // the MoE entirely. Pins: norm-before-rope per layer, the live router
++    // chain, NO cache leaves anywhere, and a full execute with finite
++    // non-zero logits.
++    #[test]
++    fn test_rnd1_graph_executes_moe_diffusion_path() {
++        use crate::ggml::GgmlOp;
++        use crate::ggml::GgmlType;
++        use crate::model::WeightTensor;
++
++        const N_VOCAB: i64 = 64;
++        let f32_bytes = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|f| f.to_ne_bytes()).collect() };
++
++        // Same dims as the qwen3moe fixture (2 layers, n_embd=2048, 8 heads,
++        // head dim 64 == n_rot — rnd1.cpp:68-69 asserts all equal), plus the
++        // rnd1 hparams: causal_attn=false (:13).
++        let mut model = make_qwen3moe_model();
++        model.arch = crate::arch::LlmArch::Rnd1;
++        model.hparams.causal_attn = false;
++        // Deterministic non-zero weights on every live path so the output
++        // cannot be trivially zero (shapes from the fixture: n_embd=2048,
++        // q_dim=512, n_ff_exp=512, n_expert=8). wq/wk/wv stay absent (zero
++        // fallback leaves) — the residual carries inp_embd through, same as
++        // the qwen3moe execute fixture.
++        for (il, layer) in model.layers.iter_mut().enumerate() {
++            let bias = il as f32;
++            let gen = |n: usize, scale: f32| -> Vec<u8> {
++                let v: Vec<f32> = (0..n)
++                    .map(|i| (((i % 97) as f32 - 48.0) / 48.0) * scale + bias * 0.01)
++                    .collect();
++                f32_bytes(&v)
++            };
++            let wt = |name: &str, ne: Vec<i64>, n: usize, scale: f32| WeightTensor {
++                name: format!("blk.{il}.{name}"),
++                ne,
++                ggml_type: GgmlType::F32,
++                data: gen(n, scale),
++            };
++            layer.attn_norm = Some(wt("attn_norm.weight", vec![2048], 2048, 0.1));
++            layer.attn_q_norm = Some(wt("attn_q_norm.weight", vec![64], 64, 0.1));
++            layer.attn_k_norm = Some(wt("attn_k_norm.weight", vec![64], 64, 0.1));
++            // wo with its real [n_embd_head*n_head, n_embd] shape
++            // (rnd1.cpp:35) — see the qwen3moe execute fixture for why the
++            // square fallback is not acceptable here (512 != 2048).
++            layer.wo = Some(wt("attn_output.weight", vec![512, 2048], 512 * 2048, 0.02));
++            layer.ffn_norm = Some(wt("ffn_norm.weight", vec![2048], 2048, 0.1));
++            layer.ffn_gate_inp = Some(wt("ffn_gate_inp.weight", vec![2048, 8], 2048 * 8, 0.05));
++            layer.ffn_up_exps = Some(wt(
++                "ffn_up_exps.weight",
++                vec![2048, 512, 8],
++                2048 * 512 * 8,
++                0.02,
++            ));
++            layer.ffn_gate_exps = Some(wt(
++                "ffn_gate_exps.weight",
++                vec![2048, 512, 8],
++                2048 * 512 * 8,
++                0.02,
++            ));
++            layer.ffn_down_exps = Some(wt(
++                "ffn_down_exps.weight",
++                vec![512, 2048, 8],
++                512 * 2048 * 8,
++                0.02,
++            ));
++        }
++        model.output_norm = Some(WeightTensor {
++            name: "output_norm.weight".into(),
++            ne: vec![2048],
++            ggml_type: GgmlType::F32,
++            data: f32_bytes(&vec![0.5f32; 2048]),
++        });
++        model.output = Some(WeightTensor {
++            name: "output.weight".into(),
++            ne: vec![2048, N_VOCAB],
++            ggml_type: GgmlType::F32,
++            data: f32_bytes(
++                &(0..2048 * N_VOCAB as usize)
++                    .map(|i| ((i % 53) as f32 - 26.0) / 260.0)
++                    .collect::<Vec<f32>>(),
++            ),
++        });
++
++        let (n_tokens, n_outputs) = (2i64, 2i64);
++        let mut ctx = GgmlContextState::new(1024 * 1024 * 1024, false);
++        let logits = build_rnd1_graph(&mut ctx, &model, n_tokens, n_outputs, N_VOCAB);
++
++        // NO KV cache anywhere (build_attn_inp_no_cache, rnd1.cpp:80) — a
++        // diffusion model attends over the full sequence every pass.
++        for t in &ctx.tensors {
++            assert!(
++                !t.name.starts_with("cache_k_") && !t.name.starts_with("cache_v_"),
++                "rnd1 has no KV cache, found {}",
++                t.name
++            );
++        }
++
++        let live = live_tensors(&ctx, logits);
++
++        // (1) Per-head Q/K RMS norms before RoPE (rnd1.cpp:99,108): a
++        // Mul(RmsNorm, norm leaf) feeding a Rope, per layer per kind.
++        for il in 0..2 {
++            for kind in ["attn_q_norm", "attn_k_norm"] {
++                let want = format!("blk.{il}.{kind}.weight");
++                let mut norm_mul = None;
++                for (id, t) in ctx.tensors.iter().enumerate() {
++                    if !live.contains(&(id as i64)) || t.op != GgmlOp::Mul {
++                        continue;
++                    }
++                    if let (Some(n), Some(w)) = (ctx.get_tensor(t.src[0]), ctx.get_tensor(t.src[1]))
++                    {
++                        if n.op == GgmlOp::RmsNorm && w.name == want {
++                            norm_mul = Some(id as i64);
++                            break;
++                        }
++                    }
++                }
++                let norm_mul = norm_mul.unwrap_or_else(|| {
++                    panic!(
++                        "layer {il}: {kind} must multiply its RmsNorm output by \
++                         the `{want}` leaf on the live path (rnd1.cpp:99,108)"
++                    )
++                });
++                let feeds_rope = ctx.tensors.iter().enumerate().any(|(id, t)| {
++                    live.contains(&(id as i64)) && t.op == GgmlOp::Rope && t.src[0] == norm_mul
++                });
++                assert!(
++                    feeds_rope,
++                    "layer {il}: {kind} output must feed RoPE directly \
++                     (rnd1.cpp:99-115: norm before rope)"
++                );
++            }
++        }
++
++        // (2) Router chain live: ffn_gate_inp matmul -> softmax ->
++        // argsort(DESC) (rnd1.cpp:138-149 via llama-graph.cpp:1834,1852,1918).
++        {
++            let gate_leaf =
++                ctx.tensors
++                    .iter()
++                    .position(|t| t.name == "blk.0.ffn_gate_inp.weight")
++                    .expect("fixture populates blk.0.ffn_gate_inp.weight") as i64;
++            let router_mm = ctx
++                .tensors
++                .iter()
++                .enumerate()
++                .find(|(id, t)| {
++                    live.contains(&(*id as i64)) && t.op == GgmlOp::MulMat && t.src[0] == gate_leaf
++                })
++                .map(|(id, _)| id as i64)
++                .expect("ffn_gate_inp must feed a live router MulMat");
++            let softmax = ctx
++                .tensors
++                .iter()
++                .enumerate()
++                .find(|(id, t)| {
++                    live.contains(&(*id as i64)) && t.op == GgmlOp::SoftMax && t.src[0] == router_mm
++                })
++                .map(|(id, _)| id as i64)
++                .expect("router logits must feed a SoftMax (rnd1.cpp:148)");
++            let argsort = ctx
++                .tensors
++                .iter()
++                .enumerate()
++                .find(|(id, t)| {
++                    live.contains(&(*id as i64)) && t.op == GgmlOp::Argsort && t.src[0] == softmax
++                })
++                .map(|(id, _)| id as i64)
++                .expect("softmax probs must feed an Argsort");
++            assert_eq!(
++                ctx.tensors[argsort as usize].op_params[0],
++                crate::ggml::GgmlSortOrder::Desc as i32,
++                "expert selection argsorts DESCENDING (ggml.c:5369-5382)"
++            );
++        }
++
++        // Execute: fill the unnamed graph inputs. build_rnd1_graph creates
++        // inp_embd (id 0) and inp_pos (id 1) before anything else; the
++        // shared kq_mask leaf stays zero-initialized = all-allowed =
++        // non-causal (build_attn_inp_no_cache, rnd1.cpp:80).
++        {
++            assert_eq!(
++                ctx.tensors[0].ne,
++                [2048, n_tokens, 1, 1],
++                "tensor 0 is inp_embd"
++            );
++            let t = ctx.get_tensor_mut(0).unwrap();
++            let f: &mut [f32] = unsafe {
++                std::slice::from_raw_parts_mut(t.data.as_mut_ptr() as *mut f32, 2048 * 2)
++            };
++            for (i, v) in f.iter_mut().enumerate() {
++                *v = ((i % 31) as f32 - 15.0) / 75.0;
++            }
++            let t = ctx.get_tensor_mut(1).unwrap();
++            let p: &mut [i32] =
++                unsafe { std::slice::from_raw_parts_mut(t.data.as_mut_ptr() as *mut i32, 2) };
++            p.copy_from_slice(&[0, 1]);
++        }
++
++        let mut cgraph = Cgraph::new(8192);
++        build_forward_expand(&ctx, &mut cgraph, logits);
++        crate::compute::graph_compute(&mut ctx, &cgraph);
++
++        let t = ctx.get_tensor(logits).unwrap();
++        assert_eq!(t.ne, [N_VOCAB, n_tokens, 1, 1], "logits shape");
++        let out: &[f32] = unsafe {
++            std::slice::from_raw_parts(t.data.as_ptr() as *const f32, (N_VOCAB * n_tokens) as usize)
++        };
++        assert!(
++            out.iter().all(|v| v.is_finite()),
++            "logits must be finite after a full rnd1 forward"
++        );
++        assert!(
++            out.iter().any(|v| v.abs() > 1e-6),
++            "logits all zero — the rnd1 path did not carry signal"
++        );
++    }
++
+     // Slice 39c: LFM2-MoE hybrid builder — the lfm2.cpp:244-272 layer
+     // pattern (RMS -> shortconv-or-attention -> add, RMS -> dense-or-MoE
+     // FFN -> add) on a 2-layer fixture: layer 0 dense FFN + shortconv

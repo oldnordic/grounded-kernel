@@ -1,0 +1,260 @@
+diff --git a/src/grounded_kernel/auditor_pair.py b/src/grounded_kernel/auditor_pair.py
+index 305b4ed..3027779 100644
+--- a/src/grounded_kernel/auditor_pair.py
++++ b/src/grounded_kernel/auditor_pair.py
+@@ -144,6 +144,7 @@ def audit_pair(
+     task_statement: str,
+     claims: list[dict] | None = None,
+     budget: int = 1200,
++    reviewer=None,
+ ) -> Response:
+     root = Path(path).expanduser().resolve()
+     if not root.is_dir():
+@@ -227,6 +228,22 @@ def audit_pair(
+ 
+     _store_record(kernel, _audit_key(content_hash), payload, receipts)
+ 
++    if reviewer:
++        downgrade_verdict, reasoning = reviewer(pair_verdict, receipts, task_statement)
++        if downgrade_verdict:
++            review_resp = record_review(kernel, content_hash, "LLM_Auditor", downgrade_verdict, reasoning, budget=budget)
++            receipts.extend(review_resp.provenance.commands)
++            if "error" in review_resp.payload:
++                # The reviewer spoke but the review could not be recorded
++                # (e.g. atheneum unavailable). Surface that honestly instead
++                # of silently keeping the floor verdict.
++                payload["reviewer_applied"] = False
++                payload["reviewer_error"] = review_resp.payload["error"]
++            else:
++                payload["reviewer_applied"] = True
++                payload["verdict"] = review_resp.payload.get("effective_verdict", pair_verdict)
++                payload["stated_reasoning"] = review_resp.payload.get("stated_reasoning")
++
+     return make_response(
+         "audit_pair",
+         payload,
+diff --git a/src/grounded_kernel/driver.py b/src/grounded_kernel/driver.py
+new file mode 100644
+index 0000000..2248ab3
+--- /dev/null
++++ b/src/grounded_kernel/driver.py
+@@ -0,0 +1,144 @@
++"""Agent Loop for GKH."""
++
++import ast
++import contextlib
++import io
++import tempfile
++from pathlib import Path
++
++from .kernel import VERBS
++from .llm import complete
++
++
++def _extract_code_block(text: str) -> str:
++    start = text.find("```python")
++    if start == -1:
++        start = text.find("```")
++        if start == -1:
++            return text.strip()
++        start += 3
++    else:
++        start += 9
++    end = text.find("```", start)
++    if end == -1:
++        return text[start:].strip()
++    return text[start:end].strip()
++
++
++def run_agent_loop(k, task_statement: str, max_turns: int = 10, max_tokens: int = 1024, session_id: str = "default_session", reviewer=None, feedback_budget: int = 2000):
++    """Run the GKH agent loop: model writes Python against `k`, driver executes.
++
++    Each turn the model's code block is scanned by the security auditor, then
++    executed in a restricted namespace (guard rail, not a security boundary).
++    The loop ends when the model's final non-empty line is exactly DONE, on
++    max_turns exhaustion, or on an LLM transport error. Execution feedback is
++    truncated to feedback_budget chars with an explicit marker (token-cheap
++    pillar). On DONE the driver runs the verify gate and the auditor pair,
++    then appends the session to the verdict ledger.
++    """
++    system_prompt = (
++        "You are an agent operating the Grounded Kernel Harness (GKH). "
++        "Write Python code blocks to execute verbs. A Kernel instance `k` is bound in your namespace. "
++        "Your code will be executed. Capture results in variables or use print(). "
++        "When you are finished, output the exact word DONE.\n"
++        "Available verbs on `k`:\n"
++    )
++    for verb, desc in VERBS.items():
++        system_prompt += f"- {desc}\n"
++    
++    messages = [
++        {"role": "system", "content": system_prompt},
++        {"role": "user", "content": task_statement}
++    ]
++    
++    all_receipts = []
++    status = "max_turns_exhausted"
++    llm_error = None
++
++    for turn in range(max_turns):
++        content, err = complete(messages, max_tokens=max_tokens)
++        if err:
++            status = "llm_error"
++            llm_error = err
++            break
++
++        messages.append({"role": "assistant", "content": content})
++
++        # DONE is terminal only as the final non-empty line, so a code block
++        # containing the token "DONE" cannot end the loop early.
++        last_line = next((ln.strip() for ln in reversed(content.splitlines()) if ln.strip()), "")
++        if last_line == "DONE":
++            status = "DONE"
++            break
++            
++        code = _extract_code_block(content)
++        if not code:
++            messages.append({"role": "user", "content": "No code block found. Please write a Python code block."})
++            continue
++            
++        # Security scan
++        with tempfile.TemporaryDirectory() as td:
++            tp = Path(td) / "turn.py"
++            tp.write_text(code, encoding="utf-8")
++            sec_resp = k.audit_security(td)
++            all_receipts.extend(sec_resp.provenance.commands)
++            
++            if sec_resp.payload.get("verdict") == "FAIL" or sec_resp.payload.get("warnings"):
++                err_msg = "Security audit tripped on your code block. It was rejected.\n"
++                if sec_resp.payload.get("failures"):
++                    err_msg += "Failures: " + str(sec_resp.payload.get("failures")) + "\n"
++                if sec_resp.payload.get("warnings"):
++                    err_msg += "Warnings: " + str(sec_resp.payload.get("warnings"))
++                messages.append({"role": "user", "content": err_msg})
++                continue
++                
++        # Sandboxed execution
++        out = io.StringIO()
++        namespace = {"k": k, "print": print, "len": len, "range": range, "str": str, "int": int, "list": list, "dict": dict}
++        
++        try:
++            tree = ast.parse(code)
++            for node in ast.walk(tree):
++                if isinstance(node, ast.Attribute) and node.attr.startswith("__"):
++                    raise ValueError(f"Dunder attribute access '{node.attr}' is forbidden.")
++                if isinstance(node, ast.Name) and node.id in ("os", "subprocess", "socket", "open", "eval", "exec", "getattr", "setattr", "delattr"):
++                    raise ValueError(f"Name '{node.id}' is forbidden.")
++            
++            with contextlib.redirect_stdout(out):
++                exec(code, {"__builtins__": {}}, namespace)
++            
++            res_str = out.getvalue()
++            if not res_str:
++                res_str = "Executed successfully, no output."
++            if len(res_str) > feedback_budget:
++                dropped = len(res_str) - feedback_budget
++                res_str = res_str[:feedback_budget] + f"\n[truncated: {dropped} chars dropped]"
++
++            messages.append({"role": "user", "content": res_str})
++        except Exception as e:
++            res_str = f"Execution failed: {type(e).__name__}: {str(e)}"
++            messages.append({"role": "user", "content": res_str})
++
++    # Post-loop
++    if status == "DONE":
++        verify_resp = k.verify(scope="narrow")
++        all_receipts.extend(verify_resp.provenance.commands)
++
++        audit_resp = k.audit_pair(k._cwd, task_statement, claims=None, reviewer=reviewer)
++        all_receipts.extend(audit_resp.provenance.commands)
++
++        k.ledger_append(session_id, "agent_loop", audit_resp.payload.get("verdict", "INCONCLUSIVE"), {"messages": messages}, all_receipts)
++
++        return {
++            "status": "DONE",
++            "verdict": audit_resp.payload.get("verdict", "INCONCLUSIVE"),
++            "messages": messages,
++            "receipts": all_receipts
++        }
++    else:
++        return {
++            "status": status,
++            "error": llm_error,
++            "messages": messages,
++            "receipts": all_receipts
++        }
+diff --git a/src/grounded_kernel/kernel.py b/src/grounded_kernel/kernel.py
+index 4f26f8e..76be239 100644
+--- a/src/grounded_kernel/kernel.py
++++ b/src/grounded_kernel/kernel.py
+@@ -677,10 +677,11 @@ class Kernel:
+         task_statement: str,
+         claims: list[dict] | None = None,
+         budget: int = 1200,
++        reviewer=None,
+     ) -> Response:
+         """Run the adversarial LLM auditor pair with a cheat signature scan."""
+         from .auditor_pair import audit_pair as _audit
+-        return _audit(self, path, task_statement, claims=claims, budget=budget)
++        return _audit(self, path, task_statement, claims=claims, budget=budget, reviewer=reviewer)
+ 
+     def record_review(
+         self,
+diff --git a/src/grounded_kernel/llm.py b/src/grounded_kernel/llm.py
+new file mode 100644
+index 0000000..5b6b113
+--- /dev/null
++++ b/src/grounded_kernel/llm.py
+@@ -0,0 +1,52 @@
++"""Minimal OpenAI-compatible chat-completions client.
++
++Standard library only. Configuration ONLY from environment variables.
++"""
++
++import json
++import os
++import urllib.request
++import urllib.error
++
++class LLMError(Exception):
++    """Honest error payloads."""
++    pass
++
++def complete(messages, max_tokens=1024, temperature=0.0):
++    base_url = os.environ.get("GKH_LLM_BASE_URL")
++    api_key = os.environ.get("GKH_LLM_API_KEY")
++    model = os.environ.get("GKH_LLM_MODEL")
++    timeout = int(os.environ.get("GKH_LLM_TIMEOUT", "120"))
++    
++    if not base_url or not api_key or not model:
++        return None, {"error": "Missing required LLM environment variables (GKH_LLM_BASE_URL, GKH_LLM_API_KEY, GKH_LLM_MODEL)"}
++
++    req_url = f"{base_url.rstrip('/')}/chat/completions"
++    headers = {
++        "Content-Type": "application/json",
++        "Authorization": f"Bearer {api_key}"
++    }
++    data = {
++        "model": model,
++        "messages": messages,
++        "temperature": temperature,
++        "max_tokens": max_tokens,
++    }
++    
++    req = urllib.request.Request(req_url, headers=headers, data=json.dumps(data).encode("utf-8"))
++    
++    try:
++        with urllib.request.urlopen(req, timeout=timeout) as response:
++            body = response.read().decode("utf-8")
++            try:
++                resp_data = json.loads(body)
++                return resp_data["choices"][0]["message"]["content"], None
++            except (json.JSONDecodeError, KeyError, IndexError) as e:
++                return None, {"error": "Malformed JSON response from LLM endpoint", "details": str(e), "body_snippet": body[:200]}
++    except urllib.error.HTTPError as e:
++        # DO NOT leak API key. We just include code and reason.
++        return None, {"error": "HTTP error from LLM endpoint", "code": e.code, "reason": e.reason}
++    except urllib.error.URLError as e:
++        return None, {"error": "Unreachable LLM endpoint", "reason": str(e.reason)}
++    except Exception as e:
++        return None, {"error": "Unexpected error communicating with LLM", "type": type(e).__name__}

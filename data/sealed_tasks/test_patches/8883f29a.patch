@@ -1,0 +1,905 @@
+diff --git a/src/graft.rs b/src/graft.rs
+new file mode 100644
+index 0000000..d931940
+--- /dev/null
++++ b/src/graft.rs
+@@ -0,0 +1,285 @@
++//! Graft persistence + structural plasticity for walker-grown edges.
++//!
++//! Harvested edges (`GraphNode4D::successors`) are the permanent skeleton and are
++//! never touched here. Grafted edges (`NdWalker::dynamic_edges`) are volatile by
++//! construction; this module gives them a durable WAL and the reinforce/decay/
++//! prune lifecycle from learning-spec.md Sec 2 (structural half).
++
++use anyhow::Result;
++use parking_lot::Mutex;
++use std::path::Path;
++
++use crate::graph::{FastMap, GraphNode4D, TemporalEdge};
++use crate::storage_data_structures::{
++    WalEntry, WAL_ENTRY_EDGE_CREATE_GRAFTED, WAL_ENTRY_EDGE_DELETE,
++};
++use crate::wal::Wal;
++
++/// Reinforcement step toward `W_MAX` applied to a grafted edge on each traversal.
++pub const ETA_STRUCT: f32 = 0.1;
++/// Weight ceiling for grafted edges.
++pub const W_MAX: f32 = 1.0;
++/// Multiplicative decay applied to untraversed grafted siblings of a traversed edge.
++pub const GAMMA_DECAY: f32 = 0.05;
++/// Weight floor below which a grafted edge is pruned and tombstoned.
++pub const THETA_EVICTION: f32 = 0.05;
++
++/// Provenance of an edge: the permanent harvested skeleton vs. walker-grown grafts.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub enum Origin {
++    /// Loaded from the source graph. Never pruned, never decayed.
++    Harvested,
++    /// Created by `NdWalker::step` grafting, or replayed from a type-9 WAL record.
++    Grafted,
++}
++
++/// Count edges of the given provenance across the static graph and a walker's
++/// dynamic (grafted) edge set. Provenance is structural, not a stored field:
++/// harvested successors and grafted edges already live in disjoint collections.
++pub fn edges_by_origin(
++    graph: &[GraphNode4D],
++    dynamic_edges: &FastMap<u32, Vec<TemporalEdge>>,
++    origin: Origin,
++) -> usize {
++    match origin {
++        Origin::Harvested => graph.iter().map(|n| n.successors.len()).sum(),
++        Origin::Grafted => dynamic_edges.values().map(|v| v.len()).sum(),
++    }
++}
++
++/// Durable counters for graft lifecycle events.
++#[derive(Debug, Clone, Copy, Default)]
++pub struct GraftMetrics {
++    pub graft_total: u64,
++    pub graft_replayed: u64,
++    pub graft_pruned: u64,
++    pub graft_reinforced: u64,
++}
++
++/// Append-only WAL for grafted-edge provenance, reusing the fixed-layout `WalEntry`
++/// with entry_type 9 (create/reinforce) and 4 (tombstone, shared with the main store).
++#[derive(Debug)]
++pub struct GraftLog {
++    wal: Wal,
++    metrics: Mutex<GraftMetrics>,
++}
++
++impl GraftLog {
++    /// Open (or create) `<dir>/graft.wal`. Every write flushes immediately
++    /// (`batch_size = 1`) so a grafted edge survives a hard kill of the process.
++    pub fn open(dir: impl AsRef<Path>) -> Result<Self> {
++        std::fs::create_dir_all(&dir)?;
++        let wal = Wal::open(dir.as_ref().join("graft.wal"), 1)?;
++        Ok(Self {
++            wal,
++            metrics: Mutex::new(GraftMetrics::default()),
++        })
++    }
++
++    /// Record a graft creation (or reinforcement of an already-persisted graft).
++    pub fn record_graft(&self, src: u32, dst: u32, weight: f32) -> Result<()> {
++        self.wal.append(WalEntry {
++            timestamp: 0,
++            node_id: src as u64,
++            edge_dst: dst as u64,
++            x: 0.0,
++            y: 0.0,
++            z: 0.0,
++            edge_w: weight,
++            entry_type: WAL_ENTRY_EDGE_CREATE_GRAFTED,
++            _padding: [0u8; 7],
++            tx_id: 0,
++            lsn: 0,
++        })?;
++        self.wal.flush()?;
++        self.metrics.lock().graft_total += 1;
++        Ok(())
++    }
++
++    /// Record a prune (tombstone) of a grafted edge.
++    pub fn record_prune(&self, src: u32, dst: u32) -> Result<()> {
++        self.wal.append(WalEntry {
++            timestamp: 0,
++            node_id: src as u64,
++            edge_dst: dst as u64,
++            x: 0.0,
++            y: 0.0,
++            z: 0.0,
++            edge_w: 0.0,
++            entry_type: WAL_ENTRY_EDGE_DELETE,
++            _padding: [0u8; 7],
++            tx_id: 0,
++            lsn: 0,
++        })?;
++        self.wal.flush()?;
++        self.metrics.lock().graft_pruned += 1;
++        Ok(())
++    }
++
++    /// Count a live reinforcement (weight nudge on a traversed grafted edge). No WAL
++    /// write: per-traversal weight deltas aren't persisted, only creation and pruning.
++    pub fn record_reinforce(&self) {
++        self.metrics.lock().graft_reinforced += 1;
++    }
++
++    /// Snapshot of the current counters.
++    pub fn metrics(&self) -> GraftMetrics {
++        *self.metrics.lock()
++    }
++
++    /// Replay the graft WAL into a dynamic-edges map. Re-grafting an already-present
++    /// (src, dst) reinforces the existing edge instead of duplicating it. A tombstone
++    /// (type 4) removes its target if present, so a pruned edge is never resurrected.
++    pub fn replay(&self) -> Result<FastMap<u32, Vec<TemporalEdge>>> {
++        let entries = self.wal.replay()?;
++        let mut edges: FastMap<u32, Vec<TemporalEdge>> = FastMap::default();
++        let mut replayed = 0u64;
++        let mut pruned = 0u64;
++
++        for entry in entries {
++            let src = entry.node_id as u32;
++            let dst = entry.edge_dst as u32;
++            match entry.entry_type {
++                WAL_ENTRY_EDGE_CREATE_GRAFTED => {
++                    let list = edges.entry(src).or_default();
++                    if let Some(existing) = list.iter_mut().find(|e| e.dst == dst) {
++                        existing.weight += ETA_STRUCT * (W_MAX - existing.weight);
++                    } else {
++                        list.push(TemporalEdge {
++                            dst,
++                            weight: entry.edge_w,
++                            begin_ts: 0,
++                            end_ts: 0,
++                        });
++                    }
++                    replayed += 1;
++                }
++                WAL_ENTRY_EDGE_DELETE => {
++                    if let Some(list) = edges.get_mut(&src) {
++                        list.retain(|e| e.dst != dst);
++                    }
++                    pruned += 1;
++                }
++                _ => {}
++            }
++        }
++
++        let mut metrics = self.metrics.lock();
++        metrics.graft_replayed += replayed;
++        metrics.graft_pruned += pruned;
++        Ok(edges)
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use tempfile::tempdir;
++
++    fn node_with_successors(id: u32, dsts: &[u32]) -> GraphNode4D {
++        GraphNode4D {
++            id,
++            x: 0.0,
++            y: 0.0,
++            z: 0.0,
++            begin_ts: 0,
++            end_ts: 0,
++            properties: Default::default(),
++            successors: dsts
++                .iter()
++                .map(|&d| TemporalEdge {
++                    dst: d,
++                    weight: 1.0,
++                    begin_ts: 0,
++                    end_ts: 0,
++                })
++                .collect(),
++            features_i8: None,
++            feature_scale: 1.0,
++        }
++    }
++
++    #[test]
++    fn edges_by_origin_counts_harvested_and_grafted_separately() {
++        let graph = vec![
++            node_with_successors(1, &[2, 3]),
++            node_with_successors(2, &[1]),
++        ];
++        let mut dynamic_edges: FastMap<u32, Vec<TemporalEdge>> = FastMap::default();
++        dynamic_edges.insert(
++            1,
++            vec![TemporalEdge {
++                dst: 4,
++                weight: 0.2,
++                begin_ts: 0,
++                end_ts: 0,
++            }],
++        );
++
++        assert_eq!(edges_by_origin(&graph, &dynamic_edges, Origin::Harvested), 3);
++        assert_eq!(edges_by_origin(&graph, &dynamic_edges, Origin::Grafted), 1);
++    }
++
++    #[test]
++    fn graft_persists_across_reopen() {
++        let dir = tempdir().unwrap();
++
++        {
++            let log = GraftLog::open(dir.path()).unwrap();
++            log.record_graft(1, 3, 0.2).unwrap();
++        } // drop: simulates the walker + log going away
++
++        let log2 = GraftLog::open(dir.path()).unwrap();
++        let edges = log2.replay().unwrap();
++        let dst_edges = edges.get(&1).unwrap();
++        assert_eq!(dst_edges.len(), 1);
++        assert_eq!(dst_edges[0].dst, 3);
++        assert_eq!(dst_edges[0].weight, 0.2);
++    }
++
++    #[test]
++    fn regrafting_same_pair_reinforces_not_duplicates() {
++        let dir = tempdir().unwrap();
++        let log = GraftLog::open(dir.path()).unwrap();
++        log.record_graft(1, 3, 0.2).unwrap();
++        log.record_graft(1, 3, 0.2).unwrap();
++
++        let edges = log.replay().unwrap();
++        let dst_edges = edges.get(&1).unwrap();
++        assert_eq!(dst_edges.len(), 1, "re-graft must reinforce, not duplicate");
++        assert!(
++            dst_edges[0].weight > 0.2,
++            "second graft must reinforce weight upward, got {}",
++            dst_edges[0].weight
++        );
++    }
++
++    #[test]
++    fn prune_tombstone_survives_replay() {
++        let dir = tempdir().unwrap();
++        let log = GraftLog::open(dir.path()).unwrap();
++        log.record_graft(1, 3, 0.2).unwrap();
++        log.record_prune(1, 3).unwrap();
++
++        let edges = log.replay().unwrap();
++        let still_present = edges.get(&1).map(|v| v.iter().any(|e| e.dst == 3)).unwrap_or(false);
++        assert!(!still_present, "pruned edge must not be resurrected by replay");
++    }
++
++    #[test]
++    fn metrics_track_total_pruned_and_replayed() {
++        let dir = tempdir().unwrap();
++        let log = GraftLog::open(dir.path()).unwrap();
++        log.record_graft(1, 3, 0.2).unwrap();
++        log.record_graft(1, 4, 0.2).unwrap();
++        log.record_prune(1, 4).unwrap();
++
++        let m = log.metrics();
++        assert_eq!(m.graft_total, 2);
++        assert_eq!(m.graft_pruned, 1);
++
++        log.replay().unwrap();
++        let m2 = log.metrics();
++        assert_eq!(m2.graft_replayed, 2);
++    }
++}
+diff --git a/src/wal.rs b/src/wal.rs
+new file mode 100644
+index 0000000..16bd8a7
+--- /dev/null
++++ b/src/wal.rs
+@@ -0,0 +1,448 @@
++//! Write-Ahead Log (WAL) for crash recovery.
++//!
++//! Ported from geometric_db_concept/crates/geographdb/src/storage/wal.rs,
++//! adapted to use geographdb-core's crate path conventions.
++//!
++//! Provides durable, crash-safe transaction logging with:
++//! - CRC32 integrity checking
++//! - Batch fsync for performance
++//! - Replay logic for crash recovery
++//! - Truncation after checkpoint
++
++use anyhow::{Context, Result};
++use bytemuck::{bytes_of, Pod, Zeroable};
++use crc32fast::Hasher;
++use parking_lot::Mutex;
++use std::fs::{File, OpenOptions};
++use std::io::{Read, Seek, SeekFrom, Write};
++use std::path::{Path, PathBuf};
++use std::sync::Arc;
++
++use crate::storage_data_structures::WalEntry;
++
++/// WAL magic number: "WALG" in little-endian
++const WAL_MAGIC: u32 = 0x57414C47;
++
++/// WAL version incremented for tx_id/lsn schema
++const WAL_VERSION: u32 = 2;
++
++/// WAL file header
++#[repr(C)]
++#[derive(Clone, Copy, Debug, Pod, Zeroable)]
++pub(crate) struct WalFileHeader {
++    magic: u32,
++    version: u32,
++    entry_count: u64,
++    last_checkpoint_lsn: u64,
++    _padding: [u8; 32],
++}
++
++/// WAL entry with CRC32 checksum for integrity
++#[repr(C)]
++#[derive(Clone, Copy, Debug, Pod, Zeroable)]
++pub(crate) struct WalEntryWithCrc {
++    entry: WalEntry,
++    crc32: u32,
++    _padding: u32,
++}
++
++impl WalEntryWithCrc {
++    /// Create new WAL entry with computed CRC
++    fn new(entry: WalEntry) -> Self {
++        let crc32 = Self::compute_crc(&entry);
++        Self {
++            entry,
++            crc32,
++            _padding: 0,
++        }
++    }
++
++    /// Compute CRC32 checksum for entry
++    fn compute_crc(entry: &WalEntry) -> u32 {
++        let mut hasher = Hasher::new();
++        hasher.update(bytes_of(entry));
++        hasher.finalize()
++    }
++
++    /// Verify CRC32 checksum
++    fn verify_crc(&self) -> bool {
++        Self::compute_crc(&self.entry) == self.crc32
++    }
++}
++
++/// Write-Ahead Log for durable transaction logging
++#[derive(Debug)]
++pub struct Wal {
++    file: Arc<Mutex<File>>,
++    _path: PathBuf,
++    dir_path: PathBuf,
++    entry_count: Arc<Mutex<u64>>,
++    pending_entries: Arc<Mutex<Vec<WalEntryWithCrc>>>,
++    batch_size: usize,
++}
++
++impl Wal {
++    /// Open or create WAL file.
++    ///
++    /// # Arguments
++    /// * `path` - Path to WAL file
++    /// * `batch_size` - Number of entries to batch before fsync
++    pub fn open<P: AsRef<Path>>(path: P, batch_size: usize) -> Result<Self> {
++        let path_buf = path.as_ref().to_path_buf();
++        let dir_path = path_buf
++            .parent()
++            .ok_or_else(|| anyhow::anyhow!("WAL path has no parent directory"))?
++            .to_path_buf();
++
++        let mut file = OpenOptions::new()
++            .read(true)
++            .write(true)
++            .create(true)
++            .truncate(false)
++            .open(&path_buf)
++            .context("Failed to open WAL file")?;
++
++        let metadata = file.metadata().context("Failed to get WAL file metadata")?;
++
++        let entry_count = if metadata.len() == 0 {
++            // New file - write header
++            Self::write_header(&mut file, 0, 0)?;
++            0
++        } else {
++            let header = Self::read_header(&mut file)?;
++            if header.magic != WAL_MAGIC {
++                anyhow::bail!(
++                    "Invalid WAL magic number: expected {:#x}, got {:#x}",
++                    WAL_MAGIC,
++                    header.magic
++                );
++            }
++            if header.version != WAL_VERSION {
++                anyhow::bail!(
++                    "Incompatible WAL version: expected {}, got {}",
++                    WAL_VERSION,
++                    header.version
++                );
++            }
++            header.entry_count
++        };
++
++        Ok(Self {
++            file: Arc::new(Mutex::new(file)),
++            _path: path_buf,
++            dir_path,
++            entry_count: Arc::new(Mutex::new(entry_count)),
++            pending_entries: Arc::new(Mutex::new(Vec::new())),
++            batch_size,
++        })
++    }
++
++    /// Append entry to WAL (buffered).
++    pub fn append(&self, entry: WalEntry) -> Result<()> {
++        let entry_with_crc = WalEntryWithCrc::new(entry);
++
++        let mut pending = self.pending_entries.lock();
++        pending.push(entry_with_crc);
++
++        if pending.len() >= self.batch_size {
++            drop(pending);
++            self.flush()?;
++        }
++
++        Ok(())
++    }
++
++    /// Flush pending entries to disk with fsync.
++    pub fn flush(&self) -> Result<()> {
++        let mut pending = self.pending_entries.lock();
++        if !pending.is_empty() {
++            let mut file = self.file.lock();
++            let mut count = self.entry_count.lock();
++
++            file.seek(SeekFrom::End(0))
++                .context("Failed to seek to end of WAL")?;
++
++            for entry_with_crc in pending.iter() {
++                file.write_all(bytes_of(entry_with_crc))
++                    .context("Failed to write WAL entry")?;
++            }
++
++            file.sync_data().context("Failed to fsync WAL file")?;
++            *count += pending.len() as u64;
++            Self::update_header_entry_count(&mut file, *count)?;
++            Self::fsync_directory(&self.dir_path)?;
++            pending.clear();
++        }
++
++        Ok(())
++    }
++
++    /// Replay WAL entries from disk.
++    pub fn replay(&self) -> Result<Vec<WalEntry>> {
++        let mut file = self.file.lock();
++        let _header = Self::read_header(&mut file)?;
++
++        let entry_size = std::mem::size_of::<WalEntryWithCrc>();
++        let header_size = std::mem::size_of::<WalFileHeader>();
++
++        let mut entries = Vec::new();
++        file.seek(SeekFrom::Start(header_size as u64))
++            .context("Failed to seek past WAL header")?;
++
++        let mut buffer = vec![0u8; entry_size];
++        while let Ok(()) = file.read_exact(&mut buffer) {
++            let entry_with_crc: WalEntryWithCrc = *bytemuck::try_from_bytes(&buffer)
++                .map_err(|e| anyhow::anyhow!("Invalid WAL entry bytes: {}", e))?;
++
++            if !entry_with_crc.verify_crc() {
++                eprintln!("WAL corruption detected: CRC mismatch, stopping replay");
++                break;
++            }
++
++            entries.push(entry_with_crc.entry);
++        }
++
++        Ok(entries)
++    }
++
++    /// Truncate WAL after successful checkpoint.
++    pub fn truncate(&self) -> Result<()> {
++        let mut pending = self.pending_entries.lock();
++        pending.clear();
++
++        let mut count = self.entry_count.lock();
++        *count = 0;
++
++        let mut file = self.file.lock();
++        file.set_len(0)?;
++        file.seek(SeekFrom::Start(0))?;
++        Self::write_header(&mut file, 0, 0)?;
++        file.sync_data()?;
++
++        Ok(())
++    }
++
++    /// Get current total entry count (persisted + pending).
++    pub fn entry_count(&self) -> u64 {
++        *self.entry_count.lock() + self.pending_entries.lock().len() as u64
++    }
++
++    fn write_header(file: &mut File, entry_count: u64, checkpoint_lsn: u64) -> Result<()> {
++        let header = WalFileHeader {
++            magic: WAL_MAGIC,
++            version: WAL_VERSION,
++            entry_count,
++            last_checkpoint_lsn: checkpoint_lsn,
++            _padding: [0u8; 32],
++        };
++
++        file.seek(SeekFrom::Start(0))?;
++        file.write_all(bytes_of(&header))?;
++        file.flush()?;
++        Ok(())
++    }
++
++    fn read_header(file: &mut File) -> Result<WalFileHeader> {
++        let mut buffer = [0u8; std::mem::size_of::<WalFileHeader>()];
++        file.seek(SeekFrom::Start(0))?;
++        file.read_exact(&mut buffer)?;
++
++        let header: WalFileHeader = *bytemuck::try_from_bytes(&buffer)
++            .map_err(|e| anyhow::anyhow!("Invalid WAL header: {}", e))?;
++
++        Ok(header)
++    }
++
++    fn update_header_entry_count(file: &mut File, entry_count: u64) -> Result<()> {
++        let mut header = Self::read_header(file)?;
++        header.entry_count = entry_count;
++        file.seek(SeekFrom::Start(0))?;
++        file.write_all(bytes_of(&header))?;
++        file.flush()?;
++        Ok(())
++    }
++
++    fn fsync_directory(dir_path: &Path) -> Result<()> {
++        #[cfg(unix)]
++        {
++            use std::os::unix::io::AsRawFd;
++            let dir = File::open(dir_path).context("Failed to open directory for fsync")?;
++            unsafe {
++                if libc::fsync(dir.as_raw_fd()) != 0 {
++                    return Err(anyhow::anyhow!(
++                        "fsync directory failed: {}",
++                        std::io::Error::last_os_error()
++                    ));
++                }
++            }
++        }
++        Ok(())
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::storage_data_structures::{WAL_ENTRY_EDGE_CREATE, WAL_ENTRY_NODE_CREATE};
++    use tempfile::tempdir;
++
++    fn make_wal_entry(node_id: u64, entry_type: u8) -> WalEntry {
++        WalEntry {
++            timestamp: 0,
++            node_id,
++            edge_dst: 0,
++            x: 0.0,
++            y: 0.0,
++            z: 0.0,
++            edge_w: 0.0,
++            entry_type,
++            _padding: [0u8; 7],
++            tx_id: 0,
++            lsn: 0,
++        }
++    }
++
++    #[test]
++    fn test_wal_create_and_open() {
++        let temp_dir = tempdir().unwrap();
++        let wal_path = temp_dir.path().join("test.wal");
++
++        let wal = Wal::open(&wal_path, 10);
++        assert!(wal.is_ok());
++        assert!(wal_path.exists());
++
++        let wal2 = Wal::open(&wal_path, 10);
++        assert!(wal2.is_ok());
++    }
++
++    #[test]
++    fn test_wal_append_and_replay() {
++        let temp_dir = tempdir().unwrap();
++        let wal_path = temp_dir.path().join("test.wal");
++
++        let wal = Wal::open(&wal_path, 100).unwrap();
++
++        for i in 0..5 {
++            wal.append(make_wal_entry(i, WAL_ENTRY_NODE_CREATE))
++                .unwrap();
++        }
++
++        wal.flush().unwrap();
++        assert_eq!(wal.entry_count(), 5);
++
++        let entries = wal.replay().unwrap();
++        assert_eq!(entries.len(), 5);
++
++        for (i, entry) in entries.iter().enumerate() {
++            assert_eq!(entry.node_id, i as u64);
++            assert_eq!(entry.entry_type, WAL_ENTRY_NODE_CREATE);
++        }
++    }
++
++    #[test]
++    fn test_wal_auto_flush_on_batch_size() {
++        let temp_dir = tempdir().unwrap();
++        let wal_path = temp_dir.path().join("test.wal");
++
++        let wal = Wal::open(&wal_path, 3).unwrap();
++
++        for i in 0..2 {
++            wal.append(make_wal_entry(i, WAL_ENTRY_NODE_CREATE))
++                .unwrap();
++        }
++        assert_eq!(wal.entry_count(), 2);
++
++        wal.append(make_wal_entry(2, WAL_ENTRY_NODE_CREATE))
++            .unwrap();
++        assert_eq!(wal.entry_count(), 3);
++
++        let entries = wal.replay().unwrap();
++        assert_eq!(entries.len(), 3);
++    }
++
++    #[test]
++    fn test_wal_truncate() {
++        let temp_dir = tempdir().unwrap();
++        let wal_path = temp_dir.path().join("test.wal");
++
++        let wal = Wal::open(&wal_path, 100).unwrap();
++        for i in 0..5 {
++            wal.append(make_wal_entry(i, WAL_ENTRY_EDGE_CREATE))
++                .unwrap();
++        }
++        wal.flush().unwrap();
++
++        wal.truncate().unwrap();
++        assert_eq!(wal.entry_count(), 0);
++
++        let entries = wal.replay().unwrap();
++        assert_eq!(entries.len(), 0);
++    }
++
++    #[test]
++    fn test_wal_crc_corruption() {
++        let temp_dir = tempdir().unwrap();
++        let wal_path = temp_dir.path().join("test.wal");
++
++        let wal = Wal::open(&wal_path, 1).unwrap();
++        wal.append(make_wal_entry(0, WAL_ENTRY_NODE_CREATE))
++            .unwrap();
++        wal.flush().unwrap();
++
++        // Corrupt the 5th byte of the first entry (after header)
++        let _entry_size = std::mem::size_of::<WalEntryWithCrc>();
++        let header_size = std::mem::size_of::<WalFileHeader>();
++        let corrupt_offset = header_size + 4; // within the entry data
++
++        {
++            let mut file = OpenOptions::new()
++                .read(true)
++                .write(true)
++                .open(&wal_path)
++                .unwrap();
++            use std::io::Seek;
++            file.seek(SeekFrom::Start(corrupt_offset as u64)).unwrap();
++            let mut byte = [0u8; 1];
++            file.read_exact(&mut byte).unwrap();
++            byte[0] = byte[0].wrapping_add(1);
++            file.seek(SeekFrom::Start(corrupt_offset as u64)).unwrap();
++            file.write_all(&byte).unwrap();
++        }
++
++        let wal2 = Wal::open(&wal_path, 100).unwrap();
++        let entries = wal2.replay().unwrap();
++        // Should detect corruption and stop before returning the entry
++        assert_eq!(entries.len(), 0);
++    }
++
++    #[test]
++    fn test_wal_replay_ignores_truncated_tail_entry() {
++        let temp_dir = tempdir().unwrap();
++        let wal_path = temp_dir.path().join("test.wal");
++
++        let wal = Wal::open(&wal_path, 100).unwrap();
++        for i in 0..3 {
++            wal.append(make_wal_entry(i, WAL_ENTRY_NODE_CREATE))
++                .unwrap();
++        }
++        wal.flush().unwrap();
++
++        // Simulate a crash mid-write: chop bytes off the final entry only.
++        let full_len = std::fs::metadata(&wal_path).unwrap().len();
++        let file = OpenOptions::new().write(true).open(&wal_path).unwrap();
++        file.set_len(full_len - 5).unwrap();
++        drop(file);
++
++        let wal2 = Wal::open(&wal_path, 100).unwrap();
++        let entries = wal2.replay().unwrap();
++        assert_eq!(
++            entries.len(),
++            2,
++            "truncated tail entry must be dropped, complete ones kept"
++        );
++        for (i, entry) in entries.iter().enumerate() {
++            assert_eq!(entry.node_id, i as u64);
++            assert_eq!(entry.entry_type, WAL_ENTRY_NODE_CREATE);
++        }
++    }
++}
+diff --git a/src/walker.rs b/src/walker.rs
+index c956b07..d27d3ac 100644
+--- a/src/walker.rs
++++ b/src/walker.rs
+@@ -1643,4 +1711,155 @@ mod tests {
+         let next_id_2 = walker2.step(&graph, &node_index, &edge_weights, None);
+         assert_eq!(next_id_2, 3);
+     }
++
++    #[test]
++    fn test_graft_plasticity_reinforces_traversed_edge_toward_w_max() {
++        let n1 = make_node_with_features(1, 0.0);
++        let graph = vec![n1];
++        let mut config = make_config(10);
++        config.enable_dynamic_grafting = true;
++        let mut walker = NdWalker::new(&graph[0], config, &graph);
++        walker.dynamic_edges.insert(
++            1,
++            vec![TemporalEdge {
++                dst: 2,
++                weight: 0.2,
++                begin_ts: 0,
++                end_ts: 0,
++            }],
++        );
++
++        let mut prev = 0.2;
++        for _ in 0..5 {
++            walker.apply_graft_plasticity(1, 2);
++            let w = walker.dynamic_edges.get(&1).unwrap()[0].weight;
++            assert!(w > prev, "weight must increase monotonically toward w_max, got {w} after {prev}");
++            assert!(w <= 1.0);
++            prev = w;
++        }
++    }
++
++    #[test]
++    fn test_graft_plasticity_decays_untraversed_siblings_by_exact_gamma() {
++        let n1 = make_node_with_features(1, 0.0);
++        let graph = vec![n1];
++        let mut config = make_config(10);
++        config.enable_dynamic_grafting = true;
++        let mut walker = NdWalker::new(&graph[0], config, &graph);
++        walker.dynamic_edges.insert(
++            1,
++            vec![
++                TemporalEdge { dst: 2, weight: 0.2, begin_ts: 0, end_ts: 0 },
++                TemporalEdge { dst: 3, weight: 0.5, begin_ts: 0, end_ts: 0 },
++            ],
++        );
++
++        walker.apply_graft_plasticity(1, 2);
++
++        let sibling = walker
++            .dynamic_edges
++            .get(&1)
++            .unwrap()
++            .iter()
++            .find(|e| e.dst == 3)
++            .unwrap();
++        assert!((sibling.weight - 0.5 * 0.95).abs() < 1e-6);
++    }
++
++    #[test]
++    fn test_graft_plasticity_prunes_sibling_below_theta_leaves_harvested_untouched() {
++        let mut n1 = make_node_with_features(1, 0.0);
++        n1.successors.push(TemporalEdge {
++            dst: 9,
++            weight: 0.01, // already below theta_eviction; must never be touched
++            begin_ts: 0,
++            end_ts: 0,
++        });
++        let graph = vec![n1];
++        let mut config = make_config(10);
++        config.enable_dynamic_grafting = true;
++        let mut walker = NdWalker::new(&graph[0], config, &graph);
++        walker.dynamic_edges.insert(
++            1,
++            vec![
++                TemporalEdge { dst: 2, weight: 0.2, begin_ts: 0, end_ts: 0 },
++                TemporalEdge { dst: 3, weight: 0.052, begin_ts: 0, end_ts: 0 }, // decays below 0.05
++            ],
++        );
++
++        walker.apply_graft_plasticity(1, 2);
++
++        let siblings = walker.dynamic_edges.get(&1).unwrap();
++        assert!(siblings.iter().all(|e| e.dst != 3), "sibling below theta must be pruned");
++        assert_eq!(siblings.len(), 1);
++        // harvested edge on the same node, well below theta, must remain untouched
++        assert_eq!(graph[0].successors.len(), 1);
++        assert_eq!(graph[0].successors[0].weight, 0.01);
++    }
++
++    #[test]
++    fn test_b1_graft_persists_and_is_traversable_after_reopen() {
++        use crate::graft::GraftLog;
++        use std::sync::Arc;
++
++        let mut n1 = make_node_with_features(1, 0.0);
++        let mut n2 = make_node_with_features(2, 10.0);
++        let mut n3 = make_node_with_features(3, 0.5);
++        n1.successors.push(TemporalEdge {
++            dst: 2,
++            weight: 1.0,
++            begin_ts: 0,
++            end_ts: 0,
++        });
++        n2.successors.push(TemporalEdge {
++            dst: 1,
++            weight: 1.0,
++            begin_ts: 0,
++            end_ts: 0,
++        });
++        n3.successors.push(TemporalEdge {
++            dst: 1,
++            weight: 1.0,
++            begin_ts: 0,
++            end_ts: 0,
++        });
++        let graph = vec![n1, n2, n3];
++        let mut node_index = FastMap::default();
++        for (i, n) in graph.iter().enumerate() {
++            node_index.insert(n.id, i);
++        }
++
++        let mut config = make_config(10);
++        config.enable_dynamic_grafting = true;
++        config.grafting_threshold = 0.0;
++        config.safe_tube_threshold = 1.0;
++        config.repetition_penalty = 1.0;
++        config.recent_window = 5;
++
++        let dir = tempfile::tempdir().unwrap();
++        {
++            let log = Arc::new(GraftLog::open(dir.path()).unwrap());
++            let mut walker = NdWalker::new(&graph[0], config, &graph);
++            walker.attach_graft_log(log);
++            walker.prefill(&graph, &node_index, &[2, 1]);
++
++            let edge_weights = FastMap::default();
++            let next_id = walker.step(&graph, &node_index, &edge_weights, None);
++            assert_eq!(next_id, 3);
++            assert!(walker.dynamic_edges.get(&1).unwrap().iter().any(|e| e.dst == 3));
++        } // walker + log dropped here — simulates process exit
++
++        let log2 = GraftLog::open(dir.path()).unwrap();
++        let replayed = log2.replay().unwrap();
++        assert!(replayed.get(&1).unwrap().iter().any(|e| e.dst == 3));
++
++        let mut walker2 = NdWalker::new(&graph[0], config, &graph);
++        walker2.dynamic_edges = replayed;
++        walker2.prefill(&graph, &node_index, &[2, 1]);
++        walker2.config.temperature = 0.001;
++
++        let edge_weights = FastMap::default();
++        let next_id_2 = walker2.step(&graph, &node_index, &edge_weights, None);
++        assert_eq!(next_id_2, 3);
++    }
+ }

@@ -1,0 +1,468 @@
+diff --git a/PORT_STATUS.md b/PORT_STATUS.md
+index b0ed096..3613314 100644
+--- a/PORT_STATUS.md
++++ b/PORT_STATUS.md
+@@ -7935,3 +7935,38 @@ graph :64-177). RND1 is a Qwen3Moe AR model converted to a diffusion model
+ - E2E parity: BLOCKED — no rnd1 GGUF locally, and no runner arm by design
+   (non-causal no-cache diffusion model; the AR KV runner does not apply).
+   Graph-level execution is covered by the fixture test above.
++
++## Slice 47 (2026-07-12): Maincoder — faithful port (maincoder.cpp)
++
++Replaced the `standard_rms_transformer` delegate for Maincoder with a
++faithful port of `llama.cpp/src/models/maincoder.cpp` (hparams :3-10,
++loader :12-41, graph :47-151).
++
++- `model.rs`: `load_maincoder_weights` (:12-41) — tok_embd + output_norm
++  required, output tie fallback (:19-23), create_tensor_qkv flags=0 (:30),
++  wo weight only (:31), per-head attn_k_norm/attn_q_norm (:33-34),
++  ffn_norm (:36), dense trio (:37-39). NO arch-specific hparams block:
++  only f_norm_rms_eps (:4), read generically. Wired into from_loader +
++  from_gguf dispatch (both "implemented:" strings + doc comment updated).
++- `models/part4.rs`: `maincoder_forward` (:47-151) — seed_oss-style dense
++  skeleton with the distinctive wiring: RoPE on Q/K FIRST (:80-90), then
++  the per-head Q/K RMS norms AFTER (:92-96) — the REVERSE of
++  qwen3moe/rnd1's norm-before-rope order. kq_scale = 1/sqrt(n_embd_head)
++  unconditional (:104); asserts :50-51. `build_maincoder_graph` is now a
++  thin wrapper; `build_maincoder_graph_kv` added for the runner
++  (result_norm embd contract). `main.rs`: Maincoder runner arm + panic
++  list updated.
++- Tests (3 new): loader fixture populates fields + ties output when absent
++  (TDD — watched both fail "not yet supported" first);
++  `test_maincoder_kv_builder_executes_rope_then_qk_norm_path` pins 4 rope
++  ops, dense trio live on both layers, and the signature ordering — a live
++  Rope feeding the RmsNorm that feeds Mul(RmsNorm, q/k-norm leaf), per
++  layer per kind (rope BEFORE norm) — plus a full execute with finite
++  non-zero logits and written caches.
++- Verified: `cargo test --release --lib -j 4 -- --test-threads=1` ->
++  1004 passed / 0 failed (1001 + 3 new); `cargo fmt --all -- --check`
++  clean; `cargo build --release -j 4 --bins --examples` 0 warnings;
++  banned/allow scans on the diff both 0.
++- E2E parity: BLOCKED — no maincoder GGUF locally. The runner arm is
++  wired; end-to-end logits comparison against llama.cpp needs the model
++  file.
+diff --git a/src/main.rs b/src/main.rs
+index f38566a..0e9ec2f 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -478,8 +478,18 @@ fn main() {
+                     n_vocab as i64,
+                 )
+             }
++            llama_rs::arch::LlmArch::Maincoder => {
++                llama_rs::models::part4::build_maincoder_graph_kv(
++                    &mut ctx,
++                    &model,
++                    t,
++                    n_kv,
++                    n_ctx,
++                    n_vocab as i64,
++                )
++            }
+             ref other => panic!(
+-                "runner: arch {:?} has no KV graph builder yet (implemented: Qwen2, Llama, Phi3, Gemma4, Qwen3moe, Lfm2moe, Qwen35, Qwen35moe, Step35, Ernie45, Ernie45moe, SeedOss)",
++                "runner: arch {:?} has no KV graph builder yet (implemented: Qwen2, Llama, Phi3, Gemma4, Qwen3moe, Lfm2moe, Qwen35, Qwen35moe, Step35, Ernie45, Ernie45moe, SeedOss, Maincoder)",
+                 other
+             ),
+         };
+diff --git a/src/model.rs b/src/model.rs
+index 0232281..a132d29 100644
+--- a/src/model.rs
++++ b/src/model.rs
+@@ -1654,11 +1654,12 @@ impl LlamaModel {
+             crate::arch::LlmArch::Granite => Self::load_granite_weights(loader)?,
+             crate::arch::LlmArch::SeedOss => Self::load_seed_oss_weights(loader)?,
+             crate::arch::LlmArch::Rnd1 => Self::load_rnd1_weights(loader)?,
++            crate::arch::LlmArch::Maincoder => Self::load_maincoder_weights(loader)?,
+             _ => {
+                 return Err(std::io::Error::new(
+                     std::io::ErrorKind::InvalidData,
+                     format!(
+-                        "from_loader: architecture '{}' not yet supported (implemented: LLAMA, Qwen, Qwen2, Gptneox, Gpt2, Falcon, Bloom, Mpt, Phi2, Stablelm, Gemma2, Cohere2, Qwen3, Qwen3moe, Lfm2moe, Qwen35, Qwen35moe, Step35, Ernie45, Ernie45moe, Olmo2, Glm4, Exaone, Gemma3, Gemma4, Phi3, Gemma, Smollm3, Arcee, Openelm, Granite, SeedOss, Rnd1)",
++                        "from_loader: architecture '{}' not yet supported (implemented: LLAMA, Qwen, Qwen2, Gptneox, Gpt2, Falcon, Bloom, Mpt, Phi2, Stablelm, Gemma2, Cohere2, Qwen3, Qwen3moe, Lfm2moe, Qwen35, Qwen35moe, Step35, Ernie45, Ernie45moe, Olmo2, Glm4, Exaone, Gemma3, Gemma4, Phi3, Gemma, Smollm3, Arcee, Openelm, Granite, SeedOss, Rnd1, Maincoder)",
+                         loader.arch_name
+                     ),
+                 ));
+@@ -2886,6 +2887,103 @@ impl LlamaModel {
+         Ok(model)
+     }
+ 
++    // Maincoder weight loader — translated from
++    // llama.cpp/src/models/maincoder.cpp:12-41 (`load_arch_tensors`).
++    // Globals: tok_embd + output_norm required (:15,18); output.weight
++    // NOT_REQUIRED (:19) — absent -> tie to tok_embd (TENSOR_DUPLICATED,
++    // :21-23). Per layer, all required: attn_norm (:28), QKV via
++    // create_tensor_qkv (:30, flags=0 — fused attn_qkv preferred, else
++    // separate wq/wk/wv required; qkv biases NOT_REQUIRED per
++    // llama-model.cpp:2725-2734), wo (:31 — weight only; the loader never
++    // creates wo_b), per-head attn_k_norm/attn_q_norm ({n_embd_head_k},
++    // :33-34), ffn_norm (:36), gated dense FFN trio (:37-39).
++    // f_norm_rms_eps is read generically (maincoder.cpp:4); NO other
++    // arch-specific hparams (:3-10). n_layer from `maincoder.block_count`.
++    fn load_maincoder_weights(loader: &crate::model_loader::ModelLoader) -> std::io::Result<Self> {
++        use crate::arch::LlmTensor;
++
++        let get =
++            |role: LlmTensor, suffix: &str, bid: i32| -> std::io::Result<Option<WeightTensor>> {
++                match loader.resolve_weight(role, suffix, bid, -1) {
++                    None => Ok(None),
++                    Some(tw) => {
++                        let data = loader.read_tensor_bytes(tw)?;
++                        Ok(Some(WeightTensor {
++                            name: tw.name.clone(),
++                            ne: tw.ne.clone(),
++                            ggml_type: tw.ggml_type,
++                            data,
++                        }))
++                    }
++                }
++            };
++
++        let need = |role: LlmTensor, suffix: &str, bid: i32| -> std::io::Result<WeightTensor> {
++            get(role, suffix, bid)?.ok_or_else(|| {
++                let name = crate::arch::LlmTn::new(loader.arch).build(role, Some(suffix), bid, -1);
++                std::io::Error::new(
++                    std::io::ErrorKind::InvalidData,
++                    format!("missing required tensor '{}'", name),
++                )
++            })
++        };
++
++        let mut model = LlamaModel::default();
++        model.arch = loader.arch;
++        model.name = loader.arch_name.clone();
++
++        model.tok_embd = Some(need(LlmTensor::TokenEmbd, "weight", -1)?);
++        model.output_norm = Some(need(LlmTensor::OutputNorm, "weight", -1)?);
++        // output.weight NOT_REQUIRED (:19); absent -> tie to tok_embd
++        // (TENSOR_DUPLICATED, :21-23).
++        model.output = match get(LlmTensor::Output, "weight", -1)? {
++            Some(w) => Some(w),
++            None => Some(need(LlmTensor::TokenEmbd, "weight", -1)?),
++        };
++
++        let block_count_key = format!("{}.block_count", loader.arch_name);
++        let n_layer = loader.get_key_u32(&block_count_key).unwrap_or(0) as usize;
++        let mut layers = Vec::with_capacity(n_layer);
++        for i in 0..n_layer {
++            let bid = i as i32;
++            let mut layer = Layer::default();
++            layer.attn_norm = Some(need(LlmTensor::AttnNorm, "weight", bid)?);
++
++            // create_tensor_qkv (:30): fused attn_qkv preferred, else
++            // separate wq/wk/wv required (flags=0); qkv biases NOT_REQUIRED
++            // (llama-model.cpp:2725-2734).
++            if let Some(wqkv) = get(LlmTensor::AttnQkv, "weight", bid)? {
++                layer.wqkv = Some(wqkv);
++                layer.wqkv_b = get(LlmTensor::AttnQkv, "bias", bid)?;
++            } else {
++                layer.wq = Some(need(LlmTensor::AttnQ, "weight", bid)?);
++                layer.wk = Some(need(LlmTensor::AttnK, "weight", bid)?);
++                layer.wv = Some(need(LlmTensor::AttnV, "weight", bid)?);
++                layer.wq_b = get(LlmTensor::AttnQ, "bias", bid)?;
++                layer.wk_b = get(LlmTensor::AttnK, "bias", bid)?;
++                layer.wv_b = get(LlmTensor::AttnV, "bias", bid)?;
++            }
++            // wo weight only (:31) — the loader never creates wo_b.
++            layer.wo = Some(need(LlmTensor::AttnOut, "weight", bid)?);
++
++            // Per-head Q/K RMS norms (:33-34) — applied AFTER RoPE in the
++            // graph (maincoder.cpp:92-96), the reverse of qwen3moe/rnd1.
++            layer.attn_k_norm = Some(need(LlmTensor::AttnKNorm, "weight", bid)?);
++            layer.attn_q_norm = Some(need(LlmTensor::AttnQNorm, "weight", bid)?);
++
++            layer.ffn_norm = Some(need(LlmTensor::FfnNorm, "weight", bid)?);
++            // Gated dense FFN (:37-39).
++            layer.ffn_gate = Some(need(LlmTensor::FfnGate, "weight", bid)?);
++            layer.ffn_down = Some(need(LlmTensor::FfnDown, "weight", bid)?);
++            layer.ffn_up = Some(need(LlmTensor::FfnUp, "weight", bid)?);
++
++            layers.push(layer);
++        }
++        model.layers = layers;
++
++        Ok(model)
++    }
++
+     // LFM2-MoE weight loader — translated from
+     // llama.cpp/src/models/lfm2moe.cpp:23-76 (`load_arch_tensors`).
+     // Globals: tok_embd required; output_norm loads from
+@@ -4900,8 +4998,8 @@ impl LlamaModel {
+     /// Routes LLAMA, Qwen, Qwen2, Gptneox, Gpt2, Falcon, Bloom, Mpt, Phi2,
+     /// Stablelm, Gemma2, Cohere2, Qwen3, Qwen3moe, Olmo2, Glm4, Exaone,
+     /// Gemma3, Gemma4,
+-    /// Phi3, Gemma, Smollm3, Arcee, Openelm, Granite, SeedOss and Rnd1 to
+-    /// `from_loader`;
++    /// Phi3, Gemma, Smollm3, Arcee, Openelm, Granite, SeedOss, Rnd1 and
++    /// Maincoder to `from_loader`;
+     /// other architectures are rejected here with a clear error rather than a
+     /// confusing "missing required tensor" from a role that arch names
+     /// differently. Extend `from_loader`'s dispatch (and this guard) together
+@@ -4941,12 +5039,13 @@ impl LlamaModel {
+             | crate::arch::LlmArch::Ernie45
+             | crate::arch::LlmArch::Ernie45Moe
+             | crate::arch::LlmArch::SeedOss
+-            | crate::arch::LlmArch::Rnd1 => {}
++            | crate::arch::LlmArch::Rnd1
++            | crate::arch::LlmArch::Maincoder => {}
+             _ => {
+                 return Err(std::io::Error::new(
+                     std::io::ErrorKind::InvalidData,
+                     format!(
+-                        "from_gguf: unsupported architecture '{}' (implemented: LLAMA, Qwen, Qwen2, Gptneox, Gpt2, Falcon, Bloom, Mpt, Phi2, Stablelm, Gemma2, Cohere2, Qwen3, Qwen3moe, Lfm2moe, Qwen35, Qwen35moe, Step35, Ernie45, Ernie45moe, Olmo2, Glm4, Exaone, Gemma3, Gemma4, Phi3, Gemma, Smollm3, Arcee, Openelm, Granite, SeedOss, Rnd1; extend from_loader per-arch first)",
++                        "from_gguf: unsupported architecture '{}' (implemented: LLAMA, Qwen, Qwen2, Gptneox, Gpt2, Falcon, Bloom, Mpt, Phi2, Stablelm, Gemma2, Cohere2, Qwen3, Qwen3moe, Lfm2moe, Qwen35, Qwen35moe, Step35, Ernie45, Ernie45moe, Olmo2, Glm4, Exaone, Gemma3, Gemma4, Phi3, Gemma, Smollm3, Arcee, Openelm, Granite, SeedOss, Rnd1, Maincoder; extend from_loader per-arch first)",
+                         loader.arch_name
+                     ),
+                 ));
+diff --git a/src/models/part4.rs b/src/models/part4.rs
+index 6c4f13d..f724883 100644
+--- a/src/models/part4.rs
++++ b/src/models/part4.rs
+@@ -1389,7 +1389,9 @@ pub fn build_cogvlm_graph(
+     super::build_out_ids_gather(ctx, logits, n_tokens, n_outputs)
+ }
+ 
+-// Maincoder: src/models/maincoder.cpp - RMS
++// Maincoder: src/models/maincoder.cpp — faithful port. The forward (and the
++// KV runner variant `build_maincoder_graph_kv`) lives next to
++// seed_oss_forward below; this keeps the original dispatch signature.
+ pub fn build_maincoder_graph(
+     ctx: &mut GgmlContextState,
+     model: &LlamaModel,
+@@ -1397,7 +1399,8 @@ pub fn build_maincoder_graph(
+     n_outputs: i64,
+     n_vocab: i64,
+ ) -> i64 {
+-    let logits = standard_rms_transformer(ctx, model, n_tokens, n_vocab);
++    let (logits, _stores, _caches) =
++        maincoder_forward(ctx, model, n_tokens, n_tokens, n_tokens, n_vocab, false);
+     super::build_out_ids_gather(ctx, logits, n_tokens, n_outputs)
+ }
+ 
+@@ -6320,6 +6323,226 @@ pub fn build_seed_oss_graph_kv(
+     (logits, embd, stores, caches)
+ }
+ 
++/// Maincoder forward — faithful port of
++/// llama.cpp/src/models/maincoder.cpp:47-151 (the graph; hparams and tensor
++/// loading live in maincoder.cpp:3-41, mirrored in model.rs's generic
++/// f_norm_rms_eps read + load_maincoder_weights).
++///
++/// Same skeleton as seed_oss_forward (dense SiLU FFN, KV cache) with two
++/// deltas:
++/// 1. Per-head Q/K RMS norms applied AFTER RoPE (maincoder.cpp:80-96:
++///    rope Q/K at :80-90, THEN build_norm at :92/:95) — the REVERSE order
++///    of qwen3moe/rnd1 (norm-before-rope). The norms are loaded tensors on
++///    this arch (:33-34), not slot-gated.
++/// 2. The pre-FFN norm binds ffn_norm (:114-117), not attn_post_norm.
++///
++/// Per layer (:65-134): attn_norm RMS (:69-72) -> QKV via build_qkv
++/// (:77-78) -> RoPE on Q+K (:80-90) -> per-head Q/K norms (:92-96) ->
++/// attention with kq_scale = 1/sqrt(n_embd_head) unconditional (:102-104),
++/// single "kq_mask" input (build_attn_inp_kv, :61) -> wo -> residual
++/// (:110) -> ffn_norm RMS (:114-117) -> SiLU gated dense FFN (:119-124) ->
++/// residual (:127). Asserts n_embd_head_v == n_embd_head_k == n_rot
++/// (:50-51). Output norm + lm_head (:137-148).
++fn maincoder_forward(
++    ctx: &mut GgmlContextState,
++    model: &LlamaModel,
++    n_tokens: i64,
++    n_kv: i64,
++    n_ctx: i64,
++    n_vocab: i64,
++    with_cache: bool,
++) -> (i64, Vec<i64>, Vec<(i64, i64)>) {
++    let hp = &model.hparams;
++    let a = extract_hp(hp);
++
++    let n_embd = a.n_embd;
++    let n_layer = hp.n_layer() as usize;
++
++    let inp_l = ctx.new_tensor_2d(GgmlType::F32, n_embd, n_tokens);
++    ctx.set_name(inp_l, "inp_embd");
++    let inp_pos = ctx.new_tensor_1d(GgmlType::I32, n_tokens);
++    ctx.set_name(inp_pos, "inp_pos");
++    let kv_idxs = ctx.new_tensor_1d(GgmlType::I64, n_tokens);
++    ctx.set_name(kv_idxs, "kv_idxs");
++
++    let mut stores: Vec<i64> = Vec::new();
++    let mut caches: Vec<(i64, i64)> = Vec::new();
++    let mut current = inp_l;
++
++    for il in 0..n_layer {
++        let layer = model.layers.get(il);
++        let inp_sa = current;
++
++        // attn_norm (maincoder.cpp:69-72).
++        let cur = ctx.rms_norm(current, a.norm_eps);
++        let cur = super::bind_norm(ctx, layer.and_then(|l| l.attn_norm.as_ref()), cur);
++
++        let n_head = hp.n_head(il as u32) as i64;
++        let n_head_kv = hp.n_head_kv(il as u32) as i64;
++        let n_embd_head_k = hp.n_embd_head_k(il as u32) as i64;
++        let n_embd_head_v = hp.n_embd_head_v(il as u32) as i64;
++        let n_rot_l = hp.n_rot(il as u32) as i32;
++        // maincoder.cpp:50-51.
++        assert_eq!(
++            n_embd_head_k, n_embd_head_v,
++            "maincoder: n_embd_head_k != n_embd_head_v (maincoder.cpp:50)"
++        );
++        assert_eq!(
++            n_embd_head_v, n_rot_l as i64,
++            "maincoder: n_embd_head != n_rot (maincoder.cpp:51) — partial \
++             rotary is not supported by this arch"
++        );
++        let n_embd_head = n_embd_head_v;
++        let kv_dim = n_embd_head * n_head_kv;
++
++        // Q/K/V projections + 3D reshape (build_qkv, maincoder.cpp:77-78).
++        let wq = super::bind_weight(
++            ctx,
++            layer.and_then(|l| l.wq.as_ref()),
++            n_embd,
++            n_embd_head * n_head,
++        );
++        let qcur = ctx.mul_mat(wq, cur);
++        let qcur = ctx.reshape_3d(qcur, n_embd_head, n_head, n_tokens);
++
++        let wk = super::bind_weight(ctx, layer.and_then(|l| l.wk.as_ref()), n_embd, kv_dim);
++        let kcur = ctx.mul_mat(wk, cur);
++        let kcur = ctx.reshape_3d(kcur, n_embd_head, n_head_kv, n_tokens);
++
++        let wv = super::bind_weight(ctx, layer.and_then(|l| l.wv.as_ref()), n_embd, kv_dim);
++        let vcur = ctx.mul_mat(wv, cur);
++
++        // RoPE on Q+K FIRST (maincoder.cpp:80-90)...
++        let q_rope = ctx.rope(
++            qcur,
++            inp_pos,
++            n_rot_l,
++            a.rope_type,
++            a.n_ctx_orig,
++            a.freq_base,
++            a.freq_scale,
++            a.ext_factor,
++            a.attn_factor,
++            a.beta_fast,
++            a.beta_slow,
++        );
++        let k_rope = ctx.rope(
++            kcur,
++            inp_pos,
++            n_rot_l,
++            a.rope_type,
++            a.n_ctx_orig,
++            a.freq_base,
++            a.freq_scale,
++            a.ext_factor,
++            a.attn_factor,
++            a.beta_fast,
++            a.beta_slow,
++        );
++
++        // ...THEN the per-head Q/K RMS norms (maincoder.cpp:92-96) — the
++        // reverse of qwen3moe/rnd1's norm-before-rope order.
++        let q_rope = ctx.rms_norm(q_rope, a.norm_eps);
++        let q_rope = super::bind_norm(ctx, layer.and_then(|l| l.attn_q_norm.as_ref()), q_rope);
++        let k_rope = ctx.rms_norm(k_rope, a.norm_eps);
++        let k_rope = super::bind_norm(ctx, layer.and_then(|l| l.attn_k_norm.as_ref()), k_rope);
++
++        // kq_scale (maincoder.cpp:104): 1/sqrt(n_embd_head), unconditional.
++        let kq_scale = 1.0 / (n_embd_head as f32).sqrt();
++
++        let sub_out = if with_cache {
++            let cache_k = ctx.new_tensor_2d(GgmlType::F32, kv_dim, n_ctx);
++            ctx.set_name(cache_k, &format!("cache_k_{}", il));
++            let cache_v = ctx.new_tensor_2d(GgmlType::F32, kv_dim, n_ctx);
++            ctx.set_name(cache_v, &format!("cache_v_{}", il));
++            let (attn_out, store_k, store_v) = super::build_attention_core_kv(
++                ctx,
++                q_rope,
++                k_rope,
++                vcur,
++                cache_k,
++                cache_v,
++                kv_idxs,
++                n_kv,
++                kq_scale,
++                n_embd_head,
++                n_head,
++                n_head_kv,
++                n_tokens,
++                model,
++                il,
++                None,
++                "kq_mask",
++            );
++            stores.push(store_k);
++            stores.push(store_v);
++            caches.push((cache_k, cache_v));
++            attn_out
++        } else {
++            super::build_attention_core(
++                ctx,
++                q_rope,
++                k_rope,
++                vcur,
++                kq_scale,
++                n_embd_head,
++                n_head,
++                n_head_kv,
++                n_tokens,
++                model,
++                il,
++            )
++        };
++
++        // Residual (maincoder.cpp:110) + ffn_norm (:114-117) + SiLU gated
++        // dense FFN (:119-124).
++        let ffn_inp = ctx.add(sub_out, inp_sa);
++        let cur = ctx.rms_norm(ffn_inp, a.norm_eps);
++        let cur = super::bind_norm(ctx, layer.and_then(|l| l.ffn_norm.as_ref()), cur);
++        let n_ff = hp.n_ff(il as u32) as i64;
++        let gate_w = super::bind_weight(ctx, layer.and_then(|l| l.ffn_gate.as_ref()), n_embd, n_ff);
++        let up_w = super::bind_weight(ctx, layer.and_then(|l| l.ffn_up.as_ref()), n_embd, n_ff);
++        let down_w = super::bind_weight(ctx, layer.and_then(|l| l.ffn_down.as_ref()), n_ff, n_embd);
++        let g = ctx.mul_mat(gate_w, cur);
++        let u = ctx.mul_mat(up_w, cur);
++        let g = ctx.silu(g);
++        let f = ctx.mul(g, u);
++        let ffn = ctx.mul_mat(down_w, f);
++        current = ctx.add(ffn_inp, ffn);
++    }
++
++    // Output norm + lm_head (maincoder.cpp:137-148).
++    let output_norm = ctx.rms_norm(current, a.norm_eps);
++    let output_norm = super::bind_norm(ctx, model.output_norm.as_ref(), output_norm);
++    ctx.set_name(output_norm, "result_norm");
++    let output_w = super::bind_lm_head(ctx, model, n_embd, n_vocab);
++    let logits = ctx.mul_mat(output_w, output_norm);
++    ctx.set_name(logits, "result_output");
++
++    (logits, stores, caches)
++}
++
++/// KV runner variant of `build_maincoder_graph` — returns (logits, embd,
++/// stores, caches) like the other *_graph_kv builders. Single "kq_mask"
++/// input (build_attn_inp_kv, maincoder.cpp:61).
++pub fn build_maincoder_graph_kv(
++    ctx: &mut GgmlContextState,
++    model: &LlamaModel,
++    n_tokens: i64,
++    n_kv: i64,
++    n_ctx: i64,
++    n_vocab: i64,
++) -> (i64, i64, Vec<i64>, Vec<(i64, i64)>) {
++    let (logits, stores, caches) =
++        maincoder_forward(ctx, model, n_tokens, n_kv, n_ctx, n_vocab, true);
++    let embd = ctx
++        .tensors
++        .iter()
++        .position(|t| t.name == "result_norm")
++        .unwrap_or(0) as i64;
++    (logits, embd, stores, caches)
++}
++
+ /// Ernie4.5-MoE forward — faithful port of
+ /// llama.cpp/src/models/ernie4-5-moe.cpp:7-133 (the graph; hparams and
+ /// tensor loading live in the SHARED ernie4-5.cpp loader, mirrored in

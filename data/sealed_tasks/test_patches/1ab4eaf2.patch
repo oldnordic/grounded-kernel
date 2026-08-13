@@ -1,0 +1,87 @@
+diff --git a/src/compute.rs b/src/compute.rs
+index 2ef4f6d..780d594 100644
+--- a/src/compute.rs
++++ b/src/compute.rs
+@@ -3007,6 +3071,56 @@ mod tests {
+         );
+     }
+ 
++    #[test]
++    #[should_panic(expected = "no executor arm for")]
++    fn mul_mat_unsupported_type_pair_aborts() {
++        // (Q4_0, Q8_1): src1 is not F32 so the vec_dot_type conversion does
++        // not fire, and no (Q4_0, Q8_1) arm exists. ggml's CPU backend aborts
++        // on unsupported dispatch; after the slice-36 hardening the port
++        // panics loudly instead of falling through `_ => {}` and emitting
++        // zero rows (the failure mode behind the earlier "!!!!!!!!!!!!!!!!"
++        // lm-head bug, PORT_STATUS.md numerics slice).
++        let mut ctx = GgmlContextState::new(1024 * 1024, false);
++        let w = ctx.new_tensor_2d(GgmlType::Q4_0, 32, 1);
++        let x = ctx.new_tensor_2d(GgmlType::Q8_1, 32, 1);
++        let result = ctx.mul_mat(w, x);
++        let mut cgraph = Cgraph::new(16);
++        build_forward_expand(&ctx, &mut cgraph, result);
++        graph_compute(&mut ctx, &cgraph);
++    }
++
++    #[test]
++    #[should_panic(expected = "k mismatch")]
++    fn mul_mat_k_mismatch_aborts_at_execution() {
++        // ggml-cpu.c:1381 GGML_ASSERT(ne0 == ne01): src0 [64, 2] x src1
++        // [32, 1] must abort with an explicit k-mismatch message, not a
++        // misleading buffer-size report or silent zero rows.
++        let mut ctx = GgmlContextState::new(1024 * 1024, false);
++        let w = ctx.new_tensor_2d(GgmlType::F32, 64, 2);
++        let x = ctx.new_tensor_2d(GgmlType::F32, 32, 1);
++        let result = ctx.mul_mat(w, x);
++        let mut cgraph = Cgraph::new(16);
++        build_forward_expand(&ctx, &mut cgraph, result);
++        graph_compute(&mut ctx, &cgraph);
++    }
++
++    #[test]
++    #[should_panic(expected = "not divisible by src0 batch")]
++    fn mul_mat_bad_broadcast_aborts_at_execution() {
++        // ggml_can_mul_mat (ggml.c:3293-3299): src1 batch 3 not divisible by
++        // src0 batch 2. ggml asserts this at graph build (ggml.c:3305); the
++        // port enforces it at execution (see the note in
++        // ggml_graph.rs::mul_mat) — a violating graph must still abort, never
++        // emit zero rows.
++        let mut ctx = GgmlContextState::new(1024 * 1024, false);
++        let w = ctx.new_tensor_3d(GgmlType::F32, 32, 2, 2);
++        let x = ctx.new_tensor_3d(GgmlType::F32, 32, 1, 3);
++        let result = ctx.mul_mat(w, x);
++        let mut cgraph = Cgraph::new(16);
++        build_forward_expand(&ctx, &mut cgraph, result);
++        graph_compute(&mut ctx, &cgraph);
++    }
++
+     #[test]
+     fn test_graph_compute_mul_mat_q4_k_f32_multi_token() {
+         // (Q4_K x F32) ggml-faithful path, m=2 (prefill-shaped): proves the
+diff --git a/src/ggml_graph.rs b/src/ggml_graph.rs
+index 308c55c..ba3922e 100644
+--- a/src/ggml_graph.rs
++++ b/src/ggml_graph.rs
+@@ -2237,6 +2247,21 @@ mod tests {
+         assert_eq!(tq.type_, GgmlType::F32);
+     }
+ 
++    #[test]
++    fn mul_mat_gqa_broadcast_builds() {
++        // Pins the GQA result-dims convention (ggml.c:3308: batch dims come
++        // from src1): k [hd, t, hkv] x q [hd, t, h] with h % hkv == 0 yields
++        // [t, t, h]. The executor's GQA grouping is covered by
++        // compute.rs::test_batched_mul_mat_gqa_grouping; broadcast legality
++        // is enforced at execution (see the note in mul_mat above).
++        let mut ctx = GgmlContextState::new(1024 * 1024, false);
++        let k = ctx.new_tensor_3d(GgmlType::F32, 64, 4, 2);
++        let q = ctx.new_tensor_3d(GgmlType::F32, 64, 4, 8);
++        let r = ctx.mul_mat(k, q);
++        let t = ctx.get_tensor(r).unwrap();
++        assert_eq!(t.ne, [4, 4, 8, 1]);
++    }
++
+     #[test]
+     fn test_weight_tensor_bf16_upconvert() {
+         // BF16 leaves are bound as F32 (bf16→f32 is exact); upstream

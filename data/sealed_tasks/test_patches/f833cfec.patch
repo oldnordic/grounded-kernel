@@ -1,0 +1,160 @@
+diff --git a/src/bin/serve.rs b/src/bin/serve.rs
+index 539b35c..1852aad 100644
+--- a/src/bin/serve.rs
++++ b/src/bin/serve.rs
+@@ -2245,4 +2394,155 @@ mod tests {
+         assert_eq!(fire_rate, 50.0);
+         assert_eq!(materialization_prefills, 1);
+     }
++
++    #[test]
++    fn test_gate_live_h_sourcing_step_0() {
++        use llama_rs::walker::{GateInput, Walker, WalkerGraph};
++        use llama_rs::walker_store::{WalkerStep, WalkerStore};
++
++        let dim = 4;
++        let mut steps = Vec::new();
++        // A simple trajectory of length 3: tokens 100, 101, 102
++        // Positions: 0, 1, 2
++        let h0 = vec![1.0, 0.0, 0.0, 0.0];
++        let h1 = vec![0.0, 1.0, 0.0, 0.0];
++        let h2 = vec![0.0, 0.0, 1.0, 0.0];
++
++        steps.push(WalkerStep {
++            position: 0,
++            token_id: 100,
++            h_t: h0.clone(),
++            dh_t: None,
++        });
++        steps.push(WalkerStep {
++            position: 1,
++            token_id: 101,
++            h_t: h1.clone(),
++            dh_t: Some(h1.iter().zip(h0.iter()).map(|(x, y)| x - y).collect()),
++        });
++        steps.push(WalkerStep {
++            position: 2,
++            token_id: 102,
++            h_t: h2.clone(),
++            dh_t: Some(h2.iter().zip(h1.iter()).map(|(x, y)| x - y).collect()),
++        });
++
++        let store = WalkerStore {
++            model_id: "test".to_string(),
++            hidden_dim: dim as u32,
++            n_layers: 1,
++            steps,
++        };
++
++        let graph = WalkerGraph::from_store(&store);
++
++        // Initial walker matching prompt [100, 101].
++        // Match length is 2. The walker is initialized at current_pos = 0.
++        let mut active_walker = Walker::new(&graph, GateInput::Static, 0.99, 0, 0);
++        assert_eq!(active_walker.current_pos, 0);
++        assert_eq!(active_walker.propose_next(), Some(101));
++
++        // The prefill capture contains h0 and h1 (2 tokens, len = 8)
++        let last_real_h_t = Some([h0.clone(), h1.clone()].concat());
++        let n_embd = dim;
++        let mut walked_span = Vec::new();
++
++        // Let's implement the closures exactly as in serve.rs
++        let get_stored_coord = |tok: u32, prev: Option<u32>| -> Option<Vec<f32>> {
++            if let Some(p) = prev {
++                if let Some(c) = graph.edge_next_coord_map.get(&(p, tok)) {
++                    return Some(c.clone());
++                }
++            }
++            graph
++                .node_index
++                .get(&tok)
++                .map(|&row| graph.coord_cache[row].clone())
++        };
++
++        let get_state_at_pos = |pos: usize,
++                                w: &Walker,
++                                last_real: &Option<Vec<f32>>,
++                                _walked: &[u32],
++                                _step: u64|
++         -> Option<Vec<f32>> {
++            if let Some(ref h) = last_real {
++                let prefill_len = h.len() / n_embd;
++                if pos < prefill_len {
++                    let start = pos * n_embd;
++                    let end = start + n_embd;
++                    if end <= h.len() {
++                        return Some(h[start..end].to_vec());
++                    }
++                }
++            }
++            let traj = &w.graph.trajectories[w.current_traj];
++            let token_at_pos = traj[pos];
++            let token_at_prev_pos = if pos > 0 { Some(traj[pos - 1]) } else { None };
++            get_stored_coord(token_at_pos, token_at_prev_pos)
++        };
++
++        // Assert at step 0 (walked_span is empty) that live states come from prefill capture
++        let live_h = get_state_at_pos(
++            active_walker.current_pos + 1,
++            &active_walker,
++            &last_real_h_t,
++            &walked_span,
++            0,
++        );
++        let live_h_prev = get_state_at_pos(
++            active_walker.current_pos,
++            &active_walker,
++            &last_real_h_t,
++            &walked_span,
++            0,
++        );
++
++        // For w.current_pos = 0, live_h should be h1, live_h_prev should be h0
++        assert_eq!(live_h, Some(h1.clone()));
++        assert_eq!(live_h_prev, Some(h0.clone()));
++
++        // Also assert that it doesn't match the proposed token's stored coord directly (which is h2)
++        let proposed = active_walker.propose_next().unwrap();
++        let stored_proposed = get_stored_coord(proposed, Some(100));
++        assert_eq!(stored_proposed, Some(h1.clone()));
++
++        // Walk step 0 (verification)
++        let walked_token = active_walker.walk_step(&live_h.unwrap(), live_h_prev.as_deref(), 4);
++        assert_eq!(walked_token, Some(101));
++
++        // At step 0, second walk (skip)
++        assert_eq!(active_walker.current_pos, 1);
++        let second_proposed = active_walker.propose_next().unwrap();
++        let stored_c = get_stored_coord(second_proposed, Some(101));
++        let walk_live_h_prev = get_stored_coord(101, Some(100));
++        let second_walked =
++            active_walker.walk_step(&stored_c.unwrap(), walk_live_h_prev.as_deref(), 4);
++        assert_eq!(second_walked, Some(102));
++        walked_span.push(102);
++
++        // Assert at step 1 (walked_span has length 1)
++        // Now w.current_pos has advanced to 2.
++        assert_eq!(active_walker.current_pos, 2);
++        let live_h_step1 = get_state_at_pos(
++            active_walker.current_pos,
++            &active_walker,
++            &last_real_h_t,
++            &walked_span,
++            1,
++        );
++        let live_h_prev_step1 = get_state_at_pos(
++            active_walker.current_pos - 1,
++            &active_walker,
++            &last_real_h_t,
++            &walked_span,
++            1,
++        );
++
++        // w.current_pos = 2 (walked), so get_state_at_pos(2) should return the stored coord of index 2 (which is h2)
++        assert_eq!(live_h_step1, Some(h2.clone()));
++
++        // w.current_pos - 1 = 1 (not walked, prefill end), so get_state_at_pos(1) should return the prefill capture of index 1 (which is h1)
++        assert_eq!(live_h_prev_step1, Some(h1.clone()));
++    }
+ }

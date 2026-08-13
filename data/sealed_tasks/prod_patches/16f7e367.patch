@@ -1,0 +1,54 @@
+diff --git a/src/backend_hip.rs b/src/backend_hip.rs
+index b7f7b88..1fc12ff 100644
+--- a/src/backend_hip.rs
++++ b/src/backend_hip.rs
+@@ -8420,21 +8420,38 @@ impl HipBackend {
+                                                 // identical to the moe
+                                                 // kernel (same lane map,
+                                                 // same butterfly, same Q8_1
+-                                                // quantization bytes). The
+-                                                // n>=32768 threshold keeps
+-                                                // every MoE expert /
+-                                                // shared-expert GEMV on the
+-                                                // proven kernel; nb<=24
+-                                                // keeps dynamic shared
++                                                // quantization bytes).
++                                                // SPEED-10: the n>=32768
++                                                // threshold is retired — the
++                                                // dense Q6_K decode GEMVs
++                                                // (35B attn/SSM projections:
++                                                // n=512/2048/8192, nb=8;
++                                                // 40 calls/step, 5.07 ms/step
++                                                // in the legacy kernel on the
++                                                // post-SPEED-9 trace) are the
++                                                // same per-row-requant defect
++                                                // class SPEED-9 fixed for
++                                                // Q4_K, so ALL dense Q6_K
++                                                // decode GEMVs now route to
++                                                // the staged kernel (mirror
++                                                // of the SPEED-9 Q4_K
++                                                // dispatch). Routed-expert
++                                                // GEMVs never reach this arm
++                                                // (they go through MulMatId);
++                                                // shared-expert FFN GEMVs are
++                                                // dense MulMats and route
++                                                // here too — bit-identical,
++                                                // same as SPEED-9's Q4_K
++                                                // shared-expert routing.
++                                                // nb<=24 keeps dynamic shared
+                                                 // (nb*1968 B) under the
+                                                 // 48 KiB no-opt-in limit.
+                                                 // LLAMA_RS_HIP_MMVQ_LARGEN=0
+-                                                // opts out (same-window A/B).
++                                                // opts out (same-window A/B)
++                                                // — dispatch only, numerics
++                                                // never change.
+                                                 let nb = k / crate::kquants::QK_K;
+-                                                if n >= 32768
+-                                                    && nb <= 24
+-                                                    && mmvq_q6_k_large_n_active()
+-                                                {
++                                                if nb <= 24 && mmvq_q6_k_large_n_active() {
+                                                     llama_rs_hip_mmvq_q6_k_large_n(
+                                                         src0,
+                                                         src1_ptr,

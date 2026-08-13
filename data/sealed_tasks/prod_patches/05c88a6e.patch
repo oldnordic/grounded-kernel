@@ -1,0 +1,60 @@
+diff --git a/src/backend_hip.rs b/src/backend_hip.rs
+index a435fd2..9925d27 100644
+--- a/src/backend_hip.rs
++++ b/src/backend_hip.rs
+@@ -3255,18 +3255,12 @@ impl HipBackend {
+         // garbage on every F16-involving config (t_634c9605).  The CPU
+         // reference set_rows converts F32->F16 per element (compute.rs:1488).
+         let dst_f16 = dst_type == GgmlType::F16;
+-        if std::env::var_os("LLAMA_RS_T634_DBG").is_some() {
+-            eprintln!(
+-                "[t634] set_rows dst_type={dst_type:?} dst_f16={dst_f16} nc={nc} es={es} dst_row_bytes(pre)"
+-            );
+-        }
+         assert!(
+             dst_type == GgmlType::F32 || dst_type == GgmlType::F16,
+             "HIP SetRows: unsupported dst type {dst_type:?} (only F32/F16; \
+              quantized V caches are read back via get_rows, not set_rows)"
+         );
+-        let dst_row_bytes = (nc
+-            * crate::ggml_compute::ggml_type_size(dst_type)
++        let dst_row_bytes = (nc * crate::ggml_compute::ggml_type_size(dst_type)
+             / crate::ggml_compute::ggml_blck_size(dst_type) as usize)
+             as i64;
+ 
+@@ -3524,8 +3518,7 @@ impl HipBackend {
+                 dst_type == GgmlType::F32 || dst_type == GgmlType::F16,
+                 "HIP SetRows pair: unsupported dst type {dst_type:?}"
+             );
+-            let dst_row_bytes = (dst_ne[0] as usize
+-                * crate::ggml_compute::ggml_type_size(dst_type)
++            let dst_row_bytes = (dst_ne[0] as usize * crate::ggml_compute::ggml_type_size(dst_type)
+                 / crate::ggml_compute::ggml_blck_size(dst_type) as usize)
+                 as i64;
+             let (rows_base, rows_off) =
+@@ -3579,12 +3572,6 @@ impl HipBackend {
+ 
+         let side_a = gather(ctx, idx_a);
+         let side_b = gather(ctx, idx_b);
+-        if std::env::var_os("LLAMA_RS_T634_DBG").is_some() {
+-            eprintln!(
+-                "[t634] set_rows_PAIR a.f16={} b.f16={} a.rb={} b.rb={}",
+-                side_a.dst_f16, side_b.dst_f16, side_a.dst_row_bytes, side_b.dst_row_bytes
+-            );
+-        }
+ 
+         unsafe {
+             llama_rs_hip_set_rows_pair(
+@@ -4744,12 +4731,6 @@ impl HipBackend {
+             let v = ctx.get_tensor(src_v).expect("missing V");
+             let kf = (k.type_ == crate::ggml::GgmlType::F16) as i32;
+             let vf = (v.type_ == crate::ggml::GgmlType::F16) as i32;
+-            if std::env::var_os("LLAMA_RS_T634_DBG").is_some() {
+-                eprintln!(
+-                    "[t634] flash k.type={:?} v.type={:?} k_f16={} v_f16={}",
+-                    k.type_, v.type_, kf, vf
+-                );
+-            }
+             (kf, vf)
+         };
+ 

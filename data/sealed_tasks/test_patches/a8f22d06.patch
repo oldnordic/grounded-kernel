@@ -1,0 +1,19 @@
+diff --git a/src/runner.rs b/src/runner.rs
+index 2533f2d..9dfe759 100644
+--- a/src/runner.rs
++++ b/src/runner.rs
+@@ -2236,13 +2241,13 @@ mod tests {
+         assert!(super::hip_graph_replay_arch_allowed(LlmArch::Qwen2));
+         assert!(super::hip_graph_replay_arch_allowed(LlmArch::Llama));
+         assert!(super::hip_graph_replay_arch_allowed(LlmArch::Gemma4));
++        assert!(super::hip_graph_replay_arch_allowed(LlmArch::Qwen35));
+     }
+ 
+     #[cfg(feature = "hip")]
+     #[test]
+     fn hip_graph_replay_arch_allowed_denies_unverified_archs() {
+         use crate::arch::LlmArch;
+-        assert!(!super::hip_graph_replay_arch_allowed(LlmArch::Qwen35));
+         assert!(!super::hip_graph_replay_arch_allowed(LlmArch::Qwen35moe));
+         assert!(!super::hip_graph_replay_arch_allowed(LlmArch::Phi3));
+     }

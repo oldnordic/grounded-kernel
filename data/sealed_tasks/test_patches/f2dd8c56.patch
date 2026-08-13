@@ -1,0 +1,102 @@
+diff --git a/src/backend_hip.rs b/src/backend_hip.rs
+index 01a7a48..dd149a5 100644
+--- a/src/backend_hip.rs
++++ b/src/backend_hip.rs
+@@ -16812,6 +16778,97 @@ mod tests {
+         }
+     }
+ 
++    // =========================================================================
++    // B8-S4 — GPU GetRows expert-gather batch-slice regression (node 67).
++    //
++    // Reproduces the MoE router-weight gather geometry: get_rows(probs3,
++    // selected) where probs3 is [1, n_expert, n_tokens] (3D, ne02 = n_tokens)
++    // and selected is [n_expert_used, n_tokens] I32.  The gather MUST honor the
++    // (i11,i12) batch coordinates decoded from the flat ids index — src0 row =
++    // e + i11*ne01 + i12*ne01*ne02 (compute.rs:1181-1191, getrows.cu:69-72).
++    // The pre-fix kernel used src0[ids[flat]] with no batch term, so every
++    // token past token 0 read token 0's expert block -> MoE collapse.
++    // This test is the NEGATIVE CONTROL: it FAILS on the batch-ignoring kernel
++    // (token>0 rows come back wrong) and PASSES only with the ported fix.
++    // =========================================================================
++    #[test]
++    fn test_hip_backend_get_rows_f32_expert_gather_batch_slices() {
++        let nc = 1usize; // probs3 ne0 = 1 (scalar weight per expert)
++        let n_expert = 6usize; // src0 ne1
++        let n_tokens = 4usize; // src0 ne2 (batch dim) — the divergence axis
++        let n_expert_used = 3usize; // ids ne0
++
++        let make_graph = || {
++            let mut ctx = GgmlContextState::new(0, false);
++            // src0: [nc, n_expert, n_tokens] with a unique value per (expert,
++            // token) so any wrong batch-slice read is immediately visible.
++            let src0 =
++                ctx.new_tensor_3d(GgmlType::F32, nc as i64, n_expert as i64, n_tokens as i64);
++            {
++                let s0_t = ctx.get_tensor_mut(src0).unwrap();
++                let n = nc * n_expert * n_tokens;
++                s0_t.data.resize(n * 4, 0);
++                let f32s: &mut [f32] = unsafe {
++                    std::slice::from_raw_parts_mut(s0_t.data.as_mut_ptr() as *mut f32, n)
++                };
++                for tok in 0..n_tokens {
++                    for e in 0..n_expert {
++                        // value encodes (token, expert): token*10 + expert + 1.
++                        f32s[tok * n_expert + e] = (tok * 10 + e + 1) as f32;
++                    }
++                }
++            }
++            // ids: [n_expert_used, n_tokens] — a distinct top-k selection per
++            // token so the batch coordinate actually matters.
++            let ids = ctx.new_tensor_2d(GgmlType::I32, n_expert_used as i64, n_tokens as i64);
++            let sel: [[i32; 3]; 4] = [[0, 1, 2], [5, 4, 3], [2, 0, 4], [3, 3, 1]];
++            {
++                let ids_t = ctx.get_tensor_mut(ids).unwrap();
++                let n = n_expert_used * n_tokens;
++                let i32s: &mut [i32] = unsafe {
++                    std::slice::from_raw_parts_mut(ids_t.data.as_mut_ptr() as *mut i32, n)
++                };
++                for tok in 0..n_tokens {
++                    for k in 0..n_expert_used {
++                        i32s[tok * n_expert_used + k] = sel[tok][k];
++                    }
++                }
++            }
++            let out = ctx.get_rows(src0, ids);
++            let out_n = nc * n_expert_used * n_tokens;
++            ctx.get_tensor_mut(out).unwrap().data.resize(out_n * 4, 0);
++            (ctx, out, sel)
++        };
++
++        let (mut gpu_ctx, gpu_out, sel) = make_graph();
++        let hip = Box::new(HipBackend::new(0));
++        let cpu = Box::new(CpuBackend::new());
++        let mut gpu_sched = Scheduler::new(vec![hip, cpu]);
++        let mut gpu_graph = Cgraph::default_new();
++        build_forward_expand(&gpu_ctx, &mut gpu_graph, gpu_out);
++        gpu_sched.graph_compute(&mut gpu_ctx, &gpu_graph);
++        let out_n = nc * n_expert_used * n_tokens;
++        let gpu_slice: &[f32] = unsafe {
++            std::slice::from_raw_parts(
++                gpu_ctx.get_tensor(gpu_out).unwrap().data.as_ptr() as *const f32,
++                out_n,
++            )
++        };
++
++        // Expected: dst[k, tok] = src0[sel[tok][k], tok] = tok*10 + sel + 1.
++        for tok in 0..n_tokens {
++            for k in 0..n_expert_used {
++                let got = gpu_slice[tok * n_expert_used + k];
++                let want = (tok * 10 + sel[tok][k] as usize + 1) as f32;
++                assert!(
++                    got == want,
++                    "expert-gather batch-slice mismatch at tok {tok} k {k}: \
++                     got {got}, want {want} (kernel must honor i11/i12 src0 slice)"
++                );
++            }
++        }
++    }
++
+     /// Multi-step graph-replay coherence test (acceptance criterion #3).
+     ///
+     /// Decodes 64 tokens from a deterministic pseudo-prompt twice on the real

@@ -1,0 +1,48 @@
+diff --git a/src/runner.rs b/src/runner.rs
+index bbea92e..a41b3f0 100644
+--- a/src/runner.rs
++++ b/src/runner.rs
+@@ -386,6 +386,15 @@ thread_local! {
+ #[cfg(test)]
+ static PCTX_REUSE_HITS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+ 
++/// Test-only counter (hip build): counts passes that took the CPU reference
++/// executor because a pure-CPU forward was requested (n_gpu_layers==0). Lets
++/// the P1 layer-2 regression test assert an ngl=0 hip-build pass is NOT
++/// dispatched through the HIP scheduler (which corrupts decode — see
++/// t_d4904288). Compiles out of non-test builds.
++#[cfg(all(test, feature = "hip"))]
++static CPU_FORWARD_ONLY_DISPATCHES: std::sync::atomic::AtomicUsize =
++    std::sync::atomic::AtomicUsize::new(0);
++
+ fn update_cache_view_shapes(
+     ctx: &mut crate::ggml_graph::GgmlContextState,
+     caches: &[(i64, i64)],
+@@ -2881,9 +2890,26 @@ fn decode_step_pass(
+         // routes prefill to CPU; LLAMA_RS_CPU_DECODE=1 routes decode to CPU.
+         // Unset both = normal all-GPU path (byte-identical to before).
+         let is_prefill = step_tokens.len() > 1;
+-        let cpu_this_pass = (is_prefill && std::env::var_os("LLAMA_RS_CPU_PREFILL").is_some())
++        // P1 layer-2 fix (t_d4904288): a HIP-feature binary run at
++        // --n-gpu-layers 0 requests a PURE-CPU forward, but the HIP scheduler's
++        // pass1 assigns every node to backend 0 (HIP) regardless — no weight is
++        // GPU-resident (weight_store is empty at ngl=0), so the device path
++        // reads uninitialized/garbage operands and the decode collapses
++        // ('Paris ... 22222...'). The correct CPU reference executor
++        // (compute::graph_compute) is proven coherent for this exact graph
++        // (forced via LLAMA_RS_CPU_{PREFILL,DECODE}=1). Route ngl==0 there
++        // unconditionally so the hip build's CPU path matches the pure-CPU
++        // build. (n_gpu_layers()>0 is unchanged: normal all-GPU / partial
++        // offload dispatch through the scheduler.)
++        let cpu_forward_only = crate::model::n_gpu_layers() == 0;
++        let cpu_this_pass = cpu_forward_only
++            || (is_prefill && std::env::var_os("LLAMA_RS_CPU_PREFILL").is_some())
+             || (!is_prefill && std::env::var_os("LLAMA_RS_CPU_DECODE").is_some());
+         if cpu_this_pass {
++            #[cfg(all(test, feature = "hip"))]
++            if cpu_forward_only {
++                CPU_FORWARD_ONLY_DISPATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++            }
+             // Detach persistent device-resident recurrent-state buffers so the
+             // CPU backend reads the host mirror (leaf.data) rather than stale
+             // device state; the CPU pass then flags KV/state leaves

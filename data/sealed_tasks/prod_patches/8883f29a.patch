@@ -1,0 +1,473 @@
+diff --git a/src/bin/serve.rs b/src/bin/serve.rs
+index 1c216a9..932a5c9 100644
+--- a/src/bin/serve.rs
++++ b/src/bin/serve.rs
+@@ -12,7 +12,7 @@ use axum::{
+ use clap::Parser;
+ use futures::stream::StreamExt as _;
+ use memoria::{
+-    load_graph4d, EdgesHeader, FastMap, GenerationSession, GraphNode4D, NdWalkerConfig,
++    load_graph4d, EdgesHeader, FastMap, GenerationSession, GraftLog, GraphNode4D, NdWalkerConfig,
+     TemporalEdge,
+ };
+ use serde::{Deserialize, Serialize};
+@@ -97,6 +97,14 @@ struct Cli {
+     /// Maximum number of prompt tokens to prefill. Longer prompts are truncated from the left.
+     #[arg(long, default_value_t = 1024)]
+     max_prefill_tokens: usize,
++
++    /// Enable dynamic edge grafting + durable graft persistence.
++    #[arg(long)]
++    enable_grafting: bool,
++
++    /// Directory for the graft WAL. Defaults to `<graph>/graft`.
++    #[arg(long)]
++    graft_dir: Option<String>,
+ }
+ 
+ #[derive(Clone)]
+@@ -115,6 +123,8 @@ struct AppState {
+     knn_table: Option<String>,
+     prefill: bool,
+     max_prefill_tokens: usize,
++    enable_grafting: bool,
++    graft_log: Arc<GraftLog>,
+ }
+ 
+ #[derive(Serialize)]
+@@ -324,6 +334,22 @@ async fn main() -> anyhow::Result<()> {
+     // Validate debug level
+     let debug_level = cli.debug_level.clamp(1, 3);
+ 
++    // Open the graft WAL (durable dynamic-edge persistence) and replay any
++    // grafts recorded by a prior run of this process.
++    let graft_dir = cli
++        .graft_dir
++        .clone()
++        .unwrap_or_else(|| format!("{}/graft", cli.graph.trim_end_matches('/')));
++    let graft_log = GraftLog::open(&graft_dir).context("Failed to open graft WAL")?;
++    let replayed = graft_log.replay().context("Failed to replay graft WAL")?;
++    println!(
++        "  Graft persistence: {} (dir: {}, {} edge(s) replayed)",
++        if cli.enable_grafting { "enabled" } else { "disabled" },
++        graft_dir,
++        replayed.values().map(|v| v.len()).sum::<usize>()
++    );
++    let graft_log = Arc::new(graft_log);
++
+     // Create application state
+     let state = AppState {
+         graph: Arc::new(graph),
+@@ -340,6 +366,8 @@ async fn main() -> anyhow::Result<()> {
+         knn_table: cli.knn_table,
+         prefill: cli.prefill,
+         max_prefill_tokens: cli.max_prefill_tokens,
++        enable_grafting: cli.enable_grafting,
++        graft_log,
+     };
+ 
+     // Build the router with all three endpoints
+@@ -741,6 +769,8 @@ fn generate_tokens_streaming(
+     knn_table: Option<String>,
+     prefill: bool,
+     prefill_tokens: Vec<u32>,
++    enable_grafting: bool,
++    graft_log: Arc<GraftLog>,
+ ) {
+     // Find start node
+     let start_node = if let Some(&idx) = node_index.get(&start_node_id) {
+@@ -768,7 +798,7 @@ fn generate_tokens_streaming(
+         blending_bandwidth: 1.0,
+             history_depth: 4,
+             max_rank: 8,
+-            enable_dynamic_grafting: false,
++            enable_dynamic_grafting: enable_grafting,
+             grafting_threshold: 0.70,
+             grafting_initial_weight: 0.10,
+     };
+@@ -786,6 +816,15 @@ fn generate_tokens_streaming(
+         &benchmark_criteria,
+     );
+ 
++    // Attach durable graft persistence: replay prior grafts so this walker starts
++    // from the accumulated graph, and record any new grafts to the WAL.
++    if enable_grafting {
++        if let Ok(persisted) = graft_log.replay() {
++            session.walker_mut().dynamic_edges = persisted;
++        }
++        session.walker_mut().attach_graft_log(graft_log);
++    }
++
+     // Load optional KNN precompute table for O(1) fallback
+     if let Some(ref path) = knn_table {
+         if let Err(e) = session.walker_mut().load_knn_table(Path::new(path)) {
+@@ -973,7 +1012,7 @@ async fn chat_completions_handler(
+         blending_bandwidth: 1.0,
+             history_depth: 4,
+             max_rank: 8,
+-            enable_dynamic_grafting: false,
++            enable_dynamic_grafting: state.enable_grafting,
+             grafting_threshold: 0.70,
+             grafting_initial_weight: 0.10,
+     };
+@@ -991,6 +1030,15 @@ async fn chat_completions_handler(
+         &state.benchmark_criteria,
+     );
+ 
++    // Attach durable graft persistence: replay prior grafts so this walker starts
++    // from the accumulated graph, and record any new grafts to the WAL.
++    if state.enable_grafting {
++        if let Ok(persisted) = state.graft_log.replay() {
++            session.walker_mut().dynamic_edges = persisted;
++        }
++        session.walker_mut().attach_graft_log(state.graft_log.clone());
++    }
++
+     // Load optional KNN precompute table for O(1) fallback
+     if let Some(ref path) = state.knn_table {
+         if let Err(e) = session.walker_mut().load_knn_table(Path::new(path)) {
+@@ -1158,6 +1206,8 @@ async fn handle_streaming_request(
+             state.knn_table,
+             state.prefill,
+             prefill_tokens,
++            state.enable_grafting,
++            state.graft_log,
+         );
+     });
+ 
+diff --git a/src/lib.rs b/src/lib.rs
+index 2ac0fcb..9de3280 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -2,6 +2,7 @@
+ //!
+ //! HTTP + SSE API backed by graph-based text generation.
+ 
++mod graft;
+ mod graph;
+ mod manifest;
+ mod prop_store;
+@@ -14,6 +15,7 @@ mod wal;
+ mod walker;
+ mod tensor_network;
+ 
++pub use graft::*;
+ pub use graph::*;
+ pub use prop_store::*;
+ pub use spatial::*;
+diff --git a/src/storage_data_structures.rs b/src/storage_data_structures.rs
+new file mode 100644
+index 0000000..b0b826a
+--- /dev/null
++++ b/src/storage_data_structures.rs
+@@ -0,0 +1,199 @@
++use bytemuck::{Pod, Zeroable};
++
++// A wrapper struct for spatial indexing, containing the node's ID and its 3D position.
++#[derive(Clone, Copy, Debug)]
++pub struct NodePoint {
++    pub id: u32,
++    pub x: f32,
++    pub y: f32,
++    pub z: f32,
++}
++
++impl PartialEq for NodePoint {
++    fn eq(&self, other: &Self) -> bool {
++        self.id == other.id
++    }
++}
++
++impl Eq for NodePoint {}
++
++impl PartialOrd for NodePoint {
++    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
++        Some(self.cmp(other))
++    }
++}
++
++impl Ord for NodePoint {
++    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
++        self.id.cmp(&other.id)
++    }
++}
++
++#[repr(C)]
++#[derive(Clone, Copy, Debug, Pod, Zeroable)]
++pub struct NodeRec {
++    pub id: u64,
++    pub morton_code: u64, // Changed back to u64 for alignment
++    pub x: f32,
++    pub y: f32,
++    pub z: f32,
++    pub edge_off: u32,
++    pub edge_len: u32,
++    pub flags: u32,
++    // MVCC fields for Tuple-MVCC
++    pub begin_ts: u64, // Transaction timestamp when this version was created
++    pub end_ts: u64,   // Transaction timestamp when this version was superseded (0 = current)
++    // Transaction tracking fields (Phase 1: WAL-MVCC Integration)
++    pub tx_id: u64, // Transaction ID that created this version (0 = system/bootstrap)
++    pub visibility: u8, // VERSION_UNCOMMITTED(0), VERSION_COMMITTED(1), VERSION_ABORTED(2)
++    pub _padding: [u8; 7], // Padding for 8-byte alignment (Pod trait requirement)
++}
++// Size: 72 bytes (was 56 bytes, increased by 16 bytes for transaction tracking)
++
++#[repr(C)]
++#[derive(Clone, Copy, Debug, Pod, Zeroable)]
++pub struct EdgeRec {
++    pub src: u64, // Source node index
++    pub dst: u64,
++    pub w: f32, // Semantic weight
++    pub flags: u32,
++    // MVCC fields for Tuple-MVCC
++    pub begin_ts: u64, // Transaction timestamp when this version was created
++    pub end_ts: u64,   // Transaction timestamp when this version was superseded (0 = current)
++    // Transaction tracking fields (Phase 1: WAL-MVCC Integration)
++    pub tx_id: u64, // Transaction ID that created this version (0 = system/bootstrap)
++    pub visibility: u8, // VERSION_UNCOMMITTED(0), VERSION_COMMITTED(1), VERSION_ABORTED(2)
++    pub _padding: [u8; 7], // Padding for 8-byte alignment (Pod trait requirement)
++}
++// Size: 48 bytes (was 32 bytes, increased by 16 bytes for transaction tracking)
++
++pub const WAL_ENTRY_NODE_CREATE: u8 = 1;
++pub const WAL_ENTRY_EDGE_CREATE: u8 = 2;
++pub const WAL_ENTRY_NODE_DELETE: u8 = 3;
++pub const WAL_ENTRY_EDGE_DELETE: u8 = 4;
++pub const WAL_ENTRY_PROPERTY_UPDATE: u8 = 5;
++pub const WAL_ENTRY_BEGIN_TX: u8 = 6;
++pub const WAL_ENTRY_COMMIT_TX: u8 = 7;
++pub const WAL_ENTRY_ABORT_TX: u8 = 8;
++/// Grafted-edge creation (or idempotent reinforcement on replay of a duplicate
++/// (src, dst) pair). Never emitted by old writers; old WALs never contain it,
++/// so replay of pre-existing WALs is unaffected.
++pub const WAL_ENTRY_EDGE_CREATE_GRAFTED: u8 = 9;
++
++pub const NODE_FLAG_TOMBSTONE: u32 = 0x1;
++pub const EDGE_FLAG_TOMBSTONE: u32 = 0x1;
++
++// Version visibility states for transaction tracking
++pub const VERSION_UNCOMMITTED: u8 = 0; // Created by active transaction, invisible to others
++pub const VERSION_COMMITTED: u8 = 1; // Committed, visible to snapshots >= commit_ts
++pub const VERSION_ABORTED: u8 = 2; // Rolled back, should be GC'd
++
++/// Fixed-size record for CFG block metadata (176 bytes for string storage)
++/// Stores terminator type and location info for each block
++#[repr(C)]
++#[derive(Clone, Copy, Debug, Pod, Zeroable)]
++pub struct MetadataRec {
++    /// Null-terminated string for block kind (max 31 bytes + null)
++    pub block_kind: [u8; 32],
++    /// Null-terminated string for terminator type (max 63 bytes + null)
++    pub terminator: [u8; 64],
++    pub byte_start: u64,
++    pub byte_end: u64,
++    pub start_line: u64,
++    pub start_col: u64,
++    pub end_line: u64,
++    pub end_col: u64,
++    pub _padding: [u8; 32],
++}
++
++impl MetadataRec {
++    pub const SIZE: usize = 176; // 32 + 64 + 6*8 + 32 = 176 bytes
++
++    /// Create from string values
++    #[rustfmt::skip]
++    #[allow(clippy::too_many_arguments, reason = "constructor maps all MetadataRec fields directly from CFG block metadata")]
++    pub fn from_strings(
++        block_kind: &str,
++        terminator: &str,
++        byte_start: u64,
++        byte_end: u64,
++        start_line: u64,
++        start_col: u64,
++        end_line: u64,
++        end_col: u64,
++    ) -> Self {
++        let mut rec = Self {
++            block_kind: [0u8; 32],
++            terminator: [0u8; 64],
++            byte_start,
++            byte_end,
++            start_line,
++            start_col,
++            end_line,
++            end_col,
++            _padding: [0u8; 32],
++        };
++
++        // Copy block_kind (truncate if needed) - already zero-initialized
++        let kind_bytes = block_kind.as_bytes();
++        let len = kind_bytes.len().min(31);
++        if len > 0 {
++            rec.block_kind[..len].copy_from_slice(&kind_bytes[..len]);
++        }
++        // block_kind[len..] is already 0 from initialization
++
++        // Copy terminator (truncate if needed) - already zero-initialized
++        let term_bytes = terminator.as_bytes();
++        let len = term_bytes.len().min(63);
++        if len > 0 {
++            rec.terminator[..len].copy_from_slice(&term_bytes[..len]);
++        }
++        // terminator[len..] is already 0 from initialization
++
++        rec
++    }
++
++    /// Get block kind as string
++    pub fn get_block_kind(&self) -> String {
++        let null_pos = self.block_kind.iter().position(|&b| b == 0).unwrap_or(32);
++        String::from_utf8_lossy(&self.block_kind[..null_pos]).to_string()
++    }
++
++    /// Get terminator as string
++    pub fn get_terminator(&self) -> String {
++        let null_pos = self.terminator.iter().position(|&b| b == 0).unwrap_or(64);
++        String::from_utf8_lossy(&self.terminator[..null_pos]).to_string()
++    }
++}
++
++impl Default for MetadataRec {
++    fn default() -> Self {
++        Self {
++            block_kind: [0u8; 32],
++            terminator: [0u8; 64],
++            byte_start: 0,
++            byte_end: 0,
++            start_line: 0,
++            start_col: 0,
++            end_line: 0,
++            end_col: 0,
++            _padding: [0u8; 32],
++        }
++    }
++}
++
++#[repr(C)]
++#[derive(Clone, Copy, Debug, Pod, Zeroable)]
++pub struct WalEntry {
++    pub timestamp: u64,    // 8 bytes - Epoch when entry was created
++    pub node_id: u64,      // 8 bytes - Node ID for node operations
++    pub edge_dst: u64,     // 8 bytes - Edge destination for edge operations
++    pub x: f32,            // 4 bytes - X coordinate
++    pub y: f32,            // 4 bytes - Y coordinate
++    pub z: f32,            // 4 bytes - Z coordinate
++    pub edge_w: f32,       // 4 bytes - Edge weight
++    pub entry_type: u8,    // 1 byte - Entry type (NODE_CREATE, BEGIN_TX, etc.)
++    pub _padding: [u8; 7], // 7 bytes - Padding for alignment
++    pub tx_id: u64,        // 8 bytes - Transaction ID (0 = auto-commit)
++    pub lsn: u64,          // 8 bytes - Log Sequence Number
++}
+diff --git a/src/walker.rs b/src/walker.rs
+index c956b07..d27d3ac 100644
+--- a/src/walker.rs
++++ b/src/walker.rs
+@@ -20,10 +20,12 @@
+ //!   high-frequency nodes (",", "the", ...). Successors are stored sorted by weight,
+ //!   so the prefix is the highest-probability mass.
+ 
++use crate::graft::{GraftLog, ETA_STRUCT, GAMMA_DECAY, THETA_EVICTION, W_MAX};
+ use crate::graph::{FastMap, FastSet, GraphNode4D, TemporalEdge};
+ use crate::tensor_network::{CpTensorNode, FactorVector, PortId};
+ use glam::FloatExt;
+ use std::collections::{HashMap, VecDeque};
++use std::sync::Arc;
+ 
+ #[cfg(target_arch = "x86_64")]
+ use std::arch::x86_64::*;
+@@ -100,6 +102,9 @@ pub struct NdWalker {
+     pub context_tensor: CpTensorNode,
+     pub node_tensors: HashMap<u32, CpTensorNode>,
+     pub dynamic_edges: FastMap<u32, Vec<TemporalEdge>>,
++    /// Durable graft log. When attached, new grafts are appended to its WAL and
++    /// plasticity reinforcement/pruning updates its metrics. `None` = RAM-only.
++    graft_log: Option<Arc<GraftLog>>,
+ }
+ 
+ impl NdWalker {
+@@ -148,6 +153,52 @@ impl NdWalker {
+             },
+             node_tensors: build_node_tensors(graph, config.history_depth),
+             dynamic_edges: FastMap::default(),
++            graft_log: None,
++        }
++    }
++
++    /// Attach a durable graft log. Subsequent grafts are appended to its WAL and
++    /// plasticity reinforcement/pruning updates its metrics.
++    pub fn attach_graft_log(&mut self, log: Arc<GraftLog>) {
++        self.graft_log = Some(log);
++    }
++
++    /// Reinforce a just-traversed grafted edge `src -> dst` toward `W_MAX`, decay its
++    /// untraversed grafted siblings by `GAMMA_DECAY`, and prune (+ tombstone) any
++    /// sibling that falls below `THETA_EVICTION`. No-op if `src -> dst` isn't a
++    /// grafted edge — harvested successors are never touched here.
++    fn apply_graft_plasticity(&mut self, src: u32, dst: u32) {
++        let Some(edges) = self.dynamic_edges.get_mut(&src) else {
++            return;
++        };
++        if !edges.iter().any(|e| e.dst == dst) {
++            return;
++        }
++
++        let mut to_prune = Vec::new();
++        for edge in edges.iter_mut() {
++            if edge.dst == dst {
++                edge.weight += ETA_STRUCT * (W_MAX - edge.weight);
++            } else {
++                edge.weight *= 1.0 - GAMMA_DECAY;
++                if edge.weight < THETA_EVICTION {
++                    to_prune.push(edge.dst);
++                }
++            }
++        }
++        if !to_prune.is_empty() {
++            edges.retain(|e| !to_prune.contains(&e.dst));
++        }
++
++        if let Some(log) = &self.graft_log {
++            log.record_reinforce();
++            for pruned_dst in &to_prune {
++                if let Err(e) = log.record_prune(src, *pruned_dst) {
++                    eprintln!("graft prune persistence failed: {e}");
++                } else {
++                    println!("[graft] pruned edge {src} -> {pruned_dst} (tombstoned)");
++                }
++            }
+         }
+     }
+     /// Load a precomputed KNN table from a flat binary file (n_nodes × k × u32 LE).
+@@ -407,6 +458,20 @@ impl NdWalker {
+                             begin_ts: 0,
+                             end_ts: 0,
+                         });
++                    if let Some(log) = &self.graft_log {
++                        if let Err(e) = log.record_graft(
++                            self.current_node,
++                            next_id,
++                            self.config.grafting_initial_weight,
++                        ) {
++                            eprintln!("graft persistence failed: {e}");
++                        } else {
++                            println!(
++                                "[graft] created edge {} -> {} (weight={:.3})",
++                                self.current_node, next_id, self.config.grafting_initial_weight
++                            );
++                        }
++                    }
+                 }
+             }
+         }
+@@ -657,6 +722,9 @@ impl NdWalker {
+         node_index: &FastMap<u32, usize>,
+         next_id: u32,
+     ) {
++        if self.config.enable_dynamic_grafting {
++            self.apply_graft_plasticity(self.current_node, next_id);
++        }
+         self.previous_node = Some(self.current_node);
+         self.current_node = next_id;
+         self.time_step += 1;

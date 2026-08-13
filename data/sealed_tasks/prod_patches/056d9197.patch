@@ -1,0 +1,31 @@
+diff --git a/src/runner.rs b/src/runner.rs
+index 9594869..6719bc3 100644
+--- a/src/runner.rs
++++ b/src/runner.rs
+@@ -2569,6 +2569,26 @@ pub fn decode_step(
+         "decode_step called with empty step_tokens"
+     );
+ 
++    // Sequence-start invalidation of the single-slot decode graph caches.
++    // `step == 0` is always the first pass of a new sequence (prefill-shaped,
++    // and never itself cacheable — `can_cache` requires a single-token step).
++    // The thread-local GRAPH_CACHE / DECODE_CTX_CACHE otherwise survive across
++    // sequences: prompt N's captured decode `graph_exec` and activation
++    // buffers (device pointers into prompt N's arena) would be fast-replayed
++    // against prompt N+1 on a matching graph-shape uid, and the captured H2D
++    // memcpy nodes write to prompt N's now-freed device arena -> hipMemcpy H2D
++    // (pinned) hipErrorInvalidValue at backend_hip.rs:5902 (t_abd86991). The
++    // CLI runner already resets at each request boundary (main.rs); doing it
++    // here makes every `decode_step` caller (harnesses, tests, spikes) safe by
++    // construction and is idempotent with that reset. n_past > 0 on step 0
++    // (prefix-reuse resume) is fine: the reused KV slots are untouched, only
++    // the decode-graph scratch caches are cleared before the first decode step
++    // recaptures them.
++    #[cfg(feature = "hip")]
++    if step == 0 {
++        reset_decode_graph_caches();
++    }
++
+     let __pt = std::env::var_os("LLAMA_RS_PHASE_TIMING").is_some();
+     let __t0 = std::time::Instant::now();
+     let mut total_compute_us: u128 = 0;

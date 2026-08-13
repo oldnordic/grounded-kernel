@@ -1,0 +1,92 @@
+diff --git a/src/backend_hip.rs b/src/backend_hip.rs
+index 7b783a7..d8bfc84 100644
+--- a/src/backend_hip.rs
++++ b/src/backend_hip.rs
+@@ -14418,6 +14484,87 @@ impl Backend for HipBackend {
+ mod tests {
+     use super::*;
+     use crate::backend::CpuBackend;
++
++    // ====================================================================
++    // t_667aeca0: pinned-pool capture hazard — under HIP graph capture the
++    // H2D path must NEVER stage through the pinned pool, because a captured
++    // memcpy node bakes the host source pointer and replays it after the
++    // pooled buffer has been recycled.
++
++    /// Under capture, every size — including sizes at/above the pinned
++    /// staging threshold — must take the direct async path that reads the
++    /// caller's stable host buffer.  Before the fix, sizes >=
++    /// PINNED_MIN_BYTES took the pooled pinned branch, baking a recycled
++    /// pool pointer into the captured graph (silent replay corruption).
++    #[test]
++    fn h2d_copy_plan_capture_never_uses_pinned_pool() {
++        let sizes = [
++            1usize,
++            PINNED_MIN_BYTES - 1,
++            PINNED_MIN_BYTES,
++            PINNED_MIN_BYTES + 1,
++            1024 * 1024,
++            256 * 1024 * 1024,
++        ];
++        for &len in &sizes {
++            assert_eq!(
++                h2d_copy_plan(len, true),
++                H2dCopyPlan::DirectAsync,
++                "capture-mode copy of {len} bytes must bypass the pinned pool"
++            );
++        }
++    }
++
++    /// Outside capture the plan is unchanged from the historical behavior:
++    /// small copies go direct (sync hipMemcpy), large copies stage through
++    /// the pinned pool.
++    #[test]
++    fn h2d_copy_plan_non_capture_threshold() {
++        assert_eq!(h2d_copy_plan(1, false), H2dCopyPlan::DirectSync);
++        assert_eq!(
++            h2d_copy_plan(PINNED_MIN_BYTES - 1, false),
++            H2dCopyPlan::DirectSync
++        );
++        assert_eq!(
++            h2d_copy_plan(PINNED_MIN_BYTES, false),
++            H2dCopyPlan::PinnedStage
++        );
++        assert_eq!(
++            h2d_copy_plan(PINNED_MIN_BYTES + 1, false),
++            H2dCopyPlan::PinnedStage
++        );
++    }
++
++    /// Lifetime/invariant assertion: the pool is only reachable through the
++    /// PinnedStage plan, and the PinnedStage plan is unreachable under
++    /// capture.  Exhaustively: for every (len, capturing) pair, the plan is
++    /// PinnedStage only when NOT capturing — so a captured graph can never
++    /// reference pool-managed pinned memory.
++    #[test]
++    fn h2d_copy_plan_pinned_stage_implies_not_capturing() {
++        let sizes = [
++            0usize,
++            1,
++            PINNED_MIN_BYTES / 2,
++            PINNED_MIN_BYTES - 1,
++            PINNED_MIN_BYTES,
++            PINNED_MIN_BYTES * 2,
++            usize::MAX / 2,
++        ];
++        for &len in &sizes {
++            for capturing in [false, true] {
++                let plan = h2d_copy_plan(len, capturing);
++                if plan == H2dCopyPlan::PinnedStage {
++                    assert!(
++                        !capturing,
++                        "PinnedStage selected under capture for len={len}: \
++                         replayed graph would reference recycled pool memory"
++                    );
++                }
++            }
++        }
++    }
++
+     use crate::ggml::GgmlType;
+     use crate::ggml_compute::ggml_nbytes;
+     use crate::ggml_graph::{build_forward_expand, Cgraph, GgmlContextState};

@@ -1,0 +1,127 @@
+diff --git a/src/backend_hip.rs b/src/backend_hip.rs
+index a040d0b..4ca71a3 100644
+--- a/src/backend_hip.rs
++++ b/src/backend_hip.rs
+@@ -9342,13 +9342,14 @@ mod tests {
+             0,
+         );
+         src1.set_tensor(activations, 0);
++        let k = (weights.len() / n) * QK_K;
+         unsafe {
+             llama_rs_hip_mul_mat_vec_q6_k_q8_k_act(
+                 src0.base() as *const c_void,
+                 src1.base() as *const u8,
+                 dst.base() as *mut f32,
+                 n as i32,
+-                QK_K as i32,
++                k as i32,
+                 backend.stream,
+             );
+         }
+@@ -9398,13 +9399,14 @@ mod tests {
+             0,
+         );
+         src1.set_tensor(activations, 0);
++        let k = (weights.len() / n) * QK_K;
+         unsafe {
+             llama_rs_hip_mul_mat_vec_q6_k_q8_k_act_opt(
+                 src0.base() as *const c_void,
+                 src1.base() as *const u8,
+                 dst.base() as *mut f32,
+                 n as i32,
+-                QK_K as i32,
++                k as i32,
+                 backend.stream,
+             );
+         }
+@@ -9640,6 +9642,90 @@ mod tests {
+         }
+     }
+ 
++    /// Deterministic Q6_K weight set of nrows rows x nb superblocks per row,
++    /// same fill style as the small opt-kernel tests (block index folded in so
++    /// superblocks within a row differ from each other).  The block scale d is
++    /// scaled by `d_scale` so each caller can keep its absolute tolerance
++    /// meaningful at k = 4096:
++    ///   - CPU-oracle test (1e-2 absolute): d_scale = 0.01 -> outputs O(10),
++    ///     i.e. a sub-1e-3 relative gate.
++    ///   - non-opt comparison (1e-5 absolute): d_scale = 5e-6 -> max |output|
++    ///     ~10 (measured 1033 at d_scale = 5e-4), the magnitude band the
++    ///     repo's 1e-5 gate was calibrated on; the two kernels' float
++    ///     reduction orders drift ~2 ulp (~3e-7 relative), so O(100)+ outputs
++    ///     would trip 1e-5 absolute on noise, not numerics.
++    fn build_test_q6_blocks_sized(nrows: usize, nb: usize, d_scale: f32) -> Vec<BlockQ6K> {
++        (0..nrows * nb)
++            .map(|i| {
++                let r = i / nb;
++                let mut b = BlockQ6K::default();
++                b.d = fp32_to_fp16(d_scale * (1.0 + 0.1 * ((r % 97) as f32)));
++                for j in 0..QK_K / 2 {
++                    b.ql[j] = (((r + 1) * 7 * (j + 1) + 3 + i) % 256) as u8;
++                }
++                for j in 0..QK_K / 4 {
++                    b.qh[j] = (((r + 1) * 5 * (j + 1) + 1 + i) % 256) as u8;
++                }
++                for j in 0..QK_K / 16 {
++                    b.scales[j] = (((r + j + i) % 31) + 1) as i8;
++                }
++                b
++            })
++            .collect()
++    }
++
++    /// Story 3: opt vs non-opt at the ornith-9B output-head dimensions
++    /// (n = 248320, k = 4096 -> nb = 16 superblocks/row, the case where the
++    /// original `for (ib = tid; ib < nb; ib += 32)` stride loop leaves half
++    /// of the wave32 idle).  Same 1e-5 gate as the small test.
++    #[test]
++    fn test_hip_q6_k_q8_k_act_opt_matches_non_opt_output_head() {
++        const NROWS: usize = 248320;
++        const NB: usize = 16;
++        let q6_blocks = build_test_q6_blocks_sized(NROWS, NB, 5e-6);
++        let input_f32: Vec<f32> = (0..(NB * QK_K))
++            .map(|i| ((i as f32) * 0.037).sin() * ((i % 11) as f32) * 0.5)
++            .collect();
++        let gpu_q8 = gpu_q8_k_activation_bytes(&input_f32);
++
++        let non_opt = gpu_mul_mat_vec_q6_k_q8_k_act(&q6_blocks, &gpu_q8, NROWS);
++        let opt = gpu_mul_mat_vec_q6_k_q8_k_act_opt(&q6_blocks, &gpu_q8, NROWS);
++
++        for (i, (&g, &e)) in opt.iter().zip(non_opt.iter()).enumerate() {
++            let diff = (g - e).abs();
++            assert!(
++                diff < 1e-5,
++                "q6_k opt vs non-opt output-head mismatch at row {i}: opt={g}, non_opt={e}, diff={diff}"
++            );
++        }
++    }
++
++    /// Story 3: opt vs CPU oracle at the ornith-9B output-head dimensions.
++    /// Same 1e-2 gate as the small test.
++    #[test]
++    fn test_hip_q6_k_q8_k_act_opt_matches_cpu_oracle_output_head() {
++        const NROWS: usize = 248320;
++        const NB: usize = 16;
++        let q6_blocks = build_test_q6_blocks_sized(NROWS, NB, 0.01);
++        let input_f32: Vec<f32> = (0..(NB * QK_K))
++            .map(|i| ((i as f32) * 0.037).sin() * ((i % 11) as f32) * 0.5)
++            .collect();
++        let gpu_q8 = gpu_q8_k_activation_bytes(&input_f32);
++
++        let gpu_opt = gpu_mul_mat_vec_q6_k_q8_k_act_opt(&q6_blocks, &gpu_q8, NROWS);
++
++        let mut expected = vec![0.0f32; NROWS];
++        let q8_inputs = crate::kquants::quantize_to_q8_k(&input_f32);
++        crate::kquants::mul_mat_q6_k_q8_k(&mut expected, &q6_blocks, &q8_inputs, NROWS, 1);
++
++        for (i, (&g, &e)) in gpu_opt.iter().zip(expected.iter()).enumerate() {
++            assert!(
++                (g - e).abs() < 1e-2,
++                "q6_k opt vs CPU oracle output-head [{i}] got {g} expected {e}"
++            );
++        }
++    }
++
+     /// Build a deterministic Q4_K weight row set matching the Q6 test shape.
+     fn build_test_q4_k_blocks(nrows: usize) -> Vec<BlockQ4K> {
+         (0..nrows)

@@ -1,0 +1,111 @@
+diff --git a/src/runner.rs b/src/runner.rs
+index 07b64c0..9bfd510 100644
+--- a/src/runner.rs
++++ b/src/runner.rs
+@@ -2692,4 +2703,106 @@ mod tests {
+         // Assert step 2 outputs match!
+         assert_eq!(res_rebuild_step2.token, res_cached_step2.token);
+     }
++
++    #[cfg(feature = "hip")]
++    #[test]
++    fn test_persistent_context_reuse_refills_logits_hip() {
++        // Regression test (batch-3 Story 3 review): decode_step_pass moves the
++        // logits tensor's host data out of the context for the sampler.  Under
++        // LLAMA_RS_PERSISTENT_CTX that context is cached and REUSED by the next
++        // pass, and the HIP D2H writeback clamps to the destination Vec length
++        // — an emptied logits Vec is never refilled, so a HIP-offloaded reused
++        // context handed the sampler an empty buffer (read via from_raw_parts,
++        // i.e. UB, not a clean panic).  The fix keeps the logits mirror intact
++        // in the cached context (the sampler gets a clone in that config).
++        // This test drives the HIP scheduler (decode_step_pass routes through
++        // HIP_SCHEDULER with default n_gpu_layers) and asserts the reused
++        // pass's logits buffer is refilled and byte-identical to a fresh-build
++        // run.
++        let mut model = make_test_model(2, 4, 256);
++        // Deterministic non-zero embeddings so the logits carry real content
++        // (the layer weights stay Layer::default()).
++        {
++            let te = model.tok_embd.as_mut().unwrap();
++            let n = 256 * 256;
++            let mut v = vec![0u8; n * 4];
++            for (i, chunk) in v.chunks_exact_mut(4).enumerate() {
++                let f = ((i % 251) as f32 - 125.0) * 0.007;
++                chunk.copy_from_slice(&f.to_le_bytes());
++            }
++            te.data = v;
++        }
++        let n_vocab = 256usize;
++        let logits_bytes = n_vocab * std::mem::size_of::<f32>();
++
++        let run = |persistent: bool| -> Vec<Vec<u8>> {
++            let mut kv_data = vec![KvSlot::default(); 2];
++            let mut conv_data = Vec::new();
++            let mut weight_store = Vec::new();
++            let mut logits_per_step = Vec::new();
++            let prompt = [1i32, 2, 3];
++            let steps: [(i32, i64); 3] = [(1, 0), (5, 3), (7, 4)];
++            for (step, (tok, n_past)) in steps.iter().enumerate() {
++                let (tokens, seq_ids): (Vec<i32>, Vec<i32>) = if step == 0 {
++                    (prompt.to_vec(), vec![0, 0, 0])
++                } else {
++                    (vec![*tok], vec![0])
++                };
++                if persistent && step > 0 {
++                    std::env::set_var("LLAMA_RS_PERSISTENT_CTX", "1");
++                } else {
++                    std::env::remove_var("LLAMA_RS_PERSISTENT_CTX");
++                }
++                let (_us, output) = super::decode_step_pass(
++                    &model,
++                    &tokens,
++                    &seq_ids,
++                    *n_past,
++                    128,
++                    crate::ggml::GgmlType::F32,
++                    crate::ggml::GgmlType::F32,
++                    n_vocab,
++                    model.tok_embd.as_ref().unwrap(),
++                    crate::ggml::GgmlType::F32,
++                    256 * 4,
++                    256,
++                    &mut kv_data,
++                    &mut conv_data,
++                    &mut weight_store,
++                    None,
++                    true,
++                );
++                let output = output.expect("every pass here needs logits");
++                assert_eq!(output.logits_n_out, 1, "single output row per pass");
++                logits_per_step.push(output.logits_data);
++            }
++            logits_per_step
++        };
++
++        let rebuild_logits = run(false);
++        let cached_logits = run(true);
++        std::env::remove_var("LLAMA_RS_PERSISTENT_CTX");
++        super::DECODE_CTX_CACHE.with(|c| *c.borrow_mut() = None);
++
++        for (step, (rebuilt, cached)) in rebuild_logits
++            .iter()
++            .zip(cached_logits.iter())
++            .enumerate()
++        {
++            assert_eq!(
++                cached.len(),
++                logits_bytes,
++                "step {step}: reused-context logits buffer was not refilled"
++            );
++            assert_eq!(
++                rebuilt.len(),
++                logits_bytes,
++                "step {step}: fresh-build logits buffer has unexpected size"
++            );
++            assert_eq!(
++                cached, rebuilt,
++                "step {step}: persistent-context reuse must produce byte-identical logits"
++            );
++        }
++    }
+ }

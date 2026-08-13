@@ -1,0 +1,44 @@
+diff --git a/src/turboquant.rs b/src/turboquant.rs
+index 11ba7c1..63fa795 100644
+--- a/src/turboquant.rs
++++ b/src/turboquant.rs
+@@ -603,6 +603,11 @@ pub enum KvQuantMode {
+     /// V-only TurboQuant: K stays F16, V becomes Turbo3_0. Coherent by
+     /// construction; ~1.64x KV VRAM vs FP16 (design §6).
+     VOnly,
++    /// V-only TurboQuant at 4 bits: K stays F16, V becomes Turbo4_0. The
++    /// higher-precision V point (TQ-W4) measured against the W3 3-bit
++    /// quality NO-GO. Reuses the landed Turbo4_0 storage + set_rows/get_rows
++    /// kernel arms (W1/W3) — pure wiring.
++    VOnly4,
+ }
+ 
+ impl KvQuantMode {
+@@ -613,6 +618,7 @@ impl KvQuantMode {
+         match value.to_ascii_lowercase().as_str() {
+             "off" | "none" | "" => Some(KvQuantMode::Off),
+             "v-only" | "v_only" | "vonly" => Some(KvQuantMode::VOnly),
++            "v-only-4" | "v_only_4" | "vonly4" | "v-only4" => Some(KvQuantMode::VOnly4),
+             _ => None,
+         }
+     }
+@@ -624,8 +630,9 @@ impl KvQuantMode {
+     /// passes `std::env::var(...).ok()` for `env`.
+     pub fn resolve(flag: Option<&str>, env: Option<&str>) -> Result<KvQuantMode, String> {
+         if let Some(v) = flag {
+-            return KvQuantMode::parse(v)
+-                .ok_or_else(|| format!("--kv-quant must be one of off, v-only (got {v})"));
++            return KvQuantMode::parse(v).ok_or_else(|| {
++                format!("--kv-quant must be one of off, v-only, v-only-4 (got {v})")
++            });
+         }
+         if let Some(e) = env {
+             let truthy = matches!(e.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on");
+@@ -645,6 +652,7 @@ impl KvQuantMode {
+         match self {
+             KvQuantMode::Off => (type_k, type_v),
+             KvQuantMode::VOnly => (GgmlType::F16, GgmlType::Turbo3_0),
++            KvQuantMode::VOnly4 => (GgmlType::F16, GgmlType::Turbo4_0),
+         }
+     }
+ }

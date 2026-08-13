@@ -1,0 +1,28 @@
+diff --git a/src/expert_residency.rs b/src/expert_residency.rs
+index 9ec3d23..68e5e89 100644
+--- a/src/expert_residency.rs
++++ b/src/expert_residency.rs
+@@ -939,6 +939,7 @@ mod hip {
+ 
+         #[test]
+         fn registered_expert_exposes_host_len_and_ptr() {
++            let _guard = crate::test_sync::guard();
+             cache().reset();
+             let n = 16;
+             let k = 32;
+@@ -975,6 +976,7 @@ mod hip {
+ 
+         #[test]
+         fn pinned_ram_fallback_keeps_host_valid() {
++            let _guard = crate::test_sync::guard();
+             cache().reset();
+             INJECT_PINNED_FAIL.store(true, Ordering::Relaxed);
+             let n = 16;
+@@ -1008,6 +1010,7 @@ mod hip {
+ 
+         #[test]
+         fn reset_clears_all_state_no_leak() {
++            let _guard = crate::test_sync::guard();
+             cache().reset();
+             let n = 16;
+             let k = 32;

@@ -1,0 +1,42 @@
+diff --git a/src/training.rs b/src/training.rs
+index a3ce0c6..898ff68 100644
+--- a/src/training.rs
++++ b/src/training.rs
+@@ -661,6 +661,25 @@ fn contrastive_magnitudes(candidates: &[(u32, f32)], correct: u32) -> Vec<Candid
+ /// magnitude) pairs are kept intact but reassigned to shuffled candidates
+ /// (Fisher-Yates over the run-seeded RNG, deterministic) — the reward loop
+ /// runs identically while the candidate↔target signal is destroyed.
++/// M2.8 placebo helper (M2_8_SPEC.md §2): Fisher-Yates over the candidate
++/// ids ONLY — each (target, magnitude) pair is kept intact but reassigned to
++/// a shuffled candidate. Swapping whole `CandidateReward` structs instead
++/// would permute application order while preserving the candidate↔target
++/// pairing, i.e. the placebo would silently deliver the full contrastive
++/// signal (M2.8 instrument defect found 2026-08-12: SHUFFLE came out at
++/// 0.0870, tracking the learning arms instead of A0, because the first
++/// implementation did exactly that).
++fn placebo_reassign_candidates(rewards: &mut [CandidateReward], rng: &mut StdRng) {
++    let mut ids: Vec<u32> = rewards.iter().map(|r| r.candidate).collect();
++    for i in (1..ids.len()).rev() {
++        let j = rng.random_range(0..=i);
++        ids.swap(i, j);
++    }
++    for (reward, id) in rewards.iter_mut().zip(ids) {
++        reward.candidate = id;
++    }
++}
++
+ fn apply_contrastive_update(
+     walker: &mut NdWalker,
+     working: &mut [GraphNode4D],
+@@ -672,10 +691,7 @@ fn apply_contrastive_update(
+ ) {
+     let mut rewards = contrastive_magnitudes(walker.last_candidates(), correct);
+     if let Some(rng) = placebo_rng {
+-        for i in (1..rewards.len()).rev() {
+-            let j = rng.random_range(0..=i);
+-            rewards.swap(i, j);
+-        }
++        placebo_reassign_candidates(&mut rewards, rng);
+     }
+     // M2.7: projection-update inputs come from the pre-update scoring
+     // snapshot, the same freeze-the-state rule as the reward magnitudes.

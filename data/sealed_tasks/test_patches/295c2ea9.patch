@@ -1,0 +1,80 @@
+diff --git a/src/ggml_graph.rs b/src/ggml_graph.rs
+index e6ee8d1..7f08d84 100644
+--- a/src/ggml_graph.rs
++++ b/src/ggml_graph.rs
+@@ -2559,6 +2588,75 @@ mod tests {
+         assert_eq!(ctx.get_tensor(idx).unwrap().data, data);
+     }
+ 
++    #[test]
++    fn test_tensor_by_name_finds_named_leaf() {
++        let mut ctx = GgmlContextState::new(1024, false);
++        let idx = ctx.new_tensor_1d(GgmlType::F32, 4);
++        ctx.set_name(idx, "layer_output_3");
++        assert_eq!(
++            ctx.tensor_by_name("layer_output_3").unwrap().name,
++            "layer_output_3"
++        );
++        assert!(ctx.tensor_by_name("layer_output_4").is_none());
++    }
++
++    #[test]
++    fn test_tensor_by_name_last_match_wins() {
++        // Mirrors ggml_get_tensor's linear-scan semantics: a later leaf with
++        // the same name shadows an earlier one.
++        let mut ctx = GgmlContextState::new(1024, false);
++        let first = ctx.new_tensor_1d(GgmlType::F32, 1);
++        ctx.set_name(first, "dup");
++        let second = ctx.new_tensor_1d(GgmlType::F32, 1);
++        ctx.set_name(second, "dup");
++        let found = ctx.tensor_by_name("dup").unwrap();
++        assert_eq!(
++            found as *const _,
++            ctx.get_tensor(second).unwrap() as *const _
++        );
++    }
++
++    #[test]
++    fn test_layer_output_reads_computed_residual_stream() {
++        // Simulates what the model builders now do at the end of every
++        // layer loop: name the residual-sum tensor `layer_output_{il}`,
++        // then read it back after graph_compute as the h_t capture tap.
++        let mut ctx = GgmlContextState::new(1024 * 1024, false);
++        let a = ctx.weight_tensor("a", &[4], GgmlType::F32, &[0u8; 16]);
++        let b = ctx.weight_tensor("b", &[4], GgmlType::F32, &[0u8; 16]);
++        {
++            let at = ctx.get_tensor_mut(a).unwrap();
++            let f: &mut [f32] =
++                unsafe { std::slice::from_raw_parts_mut(at.data.as_mut_ptr() as *mut f32, 4) };
++            f.copy_from_slice(&[1.0, 2.0, 3.0, 4.0]);
++        }
++        {
++            let bt = ctx.get_tensor_mut(b).unwrap();
++            let f: &mut [f32] =
++                unsafe { std::slice::from_raw_parts_mut(bt.data.as_mut_ptr() as *mut f32, 4) };
++            f.copy_from_slice(&[10.0, 20.0, 30.0, 40.0]);
++        }
++        let sum = ctx.add(a, b);
++        ctx.set_name(sum, "layer_output_0");
++
++        // This executor pre-allocates every non-view tensor's buffer at
++        // creation (no_alloc=false), so the tap reads zeros pre-compute
++        // rather than None — unlike ggml's real backend-scheduler, where
++        // intermediate node buffers are unallocated until scheduled.
++        assert_eq!(ctx.layer_output(0).unwrap(), &[0.0, 0.0, 0.0, 0.0]);
++
++        let mut cgraph = Cgraph::new(64);
++        build_forward_expand(&ctx, &mut cgraph, sum);
++        crate::compute::graph_compute(&mut ctx, &cgraph);
++
++        let out = ctx.layer_output(0).expect("layer_output_0 computed");
++        assert_eq!(out, &[11.0, 22.0, 33.0, 44.0]);
++        assert!(
++            ctx.layer_output(1).is_none(),
++            "out-of-range layer must be None"
++        );
++    }
++
+     #[test]
+     fn test_new_tensor_1d() {
+         let mut ctx = GgmlContextState::new(1024, false);

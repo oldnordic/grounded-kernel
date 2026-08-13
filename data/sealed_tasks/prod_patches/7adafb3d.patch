@@ -1,0 +1,392 @@
+diff --git a/src/bin/import_json.rs b/src/bin/import_json.rs
+new file mode 100644
+index 0000000..84b3a89
+--- /dev/null
++++ b/src/bin/import_json.rs
+@@ -0,0 +1,28 @@
++use anyhow::{Context, Result};
++use std::path::Path;
++use clap::Parser;
++
++#[derive(Parser)]
++struct Args {
++    #[arg(short, long)]
++    json: String,
++    #[arg(short, long)]
++    output: String,
++}
++
++fn main() -> Result<()> {
++    let args = Args::parse();
++    let file = std::fs::File::open(&args.json)
++        .with_context(|| format!("Failed to open json file: {}", args.json))?;
++    let reader = std::io::BufReader::new(file);
++    let nodes: Vec<memoria::GraphNode4D> = serde_json::from_reader(reader)
++        .context("Failed to parse GraphNode4D list from JSON")?;
++
++    println!("Loaded {} nodes from JSON", nodes.len());
++
++    let out_path = Path::new(&args.output);
++    std::fs::create_dir_all(out_path)?;
++    memoria::save_graph4d(&nodes, out_path)?;
++    println!("Graph4D database written successfully to {}", args.output);
++    Ok(())
++}
+diff --git a/src/bin/knn_precompute.rs b/src/bin/knn_precompute.rs
+new file mode 100644
+index 0000000..b236c22
+--- /dev/null
++++ b/src/bin/knn_precompute.rs
+@@ -0,0 +1,245 @@
++//! Precompute KNN table for NdWalker.
++//!
++//! For every node, finds k nearest neighbors in feature space and writes a flat binary
++//! file `[k: u32 LE][n: u32 LE][n × k × u32 LE]`. NdWalker loads this for O(1) KNN
++//! lookup at generation time, replacing the O(N) TurboVec scan.
++//!
++//! Usage:
++//!   knn_precompute --graph <path> --output <path> [--k 20] [--feat-dim 32] [--all-nodes]
++
++use anyhow::{Context, Result};
++use memoria::{extract_features_for_node, load_graph4d};
++use rayon::prelude::*;
++use std::path::Path;
++use std::time::Instant;
++
++struct Args {
++    graph: String,
++    output: String,
++    k: usize,
++    feat_dim: usize,
++    only_with_successors: bool,
++}
++
++fn parse_args() -> Result<Args> {
++    let args: Vec<String> = std::env::args().collect();
++    if args.len() < 3 {
++        anyhow::bail!(
++            "Usage: {} --graph <path> --output <path> [--k 20] [--feat-dim 32] [--all-nodes]",
++            args[0]
++        );
++    }
++    let mut graph = None;
++    let mut output = None;
++    let mut k = 20usize;
++    let mut feat_dim = 32usize;
++    let mut only_with_successors = true;
++
++    let mut i = 1;
++    while i < args.len() {
++        match args[i].as_str() {
++            "--graph" => {
++                graph = Some(args[i + 1].clone());
++                i += 2;
++            }
++            "--output" => {
++                output = Some(args[i + 1].clone());
++                i += 2;
++            }
++            "--k" => {
++                k = args[i + 1].parse()?;
++                i += 2;
++            }
++            "--feat-dim" => {
++                feat_dim = args[i + 1].parse()?;
++                i += 2;
++            }
++            "--all-nodes" => {
++                only_with_successors = false;
++                i += 1;
++            }
++            _ => {
++                i += 1;
++            }
++        }
++    }
++    Ok(Args {
++        graph: graph.context("--graph required")?,
++        output: output.context("--output required")?,
++        k,
++        feat_dim,
++        only_with_successors,
++    })
++}
++
++fn l2_distance(a: &[f32], b: &[f32]) -> f32 {
++    #[cfg(target_arch = "x86_64")]
++    {
++        if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") && a.len() % 8 == 0 {
++            return unsafe { l2_avx2(a, b) };
++        }
++    }
++    l2_scalar(a, b)
++}
++
++fn l2_scalar(a: &[f32], b: &[f32]) -> f32 {
++    a.iter()
++        .zip(b.iter())
++        .map(|(&ai, &bi)| {
++            let d = ai - bi;
++            d * d
++        })
++        .sum::<f32>()
++        .sqrt()
++}
++
++#[cfg(target_arch = "x86_64")]
++#[target_feature(enable = "avx2,fma")]
++unsafe fn l2_avx2(a: &[f32], b: &[f32]) -> f32 {
++    use std::arch::x86_64::*;
++    let chunks = a.len() / 8;
++    let mut acc0 = _mm256_setzero_ps();
++    let mut acc1 = _mm256_setzero_ps();
++    let mut i = 0;
++    while i + 1 < chunks {
++        let ai0 = _mm256_loadu_ps(a.as_ptr().add(i * 8));
++        let bi0 = _mm256_loadu_ps(b.as_ptr().add(i * 8));
++        let d0 = _mm256_sub_ps(ai0, bi0);
++        acc0 = _mm256_fmadd_ps(d0, d0, acc0);
++
++        let ai1 = _mm256_loadu_ps(a.as_ptr().add((i + 1) * 8));
++        let bi1 = _mm256_loadu_ps(b.as_ptr().add((i + 1) * 8));
++        let d1 = _mm256_sub_ps(ai1, bi1);
++        acc1 = _mm256_fmadd_ps(d1, d1, acc1);
++        i += 2;
++    }
++    if i < chunks {
++        let ai = _mm256_loadu_ps(a.as_ptr().add(i * 8));
++        let bi = _mm256_loadu_ps(b.as_ptr().add(i * 8));
++        let d = _mm256_sub_ps(ai, bi);
++        acc0 = _mm256_fmadd_ps(d, d, acc0);
++    }
++    let acc = _mm256_add_ps(acc0, acc1);
++    let hi = _mm256_extractf128_ps(acc, 1);
++    let lo = _mm256_castps256_ps128(acc);
++    let sum4 = _mm_add_ps(lo, hi);
++    let shuf = _mm_movehdup_ps(sum4);
++    let sum2 = _mm_add_ps(sum4, shuf);
++    let sum1 = _mm_add_ss(sum2, _mm_movehl_ps(sum2, sum2));
++    _mm_cvtss_f32(sum1).sqrt()
++}
++
++fn main() -> Result<()> {
++    let args = parse_args()?;
++
++    println!("Loading graph from {}...", args.graph);
++    let t = Instant::now();
++    let graph = load_graph4d(Path::new(&args.graph)).context("Failed to load graph")?;
++    println!(
++        "  {} nodes loaded in {:.2}s",
++        graph.len(),
++        t.elapsed().as_secs_f64()
++    );
++
++    let n = graph.len();
++    let dim = args.feat_dim;
++    let k = args.k;
++
++    // Build flat coord matrix: [n × dim] row-major
++    println!("Building coord matrix ({} × {})...", n, dim);
++    let t = Instant::now();
++    let mut coords = Vec::with_capacity(n * dim);
++    for node in &graph {
++        coords.extend_from_slice(&extract_features_for_node(node, dim));
++    }
++    println!("  Done in {:.2}s", t.elapsed().as_secs_f64());
++
++    // Candidate filter: only nodes with sequential edges (unless --all-nodes)
++    let candidate_mask: Vec<bool> = if args.only_with_successors {
++        let has_any = graph.iter().any(|n| !n.successors.is_empty());
++        if has_any {
++            graph.iter().map(|n| !n.successors.is_empty()).collect()
++        } else {
++            vec![true; n]
++        }
++    } else {
++        vec![true; n]
++    };
++    let n_candidates: usize = candidate_mask.iter().filter(|&&v| v).count();
++    println!(
++        "  Candidate nodes (with successors): {}/{}",
++        n_candidates, n
++    );
++
++    // For each node: find k nearest candidates in feature space
++    println!(
++        "Computing KNN (k={}) for {} nodes using {} threads...",
++        k,
++        n,
++        rayon::current_num_threads()
++    );
++    let t = Instant::now();
++
++    let coords_ref: &[f32] = &coords;
++    let candidate_mask_ref: &[bool] = &candidate_mask;
++
++    // Flat output: n × k u32 node indices
++    let knn_flat: Vec<Vec<u32>> = (0..n)
++        .into_par_iter()
++        .map(|query_idx| {
++            let query = &coords_ref[query_idx * dim..(query_idx + 1) * dim];
++
++            // Compute distance from query to all candidate nodes
++            let mut dists: Vec<(u32, f32)> = (0..n)
++                .filter(|&j| j != query_idx && candidate_mask_ref[j])
++                .map(|j| {
++                    let cand = &coords_ref[j * dim..(j + 1) * dim];
++                    let d = l2_distance(query, cand);
++                    (j as u32, d)
++                })
++                .collect();
++
++            // Partial sort: keep top-k smallest distances
++            dists.sort_unstable_by(|a, b| {
++                a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal)
++            });
++            dists.truncate(k);
++
++            // Pad to k with u32::MAX if fewer than k candidates
++            let mut result: Vec<u32> = dists.into_iter().map(|(idx, _)| idx).collect();
++            result.resize(k, u32::MAX);
++            result
++        })
++        .collect();
++
++    let elapsed = t.elapsed();
++    println!(
++        "  KNN computed in {:.2}s ({:.0} nodes/s)",
++        elapsed.as_secs_f64(),
++        n as f64 / elapsed.as_secs_f64()
++    );
++
++    // Write binary: [k: u32][n: u32][n*k*4 bytes of u32 LE]
++    println!("Writing KNN table to {}...", args.output);
++    let mut out = Vec::with_capacity(8 + n * k * 4);
++    out.extend_from_slice(&(k as u32).to_le_bytes());
++    out.extend_from_slice(&(n as u32).to_le_bytes());
++    for row in &knn_flat {
++        for &idx in row {
++            out.extend_from_slice(&idx.to_le_bytes());
++        }
++    }
++    std::fs::write(&args.output, &out)?;
++
++    let size_mb = out.len() as f64 / 1024.0 / 1024.0;
++    println!(
++        "  Written {:.1} MB ({} nodes × {} neighbors × 4 bytes)",
++        size_mb, n, k
++    );
++    println!(
++        "Done. Load with: walker.load_knn_table(Path::new(\"{}\"))",
++        args.output
++    );
++
++    Ok(())
++}
+diff --git a/src/walker.rs b/src/walker.rs
+index e8813c0..c322394 100644
+--- a/src/walker.rs
++++ b/src/walker.rs
+@@ -20,7 +20,7 @@
+ //!   high-frequency nodes (",", "the", ...). Successors are stored sorted by weight,
+ //!   so the prefix is the highest-probability mass.
+ 
+-use crate::graph::{FastMap, FastSet, GraphNode4D};
++use crate::graph::{FastMap, FastSet, GraphNode4D, TemporalEdge};
+ use crate::tensor_network::{CpTensorNode, FactorVector, PortId};
+ use glam::FloatExt;
+ use std::collections::{HashMap, VecDeque};
+@@ -66,7 +66,9 @@ pub struct NdWalkerConfig {
+     pub blending_bandwidth: f32,
+     pub history_depth: usize,
+     pub max_rank: usize,
+-
++    pub enable_dynamic_grafting: bool,
++    pub grafting_threshold: f32,
++    pub grafting_initial_weight: f32,
+ }
+ 
+ /// N-dimensional graph walker for transformer-style text generation.
+@@ -97,7 +99,7 @@ pub struct NdWalker {
+     knn_table_k: usize,
+     pub context_tensor: CpTensorNode,
+     pub node_tensors: HashMap<u32, CpTensorNode>,
+-
++    pub dynamic_edges: FastMap<u32, Vec<TemporalEdge>>,
+ }
+ 
+ impl NdWalker {
+@@ -145,10 +147,9 @@ impl NdWalker {
+                 CpTensorNode::new("ctx", ports)
+             },
+             node_tensors: build_node_tensors(graph, config.history_depth),
++            dynamic_edges: FastMap::default(),
+         }
+     }
+-
+-
+     /// Load a precomputed KNN table from a flat binary file (n_nodes × k × u32 LE).
+     /// When loaded, find_nearest_candidates returns in O(1) instead of O(N).
+     pub fn load_knn_table(&mut self, path: &std::path::Path) -> std::io::Result<()> {
+@@ -235,6 +236,7 @@ impl NdWalker {
+         let successors: Vec<(u32, i32)> = current_node
+             .successors
+             .iter()
++            .chain(self.dynamic_edges.get(&self.current_node).into_iter().flatten())
+             .filter_map(|edge| {
+                 let ternary = ternary_weight(edge.weight, self.config.ternary_threshold);
+                 if ternary != 0 {
+@@ -271,9 +273,10 @@ impl NdWalker {
+         }
+ 
+         let mut is_inside_tube = false;
+-        if !current_node.successors.is_empty() {
++        let has_successors = !current_node.successors.is_empty() || self.dynamic_edges.get(&self.current_node).map_or(false, |e| !e.is_empty());
++        if has_successors {
+             let mut best_drift = f32::MAX;
+-            for edge in &current_node.successors {
++            for edge in current_node.successors.iter().chain(self.dynamic_edges.get(&self.current_node).into_iter().flatten()) {
+                 if let Some(&idx) = node_index.get(&edge.dst) {
+                     let successor_coords = &self.coord_cache[idx * feat_dim..(idx + 1) * feat_dim];
+                     let dist = nd_distance(&next_pos, successor_coords);
+@@ -294,12 +297,12 @@ impl NdWalker {
+         };
+ 
+         // Sequential-first traversal: evaluate using context-pinned scoring
+-        if !current_node.successors.is_empty() {
++        if has_successors {
+             const SEQ_CAP: usize = 2048;
+             let mut sequential_candidates = Vec::new();
+             let mut has_positive_score = false;
+             
+-            for edge in current_node.successors.iter().take(SEQ_CAP * 2) {
++            for edge in current_node.successors.iter().chain(self.dynamic_edges.get(&self.current_node).into_iter().flatten()).take(SEQ_CAP * 2) {
+                 if !recent_set.contains(&edge.dst) {
+                     let score = self.score_candidate(
+                         node_index,
+@@ -389,6 +392,25 @@ impl NdWalker {
+             .map(|(_, s)| *s)
+             .unwrap_or(0.0);
+ 
++        let is_static_successor = current_node.successors.iter().any(|e| e.dst == next_id);
++        if !is_static_successor && self.config.enable_dynamic_grafting {
++            if let Some(&candidate_idx) = node_index.get(&next_id) {
++                let candidate_coords = &self.coord_cache[candidate_idx * feat_dim..(candidate_idx + 1) * feat_dim];
++                let sim = 1.0 / (nd_distance(&next_pos, candidate_coords) + 1.0);
++                if sim >= self.config.grafting_threshold {
++                    self.dynamic_edges
++                        .entry(self.current_node)
++                        .or_insert_with(Vec::new)
++                        .push(TemporalEdge {
++                            dst: next_id,
++                            weight: self.config.grafting_initial_weight,
++                            begin_ts: 0,
++                            end_ts: 0,
++                        });
++                }
++            }
++        }
++
+         self.update_state(graph, node_index, next_id);
+         next_id
+     }

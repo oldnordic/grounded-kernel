@@ -1,0 +1,185 @@
+diff --git a/src/walker.rs b/src/walker.rs
+index 93308f7..0eeebca 100644
+--- a/src/walker.rs
++++ b/src/walker.rs
+@@ -2556,4 +2656,180 @@ mod tests {
+         assert!(replayed_from_1.iter().any(|e| e.dst == 2));
+         assert!(replayed_from_1.iter().any(|e| e.dst == 4));
+     }
++
++    /// Node with explicit 32-D features (unit vectors steer distance scoring).
++    fn make_feature_node(id: u32, features: Vec<f32>) -> GraphNode4D {
++        let mut node = make_node(id);
++        node.properties
++            .insert("features".to_string(), serde_json::json!(features));
++        node
++    }
++
++    fn unit_axis(dim: usize, sign: f32) -> Vec<f32> {
++        let mut v = vec![0.0f32; 32];
++        v[dim] = sign;
++        v
++    }
++
++    #[test]
++    fn test_adaptive_threshold_admits_sub_threshold_successors() {
++        // Mechanism: with the absolute 0.15 threshold a hub whose successors
++        // are all below 0.15 quantizes every ternary contribution to zero.
++        let base = 0.15f32;
++        assert_eq!(ternary_weight(0.09, base), 0);
++        let effective = effective_ternary_threshold(base, 0.09);
++        assert!(effective < base);
++        assert_eq!(ternary_weight(0.09, effective), 1);
++        // Super-threshold distributions keep the absolute threshold.
++        assert_eq!(effective_ternary_threshold(base, 2.0), base);
++
++        // End to end: hub (id 5) with ten weight-0.09 successors along +e1 and
++        // one weight-0.10 successor along -e1, all below the absolute 0.15
++        // threshold. With the adaptive threshold their ternary mass pulls
++        // next_pos toward +e1, so a sub-0.15 successor wins; without it the
++        // accumulation is empty and the heavier -e1 successor wins.
++        let mut graph = vec![make_feature_node(5, unit_axis(0, -1.0))];
++        graph.push(make_feature_node(200, unit_axis(0, -1.0)));
++        for i in 0..10u32 {
++            graph.push(make_feature_node(100 + i, unit_axis(0, 1.0)));
++        }
++        graph[0].successors.push(TemporalEdge {
++            dst: 200,
++            weight: 0.10,
++            begin_ts: 0,
++            end_ts: 0,
++        });
++        for i in 0..10u32 {
++            graph[0].successors.push(TemporalEdge {
++                dst: 100 + i,
++                weight: 0.09,
++                begin_ts: 0,
++                end_ts: 0,
++            });
++        }
++
++        let node_index = build_index(&graph);
++        let edge_weights: FastMap<(u32, u32), f32> = graph[0]
++            .successors
++            .iter()
++            .map(|e| ((5, e.dst), e.weight))
++            .collect();
++
++        let mut config = make_config(1);
++        config.knn = 2;
++        config.history_depth = 0;
++
++        let mut adaptive_policy = RoutingPolicy {
++            adaptive_ternary_threshold: true,
++            deterministic: true,
++            ..RoutingPolicy::default()
++        };
++        let mut walker = NdWalker::new_with_policy(&graph[0], config, &graph, adaptive_policy);
++        let picked = walker.step(&graph, &node_index, &edge_weights, None);
++        assert!(
++            (100..=109).contains(&picked),
++            "adaptive mode must let sub-0.15 successor mass steer the step, got {picked}"
++        );
++
++        adaptive_policy.adaptive_ternary_threshold = false;
++        let mut walker = NdWalker::new_with_policy(&graph[0], config, &graph, adaptive_policy);
++        let picked = walker.step(&graph, &node_index, &edge_weights, None);
++        assert_eq!(
++            picked, 200,
++            "absolute threshold zeroes the +e1 accumulation, heaviest successor wins"
++        );
++    }
++
++    #[test]
++    fn test_seeded_rng_reproduces_trajectory() {
++        // Node 0 with three comparable successors: sampling is genuinely
++        // stochastic at temperature 1.0, so identical trajectories can only
++        // come from an identical RNG stream.
++        let mut graph: Vec<GraphNode4D> = (0..6).map(make_node).collect();
++        for (i, &w) in [0.5, 0.4, 0.3, 0.2, 0.1].iter().enumerate() {
++            graph[0].successors.push(TemporalEdge {
++                dst: (i + 1) as u32,
++                weight: w,
++                begin_ts: 0,
++                end_ts: 0,
++            });
++        }
++        // Give successors somewhere to go so the walk stays on the graph.
++        for i in 1..6usize {
++            graph[i].successors.push(TemporalEdge {
++                dst: 0,
++                weight: 1.0,
++                begin_ts: 0,
++                end_ts: 0,
++            });
++        }
++
++        let node_index = build_index(&graph);
++        let edge_weights: FastMap<(u32, u32), f32> = graph
++            .iter()
++            .flat_map(|n| n.successors.iter().map(move |e| ((n.id, e.dst), e.weight)))
++            .collect();
++        let config = make_config(20);
++
++        let mut a = NdWalker::new(&graph[0], config, &graph);
++        a.set_seed(42);
++        let traj_a = a.walk(&graph, &node_index, &edge_weights, None, 20);
++
++        let mut b = NdWalker::new(&graph[0], config, &graph);
++        b.set_seed(42);
++        let traj_b = b.walk(&graph, &node_index, &edge_weights, None, 20);
++
++        assert_eq!(traj_a, traj_b, "same seed must replay the trajectory");
++        assert!(traj_a.len() > 1);
++    }
++
++    #[test]
++    fn test_build_node_tensors_hub_graph_bounded() {
++        // Synthetic hub: node 0 with 400 distinct predecessors, each reached
++        // from 40 root nodes, so uncapped depth-4 enumeration would materialize
++        // 400 x 40 = 16,000 paths for node 0 alone. The pre-registered cap
++        // (top-K by path-weight product) must bound the tensor and finish.
++        let mut graph: Vec<GraphNode4D> = (0..=440).map(make_node).collect();
++        for pred in 1..=400u32 {
++            graph[pred as usize].successors.push(TemporalEdge {
++                dst: 0,
++                weight: pred as f32 / 400.0,
++                begin_ts: 0,
++                end_ts: 0,
++            });
++        }
++        for root in 401..=440u32 {
++            for pred in 1..=400u32 {
++                graph[root as usize].successors.push(TemporalEdge {
++                    dst: pred,
++                    weight: 0.5,
++                    begin_ts: 0,
++                    end_ts: 0,
++                });
++            }
++        }
++
++        let start = std::time::Instant::now();
++        let tensors = build_node_tensors(&graph, 4, 32, 64);
++        let elapsed = start.elapsed();
++
++        let hub = tensors.get(&0).expect("hub tensor must exist");
++        assert_eq!(
++            hub.components.len(),
++            64,
++            "path cap must bound hub tensor rank"
++        );
++        for pair in hub.components.windows(2) {
++            assert!(
++                pair[0].lambda >= pair[1].lambda,
++                "kept paths must be ordered by path-weight product"
++            );
++        }
++        // Every kept path weight is the product of two edges <= 1.0 * 0.5.
++        assert!(hub.components.iter().all(|c| c.lambda <= 0.5 + 1e-6));
++        assert!(
++            elapsed.as_secs() < 10,
++            "hub tensor build must be bounded, took {elapsed:?}"
++        );
++    }
+ }

@@ -1,0 +1,486 @@
+diff --git a/src/backend_hip.rs b/src/backend_hip.rs
+index 59dfa75..ebf7483 100644
+--- a/src/backend_hip.rs
++++ b/src/backend_hip.rs
+@@ -19822,6 +19860,239 @@ mod tests {
+         unsafe { std::slice::from_raw_parts(out.as_ptr() as *const f32, m * n).to_vec() }
+     }
+ 
++    // ====================================================================
++    // MMQ Phase 3: Q6_K WMMA pipeline helpers.
++
++    /// Seeded random Q6_K weights (valid finite fp16 d; all other bytes
++    /// uniform — any byte pattern is a valid Q6_K block).
++    fn build_mmq_q6_k_blocks(nrows: usize, nb: usize, seed: u64) -> Vec<BlockQ6K> {
++        let mut rng = SplitMix64(seed);
++        (0..nrows * nb)
++            .map(|_| {
++                let mut b = BlockQ6K {
++                    d: crate::ggml_compute::fp32_to_fp16(
++                        0.008 + (rng.below(1000) as f32) * 0.000016,
++                    ),
++                    ..BlockQ6K::default()
++                };
++                for j in 0..QK_K / 2 {
++                    b.ql[j] = rng.next() as u8;
++                }
++                for j in 0..QK_K / 4 {
++                    b.qh[j] = rng.next() as u8;
++                }
++                for j in 0..QK_K / 16 {
++                    b.scales[j] = rng.next() as i8;
++                }
++                b
++            })
++            .collect()
++    }
++
++    /// The Q6_K WMMA pipeline: shared Q8_1 quantize kernel + Q6_K WMMA GEMM.
++    fn gpu_mmq_q6_k_wmma(weights: &[BlockQ6K], acts: &[f32], n: usize, m: usize) -> Vec<f32> {
++        let k = (weights.len() / n) * QK_K;
++        assert_eq!(acts.len(), m * k);
++        let m_pad = (m + 63) & !63;
++        let y_bytes = (k / 128) * m_pad * 44 * 4;
++        let weight_bytes = std::mem::size_of_val(weights);
++        let src1_bytes = std::mem::size_of_val(acts);
++        let dst_bytes = m * n * std::mem::size_of::<f32>();
++        let buft = HipBufferType::new(0);
++        let mut src0 = buft.alloc_buffer(weight_bytes);
++        let mut src1 = buft.alloc_buffer(src1_bytes);
++        let y_q8 = buft.alloc_buffer(y_bytes);
++        let dst = buft.alloc_buffer(dst_bytes);
++        let backend = HipBackend::new(0);
++        src0.set_tensor(
++            unsafe { std::slice::from_raw_parts(weights.as_ptr() as *const u8, weight_bytes) },
++            0,
++        );
++        src1.set_tensor(
++            unsafe { std::slice::from_raw_parts(acts.as_ptr() as *const u8, src1_bytes) },
++            0,
++        );
++        unsafe {
++            llama_rs_hip_mmq_quantize_q8_1(
++                src1.base() as *const f32,
++                y_q8.base() as *mut c_void,
++                m as i32,
++                m_pad as i32,
++                k as i32,
++                backend.stream,
++            );
++            llama_rs_hip_mmq_mul_mat_q6_k_wmma(
++                src0.base() as *const c_void,
++                y_q8.base() as *const c_void,
++                dst.base() as *mut f32,
++                n as i32,
++                m as i32,
++                m_pad as i32,
++                k as i32,
++                backend.stream,
++            );
++        }
++        backend.synchronize();
++        let mut out = vec![0u8; dst_bytes];
++        dst.get_tensor(&mut out, 0);
++        unsafe { std::slice::from_raw_parts(out.as_ptr() as *const f32, m * n).to_vec() }
++    }
++
++    /// Reference: the existing f32 prefill GEMM kernel_mul_mat_q6_k on the
++    /// same raw f32 activations.
++    fn gpu_mul_mat_q6_k_ref(weights: &[BlockQ6K], acts: &[f32], n: usize, m: usize) -> Vec<f32> {
++        let k = (weights.len() / n) * QK_K;
++        let weight_bytes = std::mem::size_of_val(weights);
++        let src1_bytes = std::mem::size_of_val(acts);
++        let dst_bytes = m * n * std::mem::size_of::<f32>();
++        let buft = HipBufferType::new(0);
++        let mut src0 = buft.alloc_buffer(weight_bytes);
++        let mut src1 = buft.alloc_buffer(src1_bytes);
++        let dst = buft.alloc_buffer(dst_bytes);
++        let backend = HipBackend::new(0);
++        src0.set_tensor(
++            unsafe { std::slice::from_raw_parts(weights.as_ptr() as *const u8, weight_bytes) },
++            0,
++        );
++        src1.set_tensor(
++            unsafe { std::slice::from_raw_parts(acts.as_ptr() as *const u8, src1_bytes) },
++            0,
++        );
++        unsafe {
++            llama_rs_hip_mul_mat_q6_k(
++                src0.base() as *const c_void,
++                src1.base() as *const f32,
++                dst.base() as *mut f32,
++                n as i32,
++                m as i32,
++                k as i32,
++                backend.stream,
++            );
++        }
++        backend.synchronize();
++        let mut out = vec![0u8; dst_bytes];
++        dst.get_tensor(&mut out, 0);
++        unsafe { std::slice::from_raw_parts(out.as_ptr() as *const f32, m * n).to_vec() }
++    }
++
++    /// CPU oracle mirroring the Q6_K WMMA kernel's own numeric scheme for one
++    /// activation column: per 16-value sub-block, integer dot of (q6-32)*q8,
++    /// scaled by fl(fl(acc * sc) * d) * d8 in the kernel's fp32 op order
++    /// (acc*sc first, then *d, then *d8 — matching the kernel's
++    /// `acc * sc * d * d8` left-to-right evaluation).
++    fn cpu_mmq_oracle_q6_k(weights: &[BlockQ6K], acts: &[f32], n: usize) -> Vec<f32> {
++        let nb = weights.len() / n;
++        let k = nb * QK_K;
++        assert_eq!(acts.len(), k);
++        let nblocks = k / 32;
++        let mut d8 = vec![0.0f32; nblocks];
++        let mut q8 = vec![0i8; k];
++        for b in 0..nblocks {
++            let xb = &acts[b * 32..b * 32 + 32];
++            let amax = xb.iter().fold(0.0f32, |a, &v| a.max(v.abs()));
++            let d = amax / 127.0f32;
++            let d_inv = if amax != 0.0 { 127.0 / amax } else { 0.0 };
++            d8[b] = d;
++            for (i, &v) in xb.iter().enumerate() {
++                q8[b * 32 + i] = (v * d_inv).round().clamp(-127.0, 127.0) as i8;
++            }
++        }
++        // Integer q6 (0..63) per k position, mirroring kernel_mul_mat_q6_k's
++        // layout walk (ops.cpp).
++        let q6_int = |b: &BlockQ6K, kk: usize| -> i32 {
++            let step = kk / 128 * 128;
++            let rem = kk - step; // 0..128
++            let (ql_idx, qh_shift) = match rem / 32 {
++                0 => (step / 2 + rem, 0u8),
++                1 => (step / 2 + 32 + (rem - 32), 2),
++                2 => (step / 2 + (rem - 64), 4),
++                _ => (step / 2 + 32 + (rem - 96), 6),
++            };
++            let lo = if rem / 32 >= 2 {
++                (b.ql[ql_idx] >> 4) & 0xF
++            } else {
++                b.ql[ql_idx] & 0xF
++            };
++            let hi = (b.qh[step / 4 + (rem % 32)] >> qh_shift) & 3;
++            (lo | (hi << 4)) as i32 - 32
++        };
++        let mut out = vec![0.0f32; n];
++        for (row, o) in out.iter_mut().enumerate() {
++            let w = &weights[row * nb..row * nb + nb];
++            let mut sumf = 0.0f32;
++            for ib in 0..nb {
++                let d = crate::ggml_compute::fp16_to_fp32(w[ib].d);
++                for sb in 0..16 {
++                    let mut dot = 0i32;
++                    for l in 0..16 {
++                        let kk = ib * QK_K + sb * 16 + l;
++                        dot += q6_int(&w[ib], kk % QK_K) * q8[kk] as i32;
++                    }
++                    let d8b = d8[(ib * QK_K + sb * 16) / 32];
++                    sumf += (dot as f32 * w[ib].scales[sb] as f32) * d * d8b;
++                }
++            }
++            *o = sumf;
++        }
++        out
++    }
++
++    /// Q6_K mul_mat with an m>1 activation through the real compute_mul_mat.
++    fn run_mulmat_q6k_prefill_gpu(
++        weights: &[BlockQ6K],
++        act: &[f32],
++        n: usize,
++        k: usize,
++        m: usize,
++        kv_turbo: bool,
++    ) -> Vec<f32> {
++        let w_bytes = unsafe {
++            std::slice::from_raw_parts(
++                weights.as_ptr() as *const u8,
++                std::mem::size_of_val(weights),
++            )
++        };
++        let mut ctx = GgmlContextState::new(1024 * 1024, false);
++        if kv_turbo {
++            ctx.set_kv_cache_types(GgmlType::Turbo3_0, GgmlType::Turbo3_0);
++        }
++        let w = ctx.weight_tensor("w", &[k as i64, n as i64], GgmlType::Q6K, w_bytes, None);
++        let b = ctx.new_tensor_2d(GgmlType::F32, k as i64, m as i64);
++        {
++            let t = ctx.get_tensor_mut(b).unwrap();
++            let f: &mut [f32] =
++                unsafe { std::slice::from_raw_parts_mut(t.data.as_mut_ptr() as *mut f32, k * m) };
++            f.copy_from_slice(act);
++        }
++        let r = ctx.mul_mat(w, b);
++        let out_size = ggml_nbytes(
++            &ctx.get_tensor(r).unwrap().ne,
++            &ctx.get_tensor(r).unwrap().nb,
++            GgmlType::F32,
++        );
++        ctx.get_tensor_mut(r).unwrap().data.resize(out_size, 0);
++
++        let hip = Box::new(HipBackend::new(0));
++        let cpu = Box::new(CpuBackend::new());
++        let mut sched = Scheduler::new(vec![hip, cpu]);
++        let mut cgraph = Cgraph::default_new();
++        build_forward_expand(&ctx, &mut cgraph, r);
++        sched.graph_compute(&mut ctx, &cgraph);
++        assert!(
++            sched.splits().iter().any(|s| {
++                s.backend_id == 0 && (s.i_start..s.i_end).any(|i| cgraph.nodes[i] == r)
++            }),
++            "MulMat Q6K m={m} node was not scheduled on HIP"
++        );
++        unsafe {
++            std::slice::from_raw_parts(
++                ctx.get_tensor(r).unwrap().data.as_ptr() as *const f32,
++                m * n,
++            )
++            .to_vec()
++        }
++    }
++
+     /// Ordered-int ULP distance between two f32 values.
+     fn f32_ulp_dist(a: f32, b: f32) -> i64 {
+         let ord = |x: f32| -> i64 {
+@@ -20053,13 +20324,26 @@ mod tests {
+             GgmlType::F16,
+             GgmlType::F16
+         ));
+-        // Q6_K is Phase 3; Q5_K has no WMMA kernel.
+-        assert!(!mmq_wmma_prefill_ok(
++        // Q6_K joined the dispatch in Phase 3 (same guards); Q5_K has no
++        // WMMA kernel.
++        assert!(mmq_wmma_prefill_ok(
+             GgmlType::Q6K,
+             640,
+             GgmlType::F16,
+             GgmlType::F16
+         ));
++        assert!(!mmq_wmma_prefill_ok(
++            GgmlType::Q6K,
++            8,
++            GgmlType::F16,
++            GgmlType::F16
++        ));
++        assert!(!mmq_wmma_prefill_ok(
++            GgmlType::Q6K,
++            640,
++            GgmlType::Turbo2_0,
++            GgmlType::F16
++        ));
+         assert!(!mmq_wmma_prefill_ok(
+             GgmlType::Q5K,
+             640,
+@@ -20320,6 +20604,187 @@ mod tests {
+                 "dispatch rep {rep}: WMMA dispatch output not bit-identical across runs"
+             );
+         }
++
++        // Phase 3: same receipts for the Q6_K WMMA pipeline.
++        let q6_weights = build_mmq_q6_k_blocks(N, K / QK_K, 31337);
++        let ffi6_ref = gpu_mmq_q6_k_wmma(&q6_weights, &acts, N, M);
++        for rep in 0..8 {
++            let out = gpu_mmq_q6_k_wmma(&q6_weights, &acts, N, M);
++            let diff = out
++                .iter()
++                .zip(ffi6_ref.iter())
++                .filter(|(a, b)| a.to_bits() != b.to_bits())
++                .count();
++            assert_eq!(
++                diff, 0,
++                "FFI rep {rep}: Q6_K WMMA pipeline output not bit-identical across runs"
++            );
++        }
++        let disp6_ref = run_mulmat_q6k_prefill_gpu(&q6_weights, &acts, N, K, M, false);
++        let diff0 = disp6_ref
++            .iter()
++            .zip(ffi6_ref.iter())
++            .filter(|(a, b)| a.to_bits() != b.to_bits())
++            .count();
++        assert_eq!(diff0, 0, "Q6_K dispatch output differs from FFI pipeline");
++        for rep in 0..8 {
++            let out = run_mulmat_q6k_prefill_gpu(&q6_weights, &acts, N, K, M, false);
++            let diff = out
++                .iter()
++                .zip(disp6_ref.iter())
++                .filter(|(a, b)| a.to_bits() != b.to_bits())
++                .count();
++            assert_eq!(
++                diff, 0,
++                "dispatch rep {rep}: Q6_K WMMA dispatch output not bit-identical across runs"
++            );
++        }
++    }
++
++    /// MMQ Phase-3 acceptance: the Q6_K WMMA kernel must match
++    /// kernel_mul_mat_q6_k on identical inputs up to LSB-only drift, on the
++    /// same losslessly-quantizable activations as the Q4_K matrix (the only
++    /// difference is then float reassociation: the reference rounds
++    /// fl(d*sc)*q6 per value and accumulates sequentially; the WMMA kernel
++    /// accumulates q6*q8 in integers per 16-value sub-block and applies
++    /// fl(fl(acc*sc)*d)*d8 once per sub-block). Same k-linear bound as Q4_K.
++    #[test]
++    fn test_hip_mmq_q6_k_wmma_bit_parity() {
++        let _guard = crate::test_sync::guard();
++        let mut global_max_rel = 0.0f64;
++        let mut global_exact = 0usize;
++        let mut global_total = 0usize;
++        let mut per_k: std::collections::BTreeMap<usize, f64> = std::collections::BTreeMap::new();
++        for &seed in &[7u64, 42] {
++            let n = if seed == 7 { 1000 } else { 2048 };
++            for &k in &[512usize, 2048, 8192] {
++                let nb = k / QK_K;
++                let weights = build_mmq_q6_k_blocks(n, nb, seed * 1000 + k as u64);
++                for &m in &[9usize, 33, 93, 257, 640] {
++                    let acts = build_lossless_q8_acts(m, k, seed * 1_000_000 + (k * m) as u64);
++                    let got = gpu_mmq_q6_k_wmma(&weights, &acts, n, m);
++                    let want = gpu_mul_mat_q6_k_ref(&weights, &acts, n, m);
++                    let mut max_rel = 0.0f64;
++                    let mut max_abs_small = 0.0f32;
++                    let mut exact = 0usize;
++                    for (idx, (&g, &w)) in got.iter().zip(want.iter()).enumerate() {
++                        assert!(g.is_finite(), "mmq q6_k wmma non-finite at {idx} (n{n} k{k} m{m})");
++                        if g.to_bits() == w.to_bits() {
++                            exact += 1;
++                            continue;
++                        }
++                        let abs = (g - w).abs();
++                        if w.abs() >= 1.0 {
++                            max_rel = max_rel.max((abs / w.abs()) as f64);
++                        } else {
++                            max_abs_small = max_abs_small.max(abs);
++                        }
++                    }
++                    global_max_rel = global_max_rel.max(max_rel);
++                    per_k.entry(k)
++                        .and_modify(|e| *e = e.max(max_rel))
++                        .or_insert(max_rel);
++                    global_exact += exact;
++                    global_total += got.len();
++                    // Q6_K term budget: |term| <= d*|sc|*|q6| ~ 4x the Q4_K
++                    // budget (sc s8 up to 127, q6 up to 31), so the k-linear
++                    // reassociation band is 2e-6*k (Q4_K used 6e-7*k).
++                    let rel_bound = 2e-6 * k as f64;
++                    assert!(
++                        max_rel <= rel_bound,
++                        "mmq q6_k wmma vs kernel_mul_mat_q6_k: n={n} k={k} m={m} seed={seed}: \
++                         max rel {max_rel:e} (|want|>=1) exceeds LSB drift band {rel_bound:e}"
++                    );
++                    assert!(
++                        max_abs_small <= 0.25,
++                        "mmq q6_k wmma vs kernel_mul_mat_q6_k: n={n} k={k} m={m} seed={seed}: \
++                         max abs {max_abs_small} (|want|<1) exceeds cancellation-zone band"
++                    );
++                }
++            }
++        }
++        println!(
++            "MMQ_Q6_PARITY exact={global_exact}/{global_total} max_rel={global_max_rel:e}"
++        );
++        for (k, rel) in &per_k {
++            println!("MMQ_Q6_PARITY_K k={k} max_rel={rel:e}");
++        }
++    }
++
++    /// Q6_K generic activations: gate against the CPU oracle of the kernel's
++    /// own Q8_1 scheme (pure reassociation drift); the f32-reference distance
++    /// (Q8_1 quantization noise) is measured for the report.
++    #[test]
++    fn test_hip_mmq_q6_k_wmma_generic_acts_bounded_error() {
++        let _guard = crate::test_sync::guard();
++        const N: usize = 1000;
++        const K: usize = 2048;
++        const M: usize = 93;
++        let weights = build_mmq_q6_k_blocks(N, K / QK_K, 1234);
++        let acts: Vec<f32> = (0..M * K)
++            .map(|i| ((i as f32) * 0.037).sin() * ((i % 11) as f32) * 0.5)
++            .collect();
++        let got = gpu_mmq_q6_k_wmma(&weights, &acts, N, M);
++        let want_f32 = gpu_mul_mat_q6_k_ref(&weights, &acts, N, M);
++        let mut max_oracle = 0.0f32;
++        let mut max_f32_abs = 0.0f32;
++        for tok in 0..M {
++            let col = &acts[tok * K..(tok + 1) * K];
++            let oracle = cpu_mmq_oracle_q6_k(&weights, col, N);
++            for row in 0..N {
++                let g = got[tok * N + row];
++                assert!(g.is_finite(), "mmq q6_k wmma non-finite at tok {tok} row {row}");
++                max_oracle = max_oracle.max((g - oracle[row]).abs());
++                max_f32_abs = max_f32_abs.max((g - want_f32[tok * N + row]).abs());
++            }
++        }
++        println!("MMQ_Q6_GENERIC max_abs_vs_mmq_oracle={max_oracle} max_abs_vs_f32_ref={max_f32_abs}");
++        assert!(
++            max_oracle < 1e-2,
++            "mmq q6_k wmma generic acts vs mmq oracle: max abs {max_oracle} exceeds 1e-2"
++        );
++    }
++
++    /// Phase-3 dispatch acceptance for Q6_K: m > 8 through compute_mul_mat
++    /// must be bit-identical to the direct WMMA FFI pipeline; m = 8 must
++    /// stay on kernel_mul_mat_q6_k; Turbo KV must keep the f32 GEMM.
++    #[test]
++    fn test_hip_mmq_dispatch_compute_mul_mat_q6_k() {
++        let _guard = crate::test_sync::guard();
++        const N: usize = 1000;
++        const K: usize = 2048;
++        let weights = build_mmq_q6_k_blocks(N, K / QK_K, 999);
++
++        const M: usize = 93;
++        let acts = build_lossless_q8_acts(M, K, 4242);
++        let via_dispatch = run_mulmat_q6k_prefill_gpu(&weights, &acts, N, K, M, false);
++        let via_ffi = gpu_mmq_q6_k_wmma(&weights, &acts, N, M);
++        let diff = via_dispatch
++            .iter()
++            .zip(via_ffi.iter())
++            .filter(|(a, b)| a.to_bits() != b.to_bits())
++            .count();
++        assert_eq!(diff, 0, "Q6_K m=93 dispatch output differs from WMMA pipeline");
++
++        const M8: usize = 8;
++        let acts8 = build_lossless_q8_acts(M8, K, 777);
++        let via_dispatch8 = run_mulmat_q6k_prefill_gpu(&weights, &acts8, N, K, M8, false);
++        let via_ref8 = gpu_mul_mat_q6_k_ref(&weights, &acts8, N, M8);
++        let diff8 = via_dispatch8
++            .iter()
++            .zip(via_ref8.iter())
++            .filter(|(a, b)| a.to_bits() != b.to_bits())
++            .count();
++        assert_eq!(diff8, 0, "Q6_K m=8 must stay on kernel_mul_mat_q6_k");
++
++        let via_turbo = run_mulmat_q6k_prefill_gpu(&weights, &acts, N, K, M, true);
++        let via_ref = gpu_mul_mat_q6_k_ref(&weights, &acts, N, M);
++        let diff_turbo = via_turbo
++            .iter()
++            .zip(via_ref.iter())
++            .filter(|(a, b)| a.to_bits() != b.to_bits())
++            .count();
++        assert_eq!(diff_turbo, 0, "Q6_K Turbo KV must keep kernel_mul_mat_q6_k");
+     }
+     fn gpu_mul_mat_vec_q6_k_f32act(
+         weights: &[BlockQ6K],
+@@ -23451,10 +23916,21 @@ mod tests {
+         // directly (bit-identical), plus the f64 CPU oracle at the Q8_1
+         // quantization noise band.
+         if mmq_wmma_prefill_ok(a_type, m, GgmlType::F32, GgmlType::F32) {
+-            let blocks: &[BlockQ4K] = unsafe {
+-                std::slice::from_raw_parts(weight_bytes.as_ptr() as *const _, n * (k / QK_K))
++            let mmq_ref = match a_type {
++                GgmlType::Q4K => {
++                    let blocks: &[BlockQ4K] = unsafe {
++                        std::slice::from_raw_parts(weight_bytes.as_ptr() as *const _, n * (k / QK_K))
++                    };
++                    gpu_mmq_q4_k_wmma(blocks, &input_f32, n, m)
++                }
++                GgmlType::Q6K => {
++                    let blocks: &[BlockQ6K] = unsafe {
++                        std::slice::from_raw_parts(weight_bytes.as_ptr() as *const _, n * (k / QK_K))
++                    };
++                    gpu_mmq_q6_k_wmma(blocks, &input_f32, n, m)
++                }
++                other => panic!("{label}: no MMQ WMMA pipeline for {other:?}"),
+             };
+-            let mmq_ref = gpu_mmq_q4_k_wmma(blocks, &input_f32, n, m);
+             for (i, (&g, &r)) in gpu.iter().zip(mmq_ref.iter()).enumerate() {
+                 assert_eq!(
+                     g.to_bits(),

@@ -1,0 +1,1098 @@
+diff --git a/src/backend_hip.rs b/src/backend_hip.rs
+index 10f5ab3..34f87e0 100644
+--- a/src/backend_hip.rs
++++ b/src/backend_hip.rs
+@@ -5849,63 +5933,147 @@ impl HipBackend {
+                 }
+             }
+ 
+-            let s0_deq_bytes = distinct.len() * n * k * std::mem::size_of::<f32>();
+-            #[cfg(test)]
+-            MULMATID_DEQ_SCRATCH_ELEMS.store(distinct.len() * n * k, Ordering::Relaxed);
+-            let s0_deq_buf = self.alloc_buffer(s0_deq_bytes);
+-            let dequant: unsafe extern "C" fn(
+-                *const c_void,
+-                *mut f32,
+-                i32,
+-                i32,
+-                hip_runtime_sys::hipStream_t,
+-            ) = match a_type {
+-                GgmlType::Q4_0 => llama_rs_hip_dequantize_row_q4_0,
+-                GgmlType::Q4_1 => llama_rs_hip_dequantize_row_q4_1,
+-                GgmlType::Q5_0 => llama_rs_hip_dequantize_row_q5_0,
+-                GgmlType::Q5_1 => llama_rs_hip_dequantize_row_q5_1,
+-                GgmlType::Q8_0 => llama_rs_hip_dequantize_row_q8_0,
+-                GgmlType::Q4K => llama_rs_hip_dequantize_row_q4_k,
+-                GgmlType::Q5K => llama_rs_hip_dequantize_row_q5_k,
+-                GgmlType::Q6K => llama_rs_hip_dequantize_row_q6_k,
+-                GgmlType::Bf16 => llama_rs_hip_dequantize_row_bf16,
+-                _ => panic!("HIP MulMatId: unsupported src0 type {:?}", a_type),
+-            };
+-            // Dequantize each selected expert's `n` rows from its contiguous
+-            // quantized byte range (offset e*n*row0) into its compact slot.
+-            for (slot, &e) in distinct.iter().enumerate() {
+-                let src_off = e * n * row0;
+-                let dst_off = slot * n * k;
+-                unsafe {
+-                    dequant(
+-                        (s0_base as *const u8).add(src_off) as *const c_void,
+-                        (s0_deq_buf.base() as *mut f32).add(dst_off),
+-                        n as i32,
+-                        k as i32,
+-                        self.stream,
+-                    );
++            if s0_is_expert {
++                // --- Residency path (B8-S3) ---------------------------------
++                // Ensure every selected expert is resident (async dequant into
++                // its VRAM slot), then join and GEMV from the slot.
++                let cache = crate::expert_residency::cache();
++                let mut slot_base: Vec<*mut f32> = Vec::with_capacity(distinct.len());
++                for &e in &distinct {
++                    let key = crate::expert_residency::expert_key(&s0_name, e);
++                    let ptr = cache.ensure_resident(&key);
++                    cache.join_load(&key);
++                    slot_base.push(ptr as *mut f32);
+                 }
+-            }
+-            for it in 0..n_tokens {
+-                for j in 0..n_used_per_tok {
+-                    let e = ids_host[j + it * n_used_per_tok] as usize;
+-                    let slot = slot_of[e] as usize;
+-                    let s0_off = slot * n * k * std::mem::size_of::<f32>();
+-                    let s1_col = (j % b1) + it * b1;
+-                    let s1_off = s1_col * row1;
+-                    let d_off = (it * n_used_per_tok + j) * n * std::mem::size_of::<f32>();
++                // Every selected expert should be resident (either in a VRAM
++                // slot, or — if VRAM was exhausted — null, which we recover from
++                // via the sync fallback below).
++                for it in 0..n_tokens {
++                    for j in 0..n_used_per_tok {
++                        let e = ids_host[j + it * n_used_per_tok] as usize;
++                        let sidx = slot_of[e] as usize;
++                        let s1_col = (j % b1) + it * b1;
++                        let s1_off = s1_col * row1;
++                        let d_off = (it * n_used_per_tok + j) * n * std::mem::size_of::<f32>();
++                        let base = slot_base[sidx];
++                        if base.is_null() {
++                            // VRAM-exhausted fallback: this expert was NOT
++                            // given a device slot. Dequant its pinned-host rows
++                            // into a transient scratch buffer on the compute
++                            // stream and GEMV from there (byte-identical to S2).
++                            let key = crate::expert_residency::expert_key(&s0_name, e);
++                            let host = cache.host_ptr(&key);
++                            let scratch = self.alloc_buffer(n * k * std::mem::size_of::<f32>());
++                            let dequant: unsafe extern "C" fn(
++                                *const c_void,
++                                *mut f32,
++                                i32,
++                                i32,
++                                hip_runtime_sys::hipStream_t,
++                            ) = match a_type {
++                                GgmlType::Q4_0 => llama_rs_hip_dequantize_row_q4_0,
++                                GgmlType::Q4_1 => llama_rs_hip_dequantize_row_q4_1,
++                                GgmlType::Q5_0 => llama_rs_hip_dequantize_row_q5_0,
++                                GgmlType::Q5_1 => llama_rs_hip_dequantize_row_q5_1,
++                                GgmlType::Q8_0 => llama_rs_hip_dequantize_row_q8_0,
++                                GgmlType::Q4K => llama_rs_hip_dequantize_row_q4_k,
++                                GgmlType::Q5K => llama_rs_hip_dequantize_row_q5_k,
++                                GgmlType::Q6K => llama_rs_hip_dequantize_row_q6_k,
++                                GgmlType::Bf16 => llama_rs_hip_dequantize_row_bf16,
++                                _ => panic!("HIP MulMatId: unsupported src0 type {:?}", a_type),
++                            };
++                            unsafe {
++                                dequant(
++                                    host as *const c_void,
++                                    scratch.base() as *mut f32,
++                                    n as i32,
++                                    k as i32,
++                                    self.stream,
++                                );
++                                llama_rs_hip_mul_mat_vec_f32(
++                                    scratch.base() as *const f32,
++                                    (s1_base as *const f32)
++                                        .add(s1_off / std::mem::size_of::<f32>()),
++                                    (dst_base as *mut f32).add(d_off / std::mem::size_of::<f32>()),
++                                    n as i32,
++                                    k as i32,
++                                    self.stream,
++                                );
++                            }
++                            continue;
++                        }
++                        unsafe {
++                            llama_rs_hip_mul_mat_vec_f32(
++                                base,
++                                (s1_base as *const f32).add(s1_off / std::mem::size_of::<f32>()),
++                                (dst_base as *mut f32).add(d_off / std::mem::size_of::<f32>()),
++                                n as i32,
++                                k as i32,
++                                self.stream,
++                            );
++                        }
++                    }
++                }
++            } else {
++                // --- Classic S2 slice-dequant (non-residency tensor) --------
++                let s0_deq_bytes = distinct.len() * n * k * std::mem::size_of::<f32>();
++                #[cfg(test)]
++                MULMATID_DEQ_SCRATCH_ELEMS.store(distinct.len() * n * k, Ordering::Relaxed);
++                let s0_deq_buf = self.alloc_buffer(s0_deq_bytes);
++                let dequant: unsafe extern "C" fn(
++                    *const c_void,
++                    *mut f32,
++                    i32,
++                    i32,
++                    hip_runtime_sys::hipStream_t,
++                ) = match a_type {
++                    GgmlType::Q4_0 => llama_rs_hip_dequantize_row_q4_0,
++                    GgmlType::Q4_1 => llama_rs_hip_dequantize_row_q4_1,
++                    GgmlType::Q5_0 => llama_rs_hip_dequantize_row_q5_0,
++                    GgmlType::Q5_1 => llama_rs_hip_dequantize_row_q5_1,
++                    GgmlType::Q8_0 => llama_rs_hip_dequantize_row_q8_0,
++                    GgmlType::Q4K => llama_rs_hip_dequantize_row_q4_k,
++                    GgmlType::Q5K => llama_rs_hip_dequantize_row_q5_k,
++                    GgmlType::Q6K => llama_rs_hip_dequantize_row_q6_k,
++                    GgmlType::Bf16 => llama_rs_hip_dequantize_row_bf16,
++                    _ => panic!("HIP MulMatId: unsupported src0 type {:?}", a_type),
++                };
++                // Dequantize each selected expert's `n` rows from its contiguous
++                // quantized byte range (offset e*n*row0) into its compact slot.
++                for (slot, &e) in distinct.iter().enumerate() {
++                    let src_off = e * n * row0;
++                    let dst_off = slot * n * k;
+                     unsafe {
+-                        llama_rs_hip_mul_mat_vec_f32(
+-                            (s0_deq_buf.base() as *const f32)
+-                                .add(s0_off / std::mem::size_of::<f32>()),
+-                            (s1_base as *const f32).add(s1_off / std::mem::size_of::<f32>()),
+-                            (dst_base as *mut f32).add(d_off / std::mem::size_of::<f32>()),
++                        dequant(
++                            (s0_base as *const u8).add(src_off) as *const c_void,
++                            (s0_deq_buf.base() as *mut f32).add(dst_off),
+                             n as i32,
+                             k as i32,
+                             self.stream,
+                         );
+                     }
+                 }
++                for it in 0..n_tokens {
++                    for j in 0..n_used_per_tok {
++                        let e = ids_host[j + it * n_used_per_tok] as usize;
++                        let slot = slot_of[e] as usize;
++                        let s0_off = slot * n * k * std::mem::size_of::<f32>();
++                        let s1_col = (j % b1) + it * b1;
++                        let s1_off = s1_col * row1;
++                        let d_off = (it * n_used_per_tok + j) * n * std::mem::size_of::<f32>();
++                        unsafe {
++                            llama_rs_hip_mul_mat_vec_f32(
++                                (s0_deq_buf.base() as *const f32)
++                                    .add(s0_off / std::mem::size_of::<f32>()),
++                                (s1_base as *const f32).add(s1_off / std::mem::size_of::<f32>()),
++                                (dst_base as *mut f32).add(d_off / std::mem::size_of::<f32>()),
++                                n as i32,
++                                k as i32,
++                                self.stream,
++                            );
++                        }
++                    }
++                }
+             }
+         } else {
+             panic!(
+@@ -12721,9 +12889,7 @@ mod tests {
+         quants::quantize_row_q8_0_ref(input_f32, &mut q8);
+         let k = input_f32.len();
+         (0..n)
+-            .map(|row| {
+-                quants::vec_dot_q4_0_q8_0(k, &weights[row * nb..(row + 1) * nb], &q8)
+-            })
++            .map(|row| quants::vec_dot_q4_0_q8_0(k, &weights[row * nb..(row + 1) * nb], &q8))
+             .collect()
+     }
+ 
+@@ -13069,15 +13235,19 @@ mod tests {
+     fn test_hip_q4_1_gemv_matches_dequant_oracle() {
+         for (n, k) in [(64usize, 2048usize), (3840, 15360)] {
+             let nb = k / quants::QK4_1;
+-            let mut blocks = vec![quants::BlockQ4_1 { d: 0, m: 0, qs: [0; 16] }; n * nb];
++            let mut blocks = vec![
++                quants::BlockQ4_1 {
++                    d: 0,
++                    m: 0,
++                    qs: [0; 16]
++                };
++                n * nb
++            ];
+             for row in 0..n {
+                 let weights_f32: Vec<f32> = (0..k)
+                     .map(|i| ((row * k + i) as f32 * 0.0019 + 0.11).sin() * 0.9)
+                     .collect();
+-                quants::quantize_row_q4_1_ref(
+-                    &weights_f32,
+-                    &mut blocks[row * nb..(row + 1) * nb],
+-                );
++                quants::quantize_row_q4_1_ref(&weights_f32, &mut blocks[row * nb..(row + 1) * nb]);
+             }
+             let input_f32: Vec<f32> = (0..k)
+                 .map(|i| ((i as f32) * 0.029).sin() * ((i % 5) as f32) * 0.4)
+@@ -13794,8 +13964,7 @@ mod tests {
+                 }
+                 let up_blocks: &mut [BlockQ4_0] = unsafe {
+                     std::slice::from_raw_parts_mut(
+-                        ctx.get_tensor_mut(up_weight).unwrap().data.as_mut_ptr()
+-                            as *mut BlockQ4_0,
++                        ctx.get_tensor_mut(up_weight).unwrap().data.as_mut_ptr() as *mut BlockQ4_0,
+                         up_size / std::mem::size_of::<BlockQ4_0>(),
+                     )
+                 };
+diff --git a/src/expert_residency.rs b/src/expert_residency.rs
+new file mode 100644
+index 0000000..f8e25f3
+--- /dev/null
++++ b/src/expert_residency.rs
+@@ -0,0 +1,845 @@
++//! Expert-residency manager (B8-S3 of specs/moe_expert_offload_design_v2.md).
++//!
++//! Address-only placement layer for MoE expert weights. Each expert slice of a
++//! `blk.N.ffn_{gate,up,down}_exps.weight` tensor is:
++//!   * kept host-resident in **pinned** RAM (the source of truth for bytes),
++//!     with a pageable-RAM fallback when pinned allocation is exhausted,
++//!   * assigned a VRAM **slot** in an LRU-managed device pool when it is used,
++//!   * streamed VRAM<->compute via an async HIP stream with a synchronous
++//!     fallback that is byte-identical by construction.
++//!
++//! The manager never touches floating-point dataflow. The GEMV for expert `e`
++//! still runs through the same `llama_rs_hip_dequantize_row_*` + `mul_mat_vec_f32`
++//! kernels on the same bytes, in the same order — only the *address* the bytes
++//! are read from changes (a stable slot pointer instead of a contiguous-bank
++//! offset). Byte-identity with the S2 whole-bank/slice-dequant path is
++//! therefore preserved by construction (v1 plan §4; paged-KV "index-as-data"
++//! discipline).
++//!
++//! `qwen35moe` is DENIED HIP graph replay (`runner.rs::hip_graph_replay_arch_allowed`),
++//! so dynamic per-step slot addresses do not disturb any captured graph — there
++//! is no capture-address constraint to satisfy here.
++
++use std::collections::VecDeque;
++#[cfg(feature = "hip")]
++use std::sync::Mutex;
++
++// ---------------------------------------------------------------------------
++// Pure-Rust LRU core (testable without a GPU)
++// ---------------------------------------------------------------------------
++
++/// Slot of capacity `cap` keyed by `K`. Tracks LRU order and live reservation
++/// accounting. No device side-effects — the GPU mapping is layered on top in
++/// `ExpertResidencyCache`.
++pub struct LruList<K: Clone + Eq> {
++    /// Most-recently-used at the back, least-recently-used at the front.
++    order: VecDeque<K>,
++    cap: usize,
++    /// Number of slots currently holding a reservation (resident or loading).
++    /// Always exactly equals `order.len()`; tracked redundantly so callers can
++    /// assert accounting balance without iterating.
++    live: usize,
++}
++
++impl<K: Clone + Eq> LruList<K> {
++    pub fn new(cap: usize) -> Self {
++        Self {
++            order: VecDeque::new(),
++            cap,
++            live: 0,
++        }
++    }
++
++    pub fn len(&self) -> usize {
++        self.order.len()
++    }
++
++    pub fn is_empty(&self) -> bool {
++        self.order.is_empty()
++    }
++
++    pub fn cap(&self) -> usize {
++        self.cap
++    }
++
++    pub fn live(&self) -> usize {
++        self.live
++    }
++
++    /// Mark `key` as most-recently-used. Returns `true` if a NEW reservation was
++    /// opened (i.e. the key was not already present), in which case the caller
++    /// is expected to back it with a device slot. If at capacity, the LRU key
++    /// is evicted and returned so the caller can free its slot.
++    ///
++    /// Live-accounting invariant: a NEW key always increments `live` by one.
++    /// When the new key forces an eviction, the evicted key's `live` is
++    /// decremented first, so the net change for an over-capacity touch is zero
++    /// and `live` never drifts (the no-leak invariant the unit tests assert).
++    pub fn touch(&mut self, key: &K) -> (bool, Option<K>) {
++        if let Some(pos) = self.order.iter().position(|k| k == key) {
++            // Already resident/loading: move to MRU. No live change.
++            let k = self.order.remove(pos).unwrap();
++            self.order.push_back(k);
++            (false, None)
++        } else {
++            // New reservation.
++            let mut evicted = None;
++            if self.order.len() >= self.cap {
++                if let Some(lru) = self.order.pop_front() {
++                    self.live = self.live.saturating_sub(1);
++                    evicted = Some(lru);
++                }
++            }
++            self.order.push_back(key.clone());
++            self.live += 1;
++            (true, evicted)
++        }
++    }
++
++    /// Drop a reservation opened by `touch` (on eviction or release).
++    /// Balances the `live` count incremented in `touch`.
++    pub fn release(&mut self, key: &K) {
++        if let Some(pos) = self.order.iter().position(|k| k == key) {
++            self.order.remove(pos);
++            self.live = self.live.saturating_sub(1);
++        }
++    }
++
++    /// The least-recently-used key (front of the deque), if any.
++    pub fn lru(&self) -> Option<&K> {
++        self.order.front()
++    }
++}
++
++// ---------------------------------------------------------------------------
++// Residency manager (HIP-gated)
++// ---------------------------------------------------------------------------
++
++#[cfg(feature = "hip")]
++mod hip {
++    use super::*;
++    use crate::backend::{BackendBuffer, BufferUsage};
++    use crate::backend_hip::allocate_device_buffer;
++    use crate::ggml::GgmlType;
++    use crate::ggml_compute::{ggml_blck_size, ggml_type_size};
++    use std::collections::HashMap;
++    use std::os::raw::c_void;
++    use std::sync::atomic::{AtomicUsize, Ordering};
++
++    /// Test-only switch: when set, `PinnedBytes::alloc` fails so the pageable
++    /// fallback path is exercised (the "pinned-RAM fallback" unit test).
++    #[cfg(test)]
++    static INJECT_PINNED_FAIL: std::sync::atomic::AtomicBool =
++        std::sync::atomic::AtomicBool::new(false);
++
++    /// A single expert slice's residency state.
++    struct ExpertSlot {
++        /// Pinned host bytes (the `n * row0` quantized rows for this expert).
++        /// `Some` once registered and pinned successfully; `None` if pinned
++        /// RAM was exhausted — in that case `host_pageable` holds a pageable
++        /// copy and H2D falls back to a staging copy (still byte-identical).
++        host_pinned: Option<std::sync::Arc<PinnedBytes>>,
++        /// Pageable host copy used only when pinned allocation fails. Always
++        /// `None` when `host_pinned` is `Some` (we do not duplicate RAM).
++        host_pageable: Option<Vec<u8>>,
++        /// Device slot (f32, `n * k * 4` bytes) when resident.
++        device: Option<Box<dyn BackendBuffer>>,
++        /// Expert parameters so we can (re)dequant.
++        n: usize,
++        k: usize,
++        a_type: GgmlType,
++        /// True once `device` holds the dequantized f32 for this expert.
++        resident: bool,
++        /// True while a load is in flight on the async stream.
++        loading: bool,
++        /// Event signalled when the in-flight load completes. Stored as `usize`
++        /// (raw pointer as integer) so the struct stays `Send`/`Sync` for the
++        /// process-global cache; cast back to `hipEvent_t` at the HIP call
++        /// sites. Created lazily on first load (0 == not yet created).
++        load_event: usize,
++    }
++
++    impl Drop for ExpertSlot {
++        fn drop(&mut self) {
++            if self.load_event != 0 {
++                unsafe {
++                    let _ = hip_runtime_sys::hipEventDestroy(
++                        self.load_event as hip_runtime_sys::hipEvent_t,
++                    );
++                }
++            }
++        }
++    }
++
++    /// Page-locked host bytes for one expert slice.
++    pub(crate) struct PinnedBytes {
++        ptr: *mut u8,
++    }
++
++    unsafe impl Send for PinnedBytes {}
++    unsafe impl Sync for PinnedBytes {}
++
++    impl PinnedBytes {
++        fn alloc(bytes: &[u8]) -> Option<PinnedBytes> {
++            #[cfg(test)]
++            if INJECT_PINNED_FAIL.load(Ordering::Relaxed) {
++                return None;
++            }
++            if bytes.is_empty() {
++                return Some(PinnedBytes {
++                    ptr: std::ptr::null_mut(),
++                });
++            }
++            let mut ptr: *mut c_void = std::ptr::null_mut();
++            unsafe {
++                if hip_runtime_sys::hipHostMalloc(
++                    &mut ptr,
++                    bytes.len(),
++                    hip_runtime_sys::hipHostMallocDefault,
++                ) != hip_runtime_sys::hipError_t::hipSuccess
++                {
++                    return None;
++                }
++                std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr as *mut u8, bytes.len());
++            }
++            Some(PinnedBytes {
++                ptr: ptr as *mut u8,
++            })
++        }
++
++        fn as_ptr(&self) -> *const u8 {
++            self.ptr
++        }
++    }
++
++    impl Drop for PinnedBytes {
++        fn drop(&mut self) {
++            if !self.ptr.is_null() {
++                unsafe {
++                    let _ = hip_runtime_sys::hipHostFree(self.ptr as *mut c_void);
++                }
++            }
++        }
++    }
++
++    /// Expert key: tensor base name (without `.weight`) + expert id.
++    #[derive(Clone, PartialEq, Eq, Hash)]
++    pub struct ExpertKey {
++        pub base: String,
++        pub expert: usize,
++    }
++
++    /// Build the residency key for one expert of a tensor named `name`.
++    /// `name` is a `blk.N.ffn_{gate,up,down}_exps.weight` tensor.
++    pub fn expert_key(name: &str, expert: usize) -> ExpertKey {
++        ExpertKey {
++            base: name.strip_suffix(".weight").unwrap_or(name).to_string(),
++            expert,
++        }
++    }
++
++    /// VRAM reserved for the expert-residency LRU slot pool, in bytes. Computed
++    /// as the global `HIP_VRAM_BUDGET_BYTES` (20 GiB) minus a hard reserve for
++    /// non-expert core weights (~2.8 GB on ornith-35B) and a ~3 GiB desktop
++    /// headroom (design v2 §4 / §8). This is the open design point called out
++    /// in the spec: we size slots against `budget - core - headroom` rather
++    /// than making the budget runtime-configurable.
++    pub fn residency_vram_reserve_bytes() -> usize {
++        const BUDGET: usize = 20 * 1024 * 1024 * 1024;
++        const CORE_AND_HEADROOM: usize = (2 * 1024 + 3 * 1024) * 1024 * 1024; // ~5 GiB
++        BUDGET.saturating_sub(CORE_AND_HEADROOM)
++    }
++
++    /// Diagnostic counters for the residency cache (resident + eviction counts).
++    pub fn hip_cache_diagnostics() -> (usize, usize) {
++        (
++            RESIDENT_COUNT.load(Ordering::Relaxed),
++            EVICT_COUNT.load(Ordering::Relaxed),
++        )
++    }
++
++    /// Global residency manager. Process-global (like `pinned_pool` / `HIP_VRAM_BYTES`)
++    /// because expert weights are uploaded at model-load time, before any
++    /// `HipBackend` exists.
++    pub struct ExpertResidencyCache {
++        inner: Mutex<CacheInner>,
++        /// HIP compute stream handle (set lazily from the backend).
++        async_stream: AtomicUsize,
++        compute_stream: AtomicUsize,
++    }
++
++    struct CacheInner {
++        slots: HashMap<ExpertKey, ExpertSlot>,
++        lru: LruList<ExpertKey>,
++        /// Bytes per device slot (n*k*4) — uniform across a model.
++        slot_bytes: usize,
++        /// Total live device bytes reserved by residency slots.
++        live_bytes: usize,
++        /// Bytes available for the residency VRAM pool (reserve).
++        budget_bytes: usize,
++        /// Whether the LRU pool has been sized (set on the first registration).
++        inited: bool,
++    }
++
++    /// Counts of distinct experts currently resident (diagnostic / test).
++    static RESIDENT_COUNT: AtomicUsize = AtomicUsize::new(0);
++    /// Counts of LRU evictions that have occurred (diagnostic / test).
++    static EVICT_COUNT: AtomicUsize = AtomicUsize::new(0);
++
++    fn global() -> &'static ExpertResidencyCache {
++        static CACHE: std::sync::OnceLock<ExpertResidencyCache> = std::sync::OnceLock::new();
++        CACHE.get_or_init(|| ExpertResidencyCache {
++            inner: Mutex::new(CacheInner {
++                slots: HashMap::new(),
++                lru: LruList::new(0),
++                slot_bytes: 0,
++                live_bytes: 0,
++                budget_bytes: 0,
++                inited: false,
++            }),
++            async_stream: AtomicUsize::new(0),
++            compute_stream: AtomicUsize::new(0),
++        })
++    }
++
++    impl ExpertResidencyCache {
++        /// Register an expert tensor for residency management. Called from
++        /// `WeightTensor::upload_to_gpu` for `*_exps.weight` tensors. Splits the
++        /// contiguous quantized `data` into per-expert pinned host slices and
++        /// sizes the VRAM LRU pool to fit `budget_bytes` of f32 slots.
++        ///
++        /// `a_type` is the expert weight type; `n` and `k` are the per-expert
++        /// matrix dims (ne[1]==n, ne[0]==k on the `[k, n, n_expert]` layout).
++        ///
++        /// The LRU pool is sized ONCE (on the first tensor registered); later
++        /// tensors ACCUMULATE their slices into the same shared pool rather than
++        /// clobbering it — every gate/up/down expert of every layer must be
++        /// addressable, not just the last tensor seen.
++        pub fn register_tensor(
++            &self,
++            name: &str,
++            data: &[u8],
++            a_type: GgmlType,
++            n: usize,
++            k: usize,
++            n_expert: usize,
++            budget_bytes: usize,
++        ) {
++            let base = name.strip_suffix(".weight").unwrap_or(name).to_string();
++            let blck = ggml_blck_size(a_type).max(1) as usize;
++            let row0 = ggml_type_size(a_type) * k / blck; // bytes per expert row
++            let expert_bytes = n * row0; // bytes per expert slice
++            let slot_bytes = n * k * std::mem::size_of::<f32>(); // f32 device slot
++
++            let mut inner = self.inner.lock().unwrap();
++            inner.slot_bytes = slot_bytes;
++            inner.budget_bytes = budget_bytes;
++
++            // Capacity: how many f32 slots fit in the residency reserve. Shared
++            // across all registered tensors, so do NOT cap by a single tensor's
++            // n_expert.
++            let cap = if slot_bytes == 0 {
++                0
++            } else {
++                (budget_bytes / slot_bytes).max(1)
++            };
++            if !inner.inited {
++                inner.lru = LruList::new(cap);
++                inner.inited = true;
++            }
++
++            for e in 0..n_expert {
++                let start = e * expert_bytes;
++                let end = (e + 1) * expert_bytes;
++                let slice = if start < data.len() {
++                    &data[start..end.min(data.len())]
++                } else {
++                    &[][..]
++                };
++                let pinned = PinnedBytes::alloc(slice);
++                let pageable = if pinned.is_none() {
++                    Some(slice.to_vec())
++                } else {
++                    None
++                };
++                let key = ExpertKey {
++                    base: base.clone(),
++                    expert: e,
++                };
++                inner.slots.insert(
++                    key,
++                    ExpertSlot {
++                        host_pinned: pinned.map(|p| std::sync::Arc::new(p)),
++                        host_pageable: pageable,
++                        device: None,
++                        n,
++                        k,
++                        a_type,
++                        resident: false,
++                        loading: false,
++                        load_event: 0,
++                    },
++                );
++            }
++        }
++
++        /// True if `key` was registered via `register_tensor` (i.e. this expert
++        /// tensor is residency-managed). Used by the backend to decide whether to
++        /// route a MulMatId through the residency path or the classic S2 path —
++        /// unit-test banks are NOT registered and must take the classic path.
++        pub fn is_registered(&self, key: &ExpertKey) -> bool {
++            self.inner.lock().unwrap().slots.contains_key(key)
++        }
++
++        /// Set the HIP streams. `compute` is the backend's main stream; `async`
++        /// is a dedicated H2D stream (may equal `compute` if no second stream).
++        pub fn set_streams(
++            &self,
++            compute: hip_runtime_sys::hipStream_t,
++            async_stream: hip_runtime_sys::hipStream_t,
++        ) {
++            self.compute_stream
++                .store(compute as usize, Ordering::Relaxed);
++            self.async_stream
++                .store(async_stream as usize, Ordering::Relaxed);
++        }
++
++        /// Ensure expert `key` is resident: returns a device pointer to its f32
++        /// slot (length `n*k*4`), guaranteeing the dequantized weights for that
++        /// expert are present before the GEMV consumes it.
++        ///
++        /// On a slot miss, if VRAM headroom remains, allocate a slot and submit
++        /// the dequant H2D on the async stream (prefetch) keyed by an event; the
++        /// caller's subsequent `join_load` waits on that event. If VRAM is full,
++        /// evict the LRU slot (free its device buffer) first. If even the
++        /// dequant target cannot be allocated, fall back to a synchronous
++        /// dequant-on-compute-stream so the result is still byte-identical.
++        ///
++        /// Returns a null pointer when no device slot could be allocated (the
++        /// caller must take the sync host-dequant fallback).
++        pub fn ensure_resident(&self, key: &ExpertKey) -> *mut u8 {
++            let async_s = self.async_stream.load(Ordering::Relaxed) as hip_runtime_sys::hipStream_t;
++
++            // --- Lock 1: LRU bookkeeping + decide what to load ---------------
++            // All accesses to `inner.slots` are short-lived re-borrows so the
++            // eviction loop can mutate other slots without conflicting with a
++            // long-lived borrow of `key`'s slot (the E0502 the first worker hit).
++            let (need_load, load) = {
++                let mut guard = self.inner.lock().unwrap();
++                let inner = &mut *guard;
++                if !inner.slots.contains_key(key) {
++                    return std::ptr::null_mut();
++                }
++
++                let (is_new, evicted) = inner.lru.touch(key);
++                if is_new {
++                    // Free the evicted slot's device buffer (if it had one).
++                    if let Some(ev_key) = evicted {
++                        if let Some(ev_slot) = inner.slots.get_mut(&ev_key) {
++                            if ev_slot.device.is_some() {
++                                ev_slot.device = None;
++                                let was_resident = ev_slot.resident;
++                                ev_slot.resident = false;
++                                inner.live_bytes =
++                                    inner.live_bytes.saturating_sub(inner.slot_bytes);
++                                if was_resident {
++                                    RESIDENT_COUNT.fetch_sub(1, Ordering::Relaxed);
++                                }
++                            }
++                        }
++                        EVICT_COUNT.fetch_add(1, Ordering::Relaxed);
++                    }
++                }
++
++                // Already resident (dequant done) — return the slot base.
++                {
++                    let slot = inner.slots.get(key).unwrap();
++                    if slot.resident {
++                        if let Some(device) = slot.device.as_ref() {
++                            return device.base();
++                        }
++                    }
++                }
++
++                let slot_bytes = inner.slot_bytes;
++                // Allocate a device slot if needed, evicting LRU until we fit.
++                if inner.slots.get(key).unwrap().device.is_none() {
++                    while inner.live_bytes + slot_bytes > inner.budget_bytes {
++                        // Pick the LRU victim (a key other than the one we are
++                        // loading), then free its device buffer.
++                        let lru_key = match inner.lru.lru().cloned() {
++                            Some(k) if k != *key => k,
++                            _ => break,
++                        };
++                        if let Some(lru_slot) = inner.slots.get_mut(&lru_key) {
++                            if lru_slot.device.is_some() {
++                                lru_slot.device = None;
++                                let was_resident = lru_slot.resident;
++                                lru_slot.resident = false;
++                                inner.live_bytes =
++                                    inner.live_bytes.saturating_sub(inner.slot_bytes);
++                                if was_resident {
++                                    RESIDENT_COUNT.fetch_sub(1, Ordering::Relaxed);
++                                }
++                            }
++                        }
++                        inner.lru.release(&lru_key);
++                        EVICT_COUNT.fetch_add(1, Ordering::Relaxed);
++                    }
++                    if inner.live_bytes + slot_bytes <= inner.budget_bytes {
++                        let mut buf = allocate_device_buffer(slot_bytes);
++                        buf.set_usage(BufferUsage::Weights);
++                        inner.slots.get_mut(key).unwrap().device = Some(buf);
++                        inner.live_bytes += slot_bytes;
++                    }
++                }
++
++                // Peel out the load parameters and drop the lock before touching
++                // HIP (which must not hold the mutex — other threads / the
++                // loader may need it).
++                let slot = inner.slots.get_mut(key).unwrap();
++                if slot.device.is_some() {
++                    let host_ptr = slot
++                        .host_pinned
++                        .as_ref()
++                        .map(|p| p.as_ptr())
++                        .or_else(|| slot.host_pageable.as_ref().map(|v| v.as_ptr()))
++                        .unwrap_or(std::ptr::null());
++                    let dev_ptr = slot.device.as_ref().unwrap().base();
++                    let n = slot.n as i32;
++                    let k = slot.k as i32;
++                    let a_type = slot.a_type;
++                    // Lazily create the join event (avoids 10k+ events at
++                    // registration time).
++                    if slot.load_event == 0 {
++                        let mut ev = std::ptr::null_mut();
++                        unsafe {
++                            let _ = hip_runtime_sys::hipEventCreateWithFlags(
++                                &mut ev,
++                                hip_runtime_sys::hipEventDisableTiming,
++                            );
++                        }
++                        slot.load_event = ev as usize;
++                    }
++                    let ev = slot.load_event;
++                    slot.loading = true;
++                    (true, (host_ptr, dev_ptr, n, k, a_type, ev))
++                } else {
++                    // No device slot available — sync fallback is the caller's
++                    // job; signal with a null pointer.
++                    (
++                        false,
++                        (std::ptr::null(), std::ptr::null_mut(), 0, 0, slot.a_type, 0),
++                    )
++                }
++            };
++
++            if !need_load {
++                return std::ptr::null_mut();
++            }
++            let (host_ptr, dev_ptr, n, k, a_type, ev) = load;
++            // Submit the dequant into the slot on the async stream, then record
++            // an event the compute stream will wait on (in join_load).
++            crate::backend_hip::residency_dequant_into(a_type, host_ptr, dev_ptr, n, k, async_s);
++            unsafe {
++                let _ = hip_runtime_sys::hipEventRecord(ev as hip_runtime_sys::hipEvent_t, async_s);
++            }
++            dev_ptr
++        }
++
++        /// Wait for any in-flight load of `key` to complete, then mark resident.
++        pub fn join_load(&self, key: &ExpertKey) {
++            let (ev, compute) = {
++                let inner = self.inner.lock().unwrap();
++                let slot = match inner.slots.get(key) {
++                    Some(s) => s,
++                    None => return,
++                };
++                if !slot.loading {
++                    return;
++                }
++                (
++                    slot.load_event,
++                    self.compute_stream.load(Ordering::Relaxed) as hip_runtime_sys::hipStream_t,
++                )
++            };
++            unsafe {
++                // Make the compute stream wait for the async load to finish.
++                let _ = hip_runtime_sys::hipStreamWaitEvent(
++                    compute,
++                    ev as hip_runtime_sys::hipEvent_t,
++                    0,
++                );
++            }
++            let mut inner = self.inner.lock().unwrap();
++            if let Some(s) = inner.slots.get_mut(key) {
++                s.loading = false;
++                if !s.resident {
++                    s.resident = true;
++                    RESIDENT_COUNT.fetch_add(1, Ordering::Relaxed);
++                }
++            }
++        }
++
++        /// Host pointer to the pinned quantized bytes for `key` (preferring the
++        /// pinned copy, falling back to the pageable copy). Null if not
++        /// registered.
++        fn host_ptr_inner(&self, slot: &ExpertSlot) -> *const u8 {
++            slot.host_pinned
++                .as_ref()
++                .map(|p| p.as_ptr())
++                .or_else(|| slot.host_pageable.as_ref().map(|v| v.as_ptr()))
++                .unwrap_or(std::ptr::null())
++        }
++
++        /// Host pointer to the pinned quantized bytes for `key` (for the sync
++        /// fallback path or for re-seeding). Null if not registered.
++        pub fn host_ptr(&self, key: &ExpertKey) -> *const u8 {
++            let inner = self.inner.lock().unwrap();
++            match inner.slots.get(key) {
++                Some(s) => self.host_ptr_inner(s),
++                None => std::ptr::null(),
++            }
++        }
++
++        /// Per-expert byte length (quantized) for `key`.
++        pub fn host_len(&self, key: &ExpertKey) -> usize {
++            let inner = self.inner.lock().unwrap();
++            match inner.slots.get(key) {
++                Some(s) => {
++                    let blck = ggml_blck_size(s.a_type).max(1) as usize;
++                    let row0 = ggml_type_size(s.a_type) * s.k / blck;
++                    s.n * row0
++                }
++                None => 0,
++            }
++        }
++
++        /// Drain all resident state (test/teardown).
++        pub fn reset(&self) {
++            let mut inner = self.inner.lock().unwrap();
++            inner.slots.clear();
++            inner.lru = LruList::new(0);
++            inner.live_bytes = 0;
++            inner.inited = false;
++            RESIDENT_COUNT.store(0, Ordering::Relaxed);
++            EVICT_COUNT.store(0, Ordering::Relaxed);
++        }
++
++        pub fn resident_count(&self) -> usize {
++            RESIDENT_COUNT.load(Ordering::Relaxed)
++        }
++
++        pub fn evict_count(&self) -> usize {
++            EVICT_COUNT.load(Ordering::Relaxed)
++        }
++
++        /// LRU eviction order snapshot (front == LRU). For tests.
++        pub fn lru_order(&self) -> Vec<ExpertKey> {
++            let inner = self.inner.lock().unwrap();
++            inner.lru.order.iter().cloned().collect()
++        }
++    }
++
++    pub(crate) fn cache() -> &'static ExpertResidencyCache {
++        global()
++    }
++
++    #[cfg(test)]
++    mod hip_tests {
++        use super::*;
++        use crate::ggml::GgmlType;
++
++        fn make_data(n: usize, k: usize, ne: usize, fill: u8) -> Vec<u8> {
++            let a_type = GgmlType::F32;
++            let blck = ggml_blck_size(a_type).max(1) as usize;
++            let row0 = ggml_type_size(a_type) * k / blck;
++            let expert_bytes = n * row0;
++            let mut d = vec![fill; ne * expert_bytes];
++            // Vary a little so byte-length math is observable.
++            for (i, b) in d.iter_mut().enumerate() {
++                *b = (fill.wrapping_add(i as u8)) % 251;
++            }
++            d
++        }
++
++        #[test]
++        fn registered_expert_exposes_host_len_and_ptr() {
++            cache().reset();
++            let n = 16;
++            let k = 32;
++            let ne = 4;
++            let data = make_data(n, k, ne, 1);
++            cache().register_tensor(
++                "blk.0.ffn_gate_exps.weight",
++                &data,
++                GgmlType::F32,
++                n,
++                k,
++                ne,
++                1 << 30,
++            );
++            let key = expert_key("blk.0.ffn_gate_exps.weight", 2);
++            assert!(cache().is_registered(&key), "expert 2 must be registered");
++            let a_type = GgmlType::F32;
++            let blck = ggml_blck_size(a_type).max(1) as usize;
++            let row0 = ggml_type_size(a_type) * k / blck;
++            assert_eq!(
++                cache().host_len(&key),
++                n * row0,
++                "host_len must equal slice bytes"
++            );
++            assert!(
++                !cache().host_ptr(&key).is_null(),
++                "registered expert must expose a valid host pointer"
++            );
++            cache().reset();
++            assert!(!cache().is_registered(&key), "reset clears registration");
++            assert_eq!(cache().resident_count(), 0);
++            assert_eq!(cache().evict_count(), 0);
++        }
++
++        #[test]
++        fn pinned_ram_fallback_keeps_host_valid() {
++            cache().reset();
++            INJECT_PINNED_FAIL.store(true, Ordering::Relaxed);
++            let n = 16;
++            let k = 32;
++            let ne = 4;
++            let data = make_data(n, k, ne, 7);
++            cache().register_tensor(
++                "blk.0.ffn_up_exps.weight",
++                &data,
++                GgmlType::F32,
++                n,
++                k,
++                ne,
++                1 << 30,
++            );
++            let key = expert_key("blk.0.ffn_up_exps.weight", 0);
++            // Pinned allocation was forced to fail: the pageable fallback must
++            // still yield a valid, non-null host pointer (a null here would make
++            // the sync dequant path read garbage).
++            assert!(
++                !cache().host_ptr(&key).is_null(),
++                "pinned-RAM fallback must keep host bytes valid"
++            );
++            let a_type = GgmlType::F32;
++            let blck = ggml_blck_size(a_type).max(1) as usize;
++            let row0 = ggml_type_size(a_type) * k / blck;
++            assert_eq!(cache().host_len(&key), n * row0);
++            INJECT_PINNED_FAIL.store(false, Ordering::Relaxed);
++            cache().reset();
++        }
++
++        #[test]
++        fn reset_clears_all_state_no_leak() {
++            cache().reset();
++            let n = 16;
++            let k = 32;
++            let ne = 8;
++            let data = make_data(n, k, ne, 3);
++            cache().register_tensor(
++                "blk.1.ffn_down_exps.weight",
++                &data,
++                GgmlType::F32,
++                n,
++                k,
++                ne,
++                1 << 30,
++            );
++            assert!(cache().is_registered(&expert_key("blk.1.ffn_down_exps.weight", 7)));
++            cache().reset();
++            assert_eq!(cache().resident_count(), 0);
++            assert_eq!(cache().evict_count(), 0);
++            assert!(!cache().is_registered(&expert_key("blk.1.ffn_down_exps.weight", 0)));
++        }
++    }
++}
++
++#[cfg(feature = "hip")]
++pub(crate) use hip::cache;
++#[cfg(feature = "hip")]
++pub use hip::{
++    expert_key, hip_cache_diagnostics, residency_vram_reserve_bytes, ExpertKey,
++    ExpertResidencyCache,
++};
++
++// ---------------------------------------------------------------------------
++// Pure-Rust LRU test surface (always available, no GPU)
++// ---------------------------------------------------------------------------
++
++#[cfg(test)]
++mod tests {
++    use super::LruList;
++
++    #[test]
++    fn lru_evicts_least_recently_used() {
++        let mut lru = LruList::new(2);
++        // Fill to capacity.
++        let r1 = lru.touch(&1u32);
++        assert!(r1.0, "first touch opens a reservation");
++        assert!(r1.1.is_none(), "no eviction under capacity");
++        let r2 = lru.touch(&2u32);
++        assert!(r2.0);
++        assert!(r2.1.is_none());
++
++        // Capacity reached; next new key evicts the LRU (1).
++        let r3 = lru.touch(&3u32);
++        assert!(r3.0, "new reservation");
++        assert_eq!(r3.1, Some(1u32), "LRU (1) must be evicted first");
++
++        // Touching 2 makes it MRU; next new key evicts 3 (now LRU).
++        lru.touch(&2u32);
++        let r4 = lru.touch(&4u32);
++        assert_eq!(r4.1, Some(3u32), "after re-touch of 2, 3 is LRU");
++
++        // Re-touching an existing key does NOT open a new reservation and does
++        // NOT evict.
++        let before = lru.live();
++        let r5 = lru.touch(&2u32);
++        assert!(!r5.0, "existing key: no new reservation");
++        assert!(r5.1.is_none(), "existing key: no eviction");
++        assert_eq!(lru.live(), before, "live count unchanged on re-touch");
++
++        // Release frees a reservation.
++        lru.release(&2u32);
++        assert_eq!(lru.live(), before - 1, "release decrements live count");
++    }
++
++    #[test]
++    fn lru_accounting_capacity_zero() {
++        // Capacity 0 (negative control): the list can never hold more than one
++        // over-capacity straggler, and every subsequent new key evicts it, so
++        // live never grows beyond 1 and accounting never drifts.
++        let mut lru = LruList::new(0);
++        let r = lru.touch(&7u32);
++        assert!(r.0, "first touch opens a reservation");
++        assert_eq!(lru.live(), 1);
++        // The next new key must evict 7 (the only entry): net live stays 1.
++        let r2 = lru.touch(&8u32);
++        assert!(r2.0);
++        assert_eq!(r2.1, Some(7u32), "cap-0: previous key evicted immediately");
++        assert_eq!(lru.live(), 1, "live never exceeds 1 at cap 0");
++        assert_eq!(lru.len(), 1);
++    }
++
++    #[test]
++    fn lru_no_leak_accounting_balances() {
++        // The no-leak invariant: every touch that opens a reservation must be
++        // balanced by a release or an eviction, so `live` returns to 0.
++        let mut lru = LruList::new(3);
++        for i in 0..5u32 {
++            lru.touch(&i);
++        }
++        // 5 distinct touches into cap-3: 2 evictions happened, live == cap.
++        assert_eq!(lru.live(), 3, "live saturates at capacity");
++        assert_eq!(lru.len(), 3);
++        // Release all currently-present keys (the 3 most recent: 2,3,4).
++        for i in 2..5u32 {
++            lru.release(&i);
++        }
++        assert_eq!(lru.live(), 0, "live returns to 0 after full release");
++        assert!(lru.is_empty());
++    }
++}

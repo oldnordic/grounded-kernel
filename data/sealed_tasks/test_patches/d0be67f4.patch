@@ -1,0 +1,103 @@
+diff --git a/src/runner.rs b/src/runner.rs
+index bbea92e..a41b3f0 100644
+--- a/src/runner.rs
++++ b/src/runner.rs
+@@ -4075,6 +4101,98 @@ mod tests {
+         }
+     }
+ 
++    #[cfg(feature = "hip")]
++    #[test]
++    fn test_hip_build_ngl0_routes_cpu_reference_executor() {
++        // P1 layer-2 regression (t_d4904288): a HIP-feature binary run at
++        // --n-gpu-layers 0 (pure-CPU forward) must execute through the CPU
++        // reference executor (compute::graph_compute), NOT the HIP scheduler.
++        // Pre-fix, decode_step_pass unconditionally dispatched through
++        // HIP_SCHEDULER whenever the hip feature was compiled in; the
++        // scheduler's pass1 assigned every node to backend 0 (HIP) even though
++        // no weight was GPU-resident (weight_store empty at ngl=0), so the
++        // device path read garbage and decode collapsed ('Paris ... 22222...').
++        // This test drives several decode steps with n_gpu_layers()==0 and
++        // asserts the CPU-forward dispatch counter advanced on EVERY pass —
++        // i.e. no pass leaked into the scheduler. It runs in the HIP build
++        // (the not-hip CPU coherence test never exercises this dispatch).
++        //
++        // CPU-only: no GPU is touched precisely because the fix keeps ngl=0 off
++        // the HIP backend, so this test is safe under GPU contention.
++        use std::sync::atomic::Ordering;
++
++        let saved_ngl = crate::model::n_gpu_layers();
++        crate::model::set_n_gpu_layers(0);
++        // Pin graph opt-out + persistent-ctx opt-out so this test's dispatch
++        // assertion is unaffected by the B4-S2b graph default-flip.
++        std::env::set_var("LLAMA_RS_HIP_GRAPH", "0");
++        std::env::set_var("LLAMA_RS_PERSISTENT_CTX", "0");
++
++        let mut model = make_test_model(2, 4, 256);
++        {
++            let te = model.tok_embd.as_mut().unwrap();
++            let n = 256 * 256;
++            let mut v = vec![0u8; n * 4];
++            for (i, chunk) in v.chunks_exact_mut(4).enumerate() {
++                let f = ((i % 251) as f32 - 125.0) * 0.007;
++                chunk.copy_from_slice(&f.to_le_bytes());
++            }
++            te.data = v;
++        }
++        let n_vocab = 256usize;
++
++        super::CPU_FORWARD_ONLY_DISPATCHES.store(0, Ordering::Relaxed);
++
++        let mut kv_data = vec![KvSlot::default(); 2];
++        let mut conv_data = Vec::new();
++        let mut weight_store = Vec::new();
++        let prompt = [1i32, 2, 3];
++        let steps: [(i32, i64); 3] = [(1, 0), (5, 3), (7, 4)];
++        let mut passes = 0usize;
++        for (step, (tok, n_past)) in steps.iter().enumerate() {
++            let (tokens, seq_ids): (Vec<i32>, Vec<i32>) = if step == 0 {
++                (prompt.to_vec(), vec![0, 0, 0])
++            } else {
++                (vec![*tok], vec![0])
++            };
++            let (_us, output) = super::decode_step_pass(
++                &model,
++                &tokens,
++                &seq_ids,
++                *n_past,
++                128,
++                crate::ggml::GgmlType::F32,
++                crate::ggml::GgmlType::F32,
++                n_vocab,
++                model.tok_embd.as_ref().unwrap(),
++                crate::ggml::GgmlType::F32,
++                256 * 4,
++                256,
++                &mut kv_data,
++                &mut conv_data,
++                &mut weight_store,
++                None,
++                true,
++            );
++            let output = output.expect("every pass here needs logits");
++            assert_eq!(output.logits_n_out, 1, "single output row per pass");
++            passes += 1;
++        }
++
++        let cpu_dispatches = super::CPU_FORWARD_ONLY_DISPATCHES.load(Ordering::Relaxed);
++        crate::model::set_n_gpu_layers(saved_ngl);
++        std::env::remove_var("LLAMA_RS_HIP_GRAPH");
++        std::env::remove_var("LLAMA_RS_PERSISTENT_CTX");
++        super::DECODE_CTX_CACHE.with(|c| *c.borrow_mut() = None);
++
++        assert_eq!(
++            cpu_dispatches, passes,
++            "HIP build at n_gpu_layers==0 must route EVERY forward pass through \
++             the CPU reference executor, not the HIP scheduler (P1 layer-2, \
++             t_d4904288). Got {cpu_dispatches} CPU dispatches over {passes} passes."
++        );
++    }
++
+     #[cfg(not(feature = "hip"))]
+     #[test]
+     fn test_persistent_context_reuse_cpu_forward_coherent() {

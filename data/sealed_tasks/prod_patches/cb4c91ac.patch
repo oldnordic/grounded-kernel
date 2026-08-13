@@ -1,0 +1,129 @@
+diff --git a/src/backend_hip.rs b/src/backend_hip.rs
+index 7f13e4e..e2f1478 100644
+--- a/src/backend_hip.rs
++++ b/src/backend_hip.rs
+@@ -3239,7 +3239,11 @@ impl HipBackend {
+ 
+         // B13: decode MoE aggregation-Add tracer. Dumps operand/dst device
+         // values + buffer identities so a stale/misplaced view read is visible.
+-        if std::env::var_os("LLAMA_RS_DBG_ROUTER_ADD").is_some() && n_rows == 1 && a_ne == n && b_ne == n {
++        if std::env::var_os("LLAMA_RS_DBG_ROUTER_ADD").is_some()
++            && n_rows == 1
++            && a_ne == n
++            && b_ne == n
++        {
+             let (a_vs, a_off, b_vs, b_off) = {
+                 let at = ctx.get_tensor(src0).unwrap();
+                 let bt = ctx.get_tensor(src1).unwrap();
+@@ -3310,7 +3314,10 @@ impl HipBackend {
+                 // read the whole source buffer region needed
+                 let need = voff + (vne[1] as usize - 1) * vnb[1] + vne[0] as usize * 4;
+                 if src_buf.size() < need {
+-                    eprintln!("[rtr-add-vv] node={node_idx} {tag} SRCBUF-TOO-SMALL {} < {need}", src_buf.size());
++                    eprintln!(
++                        "[rtr-add-vv] node={node_idx} {tag} SRCBUF-TOO-SMALL {} < {need}",
++                        src_buf.size()
++                    );
+                     continue;
+                 }
+                 let mut src_host = vec![0u8; need];
+@@ -3462,7 +3469,11 @@ impl HipBackend {
+                     t.data.len(),
+                     t.flags
+                 ));
+-                cur = if t.view_src >= 0 { t.view_src } else { t.src[0] };
++                cur = if t.view_src >= 0 {
++                    t.view_src
++                } else {
++                    t.src[0]
++                };
+                 if cur < 0 {
+                     break;
+                 }
+@@ -3496,12 +3507,16 @@ impl HipBackend {
+                     hip_runtime_sys::hipMemcpyKind::hipMemcpyDeviceToHost,
+                 );
+             }
+-            eprintln!("[rtr-mul-a] node={node_idx} a_base={:p} a_vals={a_h:?}", a_buf.base());
++            eprintln!(
++                "[rtr-mul-a] node={node_idx} a_base={:p} a_vals={a_h:?}",
++                a_buf.base()
++            );
+             // Full-tensor checksum of the Mul OUTPUT after the kernel (below)
+             // is emitted via RTR_MUL_CKSUM once the launch completes; set a
+             // marker so the post-launch block knows to fire.
+         }
+-        let rtr_cksum = std::env::var_os("LLAMA_RS_DBG_ROUTER").is_some() && b_ne <= 64 && b_ne < a_ne;
++        let rtr_cksum =
++            std::env::var_os("LLAMA_RS_DBG_ROUTER").is_some() && b_ne <= 64 && b_ne < a_ne;
+ 
+         // Dim-0 broadcast (`[ne0, d1, d2, d3] x [1, d1, d2, d3]`): src1 has
+         // ne[0] == 1 and matches dst on every other dim, so its flat index
+@@ -8822,6 +8837,67 @@ impl HipBackend {
+             }
+         }
+ 
++        // B13 ROOT-CAUSE FIX (t_af208fed): protect the MoE router-chain / small
++        // decode intermediates from within-step graph-arena reuse.
++        //
++        // Root cause: the within-step GraphAllocator (allocator/graph.rs
++        // alloc_graph_impl) tracks last-use by DIRECT consumer count
++        // (n_children / n_views).  In the MoE decode graph a small router-chain
++        // intermediate — the top-k `selected` ids, the renormalized expert
++        // `weights`, and the soft_max/get_rows/sum_rows/clamp/div/reshape/scale
++        // nodes that feed them (build_moe_ffn, models/mod.rs:1796-1841) — is
++        // consumed by a LATER node in the SAME step (every per-layer MulMatId's
++        // ids input src[2], and the expert-weight Mul), but the consumption is
++        // registered on an intervening reshape/View, not on the ultimate source,
++        // so the allocator frees the still-needed slot early and a later node's
++        // output is packed on top of it, overwriting the value before its read.
++        //
++        // Smoking gun (35B ornith, decode): arena ON diverges at the layer-3
++        // renormalization Div output and the token stream restarts the prompt
++        // (token10 = 7172) while LLAMA_RS_NO_GRAPH_ALLOC=1 continues coherently
++        // (token10 = 264).  NO_GRAPH_CACHE does NOT fix it, so the within-step
++        // arena — not the cross-step positional cache — is the aliaser.  A
++        // size-bisected pin (LLAMA_RS_PIN_ALL + PIN_MODE) proved the victim is a
++        // SMALL intermediate: pinning only ne <= PIN_THR intermediates is
++        // coherent, pinning only the large ones stays broken.
++        //
++        // Fix: mark every SMALL (<= ROUTER_PIN_MAX_NE elements) non-view,
++        // non-device-backed intermediate as Output so the arena keeps its buffer
++        // live for the whole graph — the same pin_idx mechanism this function
++        // already uses for fused-group and view-chain-source buffers.  This is
++        // NOT a blanket arena disable: only the tiny router/scalar tensors are
++        // protected (a few KiB total per step), while the large expert-projection
++        // GEMM outputs (>= n_embd elements) stay poolable, so the arena's memory
++        // win and the 2.74x split-reduction are preserved.  Gated to
++        // router_gpu_active() so dense archs keep byte-identical allocation.
++        if router_gpu_active() {
++            // Bound covers the router tensors (logits/probs [n_expert],
++            // selected/weights [n_expert_used], sum/clamp [1,n_tokens]) and any
++            // small scalar/broadcast intermediates, while excluding per-expert
++            // and dense GEMM outputs (>= n_embd elements at decode).
++            const ROUTER_PIN_MAX_NE: i64 = 4096;
++            let mut pin_dbg = 0usize;
++            for &idx in &indices {
++                if let Some(t) = ctx.get_tensor(idx) {
++                    // Skip leaves (weights/inputs own persistent buffers),
++                    // views (aliased into their source — the view-chain-source
++                    // pin above already protects the base), and anything already
++                    // holding a device buffer.
++                    if t.op == GgmlOp::None || t.view_src >= 0 || t.buffer.is_some() {
++                        continue;
++                    }
++                    let ne_total = (t.ne[0] * t.ne[1] * t.ne[2] * t.ne[3]).max(0);
++                    if ne_total <= ROUTER_PIN_MAX_NE {
++                        pin_idx(idx);
++                        pin_dbg += 1;
++                    }
++                }
++            }
++            if std::env::var_os("LLAMA_RS_DBG_PIN").is_some() {
++                eprintln!("[rtr-pin] pinned {pin_dbg} small router/decode intermediates");
++            }
++        }
++
+         // Build the node pointer list in subgraph order, and the leaf pointer
+         // list for every reachable tensor that is not itself a node.  Passing
+         // the leaves explicitly is required: without them the allocator treats

@@ -1,0 +1,360 @@
+diff --git a/src/backend_hip.rs b/src/backend_hip.rs
+index 75b6448..10f5ab3 100644
+--- a/src/backend_hip.rs
++++ b/src/backend_hip.rs
+@@ -231,6 +231,14 @@ fn compute_graph_shape_uid(cgraph: &Cgraph, ctx: &GgmlContextState, n_ctx: i64)
+ /// Diagnostic counter for full stream synchronizations.
+ pub static HIP_READBACK_COUNT: AtomicUsize = AtomicUsize::new(0);
+ 
++/// Test-observable: f32 elements of scratch the last MulMatId general
++/// (quantized-expert) path allocated. Expert-granular slice-dequant records
++/// `n_distinct * n * k` here; the retired whole-bank path recorded
++/// `n_expert * n * k`. The negative-control test asserts the former < latter
++/// on a shape where n_distinct < n_expert, so it fails on the pre-fix build.
++#[cfg(test)]
++pub(crate) static MULMATID_DEQ_SCRATCH_ELEMS: AtomicUsize = AtomicUsize::new(0);
++
+ // Batch-2 Story 5: while set, `graph_compute` behaves as if graph mode were
+ // off (plain non-graph dispatch).  Used by the rope-alias measurement: the
+ // measurement dispatch runs on a CLONED context so the real step's
+@@ -5805,14 +5813,45 @@ impl HipBackend {
+                 }
+             }
+         } else if b_type == GgmlType::F32 {
+-            // General quantized path: dequantize the whole weight tensor once,
+-            // then run f32 GEMV per selected expert.
++            // Expert-granular quantized path: dequantize ONLY the distinct
++            // selected expert slices (never the whole 256-expert bank), then
++            // run the same f32 GEMV per selected expert.
++            //
++            // Byte-identity with the whole-bank dequant path is preserved BY
++            // CONSTRUCTION: the dequant kernel is row-local and deterministic,
++            // so dequantizing expert e's `n` rows from the exact same
++            // quantized bytes produces the exact same f32 values it would in a
++            // whole-bank dequant; the f32 GEMV then runs on identical inputs
++            // in identical order. Only the SET of experts materialized (and
++            // their scratch layout) changes — the arithmetic does not. For the
++            // 35B (256 experts, 8 active/token) this drops per-call scratch
++            // from n_expert*n*k*4 (~1.0 GiB) to n_distinct*n*k*4 (~32 MiB).
++            // See specs/moe_expert_offload_design_v2.md §3.
+             assert!(
+                 k % bs0 == 0,
+                 "HIP MulMatId: k {k} not aligned to {:?} block size",
+                 a_type
+             );
+-            let s0_deq_bytes = n_expert * n * k * std::mem::size_of::<f32>();
++
++            // Collect the distinct experts actually selected by any token, and
++            // build expert_id -> compact-scratch-slot map. Deterministic order
++            // (ascending expert id) does not affect numerics — each expert's
++            // GEMV is independent — but keeps the scratch layout reproducible.
++            let n_used_per_tok = ids_host.len() / n_tokens;
++            let mut slot_of: Vec<i64> = vec![-1; n_expert];
++            let mut distinct: Vec<usize> = Vec::new();
++            for &id in &ids_host {
++                let e = id as usize;
++                assert!(e < n_expert, "HIP MulMatId: expert id {e} out of range");
++                if slot_of[e] < 0 {
++                    slot_of[e] = distinct.len() as i64;
++                    distinct.push(e);
++                }
++            }
++
++            let s0_deq_bytes = distinct.len() * n * k * std::mem::size_of::<f32>();
++            #[cfg(test)]
++            MULMATID_DEQ_SCRATCH_ELEMS.store(distinct.len() * n * k, Ordering::Relaxed);
+             let s0_deq_buf = self.alloc_buffer(s0_deq_bytes);
+             let dequant: unsafe extern "C" fn(
+                 *const c_void,
+@@ -10220,6 +10264,291 @@ mod tests {
+         }
+     }
+ 
++    // ---- B8-S2: expert-granular MMVQ (slice-dequant) for Q4_K/Q6_K --------
++    //
++    // These gate the expert-granular MulMatId general path: numerics must be
++    // bit-identical to the in-test CPU dequant-then-GEMV reference (which
++    // mirrors the retired whole-bank behavior), AND the path must materialize
++    // ONLY the distinct selected experts' scratch (the negative control on
++    // MULMATID_DEQ_SCRATCH_ELEMS fails on a whole-bank build).
++
++    // Run a MulMatId with a `n_expert`-expert Q4_K/Q6_K bank, `n_used` experts
++    // selected for a single token, on both HIP and CPU; return (gpu, cpu_ref).
++    #[cfg(test)]
++    fn run_mulmatid_kquant(
++        a_type: GgmlType,
++        w_bytes: &[u8],
++        n: usize,
++        k: usize,
++        n_expert: usize,
++        selected: &[i32],
++        act: &[f32],
++    ) -> (Vec<f32>, Vec<f32>) {
++        use crate::kquants::{dequantize_row_q4_k, dequantize_row_q6_k, BlockQ4K, BlockQ6K, QK_K};
++        let n_used = selected.len();
++        let build = || {
++            let mut ctx = GgmlContextState::new(1024 * 1024, false);
++            let w = ctx.weight_tensor(
++                "w_exps",
++                &[k as i64, n as i64, n_expert as i64],
++                a_type,
++                w_bytes,
++                None,
++            );
++            let b = ctx.new_tensor_3d(GgmlType::F32, k as i64, 1, 1);
++            {
++                let t = ctx.get_tensor_mut(b).unwrap();
++                let f: &mut [f32] =
++                    unsafe { std::slice::from_raw_parts_mut(t.data.as_mut_ptr() as *mut f32, k) };
++                f.copy_from_slice(act);
++            }
++            let ids = ctx.new_tensor_2d(GgmlType::I32, n_used as i64, 1);
++            {
++                let t = ctx.get_tensor_mut(ids).unwrap();
++                let f: &mut [i32] = unsafe {
++                    std::slice::from_raw_parts_mut(t.data.as_mut_ptr() as *mut i32, n_used)
++                };
++                f.copy_from_slice(selected);
++            }
++            let r = ctx.mul_mat_id(w, b, ids);
++            let out_size = ggml_nbytes(
++                &ctx.get_tensor(r).unwrap().ne,
++                &ctx.get_tensor(r).unwrap().nb,
++                GgmlType::F32,
++            );
++            ctx.get_tensor_mut(r).unwrap().data.resize(out_size, 0);
++            (ctx, r)
++        };
++
++        let (mut gpu_ctx, gpu_out) = build();
++        let hip = Box::new(HipBackend::new(0));
++        let cpu = Box::new(CpuBackend::new());
++        let mut sched = Scheduler::new(vec![hip, cpu]);
++        let mut cgraph = Cgraph::default_new();
++        build_forward_expand(&gpu_ctx, &mut cgraph, gpu_out);
++        sched.graph_compute(&mut gpu_ctx, &cgraph);
++        assert!(
++            sched.splits().iter().any(|s| {
++                s.backend_id == 0 && (s.i_start..s.i_end).any(|i| cgraph.nodes[i] == gpu_out)
++            }),
++            "MulMatId {a_type:?} node was not scheduled on HIP"
++        );
++        let gpu = unsafe {
++            std::slice::from_raw_parts(
++                gpu_ctx.get_tensor(gpu_out).unwrap().data.as_ptr() as *const f32,
++                n_used * n,
++            )
++            .to_vec()
++        };
++
++        // Reference: CPU-dequant the whole bank to F32, then run MulMatId with
++        // F32 weights so it takes the F32 fast-path — the SAME GPU GEMV kernel
++        // (llama_rs_hip_mul_mat_vec_f32) the quant slice-dequant path feeds. On
++        // identical f32 weights + activation in identical order this is
++        // bit-identical by construction; any diff isolates a dequant/offset bug
++        // in the expert-granular path, not a reduction-order artifact.
++        let mut deq = vec![0.0f32; n_expert * n * k];
++        match a_type {
++            GgmlType::Q4K => {
++                let nb = (n_expert * n * k) / QK_K;
++                let blocks: &[BlockQ4K] =
++                    unsafe { std::slice::from_raw_parts(w_bytes.as_ptr() as *const _, nb) };
++                dequantize_row_q4_k(blocks, &mut deq, n_expert * n * k);
++            }
++            GgmlType::Q6K => {
++                let nb = (n_expert * n * k) / QK_K;
++                let blocks: &[BlockQ6K] =
++                    unsafe { std::slice::from_raw_parts(w_bytes.as_ptr() as *const _, nb) };
++                dequantize_row_q6_k(blocks, &mut deq, n_expert * n * k);
++            }
++            other => panic!("unsupported test quant {other:?}"),
++        }
++        let deq_bytes: &[u8] =
++            unsafe { std::slice::from_raw_parts(deq.as_ptr() as *const u8, deq.len() * 4) };
++        let build_f32 = || {
++            let mut ctx = GgmlContextState::new(1024 * 1024, false);
++            let w = ctx.weight_tensor(
++                "w_exps_f32",
++                &[k as i64, n as i64, n_expert as i64],
++                GgmlType::F32,
++                deq_bytes,
++                None,
++            );
++            let b = ctx.new_tensor_3d(GgmlType::F32, k as i64, 1, 1);
++            {
++                let t = ctx.get_tensor_mut(b).unwrap();
++                let f: &mut [f32] =
++                    unsafe { std::slice::from_raw_parts_mut(t.data.as_mut_ptr() as *mut f32, k) };
++                f.copy_from_slice(act);
++            }
++            let ids = ctx.new_tensor_2d(GgmlType::I32, n_used as i64, 1);
++            {
++                let t = ctx.get_tensor_mut(ids).unwrap();
++                let f: &mut [i32] = unsafe {
++                    std::slice::from_raw_parts_mut(t.data.as_mut_ptr() as *mut i32, n_used)
++                };
++                f.copy_from_slice(selected);
++            }
++            let r = ctx.mul_mat_id(w, b, ids);
++            let out_size = ggml_nbytes(
++                &ctx.get_tensor(r).unwrap().ne,
++                &ctx.get_tensor(r).unwrap().nb,
++                GgmlType::F32,
++            );
++            ctx.get_tensor_mut(r).unwrap().data.resize(out_size, 0);
++            (ctx, r)
++        };
++        let (mut ref_ctx, ref_out) = build_f32();
++        let hip = Box::new(HipBackend::new(0));
++        let cpu = Box::new(CpuBackend::new());
++        let mut sched = Scheduler::new(vec![hip, cpu]);
++        let mut cgraph = Cgraph::default_new();
++        build_forward_expand(&ref_ctx, &mut cgraph, ref_out);
++        sched.graph_compute(&mut ref_ctx, &cgraph);
++        let ref_out_v = unsafe {
++            std::slice::from_raw_parts(
++                ref_ctx.get_tensor(ref_out).unwrap().data.as_ptr() as *const f32,
++                n_used * n,
++            )
++            .to_vec()
++        };
++        (gpu, ref_out_v)
++    }
++
++    #[cfg(test)]
++    fn build_q4k_bank(n_expert: usize, n: usize) -> Vec<u8> {
++        use crate::ggml_compute::fp32_to_fp16;
++        use crate::kquants::{BlockQ4K, QK_K};
++        // Distinct per-(expert,row) content so a wrong slice offset is caught.
++        let mut bytes = Vec::new();
++        for e in 0..n_expert {
++            for r in 0..n {
++                let mut b = BlockQ4K::default();
++                b.d = fp32_to_fp16(0.5 + 0.1 * (e as f32) + 0.03 * (r as f32));
++                b.dmin = fp32_to_fp16(0.0);
++                for j in 0..4 {
++                    b.scales[j] = 1;
++                    b.scales[j + 4] = 0;
++                }
++                for j in 4..8 {
++                    b.scales[j + 4] = 1;
++                }
++                for i in 0..QK_K / 2 {
++                    let lo = ((i + e * 3 + r) % 15) as u8;
++                    let hi = ((i + e + r * 2) % 13) as u8;
++                    b.qs[i] = lo | (hi << 4);
++                }
++                let bb = unsafe {
++                    std::slice::from_raw_parts(
++                        &b as *const BlockQ4K as *const u8,
++                        std::mem::size_of::<BlockQ4K>(),
++                    )
++                };
++                bytes.extend_from_slice(bb);
++            }
++        }
++        bytes
++    }
++
++    #[cfg(test)]
++    fn build_q6k_bank(n_expert: usize, n: usize) -> Vec<u8> {
++        use crate::ggml_compute::fp32_to_fp16;
++        use crate::kquants::{BlockQ6K, QK_K};
++        let mut bytes = Vec::new();
++        for e in 0..n_expert {
++            for r in 0..n {
++                let mut b = BlockQ6K::default();
++                b.d = fp32_to_fp16(0.5 + 0.1 * (e as f32) + 0.03 * (r as f32));
++                for i in 0..QK_K / 16 {
++                    b.scales[i] = 1;
++                }
++                for i in 0..QK_K / 2 {
++                    b.ql[i] = ((i + e * 3 + r) % 15) as u8 | (((i + e + r) % 13) as u8) << 4;
++                }
++                for i in 0..QK_K / 4 {
++                    b.qh[i] = ((i * 7 + e * 5 + r * 3 + 1) % 256) as u8;
++                }
++                let bb = unsafe {
++                    std::slice::from_raw_parts(
++                        &b as *const BlockQ6K as *const u8,
++                        std::mem::size_of::<BlockQ6K>(),
++                    )
++                };
++                bytes.extend_from_slice(bb);
++            }
++        }
++        bytes
++    }
++
++    #[test]
++    fn test_hip_mulmatid_q4_k_expert_granular_bitexact() {
++        use crate::kquants::QK_K;
++        let (k, n, n_expert) = (QK_K, 2usize, 4usize);
++        let w = build_q4k_bank(n_expert, n);
++        let act: Vec<f32> = (0..k).map(|i| 0.1 + 0.01 * (i % 7) as f32).collect();
++        // Select experts 2 and 0 (distinct=2 < n_expert=4): duplicate id 2 too.
++        let selected = [2i32, 0, 2];
++        let (gpu, cpu_ref) =
++            run_mulmatid_kquant(GgmlType::Q4K, &w, n, k, n_expert, &selected, &act);
++        // Slice-dequant is bit-identical to whole-bank dequant BY CONSTRUCTION.
++        for (i, (&g, &r)) in gpu.iter().zip(cpu_ref.iter()).enumerate() {
++            assert_eq!(
++                g.to_bits(),
++                r.to_bits(),
++                "Q4_K expert-granular MulMatId not bit-exact at {i}: gpu={g} ref={r}"
++            );
++        }
++    }
++
++    #[test]
++    fn test_hip_mulmatid_q6_k_expert_granular_bitexact() {
++        use crate::kquants::QK_K;
++        let (k, n, n_expert) = (QK_K, 2usize, 4usize);
++        let w = build_q6k_bank(n_expert, n);
++        let act: Vec<f32> = (0..k).map(|i| 0.1 + 0.01 * (i % 5) as f32).collect();
++        let selected = [3i32, 1, 3];
++        let (gpu, cpu_ref) =
++            run_mulmatid_kquant(GgmlType::Q6K, &w, n, k, n_expert, &selected, &act);
++        for (i, (&g, &r)) in gpu.iter().zip(cpu_ref.iter()).enumerate() {
++            assert_eq!(
++                g.to_bits(),
++                r.to_bits(),
++                "Q6_K expert-granular MulMatId not bit-exact at {i}: gpu={g} ref={r}"
++            );
++        }
++    }
++
++    #[test]
++    fn test_hip_mulmatid_expert_granular_scratch_negative_control() {
++        // NEGATIVE CONTROL: the general path must allocate scratch for ONLY
++        // the distinct selected experts, not the whole bank. This test fails
++        // on the pre-fix whole-bank build (which would store n_expert*n*k).
++        use crate::kquants::QK_K;
++        let (k, n, n_expert) = (QK_K, 2usize, 8usize);
++        let w = build_q4k_bank(n_expert, n);
++        let act: Vec<f32> = (0..k).map(|i| 0.05 + 0.01 * (i % 11) as f32).collect();
++        // 3 distinct experts (5,1,7) selected out of 8.
++        let selected = [5i32, 1, 7, 5, 1];
++        let n_distinct = 3usize;
++        MULMATID_DEQ_SCRATCH_ELEMS.store(usize::MAX, Ordering::Relaxed);
++        let (_gpu, _cpu_ref) =
++            run_mulmatid_kquant(GgmlType::Q4K, &w, n, k, n_expert, &selected, &act);
++        let recorded = MULMATID_DEQ_SCRATCH_ELEMS.load(Ordering::Relaxed);
++        assert_eq!(
++            recorded,
++            n_distinct * n * k,
++            "expert-granular scratch must be n_distinct*n*k={} (got {}); whole-bank would be n_expert*n*k={}",
++            n_distinct * n * k,
++            recorded,
++            n_expert * n * k
++        );
++        assert!(
++            recorded < n_expert * n * k,
++            "scratch {recorded} must be strictly less than whole-bank {}",
++            n_expert * n * k
++        );
++    }
++
+     #[test]
+     fn test_hip_backend_flash_attn_ext_decode_f32() {
+         // GQA decode shape: d_head=64, n_head=2, n_head_kv=1, n_kv=3, n_tokens=1.

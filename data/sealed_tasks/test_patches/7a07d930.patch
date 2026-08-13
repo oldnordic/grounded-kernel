@@ -1,0 +1,126 @@
+diff --git a/src/backend_hip.rs b/src/backend_hip.rs
+index 9f7779f..674b605 100644
+--- a/src/backend_hip.rs
++++ b/src/backend_hip.rs
+@@ -11970,6 +12019,121 @@ mod tests {
+         }
+     }
+ 
++    /// t_88d00189: direct launcher for the serial/opt fused Q5_0 GEMV
++    /// kernels (mirror of gpu_mul_mat_vec_q4_0_f32act above).
++    fn gpu_mul_mat_vec_q5_0_f32act(
++        weights: &[quants::BlockQ5_0],
++        input_f32: &[f32],
++        n: usize,
++        opt: bool,
++    ) -> Vec<f32> {
++        let weight_bytes = std::mem::size_of_val(weights);
++        let src1_bytes = std::mem::size_of_val(input_f32);
++        let dst_bytes = n * std::mem::size_of::<f32>();
++        let buft = HipBufferType::new(0);
++        let mut src0 = buft.alloc_buffer(weight_bytes);
++        let mut src1 = buft.alloc_buffer(src1_bytes);
++        let dst = buft.alloc_buffer(dst_bytes);
++        let backend = HipBackend::new(0);
++
++        src0.set_tensor(
++            unsafe { std::slice::from_raw_parts(weights.as_ptr() as *const u8, weight_bytes) },
++            0,
++        );
++        src1.set_tensor(
++            unsafe { std::slice::from_raw_parts(input_f32.as_ptr() as *const u8, src1_bytes) },
++            0,
++        );
++        let k = (weights.len() / n) * quants::QK5_0;
++        unsafe {
++            if opt {
++                llama_rs_hip_mul_mat_vec_q5_0_f32act_opt(
++                    src0.base() as *const c_void,
++                    src1.base() as *const f32,
++                    dst.base() as *mut f32,
++                    n as i32,
++                    k as i32,
++                    backend.stream,
++                );
++            } else {
++                llama_rs_hip_mul_mat_vec_q5_0_f32act(
++                    src0.base() as *const c_void,
++                    src1.base() as *const f32,
++                    dst.base() as *mut f32,
++                    n as i32,
++                    k as i32,
++                    backend.stream,
++                );
++            }
++        }
++        backend.synchronize();
++
++        let mut out = vec![0u8; dst_bytes];
++        dst.get_tensor(&mut out, 0);
++        unsafe { std::slice::from_raw_parts(out.as_ptr() as *const f32, n).to_vec() }
++    }
++
++    fn build_test_q5_0_blocks_sized(nrows: usize, nb: usize, amp: f32) -> Vec<quants::BlockQ5_0> {
++        let k = nb * quants::QK5_0;
++        let mut blocks = vec![
++            quants::BlockQ5_0 {
++                d: 0,
++                qh: [0; 4],
++                qs: [0; 16],
++            };
++            nrows * nb
++        ];
++        for row in 0..nrows {
++            let weights: Vec<f32> = (0..k)
++                .map(|i| ((row * k + i) as f32 * 0.019 + 0.13).sin() * amp)
++                .collect();
++            quants::quantize_row_q5_0_ref(&weights, &mut blocks[row * nb..(row + 1) * nb]);
++        }
++        blocks
++    }
++
++    /// t_88d00189: two-phase opt Q5_0 vs the serial fused Q5_0 kernel, BIT
++    /// equality, small multi-block shape (40 rows — exercises the
++    /// rows-per-block tail — nb = 64 so the 16-lane stride iterates).
++    #[test]
++    fn test_hip_q5_0_f32act_opt_matches_f32act() {
++        const NROWS: usize = 40;
++        const NB: usize = 64;
++        let q5_blocks = build_test_q5_0_blocks_sized(NROWS, NB, 1.1);
++        let input_f32: Vec<f32> = (0..(NB * quants::QK8_0))
++            .map(|i| ((i as f32) * 0.043).sin() * ((i % 7) as f32) * 0.6)
++            .collect();
++
++        let serial = gpu_mul_mat_vec_q5_0_f32act(&q5_blocks, &input_f32, NROWS, false);
++        let opt = gpu_mul_mat_vec_q5_0_f32act(&q5_blocks, &input_f32, NROWS, true);
++
++        assert_bit_identical(&opt, &serial, "q5_0 f32act-opt vs f32act");
++    }
++
++    /// t_88d00189: bit equality at the three qwen25_05b production buckets
++    /// (all k = 896 -> nb = 28: ffn gate/up n = 4864, attn q/o n = 896,
++    /// attn k n = 128), plus an all-zero activation block (the id == 0
++    /// quantize branch).
++    #[test]
++    fn test_hip_q5_0_f32act_opt_matches_f32act_qwen_buckets() {
++        const NB: usize = 28; // k = 896
++        let input_f32: Vec<f32> = (0..(NB * quants::QK8_0))
++            .map(|i| {
++                if (96..128).contains(&i) {
++                    0.0 // one all-zero Q8_0 block -> id == 0 branch
++                } else {
++                    ((i as f32) * 0.031 + 0.2).sin() * 0.8 + ((i as f32) * 0.017).cos() * 0.2
++                }
++            })
++            .collect();
++        for nrows in [4864usize, 896, 128] {
++            let q5_blocks = build_test_q5_0_blocks_sized(nrows, NB, 1.1);
++            let serial = gpu_mul_mat_vec_q5_0_f32act(&q5_blocks, &input_f32, nrows, false);
++            let opt = gpu_mul_mat_vec_q5_0_f32act(&q5_blocks, &input_f32, nrows, true);
++            assert_bit_identical(&opt, &serial, "q5_0 f32act-opt vs f32act (qwen bucket)");
++        }
++    }
++
+     /// Story 2: both fused Q4_0 kernels vs the two-launch path, BIT equality,
+     /// at gemma4-12b's dominant buckets: ffn gate/up (n = 15360, k = 3840 ->
+     /// nb = 120) and ffn down (n = 3840, k = 15360 -> nb = 480).  nb = 120

@@ -1,0 +1,38 @@
+diff --git a/M2_9_SPEC.md b/M2_9_SPEC.md
+index 2d9d58d..93a5097 100644
+--- a/M2_9_SPEC.md
++++ b/M2_9_SPEC.md
+@@ -53,7 +53,15 @@ recent-window 0 / history-depth 4, in-run ablation per arm.
+ New mechanism: one `ArmConfig` field, `grafting: bool` (default true, all
+ existing arms unchanged). When false, case-(c) events are still counted but
+ neither `graft_edge` nor the N=3 observation admission fires; teacher
+-forcing (prefill) is unaffected.
++forcing (prefill) is unaffected. The walker's step-time grafting is disabled
++via `RoutingPolicy.enable_step_grafting` (edge plasticity untouched).
++
++Amendment (instrument fix, 2026-08-13, before any decomposition read): the
++quiescence early-stop tracks graft-plasticity deltas, which are vacuously
++zero when grafting is disabled — the first P-FEAT/A1CE-NOG attempts stopped
++after 1 epoch (wrong dose). For grafting=false arms the quiescence break is
++skipped; the epoch cap alone governs. The 1-epoch graphs were discarded
++unread.
+ 
+ ## 3. Bars (falsifiable)
+ 
+diff --git a/src/training.rs b/src/training.rs
+index d9372f2..b5fe6dd 100644
+--- a/src/training.rs
++++ b/src/training.rs
+@@ -1172,7 +1172,11 @@ pub fn train(
+             quiescent: report.quiescent,
+             dynamic_edges: dynamic_edge_count,
+         });
+-        if report.quiescent {
++        // M2.9 (M2_9_SPEC.md §2 amendment): quiescence tracks graft-plasticity
++        // deltas; with grafting disabled the signal is vacuous (always zero),
++        // so it must not early-stop the arm — the epoch cap alone governs
++        // dose, keeping it comparable with grafting arms.
++        if report.quiescent && arm.grafting {
+             break;
+         }
+     }

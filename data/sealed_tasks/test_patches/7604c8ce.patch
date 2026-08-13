@@ -1,0 +1,500 @@
+diff --git a/src/kv_sidecar.rs b/src/kv_sidecar.rs
+new file mode 100644
+index 0000000..eda3485
+--- /dev/null
++++ b/src/kv_sidecar.rs
+@@ -0,0 +1,494 @@
++//! Engine-agnostic KV sidecar: disk persistence for the byte-exact host
++//! mirrors of a prompt's prefix KV span (W1 of the prefix-resident recall
++//! port, mirroring the proven Memoria mechanism).
++//!
++//! Format (binary, little-endian, KVCACHE2 semantics with a native magic):
++//!
++//! ```text
++//! bytes 0..8   magic b"LLRSKV01"
++//! u32          version (= 2)
++//! u32          num_layers
++//! u64          span_tokens    (tokens covered by the dumped span)
++//! u64          k_bytes_per_layer
++//! u64          v_bytes_per_layer
++//! u64          prompt_hash    (FNV-1a over prompt token ids as u32 LE words,
++//!                              same hash family as prefix_blocks.rs)
++//! body: for each layer: k_span bytes then v_span bytes
++//! ```
++//!
++//! The module takes plain byte slices — no runner/backend imports — so any
++//! engine whose per-layer KV host mirror is span-cropped by the caller can
++//! dump and later validate + restore. All mismatches are HARD errors; there
++//! are no clamps and no best-effort restores.
++
++use std::fmt;
++use std::io;
++use std::path::Path;
++
++/// Native sidecar magic (bytes 0..8 of every file).
++pub const SIDECAR_MAGIC: [u8; 8] = *b"LLRSKV01";
++
++/// Sidecar format version (KVCACHE2 semantics).
++pub const SIDECAR_VERSION: u32 = 2;
++
++/// Total fixed header size in bytes: 8 magic + 2 x u32 + 4 x u64.
++pub const HEADER_BYTES: usize = 8 + 4 + 4 + 8 + 8 + 8 + 8;
++
++/// FNV-1a over prompt token ids, each hashed as its 4 little-endian bytes.
++///
++/// Same offset basis and prime as `prefix_blocks::chain_block_hash` — the
++/// hash only ever pinpoints a candidate; matching is confirmed by token
++/// equality at restore time, so any stable fold is correctness-safe.
++pub fn fnv1a_u32(tokens: &[u32]) -> u64 {
++    const FNV_OFFSET: u64 = 0xcbf29ce484222325;
++    const FNV_PRIME: u64 = 0x100000001b3;
++    let mut h = FNV_OFFSET;
++    for t in tokens {
++        for byte in t.to_le_bytes() {
++            h = (h ^ byte as u64).wrapping_mul(FNV_PRIME);
++        }
++    }
++    h
++}
++
++/// All sidecar failure modes. Explicit variants only — no stringly errors.
++#[derive(Debug)]
++pub enum SidecarError {
++    /// Underlying filesystem error (open/read/write/rename).
++    Io(io::Error),
++    /// bytes 0..8 were not `LLRSKV01` (checked at load).
++    BadMagic,
++    /// Header version field is not `SIDECAR_VERSION`.
++    UnsupportedVersion(u32),
++    /// File ended before the declared header/body could be read.
++    Truncated { needed: usize, have: usize },
++    /// File has bytes past the declared body.
++    TrailingBytes { extra: usize },
++    /// Restoring engine's layer count differs from the sidecar's.
++    LayerCountMismatch { expected: usize, found: usize },
++    /// Restoring engine's per-layer K byte size differs from the sidecar's.
++    KBytesMismatch { expected: usize, found: usize },
++    /// Restoring engine's per-layer V byte size differs from the sidecar's.
++    VBytesMismatch { expected: usize, found: usize },
++    /// The dumped span covers zero tokens — nothing valid to restore.
++    ZeroSpan,
++    /// FNV-1a of the restore prompt differs from the dumped prompt hash.
++    PromptHashMismatch { expected: u64, found: u64 },
++}
++
++impl fmt::Display for SidecarError {
++    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++        match self {
++            Self::Io(e) => write!(f, "kv sidecar io: {e}"),
++            Self::BadMagic => write!(f, "kv sidecar: bad magic (not LLRSKV01)"),
++            Self::UnsupportedVersion(v) => {
++                write!(f, "kv sidecar: unsupported version {v}")
++            }
++            Self::Truncated { needed, have } => {
++                write!(
++                    f,
++                    "kv sidecar: truncated (needed {needed} bytes, have {have})"
++                )
++            }
++            Self::TrailingBytes { extra } => {
++                write!(f, "kv sidecar: {extra} trailing bytes past body")
++            }
++            Self::LayerCountMismatch { expected, found } => write!(
++                f,
++                "kv sidecar: layer count mismatch (expected {expected}, found {found})"
++            ),
++            Self::KBytesMismatch { expected, found } => write!(
++                f,
++                "kv sidecar: per-layer K byte mismatch (expected {expected}, found {found})"
++            ),
++            Self::VBytesMismatch { expected, found } => write!(
++                f,
++                "kv sidecar: per-layer V byte mismatch (expected {expected}, found {found})"
++            ),
++            Self::ZeroSpan => write!(f, "kv sidecar: zero-token span"),
++            Self::PromptHashMismatch { expected, found } => write!(
++                f,
++                "kv sidecar: prompt hash mismatch (expected {expected:#018x}, found {found:#018x})"
++            ),
++        }
++    }
++}
++
++impl std::error::Error for SidecarError {
++    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
++        match self {
++            Self::Io(e) => Some(e),
++            _ => None,
++        }
++    }
++}
++
++impl From<io::Error> for SidecarError {
++    fn from(e: io::Error) -> Self {
++        Self::Io(e)
++    }
++}
++
++/// A fully parsed and header-validated sidecar.
++#[derive(Debug)]
++pub struct KvSidecar {
++    pub num_layers: usize,
++    pub span_tokens: u64,
++    pub k_bytes_per_layer: usize,
++    pub v_bytes_per_layer: usize,
++    pub prompt_hash: u64,
++    /// Per-layer (k_span, v_span) byte-exact copies, in layer order.
++    pub layers: Vec<(Vec<u8>, Vec<u8>)>,
++}
++
++impl KvSidecar {
++    /// Hard-fail validation of this sidecar against the restoring engine's
++    /// geometry and prompt. Any mismatch refuses the restore outright.
++    pub fn validate_restore(
++        &self,
++        expected_layers: usize,
++        expected_k_bytes: usize,
++        expected_v_bytes: usize,
++        prompt_tokens: &[u32],
++    ) -> Result<(), SidecarError> {
++        if self.num_layers != expected_layers {
++            return Err(SidecarError::LayerCountMismatch {
++                expected: expected_layers,
++                found: self.num_layers,
++            });
++        }
++        if self.k_bytes_per_layer != expected_k_bytes {
++            return Err(SidecarError::KBytesMismatch {
++                expected: expected_k_bytes,
++                found: self.k_bytes_per_layer,
++            });
++        }
++        if self.v_bytes_per_layer != expected_v_bytes {
++            return Err(SidecarError::VBytesMismatch {
++                expected: expected_v_bytes,
++                found: self.v_bytes_per_layer,
++            });
++        }
++        if self.span_tokens == 0 {
++            return Err(SidecarError::ZeroSpan);
++        }
++        let found = fnv1a_u32(prompt_tokens);
++        if found != self.prompt_hash {
++            return Err(SidecarError::PromptHashMismatch {
++                expected: self.prompt_hash,
++                found,
++            });
++        }
++        Ok(())
++    }
++}
++
++/// Dump a span-cropped prefix KV to `path`.
++///
++/// `layers` holds one `(k_span, v_span)` slice pair per layer; the caller
++/// must have already cropped the host mirrors to the first `span` tokens.
++/// All layers must share identical K byte lengths and identical V byte
++/// lengths — a mismatch is a hard `InvalidInput` error (no silent clamp).
++/// The write is atomic: bytes go to a sibling temp file that is renamed
++/// over `path` only after a successful flush.
++pub fn write_sidecar(
++    path: &Path,
++    span: u64,
++    prompt_tokens: &[u32],
++    layers: &[(&[u8], &[u8])],
++) -> io::Result<()> {
++    let (k_len, v_len) = match layers.first() {
++        Some((k, v)) => (k.len(), v.len()),
++        None => (0, 0),
++    };
++    for (i, (k, v)) in layers.iter().enumerate() {
++        if k.len() != k_len || v.len() != v_len {
++            return Err(io::Error::new(
++                io::ErrorKind::InvalidInput,
++                format!(
++                    "kv sidecar: layer {i} byte sizes (k={}, v={}) differ from layer 0 (k={k_len}, v={v_len})",
++                    k.len(),
++                    v.len()
++                ),
++            ));
++        }
++    }
++
++    let num_layers = u32::try_from(layers.len()).map_err(|_| {
++        io::Error::new(
++            io::ErrorKind::InvalidInput,
++            "kv sidecar: layer count exceeds u32",
++        )
++    })?;
++
++    let mut buf = Vec::with_capacity(HEADER_BYTES + layers.len() * (k_len + v_len));
++    buf.extend_from_slice(&SIDECAR_MAGIC);
++    buf.extend_from_slice(&SIDECAR_VERSION.to_le_bytes());
++    buf.extend_from_slice(&num_layers.to_le_bytes());
++    buf.extend_from_slice(&span.to_le_bytes());
++    buf.extend_from_slice(&(k_len as u64).to_le_bytes());
++    buf.extend_from_slice(&(v_len as u64).to_le_bytes());
++    buf.extend_from_slice(&fnv1a_u32(prompt_tokens).to_le_bytes());
++    for (k, v) in layers {
++        buf.extend_from_slice(k);
++        buf.extend_from_slice(v);
++    }
++
++    let tmp = path.with_extension("kvtmp");
++    std::fs::write(&tmp, &buf)?;
++    std::fs::rename(&tmp, path)?;
++    Ok(())
++}
++
++/// Load and fully validate a sidecar file: magic, version, and exact body
++/// length (truncation and trailing garbage are both hard errors).
++pub fn read_sidecar(path: &Path) -> Result<KvSidecar, SidecarError> {
++    let raw = std::fs::read(path)?;
++    if raw.len() < HEADER_BYTES {
++        return Err(SidecarError::Truncated {
++            needed: HEADER_BYTES,
++            have: raw.len(),
++        });
++    }
++    if raw[0..8] != SIDECAR_MAGIC {
++        return Err(SidecarError::BadMagic);
++    }
++    let u32_at = |off: usize| u32::from_le_bytes(raw[off..off + 4].try_into().expect("4 bytes"));
++    let u64_at = |off: usize| u64::from_le_bytes(raw[off..off + 8].try_into().expect("8 bytes"));
++
++    let version = u32_at(8);
++    if version != SIDECAR_VERSION {
++        return Err(SidecarError::UnsupportedVersion(version));
++    }
++    let num_layers = u32_at(12) as usize;
++    let span_tokens = u64_at(16);
++    let k_bytes = u64_at(24) as usize;
++    let v_bytes = u64_at(32) as usize;
++    let prompt_hash = u64_at(40);
++
++    let body_needed = num_layers
++        .checked_mul(
++            k_bytes
++                .checked_add(v_bytes)
++                .ok_or(SidecarError::Truncated {
++                    needed: usize::MAX,
++                    have: raw.len() - HEADER_BYTES,
++                })?,
++        )
++        .ok_or(SidecarError::Truncated {
++            needed: usize::MAX,
++            have: raw.len() - HEADER_BYTES,
++        })?;
++    let have = raw.len() - HEADER_BYTES;
++    if have < body_needed {
++        return Err(SidecarError::Truncated {
++            needed: body_needed,
++            have,
++        });
++    }
++    if have > body_needed {
++        return Err(SidecarError::TrailingBytes {
++            extra: have - body_needed,
++        });
++    }
++
++    let mut layers = Vec::with_capacity(num_layers);
++    let mut off = HEADER_BYTES;
++    for _ in 0..num_layers {
++        let k = raw[off..off + k_bytes].to_vec();
++        off += k_bytes;
++        let v = raw[off..off + v_bytes].to_vec();
++        off += v_bytes;
++        layers.push((k, v));
++    }
++
++    Ok(KvSidecar {
++        num_layers,
++        span_tokens,
++        k_bytes_per_layer: k_bytes,
++        v_bytes_per_layer: v_bytes,
++        prompt_hash,
++        layers,
++    })
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn tmp_path(tag: &str) -> std::path::PathBuf {
++        std::env::temp_dir().join(format!(
++            "llrs_kv_sidecar_test_{}_{}_{}.bin",
++            tag,
++            std::process::id(),
++            std::thread::current().name().unwrap_or("t")
++        ))
++    }
++
++    fn sample_layers() -> Vec<(Vec<u8>, Vec<u8>)> {
++        (0..3u8)
++            .map(|l| {
++                let k: Vec<u8> = (0..32u8).map(|i| i.wrapping_add(l)).collect();
++                let v: Vec<u8> = (0..16u8)
++                    .map(|i| i.wrapping_add(l).wrapping_mul(7))
++                    .collect();
++                (k, v)
++            })
++            .collect()
++    }
++
++    #[test]
++    fn round_trip_preserves_fields_and_bytes() {
++        let path = tmp_path("roundtrip");
++        let tokens: &[u32] = &[11, 22, 33, 44, 55];
++        let span = 5u64;
++        let layers = sample_layers();
++        let refs: Vec<(&[u8], &[u8])> = layers.iter().map(|(k, v)| (&k[..], &v[..])).collect();
++
++        write_sidecar(&path, span, tokens, &refs).unwrap();
++        let sc = read_sidecar(&path).unwrap();
++
++        assert_eq!(sc.num_layers, 3);
++        assert_eq!(sc.span_tokens, span);
++        assert_eq!(sc.k_bytes_per_layer, 32);
++        assert_eq!(sc.v_bytes_per_layer, 16);
++        assert_eq!(sc.prompt_hash, fnv1a_u32(tokens));
++        for (got, want) in sc.layers.iter().zip(layers.iter()) {
++            assert_eq!(&got.0, &want.0);
++            assert_eq!(&got.1, &want.1);
++        }
++        sc.validate_restore(3, 32, 16, tokens).unwrap();
++        let _ = std::fs::remove_file(&path);
++    }
++
++    #[test]
++    fn bad_magic_refused() {
++        let path = tmp_path("badmagic");
++        let layers = sample_layers();
++        let refs: Vec<(&[u8], &[u8])> = layers.iter().map(|(k, v)| (&k[..], &v[..])).collect();
++        write_sidecar(&path, 4, &[1, 2, 3], &refs).unwrap();
++
++        let mut raw = std::fs::read(&path).unwrap();
++        raw[0] = b'X';
++        std::fs::write(&path, &raw).unwrap();
++
++        match read_sidecar(&path) {
++            Err(SidecarError::BadMagic) => {}
++            other => panic!("expected BadMagic, got {other:?}"),
++        }
++        let _ = std::fs::remove_file(&path);
++    }
++
++    #[test]
++    fn layer_count_mismatch_refused() {
++        let path = tmp_path("layers");
++        let layers = sample_layers();
++        let refs: Vec<(&[u8], &[u8])> = layers.iter().map(|(k, v)| (&k[..], &v[..])).collect();
++        write_sidecar(&path, 4, &[1, 2, 3], &refs).unwrap();
++        let sc = read_sidecar(&path).unwrap();
++
++        match sc.validate_restore(2, 32, 16, &[1, 2, 3]) {
++            Err(SidecarError::LayerCountMismatch {
++                expected: 2,
++                found: 3,
++            }) => {}
++            other => panic!("expected LayerCountMismatch, got {other:?}"),
++        }
++        let _ = std::fs::remove_file(&path);
++    }
++
++    #[test]
++    fn kv_byte_size_mismatch_refused() {
++        let path = tmp_path("bytes");
++        let layers = sample_layers();
++        let refs: Vec<(&[u8], &[u8])> = layers.iter().map(|(k, v)| (&k[..], &v[..])).collect();
++        write_sidecar(&path, 4, &[1, 2, 3], &refs).unwrap();
++        let sc = read_sidecar(&path).unwrap();
++
++        match sc.validate_restore(3, 64, 16, &[1, 2, 3]) {
++            Err(SidecarError::KBytesMismatch {
++                expected: 64,
++                found: 32,
++            }) => {}
++            other => panic!("expected KBytesMismatch, got {other:?}"),
++        }
++        match sc.validate_restore(3, 32, 8, &[1, 2, 3]) {
++            Err(SidecarError::VBytesMismatch {
++                expected: 8,
++                found: 16,
++            }) => {}
++            other => panic!("expected VBytesMismatch, got {other:?}"),
++        }
++        let _ = std::fs::remove_file(&path);
++    }
++
++    #[test]
++    fn prompt_hash_mismatch_refused() {
++        let path = tmp_path("prompt");
++        let layers = sample_layers();
++        let refs: Vec<(&[u8], &[u8])> = layers.iter().map(|(k, v)| (&k[..], &v[..])).collect();
++        write_sidecar(&path, 4, &[1, 2, 3], &refs).unwrap();
++        let sc = read_sidecar(&path).unwrap();
++
++        match sc.validate_restore(3, 32, 16, &[1, 2, 4]) {
++            Err(SidecarError::PromptHashMismatch { .. }) => {}
++            other => panic!("expected PromptHashMismatch, got {other:?}"),
++        }
++        let _ = std::fs::remove_file(&path);
++    }
++
++    #[test]
++    fn zero_span_refused() {
++        let path = tmp_path("zerospan");
++        let layers = sample_layers();
++        let refs: Vec<(&[u8], &[u8])> = layers.iter().map(|(k, v)| (&k[..], &v[..])).collect();
++        write_sidecar(&path, 0, &[1, 2, 3], &refs).unwrap();
++        let sc = read_sidecar(&path).unwrap();
++
++        match sc.validate_restore(3, 32, 16, &[1, 2, 3]) {
++            Err(SidecarError::ZeroSpan) => {}
++            other => panic!("expected ZeroSpan, got {other:?}"),
++        }
++        let _ = std::fs::remove_file(&path);
++    }
++
++    #[test]
++    fn write_refuses_inconsistent_layer_sizes() {
++        let path = tmp_path("inconsistent");
++        let k0 = vec![0u8; 32];
++        let v0 = vec![0u8; 16];
++        let k1 = vec![0u8; 31];
++        let v1 = vec![0u8; 16];
++        let layers: Vec<(&[u8], &[u8])> = vec![(&k0, &v0), (&k1, &v1)];
++
++        match write_sidecar(&path, 4, &[1], &layers) {
++            Err(e) => assert_eq!(e.kind(), io::ErrorKind::InvalidInput),
++            Ok(()) => panic!("expected InvalidInput error"),
++        }
++        assert!(!path.exists(), "no file must be left behind on refusal");
++    }
++
++    #[test]
++    fn truncated_file_refused_cleanly() {
++        let path = tmp_path("trunc");
++        let layers = sample_layers();
++        let refs: Vec<(&[u8], &[u8])> = layers.iter().map(|(k, v)| (&k[..], &v[..])).collect();
++        write_sidecar(&path, 4, &[1, 2, 3], &refs).unwrap();
++
++        // Truncated header.
++        let raw = std::fs::read(&path).unwrap();
++        std::fs::write(&path, &raw[..20]).unwrap();
++        match read_sidecar(&path) {
++            Err(SidecarError::Truncated { .. }) => {}
++            other => panic!("expected Truncated (header), got {other:?}"),
++        }
++
++        // Truncated body.
++        std::fs::write(&path, &raw[..raw.len() - 5]).unwrap();
++        match read_sidecar(&path) {
++            Err(SidecarError::Truncated { .. }) => {}
++            other => panic!("expected Truncated (body), got {other:?}"),
++        }
++        let _ = std::fs::remove_file(&path);
++    }
++}

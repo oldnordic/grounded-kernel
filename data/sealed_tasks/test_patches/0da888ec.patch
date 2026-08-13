@@ -1,0 +1,298 @@
+diff --git a/src/turboquant.rs b/src/turboquant.rs
+index 911fc02..bdc8fbc 100644
+--- a/src/turboquant.rs
++++ b/src/turboquant.rs
+@@ -1896,4 +2173,293 @@ mod tests {
+             );
+         }
+     }
++
++    // -------------------------------------------------------------------------
++    // R2/R3: RaBitQ length-renorm + QJL residual payload (host reference)
++    // -------------------------------------------------------------------------
++
++    /// Load the real-row fixture: 512 K head-rows + 256 V head-rows (d=64)
++    /// dumped from qwen2.5-0.5b via LLAMA_RS_TQ_DUMP (see examples/tq_rabitq.rs).
++    fn load_real_kv_fixture() -> Vec<Vec<f32>> {
++        let path = concat!(
++            env!("CARGO_MANIFEST_DIR"),
++            "/tests/fixtures/tq_real_kv_rows_d64.f32"
++        );
++        let bytes = std::fs::read(path).expect("real KV fixture missing");
++        let d = 64usize;
++        (0..bytes.len() / (d * 4))
++            .map(|r| {
++                (0..d)
++                    .map(|i| {
++                        let o = (r * d + i) * 4;
++                        f32::from_le_bytes([bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3]])
++                    })
++                    .collect()
++            })
++            .collect()
++    }
++
++    fn fdot(a: &[f32], b: &[f32]) -> f64 {
++        a.iter()
++            .zip(b.iter())
++            .map(|(x, y)| (*x as f64) * (*y as f64))
++            .sum()
++    }
++
++    #[test]
++    fn kscore_payload_mse_bytes_match_shipped_codec() {
++        // The payload's MSE plane must be byte-identical to quantize_row
++        // output — the R2/R3 additions are purely additive metadata.
++        let mut rng = XorShift64::new(0xABCD);
++        for &bits in &[2u8, 3, 4] {
++            let row = make_test_row(&mut rng, 128);
++            let enc = k_score_encode(bits, &row, true).unwrap();
++            let expect = quantize_row_to_vec(bits, &row).unwrap();
++            assert_eq!(enc.mse, expect, "MSE plane diverged bits={bits}");
++            assert_eq!(enc.qjl_signs.len(), 128 / 8);
++            assert_eq!(
++                k_score_payload_len(128, bits).unwrap(),
++                expect.len() + 8 + 128 / 8
++            );
++            // Renorm scalar is a near-1 correction for sane rows.
++            assert!(
++                (0.8..=1.25).contains(&enc.renorm),
++                "renorm out of range bits={bits}: {}",
++                enc.renorm
++            );
++            // renorm=false payload is the paper two-stage form: alpha == 1.
++            let plain = k_score_encode(bits, &row, false).unwrap();
++            assert_eq!(plain.renorm, 1.0);
++        }
++    }
++
++    #[test]
++    fn kscore_renorm_exact_along_source() {
++        // R3 algebra: alpha * <x_rot, x_hat_rot> == ||x||^2 exactly, so the
++        // renormed score with q == k returns ||k||^2 with no shrinkage.
++        let mut rng = XorShift64::new(0x774411);
++        for &bits in &[2u8, 3, 4] {
++            for _ in 0..8 {
++                let row = make_test_row(&mut rng, 64);
++                let enc = k_score_encode(bits, &row, true).unwrap();
++                let norm2 = fdot(&row, &row);
++                let s_mse = k_score(&row, &enc, KScoreMode::Mse).unwrap() as f64;
++                let s_rn = k_score(&row, &enc, KScoreMode::Renorm).unwrap() as f64;
++                assert!(
++                    (s_rn - norm2).abs() < 1e-2 * norm2.max(1.0),
++                    "renorm self-score off: {s_rn} vs {norm2} bits={bits}"
++                );
++                // And the MSE-only form really is biased (|err| larger).
++                assert!(
++                    (s_mse - norm2).abs() > (s_rn - norm2).abs() * 0.5,
++                    "expected MSE-only to be more biased bits={bits}"
++                );
++            }
++        }
++    }
++
++    #[test]
++    fn qjl_estimator_unbiased_over_projection_resample() {
++        // The sqrt(pi/2)*||r||/d * <Sq, sign(Sr)> form must be unbiased over
++        // the choice of projection S. Our codec uses ONE fixed deterministic
++        // S; here we resample S over many seeds (same construction) and check
++        // the ensemble mean converges to the true <q, r>. This validates the
++        // estimator form independently of the fixed-seed codec.
++        let mut rng = XorShift64::new(0x9A11_5EED);
++        let d = 256usize;
++        let q: Vec<f32> = (0..d).map(|_| rng.normal()).collect();
++        let r: Vec<f32> = (0..d).map(|_| rng.normal() * 0.3).collect();
++        let gamma: f32 = r.iter().map(|v| v * v).sum::<f32>().sqrt();
++        let true_qr = fdot(&q, &r);
++        let n_s = 512;
++        let mut mean = 0.0f64;
++        let mut m2 = 0.0f64;
++        for s in 0..n_s {
++            let sign = |i: usize, j: usize| -> f32 {
++                qjl_sign_from_hash(golden_ratio_hash(0x51AB_0000 + s as u64, i * d + j))
++            };
++            let mut corr = 0.0f32;
++            for i in 0..d {
++                let sr: f32 = (0..d).map(|j| sign(i, j) * r[j]).sum();
++                let sq: f32 = (0..d).map(|j| sign(i, j) * q[j]).sum();
++                corr += sq * if sr >= 0.0 { 1.0 } else { -1.0 };
++            }
++            let est = (std::f32::consts::FRAC_PI_2).sqrt() * gamma / d as f32 * corr;
++            let delta = est as f64 - mean;
++            mean += delta / (s + 1) as f64;
++            m2 += delta * (est as f64 - mean);
++        }
++        let std = (m2 / (n_s - 1) as f64).sqrt();
++        let se = std / (n_s as f64).sqrt();
++        println!(
++            "QJL estimator resample: true <q,r>={true_qr:.4} ensemble mean={mean:.4} \
++             std={std:.4} se={se:.4} (n={n_s}, d={d})"
++        );
++        assert!(
++            (mean - true_qr).abs() < 4.0 * se + 1e-3,
++            "QJL estimator biased: mean={mean} true={true_qr} se={se}"
++        );
++    }
++
++    /// Measured bias/gain/RMSE for all four score modes over real fixture rows.
++    /// Returns per-mode [bias, beta, rmse] indexed by mode order
++    /// [Mse, Renorm, Qjl, RenormQjl].
++    fn real_row_score_stats(bits: u8, n_queries: usize, n_keys: usize) -> [[f64; 3]; 4] {
++        let rows = load_real_kv_fixture();
++        let keys = &rows[..n_keys];
++        let queries: Vec<&Vec<f32>> = keys.iter().step_by(512 / n_queries).collect();
++        let enc_plain: Vec<_> = keys
++            .iter()
++            .map(|k| k_score_encode(bits, k, false).unwrap())
++            .collect();
++        let enc_rn: Vec<_> = keys
++            .iter()
++            .map(|k| k_score_encode(bits, k, true).unwrap())
++            .collect();
++        let mut acc = [[0.0f64; 3]; 4]; // [signed, sq, est*exact]
++        let mut exact_sq = 0.0f64;
++        let mut n = 0u64;
++        for q in &queries {
++            let q_rot = rotate_row_forward(q);
++            for (j, k) in keys.iter().enumerate() {
++                let exact = fdot(q, k);
++                exact_sq += exact * exact;
++                n += 1;
++                let ests = [
++                    k_score_rotated(&q_rot, &enc_plain[j], KScoreMode::Mse).unwrap() as f64,
++                    k_score_rotated(&q_rot, &enc_rn[j], KScoreMode::Renorm).unwrap() as f64,
++                    k_score_rotated(&q_rot, &enc_plain[j], KScoreMode::Qjl).unwrap() as f64,
++                    k_score_rotated(&q_rot, &enc_rn[j], KScoreMode::RenormQjl).unwrap() as f64,
++                ];
++                for (m, est) in ests.iter().enumerate() {
++                    let err = est - exact;
++                    acc[m][0] += err;
++                    acc[m][1] += err * err;
++                    acc[m][2] += est * exact;
++                }
++            }
++        }
++        let nf = n as f64;
++        let mut out = [[0.0f64; 3]; 4];
++        for (m, row) in out.iter_mut().enumerate() {
++            row[0] = acc[m][0] / nf;
++            row[1] = acc[m][2] / exact_sq;
++            row[2] = (acc[m][1] / nf).sqrt();
++        }
++        out
++    }
++
++    /// R3 GATE (real rows): the RaBitQ renorm scalar must move the gain beta
++    /// toward 1.0, shrink the signed bias, and reduce score RMSE at every bit
++    /// width. Numbers printed verbatim (anti-cheat: real dumped rows only).
++    #[test]
++    fn kscore_real_rows_renorm_reduces_bias() {
++        for &bits in &[2u8, 3, 4] {
++            let s = real_row_score_stats(bits, 16, 256);
++            let names = ["Mse", "Renorm", "Qjl", "RenormQjl"];
++            for (m, name) in names.iter().enumerate() {
++                println!(
++                    "REAL bits={bits} {name:10}: beta={:.6} bias={:+.6} rmse={:.6}",
++                    s[m][1], s[m][0], s[m][2]
++                );
++            }
++            let (mse, rn) = (s[0], s[1]);
++            assert!(
++                rn[0].abs() < mse[0].abs(),
++                "renorm did not reduce signed bias bits={bits}: {:+.6} vs {:+.6}",
++                rn[0],
++                mse[0]
++            );
++            assert!(
++                (rn[1] - 1.0).abs() < (mse[1] - 1.0).abs(),
++                "renorm did not move gain toward 1 bits={bits}: {:.6} vs {:.6}",
++                rn[1],
++                mse[1]
++            );
++            assert!(
++                rn[2] < mse[2],
++                "renorm did not reduce RMSE bits={bits}: {:.6} vs {:.6}",
++                rn[2],
++                mse[2]
++            );
++        }
++    }
++
++    /// R2 GATE (real rows, d=64 head width), measured with the RaBitQ-correct
++    /// sqrt(pi/2)*||r||/d estimator + a properly pseudo-random projection S
++    /// (splitmix64-finalized hash — the raw golden-ratio bit-0 is degenerate):
++    ///
++    ///   * QJL reduces the systematic signed bias at EVERY bit width (the
++    ///     residual correction does its job); at 2-bit, where the residual is
++    ///     large relative to the sign noise, it is also a net RMSE WIN and the
++    ///     renorm+QJL composition drives bias to ~zero.
++    ///   * At 3/4-bit the residual is small, the 1-bit sign variance
++    ///     dominates it, and QJL is RMSE-negative even though bias improves —
++    ///     a softer, estimator-correct version of the B14 finding (the
++    ///     catastrophic B14 numbers came from the Memoria reference's
++    ///     dimensionally-unnormalized form; ours is normalized, so the
++    ///     degradation is modest, not 10x).
++    ///
++    /// Measured on this fixture (64 queries x 512 keys, examples/tq_rabitq.rs):
++    ///   bits=2: bias +20.75 -> renorm +6.53 -> qjl +2.27 -> renorm+qjl -0.03
++    ///           rmse 673.70 -> 629.16 -> 582.33 -> 553.02  (renorm+qjl BEST)
++    ///   bits=3: bias -6.29 -> -3.60 -> -2.78 -> -2.94
++    ///           rmse 222.66 -> 183.70 (BEST) -> 290.64 -> 297.43
++    ///   bits=4: bias +2.69 -> +1.54 -> +2.00 -> +1.35
++    ///           rmse 106.11 -> 68.79 (BEST) -> 125.55 -> 117.66
++    #[test]
++    fn kscore_real_rows_qjl_bias_and_variance_tradeoff() {
++        // bits=2: QJL is a clear win — bias cut >= 2x, RMSE cut, and the
++        // renorm+QJL composition has the smallest bias of all modes.
++        let s2 = real_row_score_stats(2, 16, 256);
++        let (mse, rn, qjl, rnqjl) = (s2[0], s2[1], s2[2], s2[3]);
++        println!(
++            "REAL-QJL bits=2: bias mse={:+.6} renorm={:+.6} qjl={:+.6} renorm+qjl={:+.6} | rmse {:.4} {:.4} {:.4} {:.4}",
++            mse[0], rn[0], qjl[0], rnqjl[0], mse[2], rn[2], qjl[2], rnqjl[2]
++        );
++        assert!(
++            qjl[0].abs() * 2.0 < mse[0].abs(),
++            "2-bit QJL bias reduction < 2x: {:+.6} vs {:+.6}",
++            qjl[0],
++            mse[0]
++        );
++        assert!(
++            qjl[2] < mse[2],
++            "2-bit QJL should be a net RMSE win: {:.4} vs {:.4}",
++            qjl[2],
++            mse[2]
++        );
++        assert!(
++            rnqjl[0].abs() < rn[0].abs() && rnqjl[2] < mse[2],
++            "2-bit renorm+QJL should dominate MSE-only: bias {:+.6} rmse {:.4}",
++            rnqjl[0],
++            rnqjl[2]
++        );
++
++        // bits=3/4: bias still improves under QJL, but sign variance dominates
++        // the small residual — RMSE worsens (renorm-alone is the RMSE-best
++        // score path at these widths).
++        for &bits in &[3u8, 4u8] {
++            let s = real_row_score_stats(bits, 16, 256);
++            let (mse, rn, qjl, rnqjl) = (s[0], s[1], s[2], s[3]);
++            println!(
++                "REAL-QJL bits={bits}: bias mse={:+.6} renorm={:+.6} qjl={:+.6} renorm+qjl={:+.6} | rmse {:.4} {:.4} {:.4} {:.4}",
++                mse[0], rn[0], qjl[0], rnqjl[0], mse[2], rn[2], qjl[2], rnqjl[2]
++            );
++            assert!(
++                qjl[2] > mse[2] && rnqjl[2] > rn[2],
++                "bits={bits}: expected QJL variance to dominate the small residual: \
++                 mse={:.4} qjl={:.4} renorm={:.4} renorm+qjl={:.4}",
++                mse[2],
++                qjl[2],
++                rn[2],
++                rnqjl[2]
++            );
++            assert!(
++                rn[2] < qjl[2] && rn[2] < mse[2],
++                "bits={bits}: renorm-alone should be RMSE-best: {:.4}",
++                rn[2]
++            );
++        }
++    }
+ }

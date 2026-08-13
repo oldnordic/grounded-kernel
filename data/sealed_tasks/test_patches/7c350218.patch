@@ -1,0 +1,148 @@
+diff --git a/src/walker/mod.rs b/src/walker/mod.rs
+index 5d3c51d..bc408b3 100644
+--- a/src/walker/mod.rs
++++ b/src/walker/mod.rs
+@@ -838,4 +884,143 @@ mod tests {
+             vec![500, 501, 502, 503, 504, 505, 506, 507, 508, 509]
+         );
+     }
++
++    /// Unit vector whose cosine against `stored` (unit) is exactly `cosine`:
++    /// live = c*stored + sqrt(1-c^2)*orth, orth unit and orthogonal to stored.
++    fn crafted_live(stored: &[f32], cosine: f32, seed: &mut u32) -> Vec<f32> {
++        let dim = stored.len();
++        let mut orth = random_unit_vector(seed, dim);
++        let dot: f32 = orth.iter().zip(stored.iter()).map(|(x, y)| x * y).sum();
++        for (o, s) in orth.iter_mut().zip(stored.iter()) {
++            *o -= dot * *s;
++        }
++        let norm = orth.iter().map(|x| x * x).sum::<f32>().sqrt();
++        assert!(norm > 1e-6, "degenerate orthogonal direction");
++        for o in &mut orth {
++            *o /= norm;
++        }
++        let s = (1.0 - cosine * cosine).max(0.0).sqrt();
++        stored
++            .iter()
++            .zip(orth.iter())
++            .map(|(u, o)| cosine * *u + s * *o)
++            .collect()
++    }
++
++    /// Static-gate graph of `cs.len() + 1` smooth steps; walk step t is fed a
++    /// live h_t crafted to score cs[t] against the stored coord of trajectory
++    /// position t+1 (window 1: exactly one verified position per step).
++    /// Returns the per-step walk outcomes; stops at the first abort.
++    fn walk_with_cosines(
++        cs: &[f32],
++        strict_prompt_gate: bool,
++        prompt_len: usize,
++        floor: f32,
++    ) -> (Vec<Option<u32>>, Option<&'static str>, usize, f32) {
++        let dim = 32;
++        let n = cs.len() + 1;
++        let mut steps = Vec::new();
++        let mut prev_h: Option<Vec<f32>> = None;
++        for t in 0..n {
++            let h_t = generate_smooth_vector(t, dim);
++            let dh_t = prev_h.as_ref().map(|ph| {
++                h_t.iter()
++                    .zip(ph.iter())
++                    .map(|(x, y)| x - y)
++                    .collect::<Vec<f32>>()
++            });
++            steps.push(crate::walker_store::WalkerStep {
++                position: t as u64,
++                token_id: 100 + t as u32,
++                h_t: h_t.clone(),
++                dh_t,
++                terminal_eos: false,
++            });
++            prev_h = Some(h_t);
++        }
++        let store = crate::walker_store::WalkerStore {
++            model_id: "synthetic".to_string(),
++            hidden_dim: dim as u32,
++            n_layers: 1,
++            steps,
++        };
++        let graph = WalkerGraph::from_store(&store);
++        let mut walker = Walker::new(&graph, GateInput::Static, floor, 0, 0);
++        walker.strict_prompt_gate = strict_prompt_gate;
++        walker.prompt_len = prompt_len;
++        let mut seed = 777u32;
++        let mut out = Vec::new();
++        for (t, &c) in cs.iter().enumerate() {
++            let live = crafted_live(&generate_smooth_vector(t + 1, dim), c, &mut seed);
++            let r = walker.walk_step(&live, None, 1);
++            out.push(r);
++            if r.is_none() {
++                break;
++            }
++        }
++        (
++            out,
++            walker.abort_reason,
++            walker.abort_pos,
++            walker.abort_threshold,
++        )
++    }
++
++    #[test]
++    fn test_prompt_gate_aborts_soft_prompt_position() {
++        // E2's mutation scored 0.9506 at the mutated prompt position: above
++        // the 0.70 floor, below the strict 0.99 prompt gate. The strict gate
++        // MUST abort there with reason prompt_gate.
++        let mut cs = vec![0.999f32; 8];
++        cs[2] = 0.9506; // verified position 3, inside prompt_len = 12
++        let (out, reason, pos, thr) = walk_with_cosines(&cs, true, 12, 0.70);
++        assert_eq!(out.len(), 3);
++        assert_eq!(out[2], None);
++        assert_eq!(reason, Some("prompt_gate"));
++        assert_eq!(pos, 3);
++        assert!((thr - PROMPT_GATE_COSINE).abs() < 1e-6);
++    }
++
++    #[test]
++    fn test_prompt_gate_generation_region_unchanged() {
++        // The same 0.9506 score at a GENERATION position (>= prompt_len) is
++        // judged by the configured floor, not the strict gate: the walk must
++        // continue where probes don't cover.
++        let mut cs = vec![0.999f32; 8];
++        cs[5] = 0.9506; // verified position 6, prompt_len = 3 -> generation
++        let (out, reason, _, _) = walk_with_cosines(&cs, true, 3, 0.70);
++        assert_eq!(out.len(), 8, "0.9506 > 0.70 floor must pass in gen region");
++        assert!(out.iter().all(|r| r.is_some()));
++        assert_eq!(reason, None);
++        // And a sub-floor score in the gen region still aborts as "gate".
++        let mut cs2 = vec![0.999f32; 8];
++        cs2[5] = 0.60;
++        let (out2, reason2, pos2, thr2) = walk_with_cosines(&cs2, true, 3, 0.70);
++        assert_eq!(out2.len(), 6);
++        assert_eq!(out2[5], None);
++        assert_eq!(reason2, Some("gate"));
++        assert_eq!(pos2, 6);
++        assert!((thr2 - 0.70).abs() < 1e-6);
++    }
++
++    #[test]
++    fn test_prompt_gate_off_keeps_floor_behavior() {
++        // Feature off: a 0.9506 prompt position passes the 0.70 floor (the
++        // E2 bug), and a 0.65 prompt position aborts with the ordinary floor.
++        let mut cs = vec![0.999f32; 8];
++        cs[2] = 0.9506;
++        let (out, reason, _, _) = walk_with_cosines(&cs, false, 12, 0.70);
++        assert_eq!(out.len(), 8);
++        assert!(out.iter().all(|r| r.is_some()));
++        assert_eq!(reason, None);
++
++        let mut cs2 = vec![0.999f32; 8];
++        cs2[2] = 0.65;
++        let (out2, reason2, pos2, thr2) = walk_with_cosines(&cs2, false, 12, 0.70);
++        assert_eq!(out2.len(), 3);
++        assert_eq!(out2[2], None);
++        assert_eq!(reason2, Some("gate"));
++        assert_eq!(pos2, 3);
++        assert!((thr2 - 0.70).abs() < 1e-6);
++    }
+ }

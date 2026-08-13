@@ -1,0 +1,150 @@
+diff --git a/src/runner.rs b/src/runner.rs
+index aac7279..93bfd6a 100644
+--- a/src/runner.rs
++++ b/src/runner.rs
+@@ -767,6 +767,92 @@ fn record_kv_seq_ids(kv_data: &mut [KvSlot], n_past: i64, seq_ids: &[LlamaSeqId]
+     }
+ }
+ 
++// ============================================================================
++// Cells layer (paged-KV plan S1) — the request→KV-extent bookkeeping and the
++// single `logical_pos → physical_row` seam (`phys_row`) that S2/S3 later swap
++// from identity to a block-table map WITHOUT touching any call site.
++//
++// The cells layer is the multi-slot KV bookkeeping prerequisite shared with
++// the multi-tenant cells/slots track (plan §2 G1, §3.3). In the single-tenant
++// regime it allocates positions 0..n contiguously and mirrors the flat
++// `KvSlot::seq_ids` exactly, so routing the mask read and the seq-id record
++// through it is byte-identical BY CONSTRUCTION (plan S1 gate).
++// ============================================================================
++
++/// The single logical-position → physical-row mapping seam.
++///
++/// S1: identity (contiguous cells). S2 introduces the pool base and S3 swaps
++/// this for a block-table lookup — every caller (the `kv_idxs` fill and view
++/// resolution) goes through this one function, so flipping to paged changes
++/// the map's implementation, not its call sites (plan §3.3 direction-of-travel
++/// guard). Keeping it a free function (not a method) keeps the S1 diff a pure
++/// address-identity transform with no behavioural change.
++#[inline]
++pub fn phys_row(logical: i64) -> i64 {
++    logical
++}
++
++thread_local! {
++    /// Per-run KV cells bookkeeping, carried across decode steps like the
++    /// decode-ctx / graph caches. Reset at every sequence boundary
++    /// (`reset_kv_cells`, called from the same `step == 0` /
++    /// `reset_decode_graph_caches` boundary the graph caches use).
++    static KV_CELLS: std::cell::RefCell<crate::kv_cells::KvCells> =
++        std::cell::RefCell::new(crate::kv_cells::KvCells::new());
++}
++
++/// Reset the per-run cells bookkeeping (sequence boundary). Idempotent.
++pub fn reset_kv_cells() {
++    KV_CELLS.with(|c| c.borrow_mut().reset());
++}
++
++/// Apply the positions written by this pass into the cells layer. Mirrors the
++/// contiguous single-owner semantics of `record_kv_seq_ids`: position
++/// `n_past + i` is (re)set to hold sequence `seq_ids[i]`. Grows the cells to
++/// `n_ctx` on first use.
++fn cells_apply(n_ctx: i64, n_past: i64, seq_ids: &[LlamaSeqId]) {
++    KV_CELLS.with(|c| {
++        let mut cells = c.borrow_mut();
++        if (cells.size() as i64) < n_ctx {
++            cells.resize(n_ctx as u32);
++        }
++        for (i, &seq_id) in seq_ids.iter().enumerate() {
++            let logical = n_past + i as i64;
++            let row = phys_row(logical) as u32;
++            // Single-owner overwrite semantics: clear any prior occupant of
++            // this physical row before (re)assigning it, so re-decodes of the
++            // same logical position (prefix reuse resume) behave like the flat
++            // `seq_ids[p] = seq_id` assignment they replace.
++            if !cells.is_empty(row) {
++                cells.rm(row);
++            }
++            cells.pos_set(row, logical as crate::batch::LlamaPos);
++            cells.seq_add(row, seq_id);
++        }
++    });
++}
++
++/// Produce the cached-position sequence IDs for logical positions `0..n_past`,
++/// read through the cells layer via `phys_row`. This is the cells-routed
++/// replacement for `kv_data[0].seq_ids[..n_past]` in the mask fill. In the
++/// single-tenant identity regime it returns exactly the same vector, so the
++/// mask bytes are unchanged.
++fn cells_cached_seq_ids(n_past: i64) -> Vec<LlamaSeqId> {
++    KV_CELLS.with(|c| {
++        let cells = c.borrow();
++        (0..n_past)
++            .map(|logical| {
++                let row = phys_row(logical) as u32;
++                if row < cells.size() && !cells.is_empty(row) {
++                    cells.seq_get(row)
++                } else {
++                    0
++                }
++            })
++            .collect()
++    })
++}
++
+ /// Run one forward pass: build the graph for `model.arch`, bind the carried
+ /// KV/recurrent-state/weight buffers, fill the input leaves for
+ /// `step_tokens` at position `n_past`, execute, and harvest the buffers back
+@@ -2032,8 +2118,12 @@ fn decode_step_pass(
+         let f: &mut [f32] = unsafe {
+             std::slice::from_raw_parts_mut(t_.data.as_mut_ptr() as *mut f32, (n_kv * t) as usize)
+         };
+-        let cached_seq_ids = kv_data.first().map(|s| s.seq_ids.as_slice()).unwrap_or(&[]);
+-        fill_kq_mask_data(f, n_kv, t, n_past, causal, alibi, seq_ids, cached_seq_ids);
++        // Cells-routed cached seq ids (paged-KV S1): read logical positions
++        // 0..n_past through the `phys_row` seam. Identity-mapped in the
++        // single-tenant regime, so byte-identical to the flat
++        // `kv_data[0].seq_ids` this replaces.
++        let cached_seq_ids = cells_cached_seq_ids(n_past);
++        fill_kq_mask_data(f, n_kv, t, n_past, causal, alibi, seq_ids, &cached_seq_ids);
+     }
+ 
+     // inp_tokens (gemma4).
+@@ -2065,8 +2155,8 @@ fn decode_step_pass(
+                     (n_kv * t) as usize,
+                 )
+             };
+-            let cached_seq_ids = kv_data.first().map(|s| s.seq_ids.as_slice()).unwrap_or(&[]);
+-            fill_kq_mask_swa_data(f, n_kv, t, n_past, causal, n_swa, seq_ids, cached_seq_ids);
++            let cached_seq_ids = cells_cached_seq_ids(n_past);
++            fill_kq_mask_swa_data(f, n_kv, t, n_past, causal, n_swa, seq_ids, &cached_seq_ids);
+         }
+     }
+ 
+@@ -2461,6 +2551,10 @@ fn decode_step_pass(
+ 
+     // Record the sequence IDs for the positions just written.
+     record_kv_seq_ids(kv_data, n_past, seq_ids);
++    // Mirror the same writes into the cells layer (paged-KV S1). Kept in lockstep
++    // with `record_kv_seq_ids` so the cells-routed mask read (cells_cached_seq_ids)
++    // sees exactly what the flat mirror holds — byte-identical in single-tenant.
++    cells_apply(n_ctx, n_past, seq_ids);
+ 
+     // Carry the conv/recurrent-state buffers out for the next pass.  The
+     // device buffer the pass left on each leaf becomes the persistent
+@@ -2615,6 +2709,15 @@ pub fn decode_step(
+         reset_decode_graph_caches();
+     }
+ 
++    // Sequence-start reset of the cells layer (paged-KV S1). A fresh sequence
++    // (step 0, n_past == 0) starts with an empty KV extent, mirroring the
++    // freshly default-constructed `kv_data` the CLI runner allocates per
++    // request. Prefix-reuse resume (step 0, n_past > 0) retains the cells for
++    // the reused positions 0..n_past, exactly as it retains the KV slots.
++    if step == 0 && n_past == 0 {
++        reset_kv_cells();
++    }
++
+     let __pt = std::env::var_os("LLAMA_RS_PHASE_TIMING").is_some();
+     let __t0 = std::time::Instant::now();
+     let mut total_compute_us: u128 = 0;

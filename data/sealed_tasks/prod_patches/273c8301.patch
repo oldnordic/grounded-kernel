@@ -1,0 +1,425 @@
+diff --git a/src/backend_hip.rs b/src/backend_hip.rs
+index 9925d27..2ead413 100644
+--- a/src/backend_hip.rs
++++ b/src/backend_hip.rs
+@@ -1341,6 +1341,7 @@ extern "C" {
+         row_bytes: i64,
+         dst_row_bytes: i64,
+         dst_f16: i32,
++        dst_turbo_bits: i32,
+         nr: i32,
+         ids_is_i64: i32,
+         rows_ne2: i64,
+@@ -1377,6 +1378,7 @@ extern "C" {
+         dst_ne1_a: i64,
+         dst_row_bytes_a: i64,
+         dst_f16_a: i32,
++        dst_turbo_bits_a: i32,
+         rows_b: *const c_void,
+         dst_b: *mut c_void,
+         rows_nb2_b: i64,
+@@ -1388,6 +1390,7 @@ extern "C" {
+         dst_ne1_b: i64,
+         dst_row_bytes_b: i64,
+         dst_f16_b: i32,
++        dst_turbo_bits_b: i32,
+         ids_buf: *const c_void,
+         row_bytes: i64,
+         nr: i32,
+@@ -3255,10 +3258,20 @@ impl HipBackend {
+         // garbage on every F16-involving config (t_634c9605).  The CPU
+         // reference set_rows converts F32->F16 per element (compute.rs:1488).
+         let dst_f16 = dst_type == GgmlType::F16;
++        // TurboQuant dst (Turbo{2,3,4}_0): encode-on-write, bit-exact with the
++        // CPU quantize_row (compute.rs:1499-1524 -> turboquant.rs).  0 => not
++        // turbo; else the bit width.
++        let dst_turbo_bits: i32 = match dst_type {
++            GgmlType::Turbo2_0 => 2,
++            GgmlType::Turbo3_0 => 3,
++            GgmlType::Turbo4_0 => 4,
++            _ => 0,
++        };
+         assert!(
+-            dst_type == GgmlType::F32 || dst_type == GgmlType::F16,
+-            "HIP SetRows: unsupported dst type {dst_type:?} (only F32/F16; \
+-             quantized V caches are read back via get_rows, not set_rows)"
++            dst_type == GgmlType::F32
++                || dst_type == GgmlType::F16
++                || dst_turbo_bits != 0,
++            "HIP SetRows: unsupported dst type {dst_type:?} (F32/F16/Turbo{{2,3,4}}_0)"
+         );
+         let dst_row_bytes = (nc * crate::ggml_compute::ggml_type_size(dst_type)
+             / crate::ggml_compute::ggml_blck_size(dst_type) as usize)
+@@ -3345,6 +3358,7 @@ impl HipBackend {
+                     row_bytes as i64,
+                     dst_row_bytes,
+                     dst_f16 as i32,
++                    dst_turbo_bits,
+                     nr as i32,
+                     ids_is_i64,
+                     rows_ne2,
+@@ -3369,11 +3383,12 @@ impl HipBackend {
+         }
+ 
+         // Non-graph path: the per-row D2D memcpy below copies raw bytes and
+-        // cannot convert F32 rows into an F16 destination.  Route F16 dst
+-        // through the same on-device kernel (which dequant-on-writes) so both
+-        // graph and non-graph paths handle F16 caches identically.  F32 dst
+-        // keeps the original memcpy loop, byte-for-byte unchanged.
+-        if dst_f16 {
++        // cannot convert F32 rows into an F16 destination or quantize into a
++        // Turbo destination.  Route F16 and Turbo dst through the same
++        // on-device kernel (dequant/quantize-on-write) so graph and non-graph
++        // paths handle these caches identically.  F32 dst keeps the original
++        // memcpy loop, byte-for-byte unchanged.
++        if dst_f16 || dst_turbo_bits != 0 {
+             let ids_buf = self.tensor_buffer_or_upload(ctx, ids_base);
+             let ids_ne1 = ids_ne[1].max(1) as i64;
+             let ids_ne2 = ids_ne[2].max(1) as i64;
+@@ -3396,6 +3411,7 @@ impl HipBackend {
+                     row_bytes as i64,
+                     dst_row_bytes,
+                     dst_f16 as i32,
++                    dst_turbo_bits,
+                     nr as i32,
+                     ids_is_i64,
+                     rows_ne2,
+@@ -3497,6 +3513,7 @@ impl HipBackend {
+             dst_ne1: i64,
+             dst_row_bytes: i64,
+             dst_f16: i32,
++            dst_turbo_bits: i32,
+         }
+         let gather = |ctx: &mut GgmlContextState, node_idx: i64| -> Side {
+             let t = ctx.get_tensor(node_idx).expect("missing SetRows node");
+@@ -3514,8 +3531,16 @@ impl HipBackend {
+             };
+             assert_eq!(dst_ne[0], rows_ne[0], "SetRows row length mismatch");
+             assert_eq!(rows_type, GgmlType::F32, "SetRows only supports F32 rows");
++            let dst_turbo_bits: i32 = match dst_type {
++                GgmlType::Turbo2_0 => 2,
++                GgmlType::Turbo3_0 => 3,
++                GgmlType::Turbo4_0 => 4,
++                _ => 0,
++            };
+             assert!(
+-                dst_type == GgmlType::F32 || dst_type == GgmlType::F16,
++                dst_type == GgmlType::F32
++                    || dst_type == GgmlType::F16
++                    || dst_turbo_bits != 0,
+                 "HIP SetRows pair: unsupported dst type {dst_type:?}"
+             );
+             let dst_row_bytes = (dst_ne[0] as usize * crate::ggml_compute::ggml_type_size(dst_type)
+@@ -3540,6 +3565,7 @@ impl HipBackend {
+                 dst_ne1: dst_ne[1] as i64,
+                 dst_row_bytes,
+                 dst_f16: (dst_type == GgmlType::F16) as i32,
++                dst_turbo_bits,
+             }
+         };
+ 
+@@ -3586,6 +3612,7 @@ impl HipBackend {
+                 side_a.dst_ne1,
+                 side_a.dst_row_bytes,
+                 side_a.dst_f16,
++                side_a.dst_turbo_bits,
+                 side_b.rows_buf.base() as *const c_void,
+                 side_b.dst_buf.base() as *mut c_void,
+                 side_b.rows_nb2,
+@@ -3597,6 +3624,7 @@ impl HipBackend {
+                 side_b.dst_ne1,
+                 side_b.dst_row_bytes,
+                 side_b.dst_f16,
++                side_b.dst_turbo_bits,
+                 ids_buf.base() as *const c_void,
+                 row_bytes as i64,
+                 nr,
+diff --git a/src/hip_kernels/ops.cpp b/src/hip_kernels/ops.cpp
+index 8ee638e..46c6006 100644
+--- a/src/hip_kernels/ops.cpp
++++ b/src/hip_kernels/ops.cpp
+@@ -6631,6 +6631,148 @@ extern "C" void llama_rs_hip_cpy_f32(
+ }
+ 
+ // ============================================================================
++// TurboQuant device-side encoder — bit-exact port of src/turboquant.rs
++// ============================================================================
++//
++// The CPU reference (turboquant.rs quantize_row, wired into set_rows at
++// compute.rs:1499-1524) encodes each 32-element block as:
++//   1. rotate_forward: multiply by deterministic +/-1 sign pattern
++//      (generate_sign_pattern, seed TURBOQUANT_SIGN_SEED=0), then a normalized
++//      Walsh-Hadamard transform (wht_inplace, scaled by 1/sqrt(32)).
++//   2. amax over the rotated block; scale = amax<1e-10 ? 0 : amax/outer_centroid.
++//   3. per-element nearest_centroid(v/scale) index against the boundary table.
++//   4. pack indices at `bits` width; block = [fp16(scale)][packed].
++// The scale is stored via fp32_to_fp16 (RNE) — ggml_fp32_to_fp16_rne matches.
++// Everything below is a line-for-line device port so GPU-written blocks are
++// byte-identical to the CPU quantizer (unit test: turbo_set_rows_gpu_matches_cpu).
++
++// Codebook boundary tables (turboquant.rs BOUNDARIES_*_D32) and outer
++// centroids (last, largest positive centroid — turboquant.rs outer_centroid).
++__device__ __constant__ float TQ_BOUND_2B[3] = {-0.17156072f, 0.0f, 0.17156072f};
++__device__ __constant__ float TQ_BOUND_3B[7] = {
++    -0.2993646f, -0.1821085f, -0.08730391f, 0.0f,
++     0.08730391f, 0.1821085f, 0.2993646f};
++__device__ __constant__ float TQ_BOUND_4B[15] = {
++    -0.4018284f, -0.31341717f, -0.24655225f, -0.18971655f, -0.13854257f,
++    -0.09075671f, -0.04492713f, 0.0f, 0.04492713f, 0.09075671f, 0.13854257f,
++     0.18971655f, 0.24655225f, 0.31341717f, 0.4018284f};
++__device__ __constant__ float TQ_OUTER_2B = 0.26331946f;
++__device__ __constant__ float TQ_OUTER_3B = 0.36626843f;
++__device__ __constant__ float TQ_OUTER_4B = 0.45356485f;
++
++constexpr int TQ_QK = 32;
++constexpr uint64_t TQ_GOLDEN = 0x9E3779B97F4A7C15ULL;
++
++// generate_sign_pattern element (turboquant.rs golden_ratio_hash + parity).
++// seed is TURBOQUANT_SIGN_SEED = 0.
++static inline __device__ float tq_sign(int i) {
++    uint64_t combined = (uint64_t)0 + (uint64_t)i;
++    uint64_t h = combined * TQ_GOLDEN;
++    return (h & 1ULL) == 0ULL ? 1.0f : -1.0f;
++}
++
++// nearest_centroid (turboquant.rs) — binary search over boundaries, first
++// boundary strictly >= value wins (value > boundary => go right).
++static inline __device__ uint8_t tq_nearest(float value, const float* bnd, int n) {
++    int lo = 0, hi = n;
++    while (lo < hi) {
++        int mid = lo + (hi - lo) / 2;
++        if (value > bnd[mid]) {
++            lo = mid + 1;
++        } else {
++            hi = mid;
++        }
++    }
++    return (uint8_t)lo;
++}
++
++// Encode ONE 32-element block. src32 = 32 f32 inputs; out = block bytes
++// ([fp16 scale][packed indices]). bits in {2,3,4}. Bit-exact with the CPU
++// quantize_row inner loop.
++static inline __device__ void tq_encode_block(const float* src32, uint8_t* out, int bits) {
++    float blk[TQ_QK];
++    // rotate_forward: sign flip then in-place normalized WHT (wht_inplace).
++    for (int j = 0; j < TQ_QK; ++j) {
++        blk[j] = src32[j] * tq_sign(j);
++    }
++    for (int h = 1; h < TQ_QK; h <<= 1) {
++        for (int i = 0; i < TQ_QK; i += h * 2) {
++            for (int j = i; j < i + h; ++j) {
++                float x = blk[j];
++                float y = blk[j + h];
++                blk[j] = x + y;
++                blk[j + h] = x - y;
++            }
++        }
++    }
++    const float norm = 1.0f / sqrtf((float)TQ_QK);
++    for (int j = 0; j < TQ_QK; ++j) {
++        blk[j] *= norm;
++    }
++
++    float amax = 0.0f;
++    for (int j = 0; j < TQ_QK; ++j) {
++        float av = fabsf(blk[j]);
++        if (av > amax) amax = av;
++    }
++
++    const float MIN_NORM = 1e-10f;
++    const float* bnd;
++    int nbnd;
++    float outer;
++    if (bits == 2)      { bnd = TQ_BOUND_2B; nbnd = 3;  outer = TQ_OUTER_2B; }
++    else if (bits == 3) { bnd = TQ_BOUND_3B; nbnd = 7;  outer = TQ_OUTER_3B; }
++    else                { bnd = TQ_BOUND_4B; nbnd = 15; outer = TQ_OUTER_4B; }
++
++    float scale = (amax < MIN_NORM) ? 0.0f : (amax / outer);
++
++    uint8_t idx[TQ_QK];
++    if (scale != 0.0f) {
++        float inv = 1.0f / scale;
++        for (int j = 0; j < TQ_QK; ++j) {
++            idx[j] = tq_nearest(blk[j] * inv, bnd, nbnd);
++        }
++    } else {
++        for (int j = 0; j < TQ_QK; ++j) idx[j] = 0;
++    }
++
++    // Store fp16 scale (RNE — matches turboquant.rs fp32_to_fp16).
++    uint16_t dh = ggml_fp32_to_fp16_rne(scale);
++    out[0] = (uint8_t)(dh & 0xFF);
++    out[1] = (uint8_t)(dh >> 8);
++    uint8_t* qs = out + 2;
++
++    // Pack indices (turboquant.rs pack_block_indices).
++    if (bits == 2) {
++        for (int g = 0; g < TQ_QK / 4; ++g) {
++            const uint8_t* v = idx + g * 4;
++            qs[g] = (v[0] & 0x3) | ((v[1] & 0x3) << 2)
++                  | ((v[2] & 0x3) << 4) | ((v[3] & 0x3) << 6);
++        }
++    } else if (bits == 3) {
++        for (int g = 0; g < TQ_QK / 8; ++g) {
++            const uint8_t* v = idx + g * 8;
++            uint8_t* p = qs + g * 3;
++            p[0] = (v[0] & 0x7) | ((v[1] & 0x7) << 3) | ((v[2] & 0x3) << 6);
++            p[1] = ((v[2] >> 2) & 0x1) | ((v[3] & 0x7) << 1)
++                 | ((v[4] & 0x7) << 4) | ((v[5] & 0x1) << 7);
++            p[2] = ((v[5] >> 1) & 0x3) | ((v[6] & 0x7) << 2) | ((v[7] & 0x7) << 5);
++        }
++    } else { // bits == 4
++        for (int g = 0; g < TQ_QK / 2; ++g) {
++            const uint8_t* v = idx + g * 2;
++            qs[g] = (v[0] & 0xF) | ((v[1] & 0xF) << 4);
++        }
++    }
++}
++
++// Turbo block size in bytes for a bit width (turboquant.rs turbo_block_size).
++static inline __device__ int tq_block_bytes(int bits) {
++    if (bits == 2) return 2 + TQ_QK / 4;  // 10
++    if (bits == 3) return 2 + TQ_QK * 3 / 8;  // 14
++    return 2 + TQ_QK / 2;  // 18
++}
++
+ // k_set_rows — GGML_OP_SET_ROWS kernel (graph-replay compatible)
+ // ============================================================================
+ //
+@@ -6657,6 +6799,7 @@ __global__ void kernel_set_rows(
+     int64_t row_bytes,                   // SOURCE row stride = nc * 4 (F32)
+     int64_t dst_row_bytes,               // DEST row stride = nc * (f16?2:4)
+     int dst_f16,                         // 1 => convert F32 rows -> F16 dst
++    int dst_turbo_bits,                  // 0 => not turbo; else 2/3/4 => TurboQuant encode
+     int nr,                              // rows_ne[1] (= n_tokens for decode = 1)
+     int64_t rows_ne2, int64_t rows_ne3,  // rows batch dims
+     int64_t rows_nb2, int64_t rows_nb3,  // rows batch strides (bytes)
+@@ -6707,7 +6850,19 @@ __global__ void kernel_set_rows(
+     int tid = threadIdx.x;
+     int n_elems = (int)(row_bytes / sizeof(float));
+     const float* src_row = reinterpret_cast<const float*>(rows_ptr + src_offset);
+-    if (dst_f16) {
++    if (dst_turbo_bits != 0) {
++        // TurboQuant encode-on-write: one thread owns one 32-element block so
++        // the per-block WHT + scale + pack runs serially (bit-exact with the
++        // CPU quantize_row).  n_elems must be a multiple of 32 (KV head_dim).
++        int nblk = n_elems / TQ_QK;
++        int blk_bytes = tq_block_bytes(dst_turbo_bits);
++        uint8_t* dst_row = reinterpret_cast<uint8_t*>(dst_ptr + dst_offset);
++        for (int b = tid; b < nblk; b += blockDim.x) {
++            tq_encode_block(src_row + b * TQ_QK,
++                            dst_row + b * blk_bytes,
++                            dst_turbo_bits);
++        }
++    } else if (dst_f16) {
+         // Dequant-on-write: F32 row -> F16 dst (matches the CPU reference
+         // set_rows F16 branch, compute.rs:1488-1498 fp32_to_fp16).
+         __half* dst_row = reinterpret_cast<__half*>(dst_ptr + dst_offset);
+@@ -6729,6 +6884,7 @@ extern "C" void llama_rs_hip_set_rows(
+     int64_t row_bytes,       // SOURCE row stride = nc * 4 (F32)
+     int64_t dst_row_bytes,   // DEST row stride = nc * (f16?2:4)
+     int dst_f16,             // 1 => convert F32 rows -> F16 dst
++    int dst_turbo_bits,      // 0 => not turbo; else 2/3/4 => TurboQuant encode
+     int nr,
+     int ids_is_i64,          // 1 => I64 ids, 0 => I32 ids
+     int64_t rows_ne2, int64_t rows_ne3,
+@@ -6745,14 +6901,14 @@ extern "C" void llama_rs_hip_set_rows(
+     if (ids_is_i64) {
+         hipLaunchKernelGGL(kernel_set_rows<int64_t>, grid, block, 0, stream,
+             (const char*)rows_buf, (const int64_t*)ids_buf, (char*)dst_buf,
+-            row_bytes, dst_row_bytes, dst_f16, nr,
++            row_bytes, dst_row_bytes, dst_f16, dst_turbo_bits, nr,
+             rows_ne2, rows_ne3, rows_nb2, rows_nb3,
+             ids_ne1, ids_ne2, ids_nb0, ids_nb1, ids_nb2,
+             dst_nb2, dst_nb3, rows_off, ids_off, dst_off, dst_ne1);
+     } else {
+         hipLaunchKernelGGL(kernel_set_rows<int32_t>, grid, block, 0, stream,
+             (const char*)rows_buf, (const int32_t*)ids_buf, (char*)dst_buf,
+-            row_bytes, dst_row_bytes, dst_f16, nr,
++            row_bytes, dst_row_bytes, dst_f16, dst_turbo_bits, nr,
+             rows_ne2, rows_ne3, rows_nb2, rows_nb3,
+             ids_ne1, ids_ne2, ids_nb0, ids_nb1, ids_nb2,
+             dst_nb2, dst_nb3, rows_off, ids_off, dst_off, dst_ne1);
+@@ -6776,12 +6932,12 @@ __global__ void kernel_set_rows_pair(
+     int64_t rows_nb2_a, int64_t rows_nb3_a,
+     int64_t dst_nb2_a, int64_t dst_nb3_a,
+     int64_t rows_off_a, int64_t dst_off_a, int64_t dst_ne1_a,
+-    int64_t dst_row_bytes_a, int dst_f16_a,
++    int64_t dst_row_bytes_a, int dst_f16_a, int dst_turbo_bits_a,
+     const char* __restrict__ rows_b, char* __restrict__ dst_b,
+     int64_t rows_nb2_b, int64_t rows_nb3_b,
+     int64_t dst_nb2_b, int64_t dst_nb3_b,
+     int64_t rows_off_b, int64_t dst_off_b, int64_t dst_ne1_b,
+-    int64_t dst_row_bytes_b, int dst_f16_b,
++    int64_t dst_row_bytes_b, int dst_f16_b, int dst_turbo_bits_b,
+     const IdxT* __restrict__ ids_ptr,
+     int64_t row_bytes, int nr,
+     int64_t rows_ne2, int64_t rows_ne3,
+@@ -6810,6 +6966,7 @@ __global__ void kernel_set_rows_pair(
+     const int64_t dst_ne1 = side_b ? dst_ne1_b : dst_ne1_a;
+     const int64_t dst_row_bytes = side_b ? dst_row_bytes_b : dst_row_bytes_a;
+     const int dst_f16 = side_b ? dst_f16_b : dst_f16_a;
++    const int dst_turbo_bits = side_b ? dst_turbo_bits_b : dst_turbo_bits_a;
+ 
+     int64_t c_off = ids_off
+         + (int64_t)i   * ids_nb0
+@@ -6833,7 +6990,16 @@ __global__ void kernel_set_rows_pair(
+ 
+     int n_elems = (int)(row_bytes / sizeof(float));
+     const float* src_row = reinterpret_cast<const float*>(rows_ptr + src_offset);
+-    if (dst_f16) {
++    if (dst_turbo_bits != 0) {
++        int nblk = n_elems / TQ_QK;
++        int blk_bytes = tq_block_bytes(dst_turbo_bits);
++        uint8_t* dst_row = reinterpret_cast<uint8_t*>(dst_ptr + dst_offset);
++        for (int b = threadIdx.x; b < nblk; b += blockDim.x) {
++            tq_encode_block(src_row + b * TQ_QK,
++                            dst_row + b * blk_bytes,
++                            dst_turbo_bits);
++        }
++    } else if (dst_f16) {
+         __half* dst_row = reinterpret_cast<__half*>(dst_ptr + dst_offset);
+         for (int e = threadIdx.x; e < n_elems; e += blockDim.x) {
+             dst_row[e] = __float2half(src_row[e]);
+@@ -6851,12 +7017,12 @@ extern "C" void llama_rs_hip_set_rows_pair(
+     int64_t rows_nb2_a, int64_t rows_nb3_a,
+     int64_t dst_nb2_a, int64_t dst_nb3_a,
+     int64_t rows_off_a, int64_t dst_off_a, int64_t dst_ne1_a,
+-    int64_t dst_row_bytes_a, int dst_f16_a,
++    int64_t dst_row_bytes_a, int dst_f16_a, int dst_turbo_bits_a,
+     const void* rows_b, void* dst_b,
+     int64_t rows_nb2_b, int64_t rows_nb3_b,
+     int64_t dst_nb2_b, int64_t dst_nb3_b,
+     int64_t rows_off_b, int64_t dst_off_b, int64_t dst_ne1_b,
+-    int64_t dst_row_bytes_b, int dst_f16_b,
++    int64_t dst_row_bytes_b, int dst_f16_b, int dst_turbo_bits_b,
+     const void* ids_buf,
+     int64_t row_bytes, int nr, int ids_is_i64,
+     int64_t rows_ne2, int64_t rows_ne3,
+@@ -6871,10 +7037,10 @@ extern "C" void llama_rs_hip_set_rows_pair(
+         hipLaunchKernelGGL(kernel_set_rows_pair<int64_t>, grid, block, 0, stream,
+             (const char*)rows_a, (char*)dst_a,
+             rows_nb2_a, rows_nb3_a, dst_nb2_a, dst_nb3_a,
+-            rows_off_a, dst_off_a, dst_ne1_a, dst_row_bytes_a, dst_f16_a,
++            rows_off_a, dst_off_a, dst_ne1_a, dst_row_bytes_a, dst_f16_a, dst_turbo_bits_a,
+             (const char*)rows_b, (char*)dst_b,
+             rows_nb2_b, rows_nb3_b, dst_nb2_b, dst_nb3_b,
+-            rows_off_b, dst_off_b, dst_ne1_b, dst_row_bytes_b, dst_f16_b,
++            rows_off_b, dst_off_b, dst_ne1_b, dst_row_bytes_b, dst_f16_b, dst_turbo_bits_b,
+             (const int64_t*)ids_buf,
+             row_bytes, nr, rows_ne2, rows_ne3,
+             ids_ne1, ids_ne2, ids_nb0, ids_nb1, ids_nb2, ids_off);
+@@ -6882,10 +7048,10 @@ extern "C" void llama_rs_hip_set_rows_pair(
+         hipLaunchKernelGGL(kernel_set_rows_pair<int32_t>, grid, block, 0, stream,
+             (const char*)rows_a, (char*)dst_a,
+             rows_nb2_a, rows_nb3_a, dst_nb2_a, dst_nb3_a,
+-            rows_off_a, dst_off_a, dst_ne1_a, dst_row_bytes_a, dst_f16_a,
++            rows_off_a, dst_off_a, dst_ne1_a, dst_row_bytes_a, dst_f16_a, dst_turbo_bits_a,
+             (const char*)rows_b, (char*)dst_b,
+             rows_nb2_b, rows_nb3_b, dst_nb2_b, dst_nb3_b,
+-            rows_off_b, dst_off_b, dst_ne1_b, dst_row_bytes_b, dst_f16_b,
++            rows_off_b, dst_off_b, dst_ne1_b, dst_row_bytes_b, dst_f16_b, dst_turbo_bits_b,
+             (const int32_t*)ids_buf,
+             row_bytes, nr, rows_ne2, rows_ne3,
+             ids_ne1, ids_ne2, ids_nb0, ids_nb1, ids_nb2, ids_off);

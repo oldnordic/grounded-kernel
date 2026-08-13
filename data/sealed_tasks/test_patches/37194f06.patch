@@ -1,0 +1,309 @@
+diff --git a/src/model.rs b/src/model.rs
+index 6f21fed..87f32f6 100644
+--- a/src/model.rs
++++ b/src/model.rs
+@@ -7689,6 +7954,304 @@ mod tests {
+         let _ = std::fs::remove_file(&path);
+     }
+ 
++    // Qwen3.5 fixture: the real Qwen3.5-4B GGUF layout — tied output (no
++    // output.weight, qwen35.cpp:50-53), 5 blocks of which 4 are trunk
++    // (nextn_predict_layers=1) and the 5th is the MTP block. With
++    // full_attention_interval=4 the trunk is recurrent-recurrent-recurrent-
++    // attention (qwen35.cpp:21-29). Recurrent layers carry the gated delta
++    // net set (attn_qkv + attn_gate both NOT_REQUIRED :98-99, ssm_conv1d,
++    // ssm_dt.bias, bare-name ssm_a, ssm_beta, ssm_alpha, ssm_norm, ssm_out
++    // :98-105); attention layers carry separate wq/wk/wv (joint Q+gate
++    // projection :84-86), wo, per-head q/k norms; the MTP block adds
++    // nextn.eh_proj/enorm/hnorm required + shared_head_norm optional
++    // (:120-141 — the real 4B GGUF ships no nextn.embed_tokens /
++    // shared_head_head). Dense SiLU FFN everywhere (:108-117). Tensor set
++    // from qwen35.cpp:40-144; hparams keys from :5-37.
++    fn build_qwen35_loader(
++        with_rope_sections: bool,
++    ) -> (
++        crate::model_loader::ModelLoader,
++        std::path::PathBuf,
++        std::collections::HashMap<String, Vec<u8>>,
++    ) {
++        use crate::model_loader::{GgufContext, GgufKvPair, GgufType, GgufValue, TensorWeight};
++
++        let mut names: Vec<String> = ["token_embd.weight", "output_norm.weight"]
++            .iter()
++            .map(|s| s.to_string())
++            .collect();
++        // trunk layers 0-2: recurrent (gated delta net)
++        for i in 0..3 {
++            for n in &[
++                "attn_norm.weight",
++                "post_attention_norm.weight",
++                "attn_qkv.weight",
++                "attn_gate.weight",
++                "ssm_conv1d.weight",
++                "ssm_dt.bias",
++                "ssm_a",
++                "ssm_beta.weight",
++                "ssm_alpha.weight",
++                "ssm_norm.weight",
++                "ssm_out.weight",
++                "ffn_gate.weight",
++                "ffn_down.weight",
++                "ffn_up.weight",
++            ] {
++                names.push(format!("blk.{i}.{n}"));
++            }
++        }
++        // trunk layer 3: full attention (separate wq/wk/wv, per-head norms)
++        for n in &[
++            "attn_norm.weight",
++            "post_attention_norm.weight",
++            "attn_q.weight",
++            "attn_k.weight",
++            "attn_v.weight",
++            "attn_output.weight",
++            "attn_q_norm.weight",
++            "attn_k_norm.weight",
++            "ffn_gate.weight",
++            "ffn_down.weight",
++            "ffn_up.weight",
++        ] {
++            names.push(format!("blk.3.{n}"));
++        }
++        // layer 4: MTP / NextN block (attention block + nextn tensors;
++        // shared_head_norm only — embed_tokens/shared_head_head absent,
++        // NOT_REQUIRED per qwen35.cpp:139-141)
++        for n in &[
++            "attn_norm.weight",
++            "post_attention_norm.weight",
++            "attn_q.weight",
++            "attn_k.weight",
++            "attn_v.weight",
++            "attn_output.weight",
++            "attn_q_norm.weight",
++            "attn_k_norm.weight",
++            "ffn_gate.weight",
++            "ffn_down.weight",
++            "ffn_up.weight",
++            "nextn.eh_proj.weight",
++            "nextn.enorm.weight",
++            "nextn.hnorm.weight",
++            "nextn.shared_head_norm.weight",
++        ] {
++            names.push(format!("blk.4.{n}"));
++        }
++
++        let mut file_bytes: Vec<u8> = Vec::new();
++        let mut weights_map = std::collections::HashMap::new();
++        let mut expected: std::collections::HashMap<String, Vec<u8>> =
++            std::collections::HashMap::new();
++        let mut tag: u8 = 1;
++        for name in &names {
++            let offs = file_bytes.len() as u64;
++            let bytes = vec![tag; 4];
++            tag = tag.wrapping_add(1);
++            file_bytes.extend_from_slice(&bytes);
++            expected.insert(name.clone(), bytes);
++            let w = TensorWeight {
++                idx: 0,
++                offs,
++                name: name.clone(),
++                ne: vec![1],
++                ggml_type: GgmlType::F32,
++                n_bytes: 4,
++            };
++            weights_map.insert(name.clone(), w);
++        }
++
++        let mut path = std::env::temp_dir();
++        path.push(format!(
++            "llama_rs_qwen35_{}_{}.bin",
++            std::process::id(),
++            tag
++        ));
++        std::fs::write(&path, &file_bytes).unwrap();
++
++        let mut kvs: Vec<(&str, GgufValue)> = vec![
++            ("qwen35.block_count", GgufValue::U32(5)),
++            ("qwen35.context_length", GgufValue::U32(256)),
++            ("qwen35.embedding_length", GgufValue::U32(16)),
++            ("qwen35.feed_forward_length", GgufValue::U32(32)),
++            ("qwen35.attention.head_count", GgufValue::U32(4)),
++            ("qwen35.attention.head_count_kv", GgufValue::U32(2)),
++            ("qwen35.attention.key_length", GgufValue::U32(4)),
++            ("qwen35.attention.value_length", GgufValue::U32(4)),
++            (
++                "qwen35.attention.layer_norm_rms_epsilon",
++                GgufValue::F32(1e-6),
++            ),
++            ("qwen35.rope.dimension_count", GgufValue::U32(4)),
++            ("qwen35.rope.freq_base", GgufValue::F32(10000.0)),
++            ("qwen35.full_attention_interval", GgufValue::U32(4)),
++            ("qwen35.nextn_predict_layers", GgufValue::U32(1)),
++            ("qwen35.ssm.conv_kernel", GgufValue::U32(4)),
++            ("qwen35.ssm.inner_size", GgufValue::U32(16)),
++            ("qwen35.ssm.state_size", GgufValue::U32(4)),
++            ("qwen35.ssm.time_step_rank", GgufValue::U32(4)),
++            ("qwen35.ssm.group_count", GgufValue::U32(2)),
++        ];
++        if with_rope_sections {
++            kvs.push((
++                "qwen35.rope.dimension_sections",
++                GgufValue::Array(
++                    GgufType::I32,
++                    vec![
++                        crate::model_loader::GgufScalar::I32(11),
++                        crate::model_loader::GgufScalar::I32(11),
++                        crate::model_loader::GgufScalar::I32(10),
++                        crate::model_loader::GgufScalar::I32(0),
++                    ],
++                ),
++            ));
++        }
++        let mut metadata = GgufContext::new();
++        for (i, (k, v)) in kvs.iter().enumerate() {
++            metadata.kv_index.insert(k.to_string(), i);
++            metadata.kv_pairs.push(GgufKvPair {
++                key: k.to_string(),
++                value: v.clone(),
++            });
++        }
++
++        let loader = crate::model_loader::ModelLoader {
++            metadata,
++            fver: crate::model_loader::FileVersion::V3,
++            ftype: crate::ggml::GgmlFtype::AllF32,
++            arch_name: "qwen35".to_string(),
++            arch: LlmArch::Qwen35,
++            llm_kv: crate::arch::LlmKvBuilder::new(LlmArch::Qwen35),
++            weights_map,
++            kv_overrides: std::collections::HashMap::new(),
++            n_tensors: names.len() as i32,
++            n_kv: kvs.len() as i32,
++            n_elements: names.len() as u64,
++            n_bytes: file_bytes.len() as u64,
++            use_mmap: false,
++            check_tensors: false,
++            no_alloc: true,
++            file_paths: vec![path.to_string_lossy().to_string()],
++        };
++        (loader, path, expected)
++    }
++
++    #[test]
++    fn test_from_loader_qwen35_populates_fields() {
++        let (loader, path, expected) = build_qwen35_loader(true);
++        let model = LlamaModel::from_loader(&loader).expect("from_loader ok");
++
++        assert_eq!(model.arch, LlmArch::Qwen35);
++        // 5 blocks = 4 trunk + 1 MTP (qwen35.cpp:17-18, hparams n_layer()).
++        assert_eq!(model.layers.len(), 5);
++        assert_eq!(model.hparams.n_layer_all, 5);
++        assert_eq!(model.hparams.n_layer_nextn, 1);
++        assert_eq!(model.hparams.n_layer(), 4);
++        // Hybrid hparams (qwen35.cpp:7-14).
++        assert_eq!(model.hparams.rope_sections, [11, 11, 10, 0]);
++        assert_eq!(model.hparams.ssm_d_conv, 4);
++        assert_eq!(model.hparams.ssm_d_inner, 16);
++        assert_eq!(model.hparams.ssm_d_state, 4);
++        assert_eq!(model.hparams.ssm_dt_rank, 4);
++        assert_eq!(model.hparams.ssm_n_group, 2);
++        // is_recr from full_attention_interval (qwen35.cpp:21-29): MTP
++        // layer stays non-recurrent.
++        assert!(model.hparams.is_recr(0));
++        assert!(model.hparams.is_recr(1));
++        assert!(model.hparams.is_recr(2));
++        assert!(!model.hparams.is_recr(3));
++        assert!(!model.hparams.is_recr(4));
++        // IMROPE unconditionally (llama-model.cpp:2534-2537).
++        assert_eq!(model.hparams.rope_type, crate::hparams::RopeType::Imrope);
++        // output.weight absent -> tie to tok_embd (qwen35.cpp:50-53).
++        assert_eq!(
++            model.output.as_ref().unwrap().data,
++            model.tok_embd.as_ref().unwrap().data
++        );
++
++        // Layer 0: recurrent (gated delta net) — full SSM set incl. the
++        // bare-name ssm_a, no attention weights.
++        let l0 = &model.layers[0];
++        for (slot, name) in [
++            (&l0.attn_norm, "blk.0.attn_norm.weight"),
++            (&l0.attn_post_norm, "blk.0.post_attention_norm.weight"),
++            (&l0.wqkv, "blk.0.attn_qkv.weight"),
++            (&l0.wqkv_gate, "blk.0.attn_gate.weight"),
++            (&l0.ssm_conv1d, "blk.0.ssm_conv1d.weight"),
++            (&l0.ssm_dt, "blk.0.ssm_dt.bias"),
++            (&l0.ssm_a, "blk.0.ssm_a"),
++            (&l0.ssm_beta, "blk.0.ssm_beta.weight"),
++            (&l0.ssm_alpha, "blk.0.ssm_alpha.weight"),
++            (&l0.ssm_norm, "blk.0.ssm_norm.weight"),
++            (&l0.ssm_out, "blk.0.ssm_out.weight"),
++            (&l0.ffn_gate, "blk.0.ffn_gate.weight"),
++            (&l0.ffn_up, "blk.0.ffn_up.weight"),
++            (&l0.ffn_down, "blk.0.ffn_down.weight"),
++        ] {
++            assert_eq!(
++                slot.as_ref()
++                    .unwrap_or_else(|| panic!("{name} not loaded"))
++                    .data,
++                *expected.get(name).unwrap(),
++                "{name} bytes"
++            );
++        }
++        assert!(
++            l0.wq.is_none() && l0.wo.is_none() && l0.attn_q_norm.is_none(),
++            "recurrent layer must not load full-attention tensors"
++        );
++
++        // Layer 3: full attention — joint Q+gate projection ships as
++        // separate wq/wk/wv in the real GGUF; no SSM tensors.
++        let l3 = &model.layers[3];
++        assert!(l3.wq.is_some() && l3.wk.is_some() && l3.wv.is_some());
++        assert!(l3.wo.is_some());
++        assert!(l3.attn_q_norm.is_some() && l3.attn_k_norm.is_some());
++        assert!(
++            l3.ssm_conv1d.is_none() && l3.ssm_out.is_none() && l3.wqkv_gate.is_none(),
++            "attention layer must not load SSM tensors"
++        );
++        assert!(l3.attn_post_norm.is_some());
++        assert!(l3.ffn_gate.is_some() && l3.ffn_up.is_some() && l3.ffn_down.is_some());
++
++        // Layer 4: MTP block — attention block + nextn tensors; the real
++        // 4B GGUF ships shared_head_norm only (qwen35.cpp:136-141).
++        let l4 = &model.layers[4];
++        assert!(l4.wq.is_some() && l4.wo.is_some());
++        assert_eq!(
++            l4.nextn.eh_proj.as_ref().unwrap().data,
++            *expected.get("blk.4.nextn.eh_proj.weight").unwrap()
++        );
++        assert!(l4.nextn.enorm.is_some() && l4.nextn.hnorm.is_some());
++        assert!(l4.nextn.shared_head_norm.is_some());
++        assert!(
++            l4.nextn.embed_tokens.is_none() && l4.nextn.shared_head_head.is_none(),
++            "absent NOT_REQUIRED nextn tensors must stay None"
++        );
++        assert!(l4.ssm_conv1d.is_none(), "MTP block is attention-only");
++
++        let _ = std::fs::remove_file(&path);
++    }
++
++    #[test]
++    fn test_from_loader_qwen35_missing_rope_sections_errors() {
++        // rope.dimension_sections is required (get_key_or_arr n=4,
++        // qwen35.cpp:7) — unlike nextn_predict_layers it has no fallback.
++        let (loader, path, _expected) = build_qwen35_loader(false);
++        let err = match LlamaModel::from_loader(&loader) {
++            Err(e) => e,
++            Ok(_) => panic!("missing rope.dimension_sections must error (qwen35.cpp:7)"),
++        };
++        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
++        assert!(
++            err.to_string().contains("rope.dimension_sections"),
++            "error must name rope.dimension_sections, got: {}",
++            err
++        );
++        let _ = std::fs::remove_file(&path);
++    }
++
+     fn build_olmo2_loader(
+         fused_qkv: bool,
+     ) -> (

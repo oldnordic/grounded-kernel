@@ -1,0 +1,22 @@
+diff --git a/src/bin/serve.rs b/src/bin/serve.rs
+index ea20a49..c9cbd89 100644
+--- a/src/bin/serve.rs
++++ b/src/bin/serve.rs
+@@ -2948,4 +2962,4 @@ mod tests {
+         let walked3 = walker.walk_step(&h2, Some(&h1), 4);
+         assert!(walked3.is_none());
+     }
+-}
+\ No newline at end of file
++}
+diff --git a/src/walker/mod.rs b/src/walker/mod.rs
+index 802c248..b9468e8 100644
+--- a/src/walker/mod.rs
++++ b/src/walker/mod.rs
+@@ -838,4 +838,4 @@ mod tests {
+             vec![500, 501, 502, 503, 504, 505, 506, 507, 508, 509]
+         );
+     }
+-}
+\ No newline at end of file
++}

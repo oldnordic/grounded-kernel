@@ -1,0 +1,436 @@
+diff --git a/src/backend_hip.rs b/src/backend_hip.rs
+index 74e1e15..89311e3 100644
+--- a/src/backend_hip.rs
++++ b/src/backend_hip.rs
+@@ -16903,203 +16886,6 @@ mod tests {
+         });
+     }
+ 
+-    #[test]
+-    fn test_hip_backend_flash_attn_ext_prefill_correctness() {
+-        let _guard = crate::test_sync::guard();
+-        let d_head: i64 = 64;
+-        let n_head: i64 = 14;
+-        let n_head_kv: i64 = 2;
+-        let n_kv: i64 = 32;
+-        let n_tokens_list = [2, 5, 32];
+-
+-        for &n_tokens in &n_tokens_list {
+-            let scale = 1.0f32 / (d_head as f32).sqrt();
+-
+-            let make_context = || -> (GgmlContextState, i64) {
+-                let mut ctx = GgmlContextState::new(0, false);
+-                let q = ctx.new_tensor_3d(GgmlType::F32, d_head, n_head, n_tokens);
+-                let k = ctx.new_tensor_3d(GgmlType::F32, d_head, n_head_kv, n_kv);
+-                let v = ctx.new_tensor_3d(GgmlType::F32, d_head, n_head_kv, n_kv);
+-                let mask = ctx.new_tensor_2d(GgmlType::F32, n_kv, n_tokens);
+-
+-                let fill = |data: &mut [u8], mul: f32, add: f32| {
+-                    let slice = unsafe {
+-                        std::slice::from_raw_parts_mut(data.as_mut_ptr() as *mut f32, data.len() / 4)
+-                    };
+-                    for (i, x) in slice.iter_mut().enumerate() {
+-                        *x = ((i as f32) * mul + add).sin() * 0.75
+-                            + ((i as f32) * (mul * 0.37) + add * 1.7).cos() * 0.25;
+-                    }
+-                };
+-                fill(&mut ctx.get_tensor_mut(q).unwrap().data, 0.013, 0.1);
+-                fill(&mut ctx.get_tensor_mut(k).unwrap().data, 0.017, 0.2);
+-                fill(&mut ctx.get_tensor_mut(v).unwrap().data, 0.019, 0.3);
+-
+-                // Causal mask: key_idx <= query_idx + (n_kv - n_tokens)
+-                let n_past = n_kv - n_tokens;
+-                let mask_slice = unsafe {
+-                    std::slice::from_raw_parts_mut(
+-                        ctx.get_tensor_mut(mask).unwrap().data.as_mut_ptr() as *mut f32,
+-                        (n_kv * n_tokens) as usize,
+-                    )
+-                };
+-                for qi in 0..n_tokens {
+-                    for kj in 0..n_kv {
+-                        let allowed = kj <= n_past + qi;
+-                        mask_slice[(kj + qi * n_kv) as usize] = if allowed { 0.0 } else { f32::NEG_INFINITY };
+-                    }
+-                }
+-
+-                let out = ctx.flash_attn_ext(crate::ggml_graph::FlashAttnExtParams {
+-                    q,
+-                    k,
+-                    v,
+-                    mask,
+-                    scale,
+-                    max_bias: 0.0,
+-                    logit_softcap: 0.0,
+-                });
+-                (ctx, out)
+-            };
+-
+-            // Run on CPU
+-            let (mut ref_ctx, ref_out) = make_context();
+-            let mut cgraph_ref = Cgraph::default_new();
+-            build_forward_expand(&ref_ctx, &mut cgraph_ref, ref_out);
+-            crate::compute::graph_compute(&mut ref_ctx, &cgraph_ref);
+-            let ref_slice: &[f32] = unsafe {
+-                std::slice::from_raw_parts(
+-                    ref_ctx.get_tensor(ref_out).unwrap().data.as_ptr() as *const f32,
+-                    (d_head * n_head * n_tokens) as usize,
+-                )
+-            };
+-
+-            // Run on GPU (Contiguous path)
+-            let (mut gpu_ctx, gpu_out) = make_context();
+-            let hip = Box::new(HipBackend::new(0));
+-            let cpu = Box::new(CpuBackend::new());
+-            let mut sched = Scheduler::new(vec![hip, cpu]);
+-            let mut cgraph_gpu = Cgraph::default_new();
+-            build_forward_expand(&gpu_ctx, &mut cgraph_gpu, gpu_out);
+-            sched.graph_compute(&mut gpu_ctx, &cgraph_gpu);
+-            let gpu_slice: &[f32] = unsafe {
+-                std::slice::from_raw_parts(
+-                    gpu_ctx.get_tensor(gpu_out).unwrap().data.as_ptr() as *const f32,
+-                    (d_head * n_head * n_tokens) as usize,
+-                )
+-            };
+-
+-            let mut max_diff: f32 = 0.0;
+-            for (_i, (&g, &r)) in gpu_slice.iter().zip(ref_slice.iter()).enumerate() {
+-                let diff = (g - r).abs();
+-                if diff > max_diff {
+-                    max_diff = diff;
+-                }
+-            }
+-            println!("n_tokens={n_tokens} d_head={d_head} n_head={n_head} n_head_kv={n_head_kv} -> max_diff={max_diff}");
+-            assert!(
+-                max_diff < 5e-3,
+-                "Prefill flash attn mismatch at n_tokens={n_tokens}: max_diff={max_diff}"
+-            );
+-        }
+-
+-        // Test Qwen2.5-7B shape: d_head=128, n_head=28, n_head_kv=4
+-        let d_head: i64 = 128;
+-        let n_head: i64 = 28;
+-        let n_head_kv: i64 = 4;
+-        let n_kv: i64 = 32;
+-        for &n_tokens in &n_tokens_list {
+-            let scale = 1.0f32 / (d_head as f32).sqrt();
+-
+-            let make_context = || -> (GgmlContextState, i64) {
+-                let mut ctx = GgmlContextState::new(0, false);
+-                let q = ctx.new_tensor_3d(GgmlType::F32, d_head, n_head, n_tokens);
+-                let k = ctx.new_tensor_3d(GgmlType::F32, d_head, n_head_kv, n_kv);
+-                let v = ctx.new_tensor_3d(GgmlType::F32, d_head, n_head_kv, n_kv);
+-                let mask = ctx.new_tensor_2d(GgmlType::F32, n_kv, n_tokens);
+-
+-                let fill = |data: &mut [u8], mul: f32, add: f32| {
+-                    let slice = unsafe {
+-                        std::slice::from_raw_parts_mut(data.as_mut_ptr() as *mut f32, data.len() / 4)
+-                    };
+-                    for (i, x) in slice.iter_mut().enumerate() {
+-                        *x = ((i as f32) * mul + add).sin() * 0.75
+-                            + ((i as f32) * (mul * 0.37) + add * 1.7).cos() * 0.25;
+-                    }
+-                };
+-                fill(&mut ctx.get_tensor_mut(q).unwrap().data, 0.013, 0.1);
+-                fill(&mut ctx.get_tensor_mut(k).unwrap().data, 0.017, 0.2);
+-                fill(&mut ctx.get_tensor_mut(v).unwrap().data, 0.019, 0.3);
+-
+-                // Causal mask: key_idx <= query_idx + (n_kv - n_tokens)
+-                let n_past = n_kv - n_tokens;
+-                let mask_slice = unsafe {
+-                    std::slice::from_raw_parts_mut(
+-                        ctx.get_tensor_mut(mask).unwrap().data.as_mut_ptr() as *mut f32,
+-                        (n_kv * n_tokens) as usize,
+-                    )
+-                };
+-                for qi in 0..n_tokens {
+-                    for kj in 0..n_kv {
+-                        let allowed = kj <= n_past + qi;
+-                        mask_slice[(kj + qi * n_kv) as usize] = if allowed { 0.0 } else { f32::NEG_INFINITY };
+-                    }
+-                }
+-
+-                let out = ctx.flash_attn_ext(crate::ggml_graph::FlashAttnExtParams {
+-                    q,
+-                    k,
+-                    v,
+-                    mask,
+-                    scale,
+-                    max_bias: 0.0,
+-                    logit_softcap: 0.0,
+-                });
+-                (ctx, out)
+-            };
+-
+-            // Run on CPU
+-            let (mut ref_ctx, ref_out) = make_context();
+-            let mut cgraph_ref = Cgraph::default_new();
+-            build_forward_expand(&ref_ctx, &mut cgraph_ref, ref_out);
+-            crate::compute::graph_compute(&mut ref_ctx, &cgraph_ref);
+-            let ref_slice: &[f32] = unsafe {
+-                std::slice::from_raw_parts(
+-                    ref_ctx.get_tensor(ref_out).unwrap().data.as_ptr() as *const f32,
+-                    (d_head * n_head * n_tokens) as usize,
+-                )
+-            };
+-
+-            // Run on GPU (Contiguous path)
+-            let (mut gpu_ctx, gpu_out) = make_context();
+-            let hip = Box::new(HipBackend::new(0));
+-            let cpu = Box::new(CpuBackend::new());
+-            let mut sched = Scheduler::new(vec![hip, cpu]);
+-            let mut cgraph_gpu = Cgraph::default_new();
+-            build_forward_expand(&gpu_ctx, &mut cgraph_gpu, gpu_out);
+-            sched.graph_compute(&mut gpu_ctx, &cgraph_gpu);
+-            let gpu_slice: &[f32] = unsafe {
+-                std::slice::from_raw_parts(
+-                    gpu_ctx.get_tensor(gpu_out).unwrap().data.as_ptr() as *const f32,
+-                    (d_head * n_head * n_tokens) as usize,
+-                )
+-            };
+-
+-            let mut max_diff: f32 = 0.0;
+-            for (_i, (&g, &r)) in gpu_slice.iter().zip(ref_slice.iter()).enumerate() {
+-                let diff = (g - r).abs();
+-                if diff > max_diff {
+-                    max_diff = diff;
+-                }
+-            }
+-            println!("n_tokens={n_tokens} d_head={d_head} n_head={n_head} n_head_kv={n_head_kv} -> max_diff={max_diff}");
+-            assert!(
+-                max_diff < 5e-3,
+-                "Prefill flash attn mismatch at n_tokens={n_tokens}: max_diff={max_diff}"
+-            );
+-        }
+-    }
+-
+     #[test]
+     fn test_hip_backend_rms_norm_f32() {
+         let _guard = crate::test_sync::guard();
+@@ -26134,227 +25920,4 @@ mod tests {
+             }
+         }
+     }
+-
+-    #[test]
+-    fn test_prefill_flash_vs_non_flash_mha() {
+-        let _guard = crate::test_sync::guard();
+-        let d_head: i64 = 64;
+-        let n_head: i64 = 14;
+-        let n_head_kv: i64 = 2;
+-        let n_kv: i64 = 32;
+-        let n_tokens: i64 = 5;
+-        let scale = 1.0f32 / (d_head as f32).sqrt();
+-
+-        let run_mha = |use_flash: bool| -> Vec<f32> {
+-            let mut ctx = GgmlContextState::new(0, false);
+-            let q = ctx.new_tensor_3d(GgmlType::F32, d_head, n_head, n_tokens);
+-            let k = ctx.new_tensor_3d(GgmlType::F32, d_head, n_head_kv, n_kv);
+-            let v = ctx.new_tensor_3d(GgmlType::F32, d_head, n_head_kv, n_kv);
+-            let mask = ctx.new_tensor_2d(GgmlType::F32, n_kv, n_tokens);
+-
+-            let fill = |data: &mut [u8], mul: f32, add: f32| {
+-                let slice = unsafe {
+-                    std::slice::from_raw_parts_mut(data.as_mut_ptr() as *mut f32, data.len() / 4)
+-                };
+-                for (i, x) in slice.iter_mut().enumerate() {
+-                    *x = ((i as f32) * mul + add).sin() * 0.75
+-                        + ((i as f32) * (mul * 0.37) + add * 1.7).cos() * 0.25;
+-                }
+-            };
+-            fill(&mut ctx.get_tensor_mut(q).unwrap().data, 0.013, 0.1);
+-            fill(&mut ctx.get_tensor_mut(k).unwrap().data, 0.017, 0.2);
+-            fill(&mut ctx.get_tensor_mut(v).unwrap().data, 0.019, 0.3);
+-
+-            // Causal mask: key_idx <= query_idx + (n_kv - n_tokens)
+-            let n_past = n_kv - n_tokens;
+-            let mask_slice = unsafe {
+-                std::slice::from_raw_parts_mut(
+-                    ctx.get_tensor_mut(mask).unwrap().data.as_mut_ptr() as *mut f32,
+-                    (n_kv * n_tokens) as usize,
+-                )
+-            };
+-            for qi in 0..n_tokens {
+-                for kj in 0..n_kv {
+-                    let allowed = kj <= n_past + qi;
+-                    mask_slice[(kj + qi * n_kv) as usize] = if allowed { 0.0 } else { f32::NEG_INFINITY };
+-                }
+-            }
+-
+-            let out = if use_flash {
+-                ctx.flash_attn_ext(crate::ggml_graph::FlashAttnExtParams {
+-                    q,
+-                    k,
+-                    v,
+-                    mask,
+-                    scale,
+-                    max_bias: 0.0,
+-                    logit_softcap: 0.0,
+-                })
+-            } else {
+-                // Non-flash path: permute Q/K/V/mask + mul_mat + soft_max + mul_mat
+-                let q_p = ctx.permute(q, 0, 2, 1, 3);
+-                let q_c = ctx.cont(q_p);
+-                let k_p = ctx.permute(k, 0, 2, 1, 3);
+-                let k_c = ctx.cont(k_p);
+-                let kq = ctx.mul_mat(k_c, q_c);
+-                let kq_scaled = ctx.scale(kq, scale);
+-                let kq_masked = ctx.add(kq_scaled, mask);
+-                let kq_soft_max = ctx.soft_max(kq_masked);
+-                let v_reshaped = ctx.reshape_3d(v, d_head, n_head_kv, n_kv);
+-                let v_p = ctx.permute(v_reshaped, 0, 2, 1, 3);
+-                let v_c = ctx.cont(v_p);
+-                let v_trans = ctx.transpose(v_c);
+-                let v_trans_c = ctx.cont(v_trans);
+-                let kqv = ctx.mul_mat(v_trans_c, kq_soft_max);
+-                let kqv_p = ctx.permute(kqv, 0, 2, 1, 3);
+-                let kqv_c = ctx.cont(kqv_p);
+-                ctx.reshape_2d(kqv_c, d_head * n_head, n_tokens)
+-            };
+-
+-            let mut cgraph = Cgraph::default_new();
+-            build_forward_expand(&ctx, &mut cgraph, out);
+-
+-            if use_flash {
+-                let hip = Box::new(HipBackend::new(0));
+-                let cpu = Box::new(CpuBackend::new());
+-                let mut sched = Scheduler::new(vec![hip, cpu]);
+-                sched.graph_compute(&mut ctx, &cgraph);
+-            } else {
+-                let cpu = Box::new(CpuBackend::new());
+-                let mut sched = Scheduler::new(vec![cpu]);
+-                sched.graph_compute(&mut ctx, &cgraph);
+-            }
+-
+-            let out_slice: &[f32] = unsafe {
+-                std::slice::from_raw_parts(
+-                    ctx.get_tensor(out).unwrap().data.as_ptr() as *const f32,
+-                    (d_head * n_head * n_tokens) as usize,
+-                )
+-            };
+-            out_slice.to_vec()
+-        };
+-
+-        let flash = run_mha(true);
+-        let non_flash = run_mha(false);
+-
+-        let mut max_diff: f32 = 0.0;
+-        for (_i, (&f, &nf)) in flash.iter().zip(non_flash.iter()).enumerate() {
+-            let diff = (f - nf).abs();
+-            if diff > max_diff {
+-                max_diff = diff;
+-            }
+-        }
+-        println!("Flash vs Non-Flash Prefill max_diff (d_head=64): {max_diff}");
+-        assert!(max_diff < 5e-3, "Flash vs Non-Flash Prefill mismatch: max_diff={max_diff}");
+-
+-        // Test Qwen2.5-7B shape
+-        let d_head: i64 = 128;
+-        let n_head: i64 = 28;
+-        let n_head_kv: i64 = 4;
+-        let n_kv: i64 = 5;
+-        let n_tokens: i64 = 5;
+-        let scale = 1.0f32 / (d_head as f32).sqrt();
+-
+-        let run_mha_7b = |use_flash: bool| -> Vec<f32> {
+-            let mut ctx = GgmlContextState::new(0, false);
+-            let q = ctx.new_tensor_3d(GgmlType::F32, d_head, n_head, n_tokens);
+-            let k = ctx.new_tensor_3d(GgmlType::F32, d_head, n_head_kv, n_kv);
+-            let v = ctx.new_tensor_3d(GgmlType::F32, d_head, n_head_kv, n_kv);
+-            let mask = ctx.new_tensor_2d(GgmlType::F32, n_kv, n_tokens);
+-
+-            let fill = |data: &mut [u8], mul: f32, add: f32| {
+-                let slice = unsafe {
+-                    std::slice::from_raw_parts_mut(data.as_mut_ptr() as *mut f32, data.len() / 4)
+-                };
+-                for (i, x) in slice.iter_mut().enumerate() {
+-                    *x = ((i as f32) * mul + add).sin() * 0.75
+-                        + ((i as f32) * (mul * 0.37) + add * 1.7).cos() * 0.25;
+-                }
+-            };
+-            fill(&mut ctx.get_tensor_mut(q).unwrap().data, 0.013, 0.1);
+-            fill(&mut ctx.get_tensor_mut(k).unwrap().data, 0.017, 0.2);
+-            fill(&mut ctx.get_tensor_mut(v).unwrap().data, 0.019, 0.3);
+-
+-            // Causal mask: key_idx <= query_idx + (n_kv - n_tokens)
+-            let n_past = n_kv - n_tokens;
+-            let mask_slice = unsafe {
+-                std::slice::from_raw_parts_mut(
+-                    ctx.get_tensor_mut(mask).unwrap().data.as_mut_ptr() as *mut f32,
+-                    (n_kv * n_tokens) as usize,
+-                )
+-            };
+-            for qi in 0..n_tokens {
+-                for kj in 0..n_kv {
+-                    let allowed = kj <= n_past + qi;
+-                    mask_slice[(kj + qi * n_kv) as usize] = if allowed { 0.0 } else { f32::NEG_INFINITY };
+-                }
+-            }
+-
+-            let out = if use_flash {
+-                ctx.flash_attn_ext(crate::ggml_graph::FlashAttnExtParams {
+-                    q,
+-                    k,
+-                    v,
+-                    mask,
+-                    scale,
+-                    max_bias: 0.0,
+-                    logit_softcap: 0.0,
+-                })
+-            } else {
+-                // Non-flash path: permute Q/K/V/mask + mul_mat + soft_max + mul_mat
+-                let q_p = ctx.permute(q, 0, 2, 1, 3);
+-                let q_c = ctx.cont(q_p);
+-                let k_p = ctx.permute(k, 0, 2, 1, 3);
+-                let k_c = ctx.cont(k_p);
+-                let kq = ctx.mul_mat(k_c, q_c);
+-                let kq_scaled = ctx.scale(kq, scale);
+-                let kq_masked = ctx.add(kq_scaled, mask);
+-                let kq_soft_max = ctx.soft_max(kq_masked);
+-                let v_reshaped = ctx.reshape_3d(v, d_head, n_head_kv, n_kv);
+-                let v_p = ctx.permute(v_reshaped, 0, 2, 1, 3);
+-                let v_c = ctx.cont(v_p);
+-                let v_trans = ctx.transpose(v_c);
+-                let v_trans_c = ctx.cont(v_trans);
+-                let kqv = ctx.mul_mat(v_trans_c, kq_soft_max);
+-                let kqv_p = ctx.permute(kqv, 0, 2, 1, 3);
+-                let kqv_c = ctx.cont(kqv_p);
+-                ctx.reshape_2d(kqv_c, d_head * n_head, n_tokens)
+-            };
+-
+-            let mut cgraph = Cgraph::default_new();
+-            build_forward_expand(&ctx, &mut cgraph, out);
+-
+-            if use_flash {
+-                let hip = Box::new(HipBackend::new(0));
+-                let cpu = Box::new(CpuBackend::new());
+-                let mut sched = Scheduler::new(vec![hip, cpu]);
+-                sched.graph_compute(&mut ctx, &cgraph);
+-            } else {
+-                let cpu = Box::new(CpuBackend::new());
+-                let mut sched = Scheduler::new(vec![cpu]);
+-                sched.graph_compute(&mut ctx, &cgraph);
+-            }
+-
+-            let out_slice: &[f32] = unsafe {
+-                std::slice::from_raw_parts(
+-                    ctx.get_tensor(out).unwrap().data.as_ptr() as *const f32,
+-                    (d_head * n_head * n_tokens) as usize,
+-                )
+-            };
+-            out_slice.to_vec()
+-        };
+-
+-        let flash_7b = run_mha_7b(true);
+-        let non_flash_7b = run_mha_7b(false);
+-
+-        let mut max_diff_7b: f32 = 0.0;
+-        for (_i, (&f, &nf)) in flash_7b.iter().zip(non_flash_7b.iter()).enumerate() {
+-            let diff = (f - nf).abs();
+-            if diff > max_diff_7b {
+-                max_diff_7b = diff;
+-            }
+-        }
+-        println!("Flash vs Non-Flash Prefill max_diff (d_head=128): {max_diff_7b}");
+-        assert!(max_diff_7b < 5e-3, "Flash vs Non-Flash Prefill mismatch (128): max_diff={max_diff_7b}");
+-    }
+ }

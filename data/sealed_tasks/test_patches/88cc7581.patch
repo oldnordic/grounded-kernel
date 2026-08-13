@@ -1,0 +1,368 @@
+diff --git a/src/kvstore/mod.rs b/src/kvstore/mod.rs
+new file mode 100644
+index 0000000..c67ab26
+--- /dev/null
++++ b/src/kvstore/mod.rs
+@@ -0,0 +1,362 @@
++use crate::ggml::GgmlType;
++use serde::{Deserialize, Deserializer, Serialize, Serializer};
++use std::fmt;
++
++pub const SALT_KDF_CONTEXT: &str = "llama-rs KV block store salt derivation v0";
++
++/// Salt configuration for the KV block store.
++/// Uniquely isolates KV caches based on the tenant, model, KV data type, and configuration version.
++#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
++pub struct Salt {
++    pub tenant_id: String,
++    pub model_id: String,
++    #[serde(
++        serialize_with = "serialize_ggml_type",
++        deserialize_with = "deserialize_ggml_type"
++    )]
++    pub kv_dtype: GgmlType,
++    pub config_version: u64,
++}
++
++fn serialize_ggml_type<S>(dtype: &GgmlType, serializer: S) -> Result<S::Ok, S::Error>
++where
++    S: Serializer,
++{
++    serializer.serialize_u32(*dtype as u32)
++}
++
++fn deserialize_ggml_type<'de, D>(deserializer: D) -> Result<GgmlType, D::Error>
++where
++    D: Deserializer<'de>,
++{
++    use serde::de::Error;
++    let val = u32::deserialize(deserializer)?;
++    GgmlType::from_u32(val).ok_or_else(|| D::Error::custom(format!("invalid GgmlType: {}", val)))
++}
++
++impl Salt {
++    /// Derives a 32-byte key from the salt parameters using BLAKE3 key derivation.
++    pub fn derive_key(&self) -> [u8; 32] {
++        let mut bytes = Vec::new();
++        // tenant_id
++        bytes.extend_from_slice(&(self.tenant_id.len() as u64).to_le_bytes());
++        bytes.extend_from_slice(self.tenant_id.as_bytes());
++        // model_id
++        bytes.extend_from_slice(&(self.model_id.len() as u64).to_le_bytes());
++        bytes.extend_from_slice(self.model_id.as_bytes());
++        // kv_dtype
++        bytes.extend_from_slice(&(self.kv_dtype as u32).to_le_bytes());
++        // config_version
++        bytes.extend_from_slice(&self.config_version.to_le_bytes());
++
++        blake3::derive_key(SALT_KDF_CONTEXT, &bytes)
++    }
++}
++
++/// A unique cryptographic key identifying a block of tokens in the KV store.
++#[derive(Clone, Copy, PartialEq, Eq, Hash)]
++pub struct BlockKey(pub [u8; 32]);
++
++impl fmt::Debug for BlockKey {
++    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++        f.debug_tuple("BlockKey").field(&self.to_string()).finish()
++    }
++}
++
++impl fmt::Display for BlockKey {
++    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++        for byte in &self.0 {
++            write!(f, "{:02x}", byte)?;
++        }
++        Ok(())
++    }
++}
++
++impl Serialize for BlockKey {
++    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
++    where
++        S: Serializer,
++    {
++        if serializer.is_human_readable() {
++            serializer.serialize_str(&self.to_string())
++        } else {
++            serializer.serialize_bytes(&self.0)
++        }
++    }
++}
++
++impl<'de> Deserialize<'de> for BlockKey {
++    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
++    where
++        D: Deserializer<'de>,
++    {
++        use serde::de::Error;
++        if deserializer.is_human_readable() {
++            let s = String::deserialize(deserializer)?;
++            if s.len() != 64 {
++                return Err(D::Error::custom(
++                    "BlockKey hex string must be 64 characters long",
++                ));
++            }
++            let mut bytes = [0u8; 32];
++            for i in 0..32 {
++                bytes[i] = u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).map_err(|e| {
++                    D::Error::custom(format!("invalid hex character in BlockKey: {}", e))
++                })?;
++            }
++            Ok(BlockKey(bytes))
++        } else {
++            let arr = <[u8; 32]>::deserialize(deserializer)?;
++            Ok(BlockKey(arr))
++        }
++    }
++}
++
++/// Returns the parent key of the genesis block (block 0) for a given salt.
++pub fn genesis_key(salt: &Salt) -> BlockKey {
++    BlockKey(salt.derive_key())
++}
++
++/// Computes the key for a block given its parent block key, the block tokens, and the salt.
++pub fn chain_step(parent: &BlockKey, block_tokens: &[u32], salt: &Salt) -> BlockKey {
++    let salt_key = salt.derive_key();
++    let mut data = Vec::with_capacity(32 + block_tokens.len() * 4);
++    data.extend_from_slice(&parent.0);
++    for &token in block_tokens {
++        data.extend_from_slice(&token.to_le_bytes());
++    }
++    let hash = blake3::keyed_hash(&salt_key, &data);
++    BlockKey(*hash.as_bytes())
++}
++
++/// Walks the tokens in blocks of `block_size` and returns the number of leading full blocks
++/// present in the store (stops at the first miss).
++pub fn longest_prefix_walk(
++    tokens: &[u32],
++    block_size: usize,
++    salt: &Salt,
++    contains: impl Fn(&BlockKey) -> bool,
++) -> usize {
++    if block_size == 0 {
++        return 0;
++    }
++    let mut parent = genesis_key(salt);
++    let mut count = 0;
++    let num_blocks = tokens.len() / block_size;
++
++    for i in 0..num_blocks {
++        let start = i * block_size;
++        let block_tokens = &tokens[start..start + block_size];
++        let key = chain_step(&parent, block_tokens, salt);
++        if contains(&key) {
++            parent = key;
++            count += 1;
++        } else {
++            break;
++        }
++    }
++
++    count
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use std::collections::HashSet;
++
++    #[test]
++    fn test_key_determinism() {
++        let salt = Salt {
++            tenant_id: "tenant-1".to_string(),
++            model_id: "model-a".to_string(),
++            kv_dtype: GgmlType::F16,
++            config_version: 1,
++        };
++        let parent = genesis_key(&salt);
++        let tokens = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
++
++        let key1 = chain_step(&parent, &tokens, &salt);
++        let key2 = chain_step(&parent, &tokens, &salt);
++        assert_eq!(key1, key2);
++
++        // Genesis determinism
++        let gen1 = genesis_key(&salt);
++        let gen2 = genesis_key(&salt);
++        assert_eq!(gen1, gen2);
++    }
++
++    #[test]
++    fn test_tenant_isolation() {
++        let salt1 = Salt {
++            tenant_id: "tenant-1".to_string(),
++            model_id: "model-a".to_string(),
++            kv_dtype: GgmlType::F16,
++            config_version: 1,
++        };
++        let salt2 = Salt {
++            tenant_id: "tenant-2".to_string(),
++            model_id: "model-a".to_string(),
++            kv_dtype: GgmlType::F16,
++            config_version: 1,
++        };
++
++        let gen1 = genesis_key(&salt1);
++        let gen2 = genesis_key(&salt2);
++        assert_ne!(gen1, gen2);
++
++        let tokens = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
++        let key1 = chain_step(&gen1, &tokens, &salt1);
++        let key2 = chain_step(&gen2, &tokens, &salt2);
++        assert_ne!(key1, key2);
++    }
++
++    #[test]
++    fn test_model_dtype_isolation() {
++        let salt_base = Salt {
++            tenant_id: "tenant-1".to_string(),
++            model_id: "model-a".to_string(),
++            kv_dtype: GgmlType::F16,
++            config_version: 1,
++        };
++        let salt_diff_model = Salt {
++            tenant_id: "tenant-1".to_string(),
++            model_id: "model-b".to_string(),
++            kv_dtype: GgmlType::F16,
++            config_version: 1,
++        };
++        let salt_diff_dtype = Salt {
++            tenant_id: "tenant-1".to_string(),
++            model_id: "model-a".to_string(),
++            kv_dtype: GgmlType::F32,
++            config_version: 1,
++        };
++        let salt_diff_version = Salt {
++            tenant_id: "tenant-1".to_string(),
++            model_id: "model-a".to_string(),
++            kv_dtype: GgmlType::F16,
++            config_version: 2,
++        };
++
++        let gen_base = genesis_key(&salt_base);
++        let gen_model = genesis_key(&salt_diff_model);
++        let gen_dtype = genesis_key(&salt_diff_dtype);
++        let gen_version = genesis_key(&salt_diff_version);
++
++        assert_ne!(gen_base, gen_model);
++        assert_ne!(gen_base, gen_dtype);
++        assert_ne!(gen_base, gen_version);
++
++        let tokens = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
++        let key_base = chain_step(&gen_base, &tokens, &salt_base);
++        let key_model = chain_step(&gen_model, &tokens, &salt_diff_model);
++        let key_dtype = chain_step(&gen_dtype, &tokens, &salt_diff_dtype);
++        let key_version = chain_step(&gen_version, &tokens, &salt_diff_version);
++
++        assert_ne!(key_base, key_model);
++        assert_ne!(key_base, key_dtype);
++        assert_ne!(key_base, key_version);
++    }
++
++    #[test]
++    fn test_parent_sensitivity() {
++        let salt = Salt {
++            tenant_id: "tenant-1".to_string(),
++            model_id: "model-a".to_string(),
++            kv_dtype: GgmlType::F16,
++            config_version: 1,
++        };
++        let parent1 = genesis_key(&salt);
++        let parent2 = BlockKey([9u8; 32]);
++
++        let tokens = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
++        let key1 = chain_step(&parent1, &tokens, &salt);
++        let key2 = chain_step(&parent2, &tokens, &salt);
++        assert_ne!(key1, key2);
++    }
++
++    #[test]
++    fn test_chain_walk() {
++        let salt = Salt {
++            tenant_id: "tenant-1".to_string(),
++            model_id: "model-a".to_string(),
++            kv_dtype: GgmlType::F16,
++            config_version: 1,
++        };
++
++        // Define a 3-block sequence of tokens
++        let block1_tokens = vec![1; 16];
++        let block2_tokens = vec![2; 16];
++        let block3_tokens = vec![3; 16];
++
++        let key0 = genesis_key(&salt);
++        let key1 = chain_step(&key0, &block1_tokens, &salt);
++        let key2 = chain_step(&key1, &block2_tokens, &salt);
++        let key3 = chain_step(&key2, &block3_tokens, &salt);
++
++        let mut store = HashSet::new();
++        store.insert(key1);
++        store.insert(key2);
++        store.insert(key3);
++
++        let mut walk_tokens = Vec::new();
++        walk_tokens.extend_from_slice(&block1_tokens);
++        walk_tokens.extend_from_slice(&block2_tokens);
++        walk_tokens.extend_from_slice(&block3_tokens);
++
++        // 3-block chain fully present -> 3
++        let res = longest_prefix_walk(&walk_tokens, 16, &salt, |k| store.contains(k));
++        assert_eq!(res, 3);
++
++        // miss at block 2 -> 1
++        // Note: 1-based block 2 is key2, which corresponds to block2_tokens.
++        // If we remove key2 from store, then walk should hit block 1 (key1) and miss at block 2 (key2), returning 1.
++        store.remove(&key2);
++        let res = longest_prefix_walk(&walk_tokens, 16, &salt, |k| store.contains(k));
++        assert_eq!(res, 1);
++
++        // empty -> 0
++        let res = longest_prefix_walk(&[], 16, &salt, |k| store.contains(k));
++        assert_eq!(res, 0);
++
++        // partial tail ignored correctly
++        // tokens not a multiple of 16 (e.g. 35 tokens -> 2 blocks of 16 + 3 tail)
++        let mut partial_tokens = Vec::new();
++        partial_tokens.extend_from_slice(&block1_tokens); // 16
++        partial_tokens.extend_from_slice(&block2_tokens); // 16
++        partial_tokens.push(42);
++        partial_tokens.push(43);
++        partial_tokens.push(44); // total 35 tokens -> 2 blocks and partial tail
++
++        // Restore key2
++        store.insert(key2);
++        let res = longest_prefix_walk(&partial_tokens, 16, &salt, |k| store.contains(k));
++        assert_eq!(res, 2);
++    }
++
++    #[test]
++    fn test_serde_round_trip() {
++        let salt = Salt {
++            tenant_id: "tenant-1".to_string(),
++            model_id: "model-a".to_string(),
++            kv_dtype: GgmlType::F16,
++            config_version: 1,
++        };
++        let key = BlockKey([0xAB; 32]);
++
++        // Serialize Salt and BlockKey to JSON
++        let salt_json = serde_json::to_string(&salt).unwrap();
++        let key_json = serde_json::to_string(&key).unwrap();
++
++        // Hex representation check for BlockKey
++        assert!(
++            key_json.contains("abababababababababababababababababababababababababababababababab")
++        );
++
++        // Deserialize back
++        let salt_de: Salt = serde_json::from_str(&salt_json).unwrap();
++        let key_de: BlockKey = serde_json::from_str(&key_json).unwrap();
++
++        assert_eq!(salt, salt_de);
++        assert_eq!(key, key_de);
++    }
++}

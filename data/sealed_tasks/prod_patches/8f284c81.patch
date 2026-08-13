@@ -1,0 +1,163 @@
+diff --git a/src/bin/train_standalone.rs b/src/bin/train_standalone.rs
+index 3dc711e..80d9812 100644
+--- a/src/bin/train_standalone.rs
++++ b/src/bin/train_standalone.rs
+@@ -70,6 +70,16 @@ struct Args {
+     /// per paragraph (pre-P1 behavior; kept for the determinism A/B).
+     #[arg(long)]
+     no_amortize: bool,
++
++    /// Polarity-flip diagnostic: dump per-candidate (positive, negative)
++    /// applied-reward counts as JSON to this path after training.
++    #[arg(long)]
++    polarity_log: Option<String>,
++
++    /// Truncate the train split to the first N sequences (slice runs for
++    /// diagnostics; full runs omit the flag).
++    #[arg(long)]
++    max_paragraphs: Option<usize>,
+ }
+ 
+ /// Same parsing shape as eval_standalone::load_vocab_reverse.
+@@ -181,8 +191,11 @@ fn run() -> Result<()> {
+     let corpus = std::fs::read_to_string(&args.corpus)
+         .with_context(|| format!("Failed to read corpus {}", args.corpus))?;
+     let token_to_id = load_vocab_reverse(&args.vocab)?;
+-    let train_seqs = split_sequences(&corpus, &args.split, "train_indices", &token_to_id)?;
++    let mut train_seqs = split_sequences(&corpus, &args.split, "train_indices", &token_to_id)?;
+     let held_out_seqs = split_sequences(&corpus, &args.split, "held_out_indices", &token_to_id)?;
++    if let Some(cap) = args.max_paragraphs {
++        train_seqs.truncate(cap);
++    }
+ 
+     let base_graph = load_graph4d(Path::new(&args.graph)).context("Failed to load base graph")?;
+     let base_dynamic = 0usize;
+@@ -201,12 +214,24 @@ fn run() -> Result<()> {
+         seed: TRAIN_SEED,
+         graft_log_dir: args.graft_log_dir.as_ref().map(PathBuf::from),
+         amortize_node_tensors: !args.no_amortize,
++        polarity_log: args.polarity_log.is_some(),
+     };
+ 
+     let started = std::time::Instant::now();
+     let outcome = train(&base_graph, &train_seqs, &config, policy, arm, &options);
+     let train_seconds = started.elapsed().as_secs_f64();
+ 
++    if let (Some(path), Some(polarity)) = (&args.polarity_log, &outcome.polarity) {
++        // (candidate, pos events, neg events, pos magnitude sum, neg magnitude sum)
++        let mut rows: Vec<(u32, u64, u64, f64, f64)> = polarity
++            .iter()
++            .map(|(&id, &(p, n, pm, nm))| (id, p, n, pm, nm))
++            .collect();
++        rows.sort_unstable_by_key(|r| r.0);
++        let json = serde_json::to_string_pretty(&rows).expect("serialize polarity log");
++        std::fs::write(path, json).with_context(|| format!("write polarity log {path}"))?;
++    }
++
+     // Save the trained graph into a clean dir (save_graph4d appends edges.csr
+     // on re-save into an existing dir — documented footgun).
+     clean_dir(&args.out)?;
+diff --git a/src/training.rs b/src/training.rs
+index 898ff68..087168e 100644
+--- a/src/training.rs
++++ b/src/training.rs
+@@ -348,6 +348,10 @@ pub struct TrainOutcome {
+     /// context-tensor component lambdas. `Some` only for arms with
+     /// `context_rank > 1`; must exceed 1 — mixing actually happened.
+     pub final_effective_rank: Option<f32>,
++    /// Polarity-flip diagnostic: candidate -> (positive, negative) applied
++    /// contrastive-reward counts. `Some` only when
++    /// `TrainOptions::polarity_log` was set.
++    pub polarity: Option<FastMap<u32, (u64, u64, f64, f64)>>,
+ }
+ 
+ /// Effective rank of a component-lambda spectrum: the participation ratio
+@@ -373,6 +377,13 @@ pub struct TrainOptions {
+     /// keeps the old per-paragraph rebuild, retained for the determinism
+     /// cross-check.
+     pub amortize_node_tensors: bool,
++    /// Polarity-flip diagnostic (2026-08-12): when true, count per-candidate
++    /// positive/negative contrastive rewards actually applied, surfaced on
++    /// `TrainOutcome::polarity`. Measures whether the context-free update
++    /// direction delivers contradictory pushes to the same candidate across
++    /// contexts (the WikiText "mush" hypothesis) vs consistent pushes
++    /// (notes hypothesis). Observability only — no behavior change.
++    pub polarity_log: bool,
+ }
+ 
+ impl Default for TrainOptions {
+@@ -382,6 +393,7 @@ impl Default for TrainOptions {
+             seed: TRAIN_SEED,
+             graft_log_dir: None,
+             amortize_node_tensors: true,
++            polarity_log: false,
+         }
+     }
+ }
+@@ -394,6 +406,12 @@ struct RewardCtx<'a> {
+     shadow: &'a mut EmbeddingShadow,
+     node_index: &'a FastMap<u32, usize>,
+     hygiene: &'a mut NumericalHygieneReport,
++    /// Polarity-flip diagnostic sink: candidate -> (pos events, neg events,
++    /// pos magnitude sum, neg magnitude sum) for rewards actually applied.
++    /// Magnitudes matter because pos = LR·(1−p) and neg = LR·p differ in
++    /// scale; event counts alone cannot show net directional movement.
++    /// `None` unless `TrainOptions::polarity_log`.
++    polarity: Option<&'a mut FastMap<u32, (u64, u64, f64, f64)>>,
+ }
+ 
+ /// Case-(a) reward: local_als_update on the context tensor at the diagonal
+@@ -693,6 +711,21 @@ fn apply_contrastive_update(
+     if let Some(rng) = placebo_rng {
+         placebo_reassign_candidates(&mut rewards, rng);
+     }
++    // Polarity-flip diagnostic: count the rewards actually applied (post
++    // placebo reassignment, so a placebo run measures its own noise),
++    // accumulating both event counts and magnitude sums.
++    if let Some(polarity) = ctx.polarity.as_deref_mut() {
++        for reward in &rewards {
++            let entry = polarity.entry(reward.candidate).or_default();
++            if reward.target > 0.5 {
++                entry.0 += 1;
++                entry.2 += reward.magnitude as f64;
++            } else {
++                entry.1 += 1;
++                entry.3 += reward.magnitude as f64;
++            }
++        }
++    }
+     // M2.7: projection-update inputs come from the pre-update scoring
+     // snapshot, the same freeze-the-state rule as the reward magnitudes.
+     let proj_inputs = projections
+@@ -863,10 +896,13 @@ pub fn train(
+     // D3 effective-rank degeneration check.
+     let mut final_context_lambdas: Option<Vec<f32>> = None;
+     // Shared reward-loop state (shadow, node index, hygiene counters).
++    let mut polarity_map: Option<FastMap<u32, (u64, u64, f64, f64)>> =
++        options.polarity_log.then(FastMap::default);
+     let mut reward_ctx = RewardCtx {
+         shadow: &mut shadow,
+         node_index: &node_index,
+         hygiene: &mut hygiene,
++        polarity: polarity_map.as_mut(),
+     };
+ 
+     // M-PERF P1: canonical node-tensor cache, built once from the initial
+@@ -1089,6 +1125,9 @@ pub fn train(
+ 
+     // `reward_ctx` is last used inside the epoch loop, so NLL has already
+     // released its borrows of `shadow`/`hygiene` for the merge below.
++    // Explicit drop also ends the `polarity_map` borrow so the map can move
++    // into the outcome.
++    drop(reward_ctx);
+     let dynamic_edge_count = master_dynamic.values().map(Vec::len).sum();
+     let graph = build_trained_graph(
+         base_graph,
+@@ -1107,6 +1146,7 @@ pub fn train(
+         n3_admissions,
+         hygiene,
+         final_effective_rank: final_context_lambdas.as_deref().map(effective_rank),
++        polarity: polarity_map,
+     }
+ }
+ 

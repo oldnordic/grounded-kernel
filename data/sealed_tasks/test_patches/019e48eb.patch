@@ -1,0 +1,161 @@
+diff --git a/src/backend_hip.rs b/src/backend_hip.rs
+index ca31cae..97d7c34 100644
+--- a/src/backend_hip.rs
++++ b/src/backend_hip.rs
+@@ -1184,6 +1184,26 @@ extern "C" {
+         stream: hip_runtime_sys::hipStream_t,
+     );
+ 
++    /// SPEED-6 (t_dae6cc0d): always-legacy SoftMax launcher (tuned-vs-legacy
++    /// byte-identity test only; the dispatching launcher above is the tuned
++    /// arm by default).
++    #[cfg(test)]
++    fn llama_rs_hip_soft_max_f32_ref(
++        x: *const f32,
++        mask: *const f32,
++        dst: *mut f32,
++        ne0: i32,
++        n_rows: i32,
++        nq: i32,
++        n_head: i32,
++        mask_ne1: i32,
++        mask_ne2: i32,
++        mask_nelem: i32,
++        scale: f32,
++        max_bias: f32,
++        stream: hip_runtime_sys::hipStream_t,
++    );
++
+     /// Launch the HIP f32 RoPE kernel.
+     fn llama_rs_hip_rope_f32(
+         src: *const f32,
+@@ -16717,6 +16737,129 @@ mod tests {
+         }
+     }
+ 
++    /// SPEED-6 (t_dae6cc0d): the tuned block-cooperative softmax kernel
++    /// (kernel_soft_max_f32_block, default-on) must be byte-identical to the
++    /// legacy one-thread-per-row kernel (llama_rs_hip_soft_max_f32_ref).
++    /// Direct-launch comparison on raw device buffers, same discipline as
++    /// the SPEED-7/8 ptrtab byte-identity tests.  Cases: (1) the MoE router
++    /// shape (1 row x 256, no mask); (2) multi-row masked + ALiBi slope;
++    /// (3) odd ne0 not a multiple of the 256-thread block.
++    fn assert_soft_max_tuned_matches_ref(
++        ne0: usize,
++        nq: i32,
++        n_head: i32,
++        mask: Option<(&[f32], i32, i32)>, // (values, mask_ne1, mask_ne2)
++        scale: f32,
++        max_bias: f32,
++    ) {
++        let n_rows = (nq * n_head) as usize;
++        let x: Vec<f32> = (0..ne0 * n_rows)
++            .map(|i| ((i as f32) * 0.037).sin() * 3.0 + ((i % 11) as f32) * 0.01)
++            .collect();
++
++        let buft = HipBufferType::new(0);
++        let backend = HipBackend::new(0);
++        let x_bytes = std::mem::size_of_val(&x[..]);
++        let mut x_buf = buft.alloc_buffer(x_bytes);
++        x_buf.set_tensor(
++            unsafe { std::slice::from_raw_parts(x.as_ptr() as *const u8, x_bytes) },
++            0,
++        );
++        let (mask_ptr, mask_ne1, mask_ne2, mask_nelem, _mask_buf) = match mask {
++            Some((vals, ne1, ne2)) => {
++                let mb = std::mem::size_of_val(vals);
++                let mut b = buft.alloc_buffer(mb);
++                b.set_tensor(
++                    unsafe { std::slice::from_raw_parts(vals.as_ptr() as *const u8, mb) },
++                    0,
++                );
++                (b.base() as *const f32, ne1, ne2, vals.len() as i32, Some(b))
++            }
++            None => (std::ptr::null(), 1, 1, 0, None),
++        };
++        let out_bytes = ne0 * n_rows * std::mem::size_of::<f32>();
++        let dst_tuned = buft.alloc_buffer(out_bytes);
++        let dst_ref = buft.alloc_buffer(out_bytes);
++
++        unsafe {
++            llama_rs_hip_soft_max_f32(
++                x_buf.base() as *const f32,
++                mask_ptr,
++                dst_tuned.base() as *mut f32,
++                ne0 as i32,
++                n_rows as i32,
++                nq,
++                n_head,
++                mask_ne1,
++                mask_ne2,
++                mask_nelem,
++                scale,
++                max_bias,
++                backend.stream,
++            );
++            llama_rs_hip_soft_max_f32_ref(
++                x_buf.base() as *const f32,
++                mask_ptr,
++                dst_ref.base() as *mut f32,
++                ne0 as i32,
++                n_rows as i32,
++                nq,
++                n_head,
++                mask_ne1,
++                mask_ne2,
++                mask_nelem,
++                scale,
++                max_bias,
++                backend.stream,
++            );
++        }
++        backend.synchronize();
++
++        let mut a = vec![0u8; out_bytes];
++        let mut b = vec![0u8; out_bytes];
++        dst_tuned.get_tensor(&mut a, 0);
++        dst_ref.get_tensor(&mut b, 0);
++        assert_eq!(
++            a, b,
++            "tuned block-cooperative softmax not byte-identical to legacy \
++             (ne0={ne0} nq={nq} n_head={n_head} scale={scale} max_bias={max_bias})"
++        );
++    }
++
++    #[test]
++    fn test_hip_soft_max_tuned_byte_identical_router_shape() {
++        // MoE router: 1 row x 256 experts, no mask, unit scale.
++        assert_soft_max_tuned_matches_ref(256, 1, 1, None, 1.0, 0.0);
++    }
++
++    #[test]
++    fn test_hip_soft_max_tuned_byte_identical_masked_alibi() {
++        // multi-row, causal-style mask broadcast + ALiBi slopes.
++        let ne0 = 320;
++        let nq = 4;
++        let n_head = 8;
++        let mut mask_vals = vec![0.0f32; ne0 * nq as usize];
++        for r in 0..nq as usize {
++            for c in 0..ne0 {
++                mask_vals[r * ne0 + c] = if c % 7 <= r { 0.0 } else { -1e9 };
++            }
++        }
++        assert_soft_max_tuned_matches_ref(
++            ne0,
++            nq,
++            n_head,
++            Some((&mask_vals, nq, 1)), // mask broadcasts across heads
++            0.125,
++            8.0,
++        );
++    }
++
++    #[test]
++    fn test_hip_soft_max_tuned_byte_identical_odd_ne0() {
++        // ne0 not a multiple of the 256-thread block; no mask.
++        assert_soft_max_tuned_matches_ref(100, 3, 1, None, 0.5, 0.0);
++    }
++
+     #[test]
+     fn test_hip_backend_rope_f32() {
+         let mut ctx = GgmlContextState::new(0, false);

@@ -1,0 +1,356 @@
+diff --git a/src/backend_hip.rs b/src/backend_hip.rs
+index 59dfa75..ebf7483 100644
+--- a/src/backend_hip.rs
++++ b/src/backend_hip.rs
+@@ -274,23 +274,28 @@ fn uniform_q8_1_mmvq_active() -> bool {
+     UNIFORM_Q8_1_MMVQ_ARCH.with(|f| f.get())
+ }
+ 
+-/// MMQ Phase 2 (specs/prefill_quant_gemm_plan.md): dispatch predicate for
+-/// routing DENSE Q4_K prefill mul_mat through the WMMA pipeline
+-/// (`llama_rs_hip_mmq_quantize_q8_1` + `llama_rs_hip_mmq_mul_mat_q4_k_wmma`).
++/// MMQ Phase 2/3 (specs/prefill_quant_gemm_plan.md): dispatch predicate for
++/// routing DENSE Q4_K/Q6_K prefill mul_mat through the WMMA pipeline
++/// (`llama_rs_hip_mmq_quantize_q8_1` + `llama_rs_hip_mmq_mul_mat_q{4,6}_k_wmma`).
+ /// Mirrors llama.cpp's ggml_cuda_should_use_mmq (mmq.cu:267-305: on RDNA3,
+-/// Q4_K always uses MMQ above the MMVQ max batch of 8) and the Turbo-KV
+-/// guard of models/mod.rs:flash_attn_decode_ok (Turbo block-quant KV caches
+-/// keep their existing numerics). m <= 8 stays on the existing path, so
+-/// decode (m == 1) is byte-untouched. DEFAULT-ON;
++/// Q4_K always uses MMQ above the MMVQ max batch of 8; Q6_K likewise for
++/// ne11 <= 256 on gfx1100/RDNA3.0 — and prefill chunks are capped well below
++/// our 64-token tile granularity needs) and the Turbo-KV guard of
++/// models/mod.rs:flash_attn_decode_ok (Turbo block-quant KV caches keep
++/// their existing numerics). m <= 8 stays on the existing path, so decode
++/// (m == 1) is byte-untouched. DEFAULT-ON;
+ /// `LLAMA_RS_HIP_MMQ=0` is the safety opt-out (restores the in-register
+-/// dequant f32 GEMM prefill). Q6_K is Phase 3 — not routed here.
++/// dequant f32 GEMM prefill).
+ fn mmq_wmma_prefill_ok(a_type: GgmlType, m: usize, ty_k: GgmlType, ty_v: GgmlType) -> bool {
+     if let Some(v) = std::env::var_os("LLAMA_RS_HIP_MMQ") {
+         if v == "0" {
+             return false;
+         }
+     }
+-    a_type == GgmlType::Q4K && m > 8 && !ty_k.is_turbo() && !ty_v.is_turbo()
++    matches!(a_type, GgmlType::Q4K | GgmlType::Q6K)
++        && m > 8
++        && !ty_k.is_turbo()
++        && !ty_v.is_turbo()
+ }
+ 
+ /// SPEED-4 (t_7b9d3331): gate for the large-n Q6_K mmvq kernel
+@@ -1368,6 +1373,17 @@ extern "C" {
+         stream: hip_runtime_sys::hipStream_t,
+     );
+ 
++    fn llama_rs_hip_mmq_mul_mat_q6_k_wmma(
++        src0: *const c_void,
++        y_q8: *const c_void,
++        dst: *mut f32,
++        n: i32,
++        m: i32,
++        m_pad: i32,
++        k: i32,
++        stream: hip_runtime_sys::hipStream_t,
++    );
++
+     fn llama_rs_hip_mul_mat_q5_k(
+         src0: *const c_void,
+         src1: *const f32,
+@@ -8881,10 +8897,18 @@ impl HipBackend {
+                         }
+                     }
+                 } else if m > 1 && matches!(a_type, GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K) {
++                    if std::env::var_os("LLAMA_RS_MMQ_DEBUG").is_some() {
++                        eprintln!(
++                            "[MMQ-DEBUG] a_type={a_type:?} m={m} k={k} kv_k={:?} kv_v={:?} pred={}",
++                            ctx.kv_cache_type_k(),
++                            ctx.kv_cache_type_v(),
++                            mmq_wmma_prefill_ok(a_type, m, ctx.kv_cache_type_k(), ctx.kv_cache_type_v())
++                        );
++                    }
+                     if mmq_wmma_prefill_ok(a_type, m, ctx.kv_cache_type_k(), ctx.kv_cache_type_v())
+                     {
+-                        // MMQ Phase 2 (specs/prefill_quant_gemm_plan.md):
+-                        // Q4_K prefill with m > 8 routes through the WMMA
++                        // MMQ Phase 2/3 (specs/prefill_quant_gemm_plan.md):
++                        // Q4_K/Q6_K prefill with m > 8 routes through the WMMA
+                         // pipeline — one Q8_1 activation quantize pass into
+                         // the reused chunk-major scratch, then the integer
+                         // WMMA tile GEMM (llama.cpp mmq.cu RDNA3 dispatch:
+@@ -8897,6 +8921,20 @@ impl HipBackend {
+                         let m_pad = (m + 63) & !63;
+                         let y_bytes = (k / 128) * m_pad * MMQ_TILE_Y_STRIDE_INTS * 4;
+                         let y_buf = self.expert_arena(&self.mmq_y_arena, y_bytes);
++                        let mmq_wmma: unsafe extern "C" fn(
++                            *const c_void,
++                            *const c_void,
++                            *mut f32,
++                            i32,
++                            i32,
++                            i32,
++                            i32,
++                            hip_runtime_sys::hipStream_t,
++                        ) = match a_type {
++                            GgmlType::Q4K => llama_rs_hip_mmq_mul_mat_q4_k_wmma,
++                            GgmlType::Q6K => llama_rs_hip_mmq_mul_mat_q6_k_wmma,
++                            _ => unreachable!(),
++                        };
+                         for i3 in 0..b3 {
+                             for i2 in 0..b2 {
+                                 let s0_batch = (i3 / r3) * a2 + (i2 / r2);
+@@ -8914,7 +8952,7 @@ impl HipBackend {
+                                         k as i32,
+                                         self.stream,
+                                     );
+-                                    llama_rs_hip_mmq_mul_mat_q4_k_wmma(
++                                    mmq_wmma(
+                                         (s0_q_base as *const u8).add(s0_off) as *const c_void,
+                                         y_buf.base() as *const c_void,
+                                         (dst_buf.base() as *mut f32)
+diff --git a/src/hip_kernels/mmq.cpp b/src/hip_kernels/mmq.cpp
+index 25cb9ad..cf4500c 100644
+--- a/src/hip_kernels/mmq.cpp
++++ b/src/hip_kernels/mmq.cpp
+@@ -61,9 +61,47 @@ struct mmq_block_q4_K {
+ };
+ static_assert(sizeof(mmq_block_q4_K) == 144, "block_q4_K layout");
+ 
++// Q6_K super-block: 256 values, 210 bytes (ql[128] + qh[64] + scales[16] s8
++// + d fp16). 210 % 4 = 2, so all 32-bit loads from it must go through the
++// u16-pair helper (llama.cpp get_int_b2), never a direct int load.
++struct mmq_block_q6_K {
++    uint8_t ql[MMQ_QK_K / 2];
++    uint8_t qh[MMQ_QK_K / 4];
++    int8_t scales[MMQ_QK_K / 16];
++    uint16_t d;
++};
++static_assert(sizeof(mmq_block_q6_K) == 210, "block_q6_K layout");
++
++// Q6_K x-tile row stride in 32-bit ints (llama.cpp MMQ_MMA_TILE_X_K_Q6_K):
++// 64 qs + 1 fp32 d + 4 (16 s8 sub-block scales) + 7 pad; 76 % 8 == 4 keeps
++// the 16-byte-per-lane fragment loads bank-conflict-free. Q6_K has no fp16
++// premultiplied dm pair (scales are exact int8, d converts exactly), so this
++// path carries no fp16 deviation from llama.cpp at all.
++constexpr int MMQ_TX6 = 76;
++
+ using int32x4_t = __attribute__((__vector_size__(4 * sizeof(int)))) int;
+ using int32x8_t = __attribute__((__vector_size__(8 * sizeof(int)))) int;
+ 
++// 32-bit load via two u16 reads (llama.cpp get_int_b2) — safe on the 210-byte
++// Q6_K block stride, which is only 2-byte aligned.
++__device__ inline int mmq_get_int_b2(const void* x, const int i32) {
++    const uint16_t* x16 = static_cast<const uint16_t*>(x);
++    int x32 = x16[2 * i32 + 0] << 0;
++    x32 |= x16[2 * i32 + 1] << 16;
++    return x32;
++}
++
++// Per-byte (b - 32) for b in [0, 63] (llama.cpp __vsubss4(x, 0x20202020);
++// saturation unreachable for this range, so modular add of 0xE0 suffices).
++__device__ inline int mmq_vsub32(int x) {
++    int r = 0;
++#pragma unroll
++    for (int b = 0; b < 4; ++b) {
++        r |= ((((x >> (8 * b)) & 0xFF) + 0xE0) & 0xFF) << (8 * b);
++    }
++    return r;
++}
++
+ __device__ inline float mmq_fp16_to_fp32(uint16_t h) {
+     uint32_t sign = (static_cast<uint32_t>(h) & 0x8000u) << 16;
+     uint32_t exponent = (static_cast<uint32_t>(h) & 0x7C00u) >> 10;
+@@ -331,6 +369,177 @@ kernel_mmq_mul_mat_q4_k_wmma(const mmq_block_q4_K* __restrict__ src0,
+     }
+ }
+ 
++// ---------------------------------------------------------------------------
++// Q6_K x Q8_1 tiled WMMA GEMM (Phase 3). Same tile geometry as the Q4_K
++// kernel; differences per llama.cpp mmq.cuh: load_tiles_q6_K unpacks to
++// SIGNED int8 (q6 - 32, so the WMMA A operand uses the signed-interpretation
++// flag — probe-verified on gfx1100: flagA=true => A bytes read as s8), and
++// vec_dot_q6_K_q8_1_mma (mmq.cuh:2516-2568) uses 16-value sub-blocks with
++// per-sub-block int8 scales and one WMMA call (K=16) per sub-block instead
++// of the Q4_K path's 32-value blocks with fp16 dm pairs. No min term (Q6_K
++// scales are signed; the dot is purely q6*q8).
++// ---------------------------------------------------------------------------
++
++// Port of mmq.cuh:2394 load_tiles_q6_K (AMD_WMMA branch, wave32).
++__device__ __forceinline__ void mmq_load_tiles_q6_K(
++    const mmq_block_q6_K* __restrict__ x, int* __restrict__ tile_x,
++    const int kb0, const int nb, const int row0, const int i_max) {
++    const int lane = threadIdx.x;
++    const int warp = threadIdx.y;
++
++    // qs: 32 threads per row, one row per warp per iteration.
++#pragma unroll
++    for (int i0 = 0; i0 < MMQ_Y; i0 += MMQ_NWARPS) {
++        const int i_local = i0 + warp;
++        const int i = min(i_local, i_max);
++
++        const mmq_block_q6_K* bxi = x + static_cast<size_t>(row0 + i) * nb + kb0;
++
++        const int ql = mmq_get_int_b2(bxi->ql, lane);
++        const int ql0 = (ql >> 0) & 0x0F0F0F0F;
++        const int ql1 = (ql >> 4) & 0x0F0F0F0F;
++
++        const int qh = mmq_get_int_b2(bxi->qh, 8 * (lane / 16) + lane % 8);
++        const int shift = (lane & 0x08) >> 2;
++        const int qh0 = ((qh >> shift) << 4) & 0x30303030;
++        const int qh1 = (qh >> shift) & 0x30303030;
++
++        const int kq0 = 2 * lane - lane % 16 + 0;
++        const int kq1 = 2 * lane - lane % 16 + 16;
++
++        int* x_qs = tile_x + i_local * MMQ_TX6;
++        x_qs[kq0] = mmq_vsub32(ql0 | qh0);
++        x_qs[kq1] = mmq_vsub32(ql1 | qh1);
++    }
++
++    // d: one fp32 per row; 256 threads over 128 rows — the modulo rewrite is
++    // idempotent (same row, same data), matching llama.cpp's % mmq_y.
++    {
++        const int i_local = (warp * MMQ_WARP + lane) % MMQ_Y;
++        const int i = min(i_local, i_max);
++        const mmq_block_q6_K* bxi = x + static_cast<size_t>(row0 + i) * nb + kb0;
++        tile_x[i_local * MMQ_TX6 + 64] = __float_as_int(mmq_fp16_to_fp32(bxi->d));
++    }
++
++    // scales: 8 rows per warp (4 lanes per row, 16 int8 = 4 ints), two
++    // iterations cover 128 rows.
++#pragma unroll
++    for (int i0 = 0; i0 < MMQ_Y; i0 += MMQ_NWARPS * 8) {
++        const int i_local = i0 + warp * 8 + lane / 4;
++        const int i = min(i_local, i_max);
++        const mmq_block_q6_K* bxi = x + static_cast<size_t>(row0 + i) * nb + kb0;
++        tile_x[i_local * MMQ_TX6 + 65 + lane % 4] =
++            mmq_get_int_b2(bxi->scales, lane % 4);
++    }
++}
++
++// Port of mmq.cuh:2516 vec_dot_q6_K_q8_1_mma (RDNA3 WMMA branch,
++// granularity 16, ntx = 1). k00 selects the 128-k half (0 or 32 int columns).
++__device__ __forceinline__ void mmq_vec_dot_q6_K_q8_1_wmma(
++    const int* __restrict__ tile_x, const int* __restrict__ tile_y,
++    float* __restrict__ sum, const int k00) {
++    const int lane = threadIdx.x;
++    const int warp = threadIdx.y;
++
++    const int i0 = warp * 16; // 16 weight rows per warp
++
++    // k01 outer so the A fragment is loaded once per 16-k sub-block.
++#pragma unroll
++    for (int k01 = 0; k01 < 32; k01 += 4) {
++        const int k0 = k00 + k01;
++
++        int32x4_t a_frag;
++        const int* xa = tile_x + (i0 + lane % 16) * MMQ_TX6 + k0;
++#pragma unroll
++        for (int r = 0; r < 4; ++r) {
++            a_frag[r] = xa[r];
++        }
++
++#pragma unroll
++        for (int j0 = 0; j0 < MMQ_X; j0 += 16) {
++            int32x4_t b_frag;
++            const int* yb = tile_y + (j0 + lane % 16) * MMQ_TY + 8 + k01;
++#pragma unroll
++            for (int r = 0; r < 4; ++r) {
++                b_frag[r] = yb[r];
++            }
++
++            int32x8_t acc = {0, 0, 0, 0, 0, 0, 0, 0};
++            acc = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a_frag, true,
++                                                             b_frag, acc, false);
++
++            // d8 for the 32-value activation block holding this 16-value
++            // sub-block: my y tile stores {d8, sum} float2 pairs (llama's
++            // D4 has no sums — Q6_K needs no min correction — so llama
++            // indexes y_df[k01/8]; the pair layout doubles the stride).
++            const float d8 = reinterpret_cast<const float*>(
++                tile_y + (j0 + lane % 16) * MMQ_TY)[2 * (k01 / 8)];
++
++#pragma unroll
++            for (int e = 0; e < 8; ++e) {
++                const int i = i0 + 2 * e + lane / 16;
++                const int8_t* sc = reinterpret_cast<const int8_t*>(
++                    tile_x + i * MMQ_TX6 + 65 + k00 / 16);
++                const float d = __int_as_float(tile_x[i * MMQ_TX6 + 64]);
++                sum[(j0 / 16) * 8 + e] +=
++                    static_cast<float>(acc[e]) * static_cast<float>(sc[k01 / 4]) * d * d8;
++            }
++        }
++    }
++}
++
++__global__ void __launch_bounds__(MMQ_WARP * MMQ_NWARPS)
++kernel_mmq_mul_mat_q6_k_wmma(const mmq_block_q6_K* __restrict__ src0,
++                             const int* __restrict__ y_q8,
++                             float* __restrict__ dst, const int n, const int m,
++                             const int m_pad, const int k) {
++    __shared__ int tile_x[MMQ_Y * MMQ_TX6];
++    __shared__ int tile_y[MMQ_X * MMQ_TY];
++
++    const int nb = k / MMQ_QK_K;
++    const int row0 = blockIdx.x * MMQ_Y;
++    const int tok0 = blockIdx.y * MMQ_X;
++    const int i_max = min(MMQ_Y - 1, n - 1 - row0);
++
++    float sum[(MMQ_X / 16) * 8] = {0.0f};
++
++    for (int kb0 = 0; kb0 < nb; ++kb0) {
++        mmq_load_tiles_q6_K(src0, tile_x, kb0, nb, row0, i_max);
++
++        // Two 128-k activation chunks per 256-k super-block, in k order.
++#pragma unroll
++        for (int half = 0; half < 2; ++half) {
++            const int c = kb0 * 2 + half;
++            const int* by0 = y_q8 + (static_cast<size_t>(c) * m_pad + tok0) * MMQ_TY;
++#pragma unroll
++            for (int l0 = 0; l0 < MMQ_X * MMQ_TY; l0 += MMQ_NWARPS * MMQ_WARP) {
++                tile_y[l0 + threadIdx.y * MMQ_WARP + threadIdx.x] =
++                    by0[l0 + threadIdx.y * MMQ_WARP + threadIdx.x];
++            }
++            __syncthreads();
++
++            mmq_vec_dot_q6_K_q8_1_wmma(tile_x, tile_y, sum, half * 32);
++
++            __syncthreads();
++        }
++    }
++
++    // Write back: dst[token * n + row], matching kernel_mul_mat_q6_k's layout.
++    const int lane = threadIdx.x;
++    const int warp = threadIdx.y;
++#pragma unroll
++    for (int j0 = 0; j0 < MMQ_X; j0 += 16) {
++#pragma unroll
++        for (int e = 0; e < 8; ++e) {
++            const int row = row0 + warp * 16 + 2 * e + lane / 16;
++            const int tok = tok0 + j0 + lane % 16;
++            if (row < n && tok < m) {
++                dst[static_cast<size_t>(tok) * n + row] = sum[(j0 / 16) * 8 + e];
++            }
++        }
++    }
++}
++
+ } // namespace
+ 
+ extern "C" void llama_rs_hip_mmq_quantize_q8_1(const float* x, void* y, int m,
+@@ -354,3 +563,14 @@ extern "C" void llama_rs_hip_mmq_mul_mat_q4_k_wmma(const void* src0,
+                        static_cast<const mmq_block_q4_K*>(src0),
+                        static_cast<const int*>(y_q8), dst, n, m, m_pad, k);
+ }
++
++extern "C" void llama_rs_hip_mmq_mul_mat_q6_k_wmma(const void* src0,
++                                                   const void* y_q8, float* dst,
++                                                   int n, int m, int m_pad,
++                                                   int k, hipStream_t stream) {
++    const dim3 grid((n + MMQ_Y - 1) / MMQ_Y, m_pad / MMQ_X);
++    hipLaunchKernelGGL(kernel_mmq_mul_mat_q6_k_wmma, grid,
++                       dim3(MMQ_WARP, MMQ_NWARPS), 0, stream,
++                       static_cast<const mmq_block_q6_K*>(src0),
++                       static_cast<const int*>(y_q8), dst, n, m, m_pad, k);
++}

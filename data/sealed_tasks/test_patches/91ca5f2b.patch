@@ -1,0 +1,136 @@
+diff --git a/src/backend_hip.rs b/src/backend_hip.rs
+index 05e1133..94df962 100644
+--- a/src/backend_hip.rs
++++ b/src/backend_hip.rs
+@@ -11560,6 +11632,131 @@ mod tests {
+         assert!(max_diff < 1.0, "max fused Q4_K GLU diff {max_diff}");
+     }
+ 
++    /// Story 4 review fix: the Glu-op fusion-group detection must only fuse
++    /// SwiGLU.  A geglu-flagged Glu op whose gate/up MulMats satisfy every
++    /// shape and quantization condition must NOT be fused into the
++    /// silu-epilogue kernel.  Asserted directly on the detection counter:
++    /// an identical swiglu group fuses (control), the geglu group does not.
++    /// Q4_0 weights so the check holds with and without the opt-gemv
++    /// feature (Q4_K groups only fuse under opt-gemv).
++    #[test]
++    fn test_hip_backend_glu_fusion_requires_swiglu() {
++        use crate::quants::{quantize_row_q4_0_ref, BlockQ4_0};
++
++        let k: i64 = 64; // must be a multiple of QK4_0 (32)
++        let n: i64 = 32;
++
++        let build_graph = |geglu: bool| -> (GgmlContextState, i64) {
++            let mut ctx = GgmlContextState::new(0, false);
++            let x = ctx.new_tensor_2d(GgmlType::F32, k, 1);
++            {
++                let x_f32: &mut [f32] = unsafe {
++                    std::slice::from_raw_parts_mut(
++                        ctx.get_tensor_mut(x).unwrap().data.as_mut_ptr() as *mut f32,
++                        (k * 1) as usize,
++                    )
++                };
++                for (i, v) in x_f32.iter_mut().enumerate() {
++                    *v = ((i as f32) * 0.1 - 1.5).sin();
++                }
++            }
++
++            let gate_weight = ctx.new_tensor_2d(GgmlType::Q4_0, k, n);
++            let gate_size = ggml_nbytes(
++                &ctx.get_tensor(gate_weight).unwrap().ne,
++                &ctx.get_tensor(gate_weight).unwrap().nb,
++                GgmlType::Q4_0,
++            );
++            ctx.get_tensor_mut(gate_weight)
++                .unwrap()
++                .data
++                .resize(gate_size, 0);
++            {
++                let mut gate_f32 = vec![0.0f32; (k * n) as usize];
++                for (i, v) in gate_f32.iter_mut().enumerate() {
++                    *v = ((i as f32) * 0.03 - 0.5).tanh();
++                }
++                let gate_blocks: &mut [BlockQ4_0] = unsafe {
++                    std::slice::from_raw_parts_mut(
++                        ctx.get_tensor_mut(gate_weight).unwrap().data.as_mut_ptr()
++                            as *mut BlockQ4_0,
++                        gate_size / std::mem::size_of::<BlockQ4_0>(),
++                    )
++                };
++                quantize_row_q4_0_ref(&gate_f32, gate_blocks);
++            }
++
++            let up_weight = ctx.new_tensor_2d(GgmlType::Q4_0, k, n);
++            let up_size = ggml_nbytes(
++                &ctx.get_tensor(up_weight).unwrap().ne,
++                &ctx.get_tensor(up_weight).unwrap().nb,
++                GgmlType::Q4_0,
++            );
++            ctx.get_tensor_mut(up_weight)
++                .unwrap()
++                .data
++                .resize(up_size, 0);
++            {
++                let mut up_f32 = vec![0.0f32; (k * n) as usize];
++                for (i, v) in up_f32.iter_mut().enumerate() {
++                    *v = ((i as f32) * 0.07 + 0.2).cos();
++                }
++                let up_blocks: &mut [BlockQ4_0] = unsafe {
++                    std::slice::from_raw_parts_mut(
++                        ctx.get_tensor_mut(up_weight).unwrap().data.as_mut_ptr()
++                            as *mut BlockQ4_0,
++                        up_size / std::mem::size_of::<BlockQ4_0>(),
++                    )
++                };
++                quantize_row_q4_0_ref(&up_f32, up_blocks);
++            }
++
++            let gate_proj = ctx.mul_mat(gate_weight, x);
++            let up_proj = ctx.mul_mat(up_weight, x);
++            let gated = if geglu {
++                ctx.geglu_split(gate_proj, up_proj)
++            } else {
++                ctx.swiglu_split(gate_proj, up_proj)
++            };
++
++            let gated_size = ggml_nbytes(
++                &ctx.get_tensor(gated).unwrap().ne,
++                &ctx.get_tensor(gated).unwrap().nb,
++                GgmlType::F32,
++            );
++            ctx.get_tensor_mut(gated)
++                .unwrap()
++                .data
++                .resize(gated_size, 0);
++
++            (ctx, gated)
++        };
++
++        // Returns how many new fusion groups this graph's dispatch detected.
++        let run = |geglu: bool| -> u64 {
++            let (mut gpu_ctx, gpu_out) = build_graph(geglu);
++            let hip = Box::new(HipBackend::new(0));
++            let cpu = Box::new(CpuBackend::new());
++            let mut sched = Scheduler::new(vec![hip, cpu]);
++            let mut cgraph = Cgraph::default_new();
++            build_forward_expand(&gpu_ctx, &mut cgraph, gpu_out);
++            let before = FUSED_GLU_GROUP_COUNT.load(Ordering::Relaxed);
++            sched.graph_compute(&mut gpu_ctx, &cgraph);
++            FUSED_GLU_GROUP_COUNT.load(Ordering::Relaxed) - before
++        };
++
++        assert_eq!(
++            run(false),
++            1,
++            "swiglu Glu group with matching Q4_0 shapes should fuse (control)"
++        );
++        assert_eq!(
++            run(true),
++            0,
++            "geglu-flagged Glu group must not be fused into the silu-epilogue kernel"
++        );
++    }
++
+     /// Story 4: end-to-end graph parity for the silu+mul chain variant of
+     /// the fused group — mul_mat(gate_w, x), mul_mat(up_w, x),
+     /// mul(silu(gate), up) — the shape qwen35-class models build instead of

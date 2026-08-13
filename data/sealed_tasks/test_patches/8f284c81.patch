@@ -1,0 +1,105 @@
+diff --git a/src/training.rs b/src/training.rs
+index 898ff68..087168e 100644
+--- a/src/training.rs
++++ b/src/training.rs
+@@ -1373,6 +1413,7 @@ mod tests {
+                 shadow: &mut shadow,
+                 node_index: &node_index,
+                 hygiene: &mut NumericalHygieneReport::default(),
++                polarity: None,
+             },
+             32,
+             LR_A,
+@@ -1512,6 +1553,7 @@ mod tests {
+                 shadow: &mut shadow,
+                 node_index: &node_index,
+                 hygiene: &mut NumericalHygieneReport::default(),
++                polarity: None,
+             },
+             32,
+             LR_A,
+@@ -1643,6 +1685,7 @@ mod tests {
+                 shadow: &mut shadow,
+                 node_index: &node_index,
+                 hygiene: &mut NumericalHygieneReport::default(),
++                polarity: None,
+             },
+             32,
+             3,
+@@ -1708,6 +1751,7 @@ mod tests {
+                 shadow: &mut shadow,
+                 node_index: &node_index,
+                 hygiene: &mut hygiene,
++                polarity: None,
+             },
+             32,
+             CandidateReward {
+@@ -1794,6 +1838,7 @@ mod tests {
+                 shadow: &mut shadow,
+                 node_index: &node_index,
+                 hygiene: &mut hygiene,
++                polarity: None,
+             },
+             32,
+             CandidateReward {
+@@ -1947,6 +1992,60 @@ mod tests {
+         );
+     }
+ 
++    /// Polarity-flip diagnostic (2026-08-12): with `polarity_log` the outcome
++    /// carries per-candidate (pos, neg) applied-reward counts — non-empty on
++    /// a fixture with reward events, deterministic under the run seed, and
++    /// counts only applied rewards (one entry per admitted candidate).
++    #[test]
++    fn polarity_log_populated_and_deterministic() {
++        let graph = vec![
++            test_node(1, &[(2, 1.0), (3, 0.9)], 1),
++            test_node(2, &[(4, 1.0)], 2),
++            test_node(3, &[(4, 1.0)], 3),
++            test_node(4, &[(1, 1.0)], 4),
++        ];
++        let seqs = vec![
++            vec![1, 2, 4, 1, 2, 4],
++            vec![1, 3, 4, 1, 3, 4],
++            vec![1, 2, 4, 1, 3, 4, 1, 2, 4],
++            vec![1, 3, 4, 1, 2, 4, 1, 3, 4],
++        ];
++        let config = test_config();
++        let options = TrainOptions {
++            max_epochs: 2,
++            polarity_log: true,
++            ..TrainOptions::default()
++        };
++        let a1ce = ablation_arms()
++            .into_iter()
++            .find(|a| a.name == "A1CE")
++            .expect("ablation_arms must include A1CE");
++
++        let run_a = train(&graph, &seqs, &config, test_policy(), &a1ce, &options);
++        let run_b = train(&graph, &seqs, &config, test_policy(), &a1ce, &options);
++        let pol_a = run_a.polarity.expect("polarity_log must populate the map");
++        let pol_b = run_b.polarity.expect("polarity_log must populate the map");
++        assert!(!pol_a.is_empty(), "fixture produces reward events");
++        assert_eq!(pol_a.len(), pol_b.len());
++        for (id, counts) in &pol_a {
++            assert_eq!(Some(counts), pol_b.get(id), "counts deterministic");
++            assert!(counts.0 + counts.1 >= 1);
++        }
++        // Off by default: no map without the flag.
++        let quiet = train(
++            &graph,
++            &seqs,
++            &config,
++            test_policy(),
++            &a1ce,
++            &TrainOptions {
++                max_epochs: 1,
++                ..TrainOptions::default()
++            },
++        );
++        assert!(quiet.polarity.is_none());
++    }
++
+     /// M2.8 placebo (M2_8_SPEC.md §2/§5): A1CE-SHUFFLE runs the identical
+     /// reward loop with shuffled candidate-target pairs — deterministic under
+     /// the run seed, and diverging from the real contrastive arm (the

@@ -19,12 +19,14 @@ The evaluation compares two conditions using the same frozen model (Kimi API con
 
 ## 3. Task Set
 
-The evaluation uses exactly 20 real software-engineering tasks drawn from local private repositories: `memoria` and `grounded-kernel`.
+The evaluation uses exactly 20 real software-engineering tasks drawn from local private repositories: `memoria`, `grounded-kernel`, and `llama-rs` (added by amendment 2026-08-14: the two original repos yielded only 6 mechanically-verified tasks; llama-rs is verified private and has a long test-backed history; `rocmforge` was excluded as public).
+
+*(Amendment 2026-08-14b: the mechanical pipeline over all three repos exhausted at **18 verified tasks** (12 llama-rs, 6 memoria, 0 grounded-kernel — grounded-kernel's commits all exceeded the recorded 400-line filter or lacked separable test ground truth). The sealed set is therefore 10 evolution / 8 held-out. The held-out n=8 on which the §6 verdict bars are defined is preserved; the evolution set carries 10 instead of 12. Two recorded limitations of the sealed set: (i) six tasks are homogeneous `test_from_loader_*` loader commits — the honest output of no-discretion chronological selection; (ii) three llama-rs tasks require `--features hip,opt-gemv` and a free GPU at verify time, so the eval runner must schedule GPU-free windows for them.)*
 
 **Reasoning:** Using local private repositories minimizes the risk of task contamination in the model's pre-training data, providing a more accurate measure of generalization.
 
 **Task Selection Protocol (mechanical, reproducible):**
-*   **Source Repositories:** `memoria` and `grounded-kernel` (both private; the model cannot have seen these tasks in pre-training). `atheneum` is EXCLUDED: it is a public repo, so tasks drawn from its history are contamination-suspect. If its privacy status is asserted otherwise, that assertion must be verified before the task list is sealed.
+*   **Source Repositories:** `memoria`, `grounded-kernel`, and `llama-rs` (all verified private via `gh repo view --json isPrivate` on 2026-08-14: llama-rs `isPrivate:true`; the model cannot have seen these tasks in pre-training). `atheneum` is EXCLUDED: it is a public repo, so tasks drawn from its history are contamination-suspect. `rocmforge` was considered and EXCLUDED on the same grounds (verified `isPrivate:false`, 2026-08-14). If any repo's privacy status changes or is asserted otherwise, that assertion must be re-verified before the task list is sealed.
 *   **Selection Rule (deterministic):** enumerate candidate commits by a mechanical git query per repo (e.g. `git log --oneline --grep=<bug|fix|feat> --after=<date>` with the exact query recorded in the sealed task JSON), take matches in chronological order, no curator discretion. The exact queries, dates, and filters are part of the sealed task JSON so a third party can reproduce the identical set.
 *   **Inclusion Criteria:**
     *   The task must have a mechanically checkable ground truth. This is defined as a test suite or command that deterministically fails on the "before" state and passes on the "after" state, or an outcome that can be strictly diff-verified against the historical patch.
@@ -39,6 +41,8 @@ The 20 tasks will be split into an **Evolution Set** and a **Held-Out Set**.
 *   **Split Ratio:** 12 tasks for the Evolution Set, 8 tasks for the Held-Out Set.
 *   **Justification:** A 12/8 split provides enough variance in the evolution set to develop and tune the harness (and serve as its future regression suite), while reserving a substantial enough held-out set to detect large effect sizes in the final scoring run without overfitting.
 *   **Sealing Mechanism:** Prior to any evaluation run, the list of all 20 tasks (including their split assignments, initial state commit hashes, and ground truth verification commands) will be compiled into a JSON file. The SHA-256 hash of this JSON file will be committed to the repository in this specification document as the cryptographic seal. The held-out set will remain completely un-executed and un-inspected during harness development.
+
+**SEAL (committed 2026-08-14):** `data/sealed_tasks/tasks.json` — SHA-256 `0cc34444ceb0e3878729cdaf61fb63784a6b0e8db3a46dfcfaac58f45e8fd003`. 18 tasks (10 evolution / 8 held-out per the 2026-08-14b amendment), mechanical selection queries and split rule recorded inside the JSON; fail-before/pass-after evidence in `data/sealed_tasks/verification_log.md`; pipeline in `data/sealed_tasks/generate_tasks.py`.
 
 ## 5. Metrics
 

@@ -1,0 +1,138 @@
+diff --git a/src/bin/serve.rs b/src/bin/serve.rs
+index 932a5c9..68fff32 100644
+--- a/src/bin/serve.rs
++++ b/src/bin/serve.rs
+@@ -801,6 +801,9 @@ fn generate_tokens_streaming(
+             enable_dynamic_grafting: enable_grafting,
+             grafting_threshold: 0.70,
+             grafting_initial_weight: 0.10,
++            enable_semantic_routing: false,
++            routing_ttl: 3,
++            routing_threshold: 0.10,
+     };
+ 
+     // Initialize generation session (wraps walker + trace buffer)
+@@ -1015,6 +1018,9 @@ async fn chat_completions_handler(
+             enable_dynamic_grafting: state.enable_grafting,
+             grafting_threshold: 0.70,
+             grafting_initial_weight: 0.10,
++            enable_semantic_routing: false,
++            routing_ttl: 3,
++            routing_threshold: 0.10,
+     };
+ 
+     // Initialize generation session (wraps walker + trace buffer)
+diff --git a/src/walker.rs b/src/walker.rs
+index d27d3ac..1b959d4 100644
+--- a/src/walker.rs
++++ b/src/walker.rs
+@@ -21,7 +21,7 @@
+ //!   so the prefix is the highest-probability mass.
+ 
+ use crate::graft::{GraftLog, ETA_STRUCT, GAMMA_DECAY, THETA_EVICTION, W_MAX};
+-use crate::graph::{FastMap, FastSet, GraphNode4D, TemporalEdge};
++use crate::graph::{FastMap, FastSet, GraphNode4D, TemporalEdge, articulation_points_4d, TraversalContext4D};
+ use crate::tensor_network::{CpTensorNode, FactorVector, PortId};
+ use glam::FloatExt;
+ use std::collections::{HashMap, VecDeque};
+@@ -71,6 +71,9 @@ pub struct NdWalkerConfig {
+     pub enable_dynamic_grafting: bool,
+     pub grafting_threshold: f32,
+     pub grafting_initial_weight: f32,
++    pub enable_semantic_routing: bool,
++    pub routing_ttl: usize,
++    pub routing_threshold: f32,
+ }
+ 
+ /// N-dimensional graph walker for transformer-style text generation.
+@@ -102,6 +105,7 @@ pub struct NdWalker {
+     pub context_tensor: CpTensorNode,
+     pub node_tensors: HashMap<u32, CpTensorNode>,
+     pub dynamic_edges: FastMap<u32, Vec<TemporalEdge>>,
++    pub articulation_hubs: FastSet<u32>,
+     /// Durable graft log. When attached, new grafts are appended to its WAL and
+     /// plasticity reinforcement/pruning updates its metrics. `None` = RAM-only.
+     graft_log: Option<Arc<GraftLog>>,
+@@ -153,6 +157,7 @@ impl NdWalker {
+             },
+             node_tensors: build_node_tensors(graph, config.history_depth),
+             dynamic_edges: FastMap::default(),
++            articulation_hubs: articulation_points_4d(graph, &TraversalContext4D::default()).into_iter().collect(),
+             graft_log: None,
+         }
+     }
+@@ -388,6 +393,74 @@ impl NdWalker {
+             }
+         }
+ 
++        // Semantic Routing Protocol (BGP/DHT Hybrid)
++        if self.config.enable_semantic_routing {
++            let mut visited = FastSet::default();
++            let mut queue = std::collections::VecDeque::new();
++            queue.push_back((self.current_node, 0));
++            visited.insert(self.current_node);
++
++            let mut candidates: Vec<(u32, f32)> = Vec::new();
++
++            while let Some((node_id, depth)) = queue.pop_front() {
++                if depth > self.config.routing_ttl {
++                    continue;
++                }
++
++                if node_id != self.current_node && !recent_set.contains(&node_id) {
++                    if let Some(c_tensor) = self.node_tensors.get(&node_id) {
++                        let contraction = self.context_tensor.contract(c_tensor, "temp");
++                        let mut score = 0.0;
++                        for comp in &contraction.components {
++                            score += comp.lambda;
++                        }
++                        if score >= self.config.routing_threshold {
++                            candidates.push((node_id, score));
++                        }
++                    }
++                }
++
++                if depth < self.config.routing_ttl {
++                    if let Some(&idx) = node_index.get(&node_id) {
++                        let node = &graph[idx];
++                        let mut next_nodes: Vec<u32> = node.successors.iter().map(|e| e.dst)
++                            .chain(self.dynamic_edges.get(&node_id).into_iter().flatten().map(|e| e.dst))
++                            .collect();
++                        
++                        next_nodes.sort_by_key(|dst| !self.articulation_hubs.contains(dst));
++
++                        for next_id in next_nodes {
++                            if visited.insert(next_id) {
++                                queue.push_back((next_id, depth + 1));
++                            }
++                        }
++                    }
++                }
++            }
++
++            if !candidates.is_empty() {
++                let selected = softmax_sample(&candidates, self.config.temperature);
++                
++                self.dynamic_edges
++                    .entry(self.current_node)
++                    .or_default()
++                    .push(TemporalEdge {
++                        dst: selected,
++                        weight: self.config.grafting_initial_weight,
++                        begin_ts: 0,
++                        end_ts: 0,
++                    });
++                
++                self.last_score = candidates
++                    .iter()
++                    .find(|(id, _)| *id == selected)
++                    .map(|(_, s)| *s)
++                    .unwrap_or(0.0);
++                self.update_state(graph, node_index, selected);
++                return selected;
++            }
++        }
++
+         // Fallback: KNN search in feature space
+         let knn_candidates = self.find_nearest_candidates(graph, &next_pos, node_index);
+         let mut scored_knn: Vec<(u32, f32)> = knn_candidates

@@ -1,0 +1,141 @@
+diff --git a/src/allocator/tests.rs b/src/allocator/tests.rs
+index 81e7dfd..1d2b448 100644
+--- a/src/allocator/tests.rs
++++ b/src/allocator/tests.rs
+@@ -324,3 +324,136 @@ fn test_graph_allocator_reuses_arena_across_topologies() {
+         "second topology should reserve at least as much as the first"
+     );
+ }
++
++/// B13 regression (t_af208fed): the within-step GraphAllocator must not reassign
++/// a still-needed small intermediate's arena slot to a later node before its
++/// last consumer reads it.  This reproduces the MoE decode router-chain hazard
++/// in miniature: a small tensor (`keep`, standing in for the renormalized
++/// expert `weights` / top-k `selected` ids) is produced early and consumed by
++/// the LAST node, while a large intermediate is produced and freed in between.
++/// Without protection the allocator packs the large intermediate's successor on
++/// top of `keep`'s freed slot; the fix marks such small router intermediates as
++/// Output (backend_hip.rs allocate_graph_buffers), which keeps their buffer live
++/// for the whole graph.  The test asserts BOTH the hazard (negative control:
++/// unprotected `keep` gets aliased) and the fix (Output-pinned `keep` keeps a
++/// disjoint address range from every other allocated tensor).
++#[test]
++fn test_graph_allocator_router_intermediate_not_reused_before_last_consumer() {
++    // Address range [start, start+size) for a tensor after allocation.
++    fn range(t: &GgmlTensor) -> (usize, usize) {
++        let base = t.data as usize;
++        (base, base + super::tensor_nbytes(t))
++    }
++    fn overlaps(a: (usize, usize), b: (usize, usize)) -> bool {
++        a.0 < b.1 && b.0 < a.1
++    }
++
++    // The MoE decode hazard in miniature.  `keep` is a small intermediate whose
++    // DIRECT consumer count reaches zero mid-graph (only `mid` reads it), so the
++    // stock ggml allocator frees its arena slot; the later small nodes `s0/s1`
++    // are then packed on top of it.  In the real graph an intervening reshape /
++    // view means the value in `keep`'s storage is STILL needed by a downstream
++    // consumer after the allocator thinks it is dead — the within-step reuse
++    // corruption this task fixes.  The fix (backend_hip.rs allocate_graph_buffers)
++    // marks such small router intermediates as Output so their buffer is kept
++    // live for the whole graph.  Here the boolean `pin_keep` toggles exactly that
++    // Output flag, so the two builds isolate the fix's mechanism.
++    fn build(pin_keep: bool) -> (GraphAllocator, Box<GgmlTensor>, Vec<Box<GgmlTensor>>) {
++        let mut leaf = Box::new(make_tensor(
++            "leaf",
++            GgmlType::F32,
++            [8, 1, 1, 1],
++            GgmlOp::None,
++        ));
++        let mut keep = Box::new(make_tensor(
++            "keep",
++            GgmlType::F32,
++            [8, 1, 1, 1],
++            GgmlOp::SumRows,
++        ));
++        keep.src[0] = &mut *leaf;
++        if pin_keep {
++            keep.flags |= crate::ggml::GgmlTensorFlag::Output as i32;
++        }
++
++        // `mid` is keep's only direct consumer -> keep is freed right after mid.
++        let mut mid = Box::new(make_tensor(
++            "mid",
++            GgmlType::F32,
++            [8, 1, 1, 1],
++            GgmlOp::SumRows,
++        ));
++        mid.src[0] = &mut *keep;
++
++        // Later small nodes: reuse candidates for keep's freed slot.
++        let mut s0 = Box::new(make_tensor(
++            "s0",
++            GgmlType::F32,
++            [8, 1, 1, 1],
++            GgmlOp::SumRows,
++        ));
++        s0.src[0] = &mut *mid;
++        let mut s1 = Box::new(make_tensor(
++            "s1",
++            GgmlType::F32,
++            [8, 1, 1, 1],
++            GgmlOp::SumRows,
++        ));
++        s1.src[0] = &mut *s0;
++
++        let mut last = Box::new(make_tensor(
++            "last",
++            GgmlType::F32,
++            [8, 1, 1, 1],
++            GgmlOp::SumRows,
++        ));
++        last.src[0] = &mut *s1;
++        last.flags |= crate::ggml::GgmlTensorFlag::Output as i32;
++
++        let buft = Box::new(CountingBufferType::new());
++        let mut galloc = GraphAllocator::new(buft);
++
++        let leafs: Vec<*mut GgmlTensor> = vec![&mut *leaf];
++        let nodes: Vec<*mut GgmlTensor> =
++            vec![&mut *keep, &mut *mid, &mut *s0, &mut *s1, &mut *last];
++        assert!(galloc.alloc_graph(&nodes, &leafs));
++
++        let others = vec![leaf, mid, s0, s1, last];
++        (galloc, keep, others)
++    }
++
++    // Fix path: `keep` is Output-pinned -> its slot must NOT be reused by any
++    // later node (disjoint address range from every other allocated tensor).
++    let (_g, keep, others) = build(true);
++    let keep_r = range(&keep);
++    for o in &others {
++        if o.data.is_null() || o.name == keep.name {
++            continue;
++        }
++        let o_r = range(o);
++        assert!(
++            !overlaps(keep_r, o_r),
++            "pinned router intermediate 'keep' [{:#x},{:#x}) overlaps '{}' [{:#x},{:#x}) \
++             — within-step arena reused a still-needed buffer",
++            keep_r.0,
++            keep_r.1,
++            super::tensor_name(o),
++            o_r.0,
++            o_r.1,
++        );
++    }
++
++    // Negative control: WITHOUT the Output pin the allocator DOES reuse `keep`'s
++    // freed slot for a later small node — proving the hazard is real and the
++    // Output pin is load-bearing (the assertion above is not vacuous).
++    let (_g2, keep2, others2) = build(false);
++    let keep2_r = range(&keep2);
++    let aliased = others2
++        .iter()
++        .any(|o| !o.data.is_null() && o.name != keep2.name && overlaps(keep2_r, range(o)));
++    assert!(
++        aliased,
++        "negative control: unpinned 'keep' was NOT reused — test is vacuous, the \
++         allocator changed and no longer exercises the within-step reuse hazard"
++    );
++}

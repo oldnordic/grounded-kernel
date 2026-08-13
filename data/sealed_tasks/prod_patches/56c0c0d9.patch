@@ -1,0 +1,496 @@
+diff --git a/PORT_STATUS.md b/PORT_STATUS.md
+index ce360c7..5acf4f0 100644
+--- a/PORT_STATUS.md
++++ b/PORT_STATUS.md
+@@ -7805,3 +7805,48 @@ not executed in the main pass).
+   pre-existing prose "placeholder" comments from earlier slices.
+ - Not run: E2E — no ernie4_5-moe GGUF available locally (same blocker
+   class as step35/gemma4-E4B).
++
++## Slice 44 (2026-07-12): Ernie4-5 (dense) — faithful port (shared ernie4-5.cpp loader + dense graph :76-163)
++
++- `src/model.rs`: the slice-43 Ernie45Moe hparams block generalized to
++  the SHARED ernie4-5.cpp loader (:3-21): rope.dimension_sections
++  (optional 4-elem, :5) now read for BOTH arches; the MoE keys (:8-13)
++  stay gated on arch == Ernie45Moe, so the dense arch no longer errors
++  on absent interleave_moe_layer_step and keeps MoE hparams at defaults.
++- `src/model.rs`: `load_ernie45moe_weights` renamed
++  `load_ernie45_weights` and extended to both arches, matching upstream
++  `llama_model_ernie4_5::load_arch_tensors` being shared: the MoE tensor
++  branch (:49) is now gated on `arch == MOE && i >= n_layer_dense_lead`
++  (previously just `i >= n_layer_dense_lead` — correct for the MoE arch
++  only); block_count key built from arch_name so both `ernie4_5.*` and
++  `ernie4_5-moe.*` prefixes resolve. from_loader + from_gguf arms and
++  "implemented:" strings updated for Ernie45.
++- `src/models/part4.rs`: `ernie45_forward` replaces the
++  standard_rms_transformer delegate (ernie4-5.cpp:76-163 — the DENSE
++  graph struct) — per layer: attn_norm -> separate Q/K/V -> optional
++  per-head Q/K norms (slot-gated; the loader never creates them) ->
++  RoPE on Q+K with n_rot (:108-112) -> kq_scale = 1/sqrt(n_embd_head)
++  (:120) -> attention, single "kq_mask" input (no SWA, :91) -> wo ->
++  residual -> ffn_norm -> dense SiLU FFN ALWAYS (:135-139 — no MoE
++  branch in this graph struct) -> residual. Loud asserts for
++  n_embd_head_k == n_embd_head_v == n_rot (:78-81). The last-layer
++  get_rows (:122-126) is served by the builder/runner output
++  subsetting, same as the other ported forwards.
++  `build_ernie45_graph` keeps the dispatch signature;
++  `build_ernie45_graph_kv` added for the runner (result_norm embd
++  contract). Also fixed a stale doc reference in ernie45moe_forward
++  (load_ernie45moe_weights -> load_ernie45_weights).
++- `src/main.rs`: `LlmArch::Ernie45` runner arm; "implemented:" panic
++  list updated.
++- Verified: 994/994 `cargo test --release --lib -j 4 -- --test-threads=1`
++  (+2: loader fixture test_from_loader_ernie45_populates_fields —
++  rope_sections lands for the dense arch, absent MoE keys do NOT error,
++  dense trio on every layer, no MoE tensors, wo_b absent stays None;
++  KV-builder fixture test_ernie45_kv_builder_executes_dense_path — 2
++  dense layers, asserts 2 cache pairs, kq_mask leaf and NO kq_mask_swa,
++  NO router/expert leaves exist at all, 4 live rope ops, dense trio
++  live on both layers, finite non-zero logits, caches written). TDD red
++  observed first ("not yet supported"). fmt clean, 0 build warnings,
++  banned/allow scans 0 in diff.
++- Not run: E2E — no ernie4_5 GGUF available locally (same blocker class
++  as ernie45moe/step35/gemma4-E4B).
+diff --git a/src/main.rs b/src/main.rs
+index 23471ea..b53fea1 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -450,6 +450,14 @@ fn main() {
+                 n_ctx,
+                 n_vocab as i64,
+             ),
++            llama_rs::arch::LlmArch::Ernie45 => llama_rs::models::part4::build_ernie45_graph_kv(
++                &mut ctx,
++                &model,
++                t,
++                n_kv,
++                n_ctx,
++                n_vocab as i64,
++            ),
+             llama_rs::arch::LlmArch::Ernie45Moe => {
+                 llama_rs::models::part4::build_ernie45_moe_graph_kv(
+                     &mut ctx,
+@@ -461,7 +469,7 @@ fn main() {
+                 )
+             }
+             ref other => panic!(
+-                "runner: arch {:?} has no KV graph builder yet (implemented: Qwen2, Llama, Phi3, Gemma4, Qwen3moe, Lfm2moe, Qwen35, Qwen35moe, Step35, Ernie45moe)",
++                "runner: arch {:?} has no KV graph builder yet (implemented: Qwen2, Llama, Phi3, Gemma4, Qwen3moe, Lfm2moe, Qwen35, Qwen35moe, Step35, Ernie45, Ernie45moe)",
+                 other
+             ),
+         };
+diff --git a/src/model.rs b/src/model.rs
+index aaf2fd0..b14fb08 100644
+--- a/src/model.rs
++++ b/src/model.rs
+@@ -1473,14 +1473,16 @@ impl LlamaModel {
+             }
+         }
+ 
+-        // Ernie4.5-MoE arch-specific hparams
++        // Ernie4.5 / Ernie4.5-MoE arch-specific hparams
+         // (llama.cpp/src/models/ernie4-5.cpp:3-21 — the SHARED loader for
+         // ernie4_5 and ernie4_5-moe; the MoE-only branch is :8-13):
+-        // - ROPE_DIMENSION_SECTIONS optional 4-elem (:5, paddleocr mrope).
++        // - ROPE_DIMENSION_SECTIONS optional 4-elem (:5, paddleocr mrope)
++        //   — read for BOTH arches.
+         // - ATTENTION_LAYERNORM_RMS_EPS required upstream (:7) — read
+         //   generically by the shared hparams block above (model.rs:814),
+         //   same convention as the step35 block.
+-        // - EXPERT_FEED_FORWARD_LENGTH required (:9);
++        // - MoE ONLY (:8-13, gated on arch == LLM_ARCH_ERNIE4_5_MOE):
++        //   EXPERT_FEED_FORWARD_LENGTH required (:9);
+         //   EXPERT_SHARED_FEED_FORWARD_LENGTH optional (:10);
+         //   INTERLEAVE_MOE_LAYER_STEP required (:11) — the graph also
+         //   asserts it > 0 (ernie4-5-moe.cpp:26);
+@@ -1490,13 +1492,16 @@ impl LlamaModel {
+         //   ffn_gate_inp per MoE layer, ernie4-5.cpp:52).
+         // - expert_gating_func is NOT read from the GGUF: the graph
+         //   hardcodes SOFTMAX gating (ernie4-5-moe.cpp:90).
+-        if loader.arch == crate::arch::LlmArch::Ernie45Moe {
++        if loader.arch == crate::arch::LlmArch::Ernie45
++            || loader.arch == crate::arch::LlmArch::Ernie45Moe
++        {
+             if let Some(v) = loader.get_arr_i32(&key(LlmKv::RopeDimensionSections)) {
+                 if v.len() == 4 {
+                     hparams.rope_sections = [v[0], v[1], v[2], v[3]];
+                 }
+             }
+-
++        }
++        if loader.arch == crate::arch::LlmArch::Ernie45Moe {
+             hparams.n_ff_exp = match loader.get_key_u32(&key(LlmKv::ExpertFeedForwardLength)) {
+                 Some(v) => v,
+                 None => {
+@@ -1590,7 +1595,9 @@ impl LlamaModel {
+             crate::arch::LlmArch::Qwen35 => Self::load_qwen35_weights(loader, &hparams)?,
+             crate::arch::LlmArch::Qwen35moe => Self::load_qwen35moe_weights(loader, &hparams)?,
+             crate::arch::LlmArch::Step35 => Self::load_step35_weights(loader, &hparams)?,
+-            crate::arch::LlmArch::Ernie45Moe => Self::load_ernie45moe_weights(loader, &hparams)?,
++            crate::arch::LlmArch::Ernie45 | crate::arch::LlmArch::Ernie45Moe => {
++                Self::load_ernie45_weights(loader, &hparams)?
++            }
+             crate::arch::LlmArch::Olmo2 => Self::load_olmo2_weights(loader)?,
+             crate::arch::LlmArch::Glm4 => Self::load_glm4_weights(loader)?,
+             crate::arch::LlmArch::Exaone => Self::load_exaone_weights(loader)?,
+@@ -1606,7 +1613,7 @@ impl LlamaModel {
+                 return Err(std::io::Error::new(
+                     std::io::ErrorKind::InvalidData,
+                     format!(
+-                        "from_loader: architecture '{}' not yet supported (implemented: LLAMA, Qwen, Qwen2, Gptneox, Gpt2, Falcon, Bloom, Mpt, Phi2, Stablelm, Gemma2, Cohere2, Qwen3, Qwen3moe, Lfm2moe, Qwen35, Qwen35moe, Step35, Ernie45moe, Olmo2, Glm4, Exaone, Gemma3, Gemma4, Phi3, Gemma, Smollm3, Arcee, Openelm, Granite)",
++                        "from_loader: architecture '{}' not yet supported (implemented: LLAMA, Qwen, Qwen2, Gptneox, Gpt2, Falcon, Bloom, Mpt, Phi2, Stablelm, Gemma2, Cohere2, Qwen3, Qwen3moe, Lfm2moe, Qwen35, Qwen35moe, Step35, Ernie45, Ernie45moe, Olmo2, Glm4, Exaone, Gemma3, Gemma4, Phi3, Gemma, Smollm3, Arcee, Openelm, Granite)",
+                         loader.arch_name
+                     ),
+                 ));
+@@ -3471,25 +3478,27 @@ impl LlamaModel {
+         Ok(model)
+     }
+ 
+-    // Ernie4.5-MoE weight loader — translated from
++    // Ernie4.5 / Ernie4.5-MoE weight loader — translated from
+     // llama.cpp/src/models/ernie4-5.cpp:23-70 (`load_arch_tensors`, the
+     // SHARED loader for ernie4_5 and ernie4_5-moe; the MoE tensor branch is
+-    // :49-63). Globals: tok_embd + output_norm required (:26,29);
+-    // output.weight NOT_REQUIRED (:30) with a TENSOR_DUPLICATED tok_embd tie
+-    // when absent (:32-34). Per layer: attn_norm required (:39); QKV via
+-    // create_tensor_qkv (:41, flags=0 — fused attn_qkv preferred, else
+-    // REQUIRED separate wq/wk/wv, qkv biases NOT_REQUIRED,
+-    // llama-model.cpp:2721-2736); wo required (:42); wo_b bias NOT_REQUIRED
+-    // (:45); ffn_norm required (:47). Layers i >= n_layer_dense_lead carry
+-    // the MoE set (:49): ffn_gate_inp required (:52), ffn_exp_probs_b
+-    // NOT_REQUIRED (:53), ffn_gate_exps NOT_REQUIRED (:54), ffn_down_exps +
+-    // ffn_up_exps required (:55-56), shared-expert trio required when
+-    // n_ff_shexp > 0 (:59-62). Earlier layers carry the dense trio
+-    // (:64-67). NOTE: the loader condition (:49) is `i >= n_layer_dense_lead`,
+-    // NOT the graph's `&& (il+1) % n_moe_layer_step == 0`
+-    // (ernie4-5-moe.cpp:63-64) — mirrored exactly; real Ernie4.5-MoE GGUFs
+-    // ship n_moe_layer_step=1 so the two agree on every layer.
+-    fn load_ernie45moe_weights(
++    // :49-63, gated on arch == LLM_ARCH_ERNIE4_5_MOE). Globals: tok_embd +
++    // output_norm required (:26,29); output.weight NOT_REQUIRED (:30) with
++    // a TENSOR_DUPLICATED tok_embd tie when absent (:32-34). Per layer:
++    // attn_norm required (:39); QKV via create_tensor_qkv (:41, flags=0 —
++    // fused attn_qkv preferred, else REQUIRED separate wq/wk/wv, qkv biases
++    // NOT_REQUIRED, llama-model.cpp:2721-2736); wo required (:42); wo_b
++    // bias NOT_REQUIRED (:45); ffn_norm required (:47). MoE-arch layers
++    // i >= n_layer_dense_lead carry the MoE set (:49): ffn_gate_inp
++    // required (:52), ffn_exp_probs_b NOT_REQUIRED (:53), ffn_gate_exps
++    // NOT_REQUIRED (:54), ffn_down_exps + ffn_up_exps required (:55-56),
++    // shared-expert trio required when n_ff_shexp > 0 (:59-62). All other
++    // layers (and every layer of the dense arch) carry the dense trio
++    // (:64-67). NOTE: the loader condition (:49) is
++    // `arch == MOE && i >= n_layer_dense_lead`, NOT the graph's
++    // `&& (il+1) % n_moe_layer_step == 0` (ernie4-5-moe.cpp:63-64) —
++    // mirrored exactly; real Ernie4.5-MoE GGUFs ship n_moe_layer_step=1 so
++    // the two agree on every layer.
++    fn load_ernie45_weights(
+         loader: &crate::model_loader::ModelLoader,
+         hparams: &crate::hparams::LlamaHparams,
+     ) -> std::io::Result<Self> {
+@@ -3534,7 +3543,9 @@ impl LlamaModel {
+             None => Some(need(LlmTensor::TokenEmbd, "weight", -1)?),
+         };
+ 
+-        let n_layer = loader.get_key_u32("ernie4_5-moe.block_count").unwrap_or(0) as usize;
++        let block_count_key = format!("{}.block_count", loader.arch_name);
++        let n_layer = loader.get_key_u32(&block_count_key).unwrap_or(0) as usize;
++        let is_moe = loader.arch == crate::arch::LlmArch::Ernie45Moe;
+         let n_layer_dense_lead = hparams.n_layer_dense_lead as usize;
+         let mut layers = Vec::with_capacity(n_layer);
+         for i in 0..n_layer {
+@@ -3562,7 +3573,7 @@ impl LlamaModel {
+ 
+             layer.ffn_norm = Some(need(LlmTensor::FfnNorm, "weight", bid)?);
+ 
+-            if i >= n_layer_dense_lead {
++            if is_moe && i >= n_layer_dense_lead {
+                 // MoE layers (ernie4-5.cpp:49-63).
+                 layer.ffn_gate_inp = Some(need(LlmTensor::FfnGateInp, "weight", bid)?);
+                 layer.ffn_exp_probs_b = get(LlmTensor::FfnExpProbsB, "bias", bid)?;
+@@ -3575,7 +3586,8 @@ impl LlamaModel {
+                     layer.ffn_up_shexp = Some(need(LlmTensor::FfnUpShexp, "weight", bid)?);
+                 }
+             } else {
+-                // Dense layers (ernie4-5.cpp:64-67).
++                // Dense layers (ernie4-5.cpp:64-67) — also every layer of
++                // the dense arch (the MoE branch requires arch == MOE, :49).
+                 layer.ffn_gate = Some(need(LlmTensor::FfnGate, "weight", bid)?);
+                 layer.ffn_down = Some(need(LlmTensor::FfnDown, "weight", bid)?);
+                 layer.ffn_up = Some(need(LlmTensor::FfnUp, "weight", bid)?);
+@@ -4689,12 +4701,13 @@ impl LlamaModel {
+             | crate::arch::LlmArch::Qwen35
+             | crate::arch::LlmArch::Qwen35moe
+             | crate::arch::LlmArch::Step35
++            | crate::arch::LlmArch::Ernie45
+             | crate::arch::LlmArch::Ernie45Moe => {}
+             _ => {
+                 return Err(std::io::Error::new(
+                     std::io::ErrorKind::InvalidData,
+                     format!(
+-                        "from_gguf: unsupported architecture '{}' (implemented: LLAMA, Qwen, Qwen2, Gptneox, Gpt2, Falcon, Bloom, Mpt, Phi2, Stablelm, Gemma2, Cohere2, Qwen3, Qwen3moe, Lfm2moe, Qwen35, Qwen35moe, Step35, Ernie45moe, Olmo2, Glm4, Exaone, Gemma3, Gemma4, Phi3, Gemma, Smollm3, Arcee, Openelm, Granite; extend from_loader per-arch first)",
++                        "from_gguf: unsupported architecture '{}' (implemented: LLAMA, Qwen, Qwen2, Gptneox, Gpt2, Falcon, Bloom, Mpt, Phi2, Stablelm, Gemma2, Cohere2, Qwen3, Qwen3moe, Lfm2moe, Qwen35, Qwen35moe, Step35, Ernie45, Ernie45moe, Olmo2, Glm4, Exaone, Gemma3, Gemma4, Phi3, Gemma, Smollm3, Arcee, Openelm, Granite; extend from_loader per-arch first)",
+                         loader.arch_name
+                     ),
+                 ));
+diff --git a/src/models/part4.rs b/src/models/part4.rs
+index c9ea2d2..d044d81 100644
+--- a/src/models/part4.rs
++++ b/src/models/part4.rs
+@@ -304,7 +304,9 @@ pub fn build_dream_graph(
+     super::build_out_ids_gather(ctx, logits, n_tokens, n_outputs)
+ }
+ 
+-// Ernie4-5: src/models/ernie4-5.cpp - RMS, SiLU
++// Ernie4-5 (dense): src/models/ernie4-5.cpp — faithful port. The forward
++// (and the KV runner variant `build_ernie45_graph_kv`) lives next to
++// ernie45moe_forward below; this keeps the original dispatch signature.
+ pub fn build_ernie45_graph(
+     ctx: &mut GgmlContextState,
+     model: &LlamaModel,
+@@ -312,7 +314,8 @@ pub fn build_ernie45_graph(
+     n_outputs: i64,
+     n_vocab: i64,
+ ) -> i64 {
+-    let logits = standard_rms_transformer(ctx, model, n_tokens, n_vocab);
++    let (logits, _stores, _caches) =
++        ernie45_forward(ctx, model, n_tokens, n_tokens, n_tokens, n_vocab, false);
+     super::build_out_ids_gather(ctx, logits, n_tokens, n_outputs)
+ }
+ 
+@@ -5685,10 +5688,235 @@ pub fn build_step35_graph_kv(
+     (logits, embd, stores, caches)
+ }
+ 
++/// Ernie4-5 (dense) forward — faithful port of
++/// llama.cpp/src/models/ernie4-5.cpp:76-163 (the DENSE graph struct;
++/// hparams and tensor loading live in the same shared file, mirrored in
++/// model.rs's from_loader hparams block + load_ernie45_weights).
++///
++/// Per layer (:95-149): attn_norm RMS (:100) -> QKV via build_qkv
++/// (:105-106 — applies attn_q_norm/attn_k_norm only when loaded; the
++/// ernie4-5 loader never creates them, so the port gates on slot presence,
++/// same as step35/ernie45moe) -> RoPE on Q+K with n_rot (:108-112) ->
++/// attention with kq_scale = 1/sqrt(n_embd_head) (:118-120), single
++/// "kq_mask" input (no SWA, :91) -> wo -> residual (:127) -> ffn_norm RMS
++/// (:132) -> dense SiLU FFN, ALWAYS (:135-139 — no MoE branch in this
++/// graph struct) -> residual (:142). The last-layer get_rows (:122-126)
++/// is applied by the builder/runner output subsetting, same as the other
++/// ported forwards.
++///
++/// Upstream asserts n_embd_head_v == n_embd_head_k == n_rot (:78-81) —
++/// fails loudly here.
++fn ernie45_forward(
++    ctx: &mut GgmlContextState,
++    model: &LlamaModel,
++    n_tokens: i64,
++    n_kv: i64,
++    n_ctx: i64,
++    n_vocab: i64,
++    with_cache: bool,
++) -> (i64, Vec<i64>, Vec<(i64, i64)>) {
++    let hp = &model.hparams;
++    let a = extract_hp(hp);
++
++    let n_embd = a.n_embd;
++    let n_layer = hp.n_layer() as usize;
++
++    let inp_l = ctx.new_tensor_2d(GgmlType::F32, n_embd, n_tokens);
++    ctx.set_name(inp_l, "inp_embd");
++    let inp_pos = ctx.new_tensor_1d(GgmlType::I32, n_tokens);
++    ctx.set_name(inp_pos, "inp_pos");
++    let kv_idxs = ctx.new_tensor_1d(GgmlType::I64, n_tokens);
++    ctx.set_name(kv_idxs, "kv_idxs");
++
++    let mut stores: Vec<i64> = Vec::new();
++    let mut caches: Vec<(i64, i64)> = Vec::new();
++    let mut current = inp_l;
++
++    for il in 0..n_layer {
++        let layer = model.layers.get(il);
++        let inp_sa = current;
++
++        // attn_norm (ernie4-5.cpp:100).
++        let cur = ctx.rms_norm(current, a.norm_eps);
++        let cur = super::bind_norm(ctx, layer.and_then(|l| l.attn_norm.as_ref()), cur);
++
++        let n_head = hp.n_head(il as u32) as i64;
++        let n_head_kv = hp.n_head_kv(il as u32) as i64;
++        let n_embd_head_k = hp.n_embd_head_k(il as u32) as i64;
++        let n_embd_head_v = hp.n_embd_head_v(il as u32) as i64;
++        let n_rot_l = hp.n_rot(il as u32) as i32;
++        // ernie4-5.cpp:78-81.
++        assert_eq!(
++            n_embd_head_k, n_embd_head_v,
++            "ernie45: n_embd_head_k != n_embd_head_v (ernie4-5.cpp:80)"
++        );
++        assert_eq!(
++            n_embd_head_v, n_rot_l as i64,
++            "ernie45: n_embd_head != n_rot (ernie4-5.cpp:81) — partial \
++             rotary is not supported by this arch"
++        );
++        let n_embd_head = n_embd_head_v;
++        let kv_dim = n_embd_head * n_head_kv;
++
++        // Q/K/V projections + 3D reshape + optional per-head Q/K norms
++        // (build_qkv applies them when present; the ernie4-5 loader never
++        // creates them — gate on slot presence).
++        let wq = super::bind_weight(
++            ctx,
++            layer.and_then(|l| l.wq.as_ref()),
++            n_embd,
++            n_embd_head * n_head,
++        );
++        let qcur = ctx.mul_mat(wq, cur);
++        let qcur = ctx.reshape_3d(qcur, n_embd_head, n_head, n_tokens);
++        let qcur = if layer.and_then(|l| l.attn_q_norm.as_ref()).is_some() {
++            let q = ctx.rms_norm(qcur, a.norm_eps);
++            super::bind_norm(ctx, layer.and_then(|l| l.attn_q_norm.as_ref()), q)
++        } else {
++            qcur
++        };
++
++        let wk = super::bind_weight(ctx, layer.and_then(|l| l.wk.as_ref()), n_embd, kv_dim);
++        let kcur = ctx.mul_mat(wk, cur);
++        let kcur = ctx.reshape_3d(kcur, n_embd_head, n_head_kv, n_tokens);
++        let kcur = if layer.and_then(|l| l.attn_k_norm.as_ref()).is_some() {
++            let k = ctx.rms_norm(kcur, a.norm_eps);
++            super::bind_norm(ctx, layer.and_then(|l| l.attn_k_norm.as_ref()), k)
++        } else {
++            kcur
++        };
++
++        let wv = super::bind_weight(ctx, layer.and_then(|l| l.wv.as_ref()), n_embd, kv_dim);
++        let vcur = ctx.mul_mat(wv, cur);
++
++        // RoPE on Q+K, full rotary (ernie4-5.cpp:108-112).
++        let q_rope = ctx.rope(
++            qcur,
++            inp_pos,
++            n_rot_l,
++            a.rope_type,
++            a.n_ctx_orig,
++            a.freq_base,
++            a.freq_scale,
++            a.ext_factor,
++            a.attn_factor,
++            a.beta_fast,
++            a.beta_slow,
++        );
++        let k_rope = ctx.rope(
++            kcur,
++            inp_pos,
++            n_rot_l,
++            a.rope_type,
++            a.n_ctx_orig,
++            a.freq_base,
++            a.freq_scale,
++            a.ext_factor,
++            a.attn_factor,
++            a.beta_fast,
++            a.beta_slow,
++        );
++
++        // kq_scale (ernie4-5.cpp:120): 1/sqrt(n_embd_head).
++        let kq_scale = 1.0 / (n_embd_head as f32).sqrt();
++
++        let sub_out = if with_cache {
++            let cache_k = ctx.new_tensor_2d(GgmlType::F32, kv_dim, n_ctx);
++            ctx.set_name(cache_k, &format!("cache_k_{}", il));
++            let cache_v = ctx.new_tensor_2d(GgmlType::F32, kv_dim, n_ctx);
++            ctx.set_name(cache_v, &format!("cache_v_{}", il));
++            let (attn_out, store_k, store_v) = super::build_attention_core_kv(
++                ctx,
++                q_rope,
++                k_rope,
++                vcur,
++                cache_k,
++                cache_v,
++                kv_idxs,
++                n_kv,
++                kq_scale,
++                n_embd_head,
++                n_head,
++                n_head_kv,
++                n_tokens,
++                model,
++                il,
++                None,
++                "kq_mask",
++            );
++            stores.push(store_k);
++            stores.push(store_v);
++            caches.push((cache_k, cache_v));
++            attn_out
++        } else {
++            super::build_attention_core(
++                ctx,
++                q_rope,
++                k_rope,
++                vcur,
++                kq_scale,
++                n_embd_head,
++                n_head,
++                n_head_kv,
++                n_tokens,
++                model,
++                il,
++            )
++        };
++
++        // Residual (ernie4-5.cpp:127) + ffn_norm (:132) + dense SiLU FFN,
++        // ALWAYS (:135-139 — this graph struct has no MoE branch).
++        let ffn_inp = ctx.add(sub_out, inp_sa);
++        let cur = ctx.rms_norm(ffn_inp, a.norm_eps);
++        let cur = super::bind_norm(ctx, layer.and_then(|l| l.ffn_norm.as_ref()), cur);
++        let n_ff = hp.n_ff(il as u32) as i64;
++        let gate_w = super::bind_weight(ctx, layer.and_then(|l| l.ffn_gate.as_ref()), n_embd, n_ff);
++        let up_w = super::bind_weight(ctx, layer.and_then(|l| l.ffn_up.as_ref()), n_embd, n_ff);
++        let down_w = super::bind_weight(ctx, layer.and_then(|l| l.ffn_down.as_ref()), n_ff, n_embd);
++        let g = ctx.mul_mat(gate_w, cur);
++        let u = ctx.mul_mat(up_w, cur);
++        let g = ctx.silu(g);
++        let f = ctx.mul(g, u);
++        let ffn = ctx.mul_mat(down_w, f);
++        current = ctx.add(ffn_inp, ffn);
++    }
++
++    // Output norm + lm_head (ernie4-5.cpp:152-161).
++    let output_norm = ctx.rms_norm(current, a.norm_eps);
++    let output_norm = super::bind_norm(ctx, model.output_norm.as_ref(), output_norm);
++    ctx.set_name(output_norm, "result_norm");
++    let output_w = super::bind_lm_head(ctx, model, n_embd, n_vocab);
++    let logits = ctx.mul_mat(output_w, output_norm);
++    ctx.set_name(logits, "result_output");
++
++    (logits, stores, caches)
++}
++
++/// KV runner variant of `build_ernie45_graph` — returns (logits, embd,
++/// stores, caches) like the other *_graph_kv builders. Single "kq_mask"
++/// input (no SWA, ernie4-5.cpp:91).
++pub fn build_ernie45_graph_kv(
++    ctx: &mut GgmlContextState,
++    model: &LlamaModel,
++    n_tokens: i64,
++    n_kv: i64,
++    n_ctx: i64,
++    n_vocab: i64,
++) -> (i64, i64, Vec<i64>, Vec<(i64, i64)>) {
++    let (logits, stores, caches) =
++        ernie45_forward(ctx, model, n_tokens, n_kv, n_ctx, n_vocab, true);
++    let embd = ctx
++        .tensors
++        .iter()
++        .position(|t| t.name == "result_norm")
++        .unwrap_or(0) as i64;
++    (logits, embd, stores, caches)
++}
++
+ /// Ernie4.5-MoE forward — faithful port of
+ /// llama.cpp/src/models/ernie4-5-moe.cpp:7-133 (the graph; hparams and
+ /// tensor loading live in the SHARED ernie4-5.cpp loader, mirrored in
+-/// model.rs's from_loader hparams block + load_ernie45moe_weights).
++/// model.rs's from_loader hparams block + load_ernie45_weights).
+ ///
+ /// Per layer (:27-118): attn_norm RMS (:31) -> QKV via build_qkv (:37 —
+ /// upstream applies attn_q_norm/attn_k_norm only when loaded; the ernie4-5

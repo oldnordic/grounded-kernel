@@ -1,0 +1,463 @@
+diff --git a/benches/inference.rs b/benches/inference.rs
+index c8cb015..e473ac6 100644
+--- a/benches/inference.rs
++++ b/benches/inference.rs
+@@ -78,7 +78,7 @@ fn run_prefill(model: &LlamaModel, prompt_len: usize, n_ubatch: usize) {
+     let prompt = make_prompt(model, prompt_len);
+     let seq_ids = vec![0; prompt_len];
+     let mut kv_data: Vec<KvSlot> = vec![KvSlot::default(); n_layer];
+-    let mut conv_data: Vec<Vec<u8>> = Vec::new();
++    let mut conv_data: Vec<llama_rs::runner::RecurrentSlot> = Vec::new();
+     let mut weight_store: Vec<WeightSlot> = Vec::new();
+     let mut smpl = fresh_sampler(model);
+ 
+@@ -116,7 +116,7 @@ fn run_multi_sequence_prefill(model: &LlamaModel, seq_len: usize, n_seqs: usize)
+     let prompt = make_prompt(model, n_tokens);
+     let seq_ids: Vec<i32> = (0..n_tokens).map(|i| (i / seq_len) as i32).collect();
+     let mut kv_data: Vec<KvSlot> = vec![KvSlot::default(); n_layer];
+-    let mut conv_data: Vec<Vec<u8>> = Vec::new();
++    let mut conv_data: Vec<llama_rs::runner::RecurrentSlot> = Vec::new();
+     let mut weight_store: Vec<WeightSlot> = Vec::new();
+     let mut smpl = fresh_sampler(model);
+ 
+@@ -148,7 +148,7 @@ fn run_multi_sequence_prefill(model: &LlamaModel, seq_len: usize, n_seqs: usize)
+ /// State carried from the prefill setup into the decode routine.
+ struct DecodeState {
+     kv_data: Vec<KvSlot>,
+-    conv_data: Vec<Vec<u8>>,
++    conv_data: Vec<llama_rs::runner::RecurrentSlot>,
+     weight_store: Vec<WeightSlot>,
+     smpl: SamplerChain,
+     token: LlamaToken,
+@@ -162,7 +162,7 @@ fn setup_decode(model: &LlamaModel, prompt_len: usize) -> DecodeState {
+     let prompt = make_prompt(model, prompt_len);
+     let prompt_seq_ids = vec![0; prompt_len];
+     let mut kv_data: Vec<KvSlot> = vec![KvSlot::default(); n_layer];
+-    let mut conv_data: Vec<Vec<u8>> = Vec::new();
++    let mut conv_data: Vec<llama_rs::runner::RecurrentSlot> = Vec::new();
+     let mut weight_store: Vec<WeightSlot> = Vec::new();
+     let mut smpl = fresh_sampler(model);
+ 
+diff --git a/examples/graph_replay_check.rs b/examples/graph_replay_check.rs
+index c157cb0..4937e47 100644
+--- a/examples/graph_replay_check.rs
++++ b/examples/graph_replay_check.rs
+@@ -66,7 +66,7 @@ fn main() {
+     let prompt_seq_ids = vec![0; prompt_len];
+ 
+     let mut kv_data: Vec<KvSlot> = vec![KvSlot::default(); n_layer];
+-    let mut conv_data: Vec<Vec<u8>> = Vec::new();
++    let mut conv_data: Vec<llama_rs::runner::RecurrentSlot> = Vec::new();
+     let mut weight_store: Vec<WeightSlot> = Vec::new();
+ 
+     let mut params = SamplingParams::default();
+diff --git a/src/backend.rs b/src/backend.rs
+index 21b4861..2abcda5 100644
+--- a/src/backend.rs
++++ b/src/backend.rs
+@@ -30,6 +30,13 @@ pub enum BufferUsage {
+     /// Persistent KV-cache buffer carried across decode steps. Device data is
+     /// authoritative; source uploads must not overwrite it with stale host data.
+     KvCache,
++    /// Persistent recurrent-state buffer (qwen35 conv/ssm state, mamba, rwkv,
++    /// lfm2) carried across decode steps by the runner.  Same residency
++    /// contract as `KvCache`: once attached, the device copy is authoritative
++    /// and the host `.data` mirror is only refreshed when a host consumer
++    /// exists (CPU-executed store flagged `CpuComputed`), never by the
++    /// per-step writeback harvest.
++    RecurrentState,
+ }
+ 
+ impl Default for BufferUsage {
+@@ -388,17 +395,21 @@ impl Backend for CpuBackend {
+             if let Some(t) = ctx.get_tensor_mut(node_idx) {
+                 t.flags |= crate::ggml::GgmlTensorFlag::CpuComputed as i32;
+             }
+-            // A CPU-executed SetRows writes only host memory, but its
+-            // destination is a VIEW of a cache leaf that may own a persistent
+-            // device buffer (`BufferUsage::KvCache`).  Flag the cache base
++            // A CPU-executed SetRows/Cpy writes only host memory, but its
++            // destination is a VIEW of a cache/state leaf that may own a
++            // persistent device buffer (`BufferUsage::KvCache` /
++            // `BufferUsage::RecurrentState`).  Flag the leaf base
+             // host-authoritative as well: the HIP upload path otherwise skips
+-            // KvCache buffers, and a later HIP split reading the cache on
+-            // device sees stale (all-zero) rows — Gemma4's prefill schedules
+-            // the V-store on CPU while decode's V-transpose Cont runs on GPU,
+-            // which zeroed the V cache and produced garbage decode.
++            // persistent buffers, and a later HIP split reading the leaf on
++            // device sees stale rows — Gemma4's prefill schedules the V-store
++            // on CPU while decode's V-transpose Cont runs on GPU, which zeroed
++            // the V cache and produced garbage decode.  The Cpy arm is the
++            // same hazard for recurrent-state leaves (qwen35 conv/ssm stores,
++            // batch-3 Story 1): a CPU-scheduled state store must refresh the
++            // persistent device buffer from the host mirror on the next pass.
+             if matches!(
+                 ctx.get_tensor(node_idx),
+-                Some(t) if t.op == crate::ggml::GgmlOp::SetRows
++                Some(t) if t.op == crate::ggml::GgmlOp::SetRows || t.op == crate::ggml::GgmlOp::Cpy
+             ) {
+                 if let Some((base, _)) = crate::compute::resolve_view(ctx, node_idx) {
+                     if let Some(t) = ctx.get_tensor_mut(base) {
+diff --git a/src/backend_hip.rs b/src/backend_hip.rs
+index 94df962..9918564 100644
+--- a/src/backend_hip.rs
++++ b/src/backend_hip.rs
+@@ -6059,7 +6059,18 @@ impl HipBackend {
+                 if buffer.usage() == BufferUsage::Weights {
+                     continue;
+                 }
+-                if buffer.usage() == BufferUsage::KvCache {
++                if matches!(
++                    buffer.usage(),
++                    BufferUsage::KvCache | BufferUsage::RecurrentState
++                ) {
++                    // Persistent buffers (KV cache, recurrent state) are
++                    // device-authoritative: only a host-side write since the
++                    // last pass (flagged CpuComputed, e.g. a CPU-executed
++                    // store) justifies a mirror->device refresh.  In
++                    // particular the prefill->decode transition must NOT
++                    // reseed recurrent state from the host mirror — the
++                    // persistent buffer carries it across topology changes
++                    // (batch-3 Story 1).
+                     let should_upload =
+                         (td_mut.flags & (crate::ggml::GgmlTensorFlag::CpuComputed as i32)) != 0;
+                     if !should_upload {
+@@ -6919,6 +6930,13 @@ impl Backend for HipBackend {
+             });
+         if measurement_pending {
+             let mut measure_ctx = ctx.clone();
++            // The clone Arc-shares the runner's persistent recurrent-state
++            // buffers; the leg's cpy stores would advance the shared device
++            // state a second time before the real capture leg runs
++            // (batch-3 Story 1).  Detach them so the leg's updates land in
++            // clone-local buffers and are discarded, as the arena-resident
++            // state behaved before device residency.
++            crate::runner::detach_shared_recurrent_state_buffers(&mut measure_ctx);
+             {
+                 // RAII: clears PLAIN_MEASUREMENT_LEG on drop, so a panic in
+                 // the clone dispatch cannot leave graph mode disabled on
+@@ -7055,11 +7073,14 @@ impl Backend for HipBackend {
+                 // skipping the copies outright is byte-identical — batch-2
+                 // Story 3 report).  The base-name check matters: recurrent /
+                 // conv state leaves (conv_state_*, ssm_state_*, cache_lid_*)
+-                // are ALSO updated by SetRows/Cpy, but their state round-trips
+-                // through the host `.data` mirror every step (runner conv_data
+-                // harvest/swap-in; they have no persistent device buffer), so
+-                // their writebacks are genuinely load-bearing — skipping them
+-                // broke ornith/qwen35 coherence on the first gate run.  Other
++                // are ALSO updated by SetRows/Cpy, and before batch-3 Story 1
++                // their state round-tripped through the host `.data` mirror
++                // every step, so their writebacks were load-bearing
++                // (skipping them broke ornith/qwen35 coherence on the first
++                // batch-2 gate run — the prefill->decode transition reseeds
++                // from the mirror).  They are now excluded only when the leaf
++                // owns a persistent RecurrentState buffer — see
++                // `is_recurrent_state_view_copy` below.  Other
+                 // "unused_by_gpu" entries (e.g. the logits MulMat, read by the
+                 // host sampler) likewise keep their writeback.
+                 //
+@@ -7082,8 +7103,39 @@ impl Backend for HipBackend {
+                             })
+                         })
+                 });
+-                let should_exclude =
+-                    !env_forced && is_unused_by_gpu_only && (is_cache_active || is_kv_view_copy);
++                // Recurrent-state view copies (Cpy into a `conv_state_*` /
++                // `ssm_state_*` / mamba / rwkv / lfm2 leaf) whose sole reason
++                // is "unused_by_gpu" are dead weight once the leaf owns a
++                // persistent `RecurrentState` device buffer (batch-3 Story
++                // 1): the device copy is authoritative across steps AND
++                // across prefill->decode topology changes, so the per-step
++                // D2H harvest into the host mirror (52.69 MiB/step on
++                // qwen35-arch models) has no reader left.  The condition is
++                // the attached buffer's usage, not the leaf name: leaves
++                // without a persistent buffer (n-gpu-layers 0, or the first
++                // pass before the harvest allocates it) keep their writeback
++                // and the mirror round-trip works exactly as before.
++                //
++                // INVARIANT this exclusion relies on: a CPU-executed store
++                // into a state leaf must flag the leaf base CpuComputed
++                // (backend.rs flags SetRows/Cpy view bases), which the runner
++                // persists as `RecurrentSlot::host_dirty` and re-applies at
++                // swap-in, so the next pass refreshes the device buffer from
++                // the mirror before any GPU reader.  needs_host writebacks
++                // (a real host consumer exists) are never excluded.
++                let is_recurrent_state_view_copy = ctx.get_tensor(nidx).is_some_and(|t| {
++                    matches!(t.op, GgmlOp::SetRows | GgmlOp::Cpy)
++                        && crate::compute::resolve_view(ctx, nidx).is_some_and(|(base, _)| {
++                            ctx.get_tensor(base).is_some_and(|b| {
++                                b.buffer
++                                    .as_ref()
++                                    .is_some_and(|buf| buf.usage() == BufferUsage::RecurrentState)
++                            })
++                        })
++                });
++                let should_exclude = !env_forced
++                    && is_unused_by_gpu_only
++                    && (is_cache_active || is_kv_view_copy || is_recurrent_state_view_copy);
+                 if !should_exclude {
+                     d2h.push(nidx);
+                 }
+@@ -7159,6 +7211,7 @@ impl Backend for HipBackend {
+                                 .map_or(false, |b| {
+                                     b.usage() == BufferUsage::Weights
+                                         || b.usage() == BufferUsage::KvCache
++                                        || b.usage() == BufferUsage::RecurrentState
+                                 })
+                         });
+                         let is_weight_by_name = ctx.get_tensor(src).map_or(false, |t| {
+@@ -7328,6 +7381,7 @@ impl Backend for HipBackend {
+                                 && t.buffer.as_ref().map_or(false, |b| {
+                                     b.usage() != BufferUsage::Weights
+                                         && b.usage() != BufferUsage::KvCache
++                                        && b.usage() != BufferUsage::RecurrentState
+                                 })
+                         })
+                         .map(|(i, _)| i as i64)
+@@ -7520,16 +7574,18 @@ impl Backend for HipBackend {
+                             let pers = t.and_then(|t| t.buffer.as_ref()).map_or(false, |b| {
+                                 b.usage() == BufferUsage::Weights
+                                     || b.usage() == BufferUsage::KvCache
++                                    || b.usage() == BufferUsage::RecurrentState
+                             });
+-                            // Check if this tensor is a view into a KvCache tensor.
++                            // Check if this tensor is a view into a persistent
++                            // (KvCache or RecurrentState) tensor.
+                             let mut kv_view = false;
+                             if let Some(t) = t {
+                                 if t.view_src >= 0 {
+                                     if let Some(base) = ctx.get_tensor(t.view_src) {
+-                                        kv_view = base
+-                                            .buffer
+-                                            .as_ref()
+-                                            .map_or(false, |b| b.usage() == BufferUsage::KvCache);
++                                        kv_view = base.buffer.as_ref().map_or(false, |b| {
++                                            b.usage() == BufferUsage::KvCache
++                                                || b.usage() == BufferUsage::RecurrentState
++                                        });
+                                     }
+                                 }
+                             }
+diff --git a/src/main.rs b/src/main.rs
+index a9f400f..0f82f63 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -325,8 +325,9 @@ fn main() {
+     // state; mamba conv/SSM state): carried by leaf name (conv_state_{il},
+     // ssm_state_{il}, rwkv_r_{il}, rwkv_s_{il}, mamba_conv_{il},
+     // mamba_ssm_{il}, cache_lid_{il}) across steps, like the KV caches by
+-    // index.
+-    let mut conv_data: Vec<Vec<u8>> = Vec::new();
++    // index.  Each slot also carries an optional persistent device buffer
++    // (batch-3 Story 1) so the state stays device-resident across steps.
++    let mut conv_data: Vec<llama_rs::runner::RecurrentSlot> = Vec::new();
+ 
+     // Persistent weight buffers, swapped into each pass's fresh context by
+     // move instead of being memcpy'd per step — the zero-copy equivalent of
+diff --git a/src/runner.rs b/src/runner.rs
+index 56c4828..4f6144b 100644
+--- a/src/runner.rs
++++ b/src/runner.rs
+@@ -65,6 +65,105 @@ pub struct KvSlot {
+     pub v_host_dirty: bool,
+ }
+ 
++/// Persistent host + optional GPU recurrent-state storage carried across
++/// decode steps (qwen35 conv/ssm state, mamba, rwkv, lfm2 — the leaf-name
++/// prefixes carried by `decode_step_pass`).
++///
++/// The host mirror seeds the device buffer on the first GPU pass and covers
++/// CPU fallback; once `gpu` is attached, the device copy is authoritative
++/// (`BufferUsage::RecurrentState`) and the HIP backend skips the per-step D2H
++/// writeback into the mirror (batch-3 Story 1: the only in-run mirror readers
++/// were the first-pass zero seed and the prefill→decode transition reseed,
++/// both subsumed by the persistent buffer).
++#[derive(Default, Clone)]
++pub struct RecurrentSlot {
++    pub host: Vec<u8>,
++    pub gpu: Option<Arc<dyn BackendBuffer>>,
++    /// Same contract as `KvSlot::k_host_dirty`: a CPU-executed store into
++    /// this state leaf left the persistent device buffer stale.  Carried
++    /// across the per-step context rebuild so the next pass can re-flag the
++    /// fresh leaf tensor `CpuComputed`, making the HIP split upload path
++    /// refresh the device buffer from host before any GPU reader touches it.
++    pub host_dirty: bool,
++}
++
++/// Harvest helper: convert the device buffer a pass left on a recurrent-state
++/// leaf into the persistent buffer carried across passes.  The first GPU pass
++/// leaves an arena-owned view; carrying it would pin the whole arena chunk
++/// (and the pointer-matched release in `allocate_graph_buffers` would detach
++/// it at the next topology change), so the state is copied once into a
++/// dedicated buffer marked `BufferUsage::RecurrentState`.  Later passes
++/// already hold the persistent buffer on the leaf — it is carried through
++/// unchanged.
++#[cfg(feature = "hip")]
++fn recurrent_state_gpu_buffer(
++    taken: Option<Arc<dyn BackendBuffer>>,
++    nbytes: usize,
++) -> Option<Arc<dyn BackendBuffer>> {
++    let buf = taken?;
++    if buf.usage() == BufferUsage::RecurrentState && buf.size() >= nbytes {
++        return Some(buf);
++    }
++    let mut new = crate::backend_hip::allocate_device_buffer(nbytes);
++    unsafe {
++        use std::ffi::c_void;
++        // The copy must see this pass's state stores; this runs once per
++        // state leaf per run, so a full device sync is the cheap, correct
++        // ordering guarantee.
++        let err = hip_runtime_sys::hipDeviceSynchronize();
++        assert_eq!(
++            err,
++            hip_runtime_sys::hipError_t::hipSuccess,
++            "hipDeviceSynchronize before recurrent-state harvest copy failed"
++        );
++        let err = hip_runtime_sys::hipMemcpy(
++            new.base() as *mut c_void,
++            buf.base() as *const c_void,
++            nbytes,
++            hip_runtime_sys::hipMemcpyKind::hipMemcpyDeviceToDevice,
++        );
++        assert_eq!(
++            err,
++            hip_runtime_sys::hipError_t::hipSuccess,
++            "hipMemcpy D2D for recurrent-state harvest failed"
++        );
++    }
++    new.set_usage(BufferUsage::RecurrentState);
++    Some(Arc::from(new))
++}
++
++#[cfg(not(feature = "hip"))]
++fn recurrent_state_gpu_buffer(
++    _taken: Option<Arc<dyn BackendBuffer>>,
++    _nbytes: usize,
++) -> Option<Arc<dyn BackendBuffer>> {
++    None
++}
++
++/// Detach runner-carried `RecurrentState` device buffers from a CLONED
++/// context before re-dispatching the same graph on it.  Context clones share
++/// tensor buffers via `Arc`, so a second dispatch on the clone would apply
++/// the recurrent-state stores to the SHARED device buffer a second time —
++/// recurrent stores are not idempotent (unlike KV SetRows, which rewrite the
++/// same rows with the same values).  With the buffers detached, the clone's
++/// dispatch allocates fresh buffers seeded from the cloned host mirror and
++/// its state updates are discarded with the clone.  Used by the graph-mode
++/// rope-alias measurement leg and the divergence harness (batch-3 Story 1:
++/// the measurement leg double-advanced qwen35 state and corrupted decode
++/// from the first replay step).
++#[cfg(feature = "hip")]
++pub(crate) fn detach_shared_recurrent_state_buffers(ctx: &mut GgmlContextState) {
++    for t in ctx.tensors.iter_mut() {
++        let is_recurrent = t
++            .buffer
++            .as_ref()
++            .is_some_and(|b| b.usage() == BufferUsage::RecurrentState);
++        if is_recurrent {
++            t.buffer = None;
++        }
++    }
++}
++
+ // Per-thread scheduler that keeps the HIP device-buffer pool alive across
+ // decode steps. Creating a fresh scheduler every step would force a
+ // hipMalloc/hipFree for every per-step activation; reusing it lets the pool
+@@ -457,7 +556,7 @@ fn decode_step_pass(
+     row_bytes: usize,
+     n_embd: usize,
+     kv_data: &mut [KvSlot],
+-    conv_data: &mut Vec<Vec<u8>>,
++    conv_data: &mut Vec<RecurrentSlot>,
+     weight_store: &mut Vec<WeightSlot>,
+     probe_layer: Option<u32>,
+     need_logits: bool,
+@@ -1398,8 +1497,34 @@ fn decode_step_pass(
+         .map(|(i, _)| i as i64)
+         .collect();
+     for (k, &id) in conv_leaves.iter().enumerate() {
+-        if k < conv_data.len() && !conv_data[k].is_empty() {
+-            ctx.get_tensor_mut(id).unwrap().data = std::mem::take(&mut conv_data[k]);
++        if k < conv_data.len() {
++            if !conv_data[k].host.is_empty() {
++                ctx.get_tensor_mut(id).unwrap().data = std::mem::take(&mut conv_data[k].host);
++            }
++            #[cfg(feature = "hip")]
++            {
++                // Attach the persistent device-state buffer (allocated at the
++                // first GPU pass's harvest) so the state never round-trips
++                // through the host mirror.  Same n-gpu-layers guard as the KV
++                // swap-in above: with the graph fully CPU-resident the host
++                // mirror is the only state copy and no GPU buffer may be
++                // attached.
++                if crate::model::n_gpu_layers() > 0 && conv_data[k].gpu.is_some() {
++                    std::mem::swap(
++                        &mut ctx.get_tensor_mut(id).unwrap().buffer,
++                        &mut conv_data[k].gpu,
++                    );
++                }
++                // Re-apply the host-dirty flag persisted from the previous
++                // pass: a CPU-executed state store leaves the persistent
++                // device buffer stale, and the fresh per-step context drops
++                // the tensor flag that records it (same contract as
++                // KvSlot::k_host_dirty above).
++                if conv_data[k].host_dirty {
++                    ctx.get_tensor_mut(id).unwrap().flags |=
++                        crate::ggml::GgmlTensorFlag::CpuComputed as i32;
++                }
++            }
+         }
+     }
+ 
+@@ -1669,6 +1794,11 @@ fn decode_step_pass(
+         if std::env::var_os("LLAMA_RS_DEBUG_DIVERGENCE").is_some() {
+             let mut cpu_ctx = ctx.clone();
+             let mut gpu_ctx = ctx.clone();
++            // The clones Arc-share the runner's persistent recurrent-state
++            // buffers; the GPU leg's cpy stores would advance the shared
++            // device state before the real run (batch-3 Story 1).  The CPU
++            // leg writes only host memory and needs no detach.
++            detach_shared_recurrent_state_buffers(&mut gpu_ctx);
+ 
+             crate::compute::graph_compute(&mut cpu_ctx, &cgraph);
+ 
+@@ -1889,10 +2019,26 @@ fn decode_step_pass(
+     // Record the sequence IDs for the positions just written.
+     record_kv_seq_ids(kv_data, n_past, seq_ids);
+ 
+-    // Carry the conv-state buffers out for the next pass.
++    // Carry the conv/recurrent-state buffers out for the next pass.  The
++    // device buffer the pass left on each leaf becomes the persistent
++    // `RecurrentState` buffer (see recurrent_state_gpu_buffer); the host
++    // mirror is still harvested for CPU fallback and the host-dirty
++    // contract, but with a persistent buffer attached the HIP backend no
++    // longer refreshes it from the device every step.
+     *conv_data = conv_leaves
+         .iter()
+-        .map(|&id| std::mem::take(&mut ctx.get_tensor_mut(id).unwrap().data))
++        .map(|&id| {
++            let t_ = ctx.get_tensor_mut(id).unwrap();
++            let host_dirty = (t_.flags & (crate::ggml::GgmlTensorFlag::CpuComputed as i32)) != 0;
++            let nbytes = t_.nbytes();
++            let host = std::mem::take(&mut t_.data);
++            let gpu = recurrent_state_gpu_buffer(t_.buffer.take(), nbytes);
++            RecurrentSlot {
++                host,
++                gpu,
++                host_dirty,
++            }
++        })
+         .collect();
+ 
+     // Take the weight buffers back out for the next pass.
+@@ -1959,7 +2105,7 @@ pub fn decode_step(
+     row_bytes: usize,
+     n_embd: usize,
+     kv_data: &mut [KvSlot],
+-    conv_data: &mut Vec<Vec<u8>>,
++    conv_data: &mut Vec<RecurrentSlot>,
+     weight_store: &mut Vec<WeightSlot>,
+     smpl: &mut SamplerChain,
+     prompt_ids: &[LlamaToken],

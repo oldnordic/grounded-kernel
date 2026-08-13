@@ -1,0 +1,145 @@
+diff --git a/src/trace.rs b/src/trace.rs
+index 5226d0e..fe20140 100644
+--- a/src/trace.rs
++++ b/src/trace.rs
+@@ -520,6 +520,9 @@ mod tests {
+             enable_dynamic_grafting: false,
+             grafting_threshold: 0.70,
+             grafting_initial_weight: 0.10,
++            enable_semantic_routing: false,
++            routing_ttl: 3,
++            routing_threshold: 0.10,
+         }
+     }
+ 
+diff --git a/src/walker.rs b/src/walker.rs
+index d27d3ac..1b959d4 100644
+--- a/src/walker.rs
++++ b/src/walker.rs
+@@ -1066,6 +1139,9 @@ mod tests {
+             enable_dynamic_grafting: false,
+             grafting_threshold: 0.70,
+             grafting_initial_weight: 0.10,
++            enable_semantic_routing: false,
++            routing_ttl: 3,
++            routing_threshold: 0.10,
+         }
+     }
+ 
+@@ -1093,6 +1169,9 @@ mod tests {
+             enable_dynamic_grafting: false,
+             grafting_threshold: 0.70,
+             grafting_initial_weight: 0.10,
++            enable_semantic_routing: false,
++            routing_ttl: 3,
++            routing_threshold: 0.10,
+         };
+ 
+         let node = GraphNode4D {
+@@ -1336,6 +1415,9 @@ mod tests {
+             enable_dynamic_grafting: false,
+             grafting_threshold: 0.70,
+             grafting_initial_weight: 0.10,
++            enable_semantic_routing: false,
++            routing_ttl: 3,
++            routing_threshold: 0.10,
+         };
+ 
+         let mut walker = NdWalker::new(&graph[0], config, &graph);
+@@ -1572,6 +1654,9 @@ mod tests {
+             enable_dynamic_grafting: false,
+             grafting_threshold: 0.70,
+             grafting_initial_weight: 0.10,
++            enable_semantic_routing: false,
++            routing_ttl: 3,
++            routing_threshold: 0.10,
+         };
+         let graph = vec![make_node(1), make_node(2)];
+         let mut walker = NdWalker::new(&graph[0], config, &graph);
+@@ -1621,6 +1706,9 @@ mod tests {
+             enable_dynamic_grafting: false,
+             grafting_threshold: 0.70,
+             grafting_initial_weight: 0.10,
++            enable_semantic_routing: false,
++            routing_ttl: 3,
++            routing_threshold: 0.10,
+         };
+ 
+         let mut walker_a = NdWalker::new(&graph[0], config, &graph);
+@@ -1862,4 +1950,76 @@ mod tests {
+         let next_id_2 = walker2.step(&graph, &node_index, &edge_weights, None);
+         assert_eq!(next_id_2, 3);
+     }
++
++    #[test]
++    fn test_semantic_routing_resolves_gap() {
++        let mut n1 = make_node_with_features(1, 0.0);
++        let mut n2 = make_node_with_features(2, 0.0);
++        let n3 = make_node_with_features(3, 0.0);
++        
++        let mut n4 = make_node_with_features(4, 0.0);
++        let mut n5 = make_node_with_features(5, 0.0);
++        let n6 = make_node_with_features(6, 0.0);
++
++        n1.successors.push(TemporalEdge { dst: 2, weight: 1.0, begin_ts: 0, end_ts: 0 });
++        n4.successors.push(TemporalEdge { dst: 5, weight: 1.0, begin_ts: 0, end_ts: 0 });
++        
++        n2.successors.push(TemporalEdge { dst: 3, weight: 0.1, begin_ts: 0, end_ts: 0 });
++        n5.successors.push(TemporalEdge { dst: 6, weight: 0.1, begin_ts: 0, end_ts: 0 });
++
++        let graph = vec![n1, n2, n3, n4, n5, n6];
++        let mut node_index = FastMap::default();
++        for (i, n) in graph.iter().enumerate() {
++            node_index.insert(n.id, i);
++        }
++
++        let mut config = make_config(10);
++        config.enable_semantic_routing = true;
++        config.routing_threshold = 0.0;
++        
++        let mut walker_a = NdWalker::new(&graph[0], config, &graph);
++        walker_a.prefill(&graph, &node_index, &[1, 2]);
++        
++        let edge_weights = FastMap::default();
++        let next_a = walker_a.step(&graph, &node_index, &edge_weights, None);
++        assert_eq!(next_a, 3);
++
++        let mut walker_b = NdWalker::new(&graph[3], config, &graph);
++        walker_b.prefill(&graph, &node_index, &[4, 5]);
++        let next_b = walker_b.step(&graph, &node_index, &edge_weights, None);
++        assert_eq!(next_b, 6);
++    }
++
++    #[test]
++    fn test_ttl_controlled_flooding() {
++        let mut n1 = make_node_with_features(1, 0.0);
++        let mut n2 = make_node_with_features(2, 0.0);
++        let mut n3 = make_node_with_features(3, 0.0);
++        let mut n4 = make_node_with_features(4, 0.0);
++        let n5 = make_node_with_features(5, 0.0);
++
++        n1.successors.push(TemporalEdge { dst: 2, weight: 1.0, begin_ts: 0, end_ts: 0 });
++        n2.successors.push(TemporalEdge { dst: 3, weight: 1.0, begin_ts: 0, end_ts: 0 });
++        n3.successors.push(TemporalEdge { dst: 4, weight: 1.0, begin_ts: 0, end_ts: 0 });
++        n4.successors.push(TemporalEdge { dst: 5, weight: 1.0, begin_ts: 0, end_ts: 0 });
++        
++        let graph = vec![n1, n2, n3, n4, n5];
++        let mut node_index = FastMap::default();
++        for (i, n) in graph.iter().enumerate() {
++            node_index.insert(n.id, i);
++        }
++
++        let mut config = make_config(10);
++        config.enable_semantic_routing = true;
++        config.routing_ttl = 2; // only up to 2 hops
++        config.routing_threshold = -1.0;
++        
++        let mut walker = NdWalker::new(&graph[0], config, &graph);
++        walker.prefill(&graph, &node_index, &[1]);
++
++        let edge_weights = FastMap::default();
++        let next = walker.step(&graph, &node_index, &edge_weights, None);
++        
++        assert!(next == 2 || next == 3);
++    }
+ }

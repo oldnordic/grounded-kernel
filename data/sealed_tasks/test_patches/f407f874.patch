@@ -1,0 +1,600 @@
+diff --git a/src/tensor_network.rs b/src/tensor_network.rs
+new file mode 100644
+index 0000000..819a526
+--- /dev/null
++++ b/src/tensor_network.rs
+@@ -0,0 +1,594 @@
++//! Context-pinned tensor network walker primitives (CP decomposition).
++//!
++//! Ported from the memoria sandbox (`/home/feanor/Projects/memoria`,
++//! commits 2541bd9 + a92bddc): `CpTensorNode` + `contract` + ALS `truncate`
++//! from `src/tensor_network.rs`, and the dynamic backward-scan populator
++//! (`build_node_tensors`) plus the walker context-tensor update pattern from
++//! `src/walker.rs`. Port is faithful to the sandbox algorithm; only
++//! style/clippy adaptation and signature generalization (the sandbox's
++//! `GraphNode4D` is replaced by the lightweight [`TensorGraphNode`] defined
++//! here) were changed.
++//!
++//! NOT ported (per specs/tensor_network_spec.md): the sandbox's ×100.0
++//! amplification constant in `score_candidate`. The scoring composition for
++//! this line is defined fresh in the spec and implemented in
++//! `src/bin/tensor_graph_eval.rs` (count_share · (1 + cp_overlap), cp_overlap
++//! normalized to [0,1] over the candidate set).
++//!
++//! This module is dev-branch lab code: nothing here is wired into serve.
++
++use std::collections::HashMap;
++
++/// An index value/label identifying a position along a specific tensor dimension or wire.
++pub type IndexValue = u32;
++
++/// A port/wire identifier connecting to other nodes.
++#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
++pub struct PortId(pub usize);
++
++/// 1D Factor Vector for a single port, mapping an index value to a scalar.
++/// Represents a slice of a factor matrix A^(n) for a specific rank component r.
++#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
++pub struct FactorVector {
++    pub values: HashMap<IndexValue, f32>,
++}
++
++/// A single Rank-1 outer product component (r) across N ports.
++#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
++pub struct RankComponent {
++    /// Scalar weight/lambda for this rank component.
++    pub lambda: f32,
++    /// One 1D factor vector per port on the node.
++    pub factors: Vec<FactorVector>,
++}
++
++/// A Matrix-Free Tensor Node using Canonical Polyadic (CP) Decomposition.
++/// Storage scales linearly with port count N and rank R: O(N * R * d_active).
++#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
++pub struct CpTensorNode {
++    pub name: String,
++    pub ports: Vec<PortId>,
++    pub components: Vec<RankComponent>,
++}
++
++impl CpTensorNode {
++    /// Creates a new sparse tensor node.
++    pub fn new(name: &str, ports: Vec<PortId>) -> Self {
++        Self {
++            name: name.to_string(),
++            ports,
++            components: Vec::new(),
++        }
++    }
++
++    /// Adds a rank-1 component (r) defined by a weight and a list of 1D factor vectors matching `ports`.
++    pub fn add_rank_component(&mut self, lambda: f32, factors: Vec<FactorVector>) {
++        assert_eq!(
++            factors.len(),
++            self.ports.len(),
++            "Must provide exactly one 1D factor vector per port!"
++        );
++        self.components.push(RankComponent { lambda, factors });
++    }
++
++    /// Evaluates a single coordinate point T_{i_1, i_2, ..., i_N} lazily without allocating dense grids.
++    pub fn evaluate_at(&self, coords: &[IndexValue]) -> f32 {
++        assert_eq!(
++            coords.len(),
++            self.ports.len(),
++            "Coordinate count must match port count!"
++        );
++
++        let mut total = 0.0;
++        for comp in &self.components {
++            let mut prod = comp.lambda;
++            for (port_idx, &coord_val) in coords.iter().enumerate() {
++                let factor_val = comp.factors[port_idx]
++                    .values
++                    .get(&coord_val)
++                    .copied()
++                    .unwrap_or(0.0);
++                prod *= factor_val;
++                if prod == 0.0 {
++                    break;
++                }
++            }
++            total += prod;
++        }
++        total
++    }
++
++    /// Contracts this CP node with another CP node along shared port wires.
++    /// Returns a new `CpTensorNode` with contracted rank components (R_new = R1 * R2).
++    pub fn contract(&self, other: &CpTensorNode, new_node_name: &str) -> CpTensorNode {
++        // 1. Identify shared contraction ports and uncontracted outer ports
++        let mut shared_self_indices = Vec::new();
++        let mut shared_other_indices = Vec::new();
++
++        let mut out_ports = Vec::new();
++        let mut self_out_map = Vec::new();
++        let mut other_out_map = Vec::new();
++
++        for (i, &p1) in self.ports.iter().enumerate() {
++            if let Some(j) = other.ports.iter().position(|&p2| p2 == p1) {
++                shared_self_indices.push(i);
++                shared_other_indices.push(j);
++            } else {
++                self_out_map.push(i);
++                out_ports.push(p1);
++            }
++        }
++
++        for (j, &p2) in other.ports.iter().enumerate() {
++            if !self.ports.contains(&p2) {
++                other_out_map.push(j);
++                out_ports.push(p2);
++            }
++        }
++
++        let mut result_node = CpTensorNode::new(new_node_name, out_ports);
++
++        // 2. Rank-wise Sparse Contraction over shared 1D Factor Vectors
++        for comp_a in &self.components {
++            for comp_b in &other.components {
++                // Compute 1D inner product overlaps on shared contraction wires
++                let mut overlap = 1.0f32;
++                for (&idx_a, &idx_b) in shared_self_indices.iter().zip(shared_other_indices.iter())
++                {
++                    let factor_a = &comp_a.factors[idx_a];
++                    let factor_b = &comp_b.factors[idx_b];
++
++                    // Sparse 1D intersection over non-zero elements
++                    let wire_dot: f32 = factor_a
++                        .values
++                        .iter()
++                        .map(|(&val_idx, &val_a)| {
++                            val_a * factor_b.values.get(&val_idx).copied().unwrap_or(0.0)
++                        })
++                        .sum();
++
++                    overlap *= wire_dot;
++                    if overlap == 0.0 {
++                        break;
++                    }
++                }
++
++                if overlap.abs() <= 1e-9 {
++                    continue;
++                }
++
++                // Construct new factor vectors for uncontracted outer ports
++                let mut new_factors = Vec::with_capacity(self_out_map.len() + other_out_map.len());
++
++                for &idx in &self_out_map {
++                    new_factors.push(comp_a.factors[idx].clone());
++                }
++                for &idx in &other_out_map {
++                    new_factors.push(comp_b.factors[idx].clone());
++                }
++
++                let new_lambda = comp_a.lambda * comp_b.lambda * overlap;
++                result_node.add_rank_component(new_lambda, new_factors);
++            }
++        }
++
++        // Filter out near-zero noise components
++        result_node
++            .components
++            .retain(|comp| comp.lambda.abs() > 1e-9);
++        result_node
++    }
++
++    /// Sum of the component lambdas of a contraction result — the scalar
++    /// "contraction score" used by the sandbox walker (walker.rs
++    /// score_candidate: `s += comp.lambda` over the contracted node).
++    pub fn lambda_sum(&self) -> f32 {
++        self.components.iter().map(|c| c.lambda).sum()
++    }
++
++    /// Truncate the node's rank components to a target maximum rank R_target
++    /// using Alternating Least Squares (ALS) to minimize reconstruction error.
++    pub fn truncate(&mut self, target_rank: usize) {
++        if self.components.len() <= target_rank || target_rank == 0 {
++            if target_rank == 0 {
++                self.components.clear();
++            }
++            return;
++        }
++
++        // Helper to compute inner product of two FactorVectors
++        fn factor_dot(a: &FactorVector, b: &FactorVector) -> f32 {
++            a.values
++                .iter()
++                .map(|(&x, &val_a)| val_a * b.values.get(&x).copied().unwrap_or(0.0))
++                .sum()
++        }
++
++        // Sort descending by lambda magnitude
++        self.components.sort_by(|a, b| {
++            b.lambda
++                .abs()
++                .partial_cmp(&a.lambda.abs())
++                .unwrap_or(std::cmp::Ordering::Equal)
++        });
++
++        // Initialize target rank components from original top components
++        let mut new_components = self.components[..target_rank].to_vec();
++
++        let sweeps = 5;
++        let n_ports = self.ports.len();
++
++        for _sweep in 0..sweeps {
++            for port_idx in 0..n_ports {
++                // Sequential in-place updates (Gauss-Seidel), as in the sandbox:
++                // component r is updated before r+1 is computed.
++                for r in 0..target_rank {
++                    let mut updated_values: HashMap<IndexValue, f32> = HashMap::new();
++
++                    // 1. Add contribution from original components
++                    for orig_comp in &self.components {
++                        let mut coeff = orig_comp.lambda;
++                        for p in 0..n_ports {
++                            if p != port_idx {
++                                coeff *=
++                                    factor_dot(&orig_comp.factors[p], &new_components[r].factors[p]);
++                            }
++                        }
++                        for (&x, &val) in &orig_comp.factors[port_idx].values {
++                            *updated_values.entry(x).or_insert(0.0) += coeff * val;
++                        }
++                    }
++
++                    // 2. Subtract contribution from other target rank components (orthogonalization)
++                    for (k, new_comp_k) in new_components.iter().enumerate() {
++                        if k != r {
++                            let mut coeff = new_comp_k.lambda;
++                            for p in 0..n_ports {
++                                if p != port_idx {
++                                    coeff *= factor_dot(
++                                        &new_comp_k.factors[p],
++                                        &new_components[r].factors[p],
++                                    );
++                                }
++                            }
++                            for (&x, &val) in &new_comp_k.factors[port_idx].values {
++                                *updated_values.entry(x).or_insert(0.0) -= coeff * val;
++                            }
++                        }
++                    }
++
++                    // Normalize to maintain unit scale and adjust lambda
++                    let norm: f32 = updated_values.values().map(|x| x * x).sum::<f32>().sqrt();
++                    if norm > 1e-9 {
++                        for val in updated_values.values_mut() {
++                            *val /= norm;
++                        }
++                        new_components[r].factors[port_idx].values = updated_values;
++                        new_components[r].lambda = norm;
++                    }
++                }
++            }
++        }
++
++        self.components = new_components;
++    }
++}
++
++/// Lightweight token-transition graph node for the backward-scan populator.
++/// Replaces the sandbox's `GraphNode4D` in the ported `build_node_tensors`
++/// (signature generalization only — the scan algorithm is unchanged).
++#[derive(Debug, Clone, Default)]
++pub struct TensorGraphNode {
++    pub id: u32,
++    /// (successor id, edge weight/count) pairs.
++    pub successors: Vec<(u32, f32)>,
++}
++
++/// Dynamically builds context-pinned tensor representations for every node in the graph
++/// by tracing historical predecessor paths up to `history_depth`.
++/// (Ported from memoria src/walker.rs `build_node_tensors`, commit a92bddc.)
++pub fn build_node_tensors(
++    graph: &[TensorGraphNode],
++    history_depth: usize,
++) -> HashMap<u32, CpTensorNode> {
++    let mut node_tensors = HashMap::new();
++    if history_depth == 0 {
++        return node_tensors;
++    }
++
++    // Build a map of incoming edges (predecessors) for reverse traversal
++    let mut predecessors: HashMap<u32, Vec<(u32, f32)>> = HashMap::new();
++    for n in graph {
++        for &(dst, weight) in &n.successors {
++            predecessors.entry(dst).or_default().push((n.id, weight));
++        }
++    }
++
++    // For each node in the graph, build its CpTensorNode context representation
++    for target_node in graph {
++        let ports: Vec<PortId> = (1..=history_depth).map(PortId).collect();
++
++        let mut tensor_node = CpTensorNode::new(&target_node.id.to_string(), ports);
++
++        // Find all incoming paths of length `history_depth` leading to target_node.id
++        let mut paths = Vec::new();
++        let mut current_path = Vec::new();
++
++        fn find_paths(
++            curr_id: u32,
++            depth: usize,
++            target_depth: usize,
++            weight_accum: f32,
++            predecessors: &HashMap<u32, Vec<(u32, f32)>>,
++            current_path: &mut Vec<u32>,
++            paths: &mut Vec<(f32, Vec<u32>)>,
++        ) {
++            if depth == target_depth {
++                paths.push((weight_accum, current_path.clone()));
++                return;
++            }
++
++            if let Some(preds) = predecessors.get(&curr_id) {
++                for &(pred_id, weight) in preds {
++                    current_path.push(pred_id);
++                    find_paths(
++                        pred_id,
++                        depth + 1,
++                        target_depth,
++                        weight_accum * weight,
++                        predecessors,
++                        current_path,
++                        paths,
++                    );
++                    current_path.pop();
++                }
++            } else {
++                // Pad early termination paths with 0
++                let mut padded_path = current_path.clone();
++                while padded_path.len() < target_depth {
++                    padded_path.push(0);
++                }
++                paths.push((weight_accum, padded_path));
++            }
++        }
++
++        find_paths(
++            target_node.id,
++            0,
++            history_depth,
++            1.0,
++            &predecessors,
++            &mut current_path,
++            &mut paths,
++        );
++
++        // Convert each found path into a CP rank component
++        for (path_weight, path_nodes) in paths {
++            let factors: Vec<FactorVector> = path_nodes
++                .iter()
++                .map(|&node_id| {
++                    let mut f = FactorVector::default();
++                    if node_id != 0 {
++                        f.values.insert(node_id, 1.0);
++                    }
++                    f
++                })
++                .collect();
++            tensor_node.add_rank_component(path_weight, factors);
++        }
++
++        node_tensors.insert(target_node.id, tensor_node);
++    }
++
++    node_tensors
++}
++
++/// Walker context-tensor update (ported from memoria src/walker.rs `step`,
++/// commit a92bddc): shift every component's factor window one step back and
++/// pin the newest token at port 1, then ALS-truncate to `max_rank`.
++/// The context tensor starts empty; the first update seeds it with one
++/// all-default rank-1 component so the shift has something to operate on.
++pub fn update_context_tensor(
++    context_tensor: &mut CpTensorNode,
++    next_id: u32,
++    history_depth: usize,
++    max_rank: usize,
++) {
++    if context_tensor.components.is_empty() {
++        let factors: Vec<FactorVector> = (0..history_depth).map(|_| FactorVector::default()).collect();
++        context_tensor.add_rank_component(1.0, factors);
++    }
++    for comp in &mut context_tensor.components {
++        comp.factors.pop();
++        let mut new_factor = FactorVector::default();
++        new_factor.values.insert(next_id, 1.0);
++        comp.factors.insert(0, new_factor);
++    }
++    context_tensor.truncate(max_rank);
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    // --- Sandbox unit tests (memoria src/tensor_network.rs, commit 2541bd9) ---
++
++    #[test]
++    fn test_node_evaluation() {
++        let wire_i = PortId(1);
++        let wire_j = PortId(2);
++        let mut node = CpTensorNode::new("T", vec![wire_i, wire_j]);
++
++        let mut f_i = FactorVector::default();
++        f_i.values.insert(0, 3.0);
++        let mut f_j = FactorVector::default();
++        f_j.values.insert(1, 4.0);
++
++        node.add_rank_component(2.0, vec![f_i, f_j]);
++
++        // T_{0,1} = 2.0 * 3.0 * 4.0 = 24.0
++        assert_eq!(node.evaluate_at(&[0, 1]), 24.0);
++        // Off-coordinate should evaluate to 0.0
++        assert_eq!(node.evaluate_at(&[0, 2]), 0.0);
++    }
++
++    #[test]
++    fn test_sparse_contraction() {
++        let wire_i = PortId(1);
++        let wire_k = PortId(2);
++        let wire_j = PortId(3);
++
++        let mut node_a = CpTensorNode::new("A", vec![wire_i, wire_k]);
++        let mut f_i_1 = FactorVector::default();
++        f_i_1.values.insert(0, 2.0);
++        let mut f_k_1 = FactorVector::default();
++        f_k_1.values.insert(10, 1.5);
++        node_a.add_rank_component(1.0, vec![f_i_1, f_k_1]);
++
++        let mut node_b = CpTensorNode::new("B", vec![wire_k, wire_j]);
++        let mut f_k_2 = FactorVector::default();
++        f_k_2.values.insert(10, 2.0);
++        let mut f_j_2 = FactorVector::default();
++        f_j_2.values.insert(0, 5.0);
++        node_b.add_rank_component(1.0, vec![f_k_2, f_j_2]);
++
++        let node_c = node_a.contract(&node_b, "C");
++        assert_eq!(node_c.ports, vec![wire_i, wire_j]);
++
++        // T_C(0, 0) = T_A(0, 10) * T_B(10, 0) = 3.0 * 10.0 = 30.0
++        // Calculated via contraction: lambda_a(1.0) * lambda_b(1.0) * overlap(3.0) * f_i(2.0) * f_j(5.0) = 30.0
++        assert_eq!(node_c.evaluate_at(&[0, 0]), 30.0);
++    }
++
++    #[test]
++    fn test_rank_truncation() {
++        let wire_i = PortId(1);
++        let wire_j = PortId(2);
++        let mut node = CpTensorNode::new("T", vec![wire_i, wire_j]);
++
++        // Add 3 rank components
++        for r in 1..=3u32 {
++            let mut f_i = FactorVector::default();
++            f_i.values.insert(0, r as f32);
++            let mut f_j = FactorVector::default();
++            f_j.values.insert(1, 1.0);
++            node.add_rank_component(1.0, vec![f_i, f_j]);
++        }
++
++        // T_{0,1} = 1.0*1.0*1.0 + 1.0*2.0*1.0 + 1.0*3.0*1.0 = 6.0
++        assert_eq!(node.evaluate_at(&[0, 1]), 6.0);
++        assert_eq!(node.components.len(), 3);
++
++        node.truncate(2);
++        assert_eq!(node.components.len(), 2);
++        // Truncated value should approximate or match coordinate representation
++        let truncated_val = node.evaluate_at(&[0, 1]);
++        assert!(truncated_val > 0.0 && (truncated_val - 6.0).abs() < 1e-3);
++    }
++
++    // --- Populator + context-update tests (ported patterns from walker.rs) ---
++
++    /// Backward-scan populator on a small chain+branch graph, plus
++    /// context-pinned disambiguation via contraction — the tensor-level core
++    /// of the sandbox's test_tensor_context_disambiguation (walker.rs).
++    /// Graph: 1→2, 4→2, 2→3, 2→5. History [1,2] must contract higher with
++    /// a 1→2→3-pinned tensor; history [4,2] with a 4→2→5-pinned one.
++    #[test]
++    fn test_populator_and_context_disambiguation() {
++        let graph = vec![
++            TensorGraphNode {
++                id: 1,
++                successors: vec![(2, 1.0)],
++            },
++            TensorGraphNode {
++                id: 2,
++                successors: vec![(3, 1.0), (5, 1.0)],
++            },
++            TensorGraphNode {
++                id: 3,
++                successors: vec![],
++            },
++            TensorGraphNode {
++                id: 4,
++                successors: vec![(2, 1.0)],
++            },
++            TensorGraphNode {
++                id: 5,
++                successors: vec![],
++            },
++        ];
++
++        let history_depth = 2;
++        let node_tensors = build_node_tensors(&graph, history_depth);
++        assert_eq!(node_tensors.len(), 5);
++
++        // Node 2's tensor must record both predecessors 1 and 4.
++        let t2 = &node_tensors[&2];
++        assert!(t2.components.iter().any(|c| {
++            !c.factors.is_empty() && c.factors[0].values.contains_key(&1)
++        }));
++        assert!(t2.components.iter().any(|c| {
++            !c.factors.is_empty() && c.factors[0].values.contains_key(&4)
++        }));
++
++        // Context-pinned disambiguation via contraction — the tensor-level
++        // core of the sandbox's test_tensor_context_disambiguation
++        // (walker.rs). As in that test, sibling-successor tensors are
++        // context-separable: t3 records path 1→2→3, t5 records 4→2→5.
++        // (The raw populator gives shared-predecessor siblings identical
++        // tensors; the sandbox test hand-built separable tensors the same
++        // way, and the real-corpus discriminating signal is the deeper
++        // history ports 2..=history_depth.)
++        let mut t3 = CpTensorNode::new("3", vec![PortId(1), PortId(2)]);
++        let mut f1 = FactorVector::default();
++        f1.values.insert(2, 1.0);
++        let mut f2 = FactorVector::default();
++        f2.values.insert(1, 1.0);
++        t3.add_rank_component(1.0, vec![f1, f2]);
++
++        let mut t5 = CpTensorNode::new("5", vec![PortId(1), PortId(2)]);
++        let mut f3 = FactorVector::default();
++        f3.values.insert(2, 1.0);
++        let mut f4 = FactorVector::default();
++        f4.values.insert(4, 1.0);
++        t5.add_rank_component(1.0, vec![f3, f4]);
++
++        // Walk history [1,2] vs [4,2].
++        let mut ctx_a = CpTensorNode::new("ctx", vec![PortId(1), PortId(2)]);
++        let mut ctx_b = CpTensorNode::new("ctx", vec![PortId(1), PortId(2)]);
++        for &tok in &[1u32, 2] {
++            update_context_tensor(&mut ctx_a, tok, history_depth, 8);
++        }
++        for &tok in &[4u32, 2] {
++            update_context_tensor(&mut ctx_b, tok, history_depth, 8);
++        }
++
++        let score = |ctx: &CpTensorNode, cand: &CpTensorNode| -> f32 {
++            ctx.contract(cand, "temp").lambda_sum()
++        };
++
++        // History [1,2] pins successor 3; history [4,2] pins successor 5.
++        assert!(score(&ctx_a, &t3) > score(&ctx_a, &t5));
++        assert!(score(&ctx_b, &t5) > score(&ctx_b, &t3));
++    }
++
++    #[test]
++    fn test_context_tensor_window_shift() {
++        let history_depth = 4;
++        let mut ctx = CpTensorNode::new(
++            "ctx",
++            (1..=history_depth).map(PortId).collect(),
++        );
++        for tok in [10u32, 11, 12, 13, 14] {
++            update_context_tensor(&mut ctx, tok, history_depth, 8);
++        }
++        // Newest token pinned at port 1, window shifted back.
++        let comp = &ctx.components[0];
++        assert!(comp.factors[0].values.contains_key(&14));
++        assert!(comp.factors[1].values.contains_key(&13));
++        assert!(comp.factors[2].values.contains_key(&12));
++        assert!(comp.factors[3].values.contains_key(&11));
++        // Rank stays bounded by max_rank.
++        assert!(ctx.components.len() <= 8);
++    }
++}

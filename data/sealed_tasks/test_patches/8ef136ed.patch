@@ -1,0 +1,508 @@
+diff --git a/src/model.rs b/src/model.rs
+index fec19ce..4bcbfe1 100644
+--- a/src/model.rs
++++ b/src/model.rs
+@@ -12990,6 +12994,216 @@ mod tests {
+         let _ = std::fs::remove_file(&path);
+     }
+ 
++    // PaddleOCR loader fixture — paddleocr.cpp has NO load_arch_hparams /
++    // load_arch_tensors overrides: `struct llama_model_paddleocr : public
++    // llama_model_ernie4_5` (models.h:1708) inherits Ernie4.5's loaders
++    // verbatim, so the tensor set, bias flags, and rope_sections read are
++    // exactly the ernie4-5.cpp ones under the "paddleocr." KV prefix.
++    // Globals: tok_embd + output_norm required, output NOT_REQUIRED ->
++    // tie to tok_embd (ernie4-5.cpp:30-34). Per layer: attn_norm, qkv
++    // (fused-preferred, biases NOT_REQUIRED), wo + optional wo_b (:45 —
++    // the paddleocr graph passes wo_b, paddleocr.cpp:62; NOTE at :10 says
++    // "same with qwen2vl.cpp, but bias tensors are optional"), ffn_norm,
++    // dense SiLU trio. rope.dimension_sections is the 4-entry i32 array
++    // (ernie4-5.cpp:5).
++    fn build_paddleocr_loader(
++        with_wo_bias: bool,
++    ) -> (
++        crate::model_loader::ModelLoader,
++        std::path::PathBuf,
++        std::collections::HashMap<String, Vec<u8>>,
++    ) {
++        use crate::model_loader::{GgufContext, GgufKvPair, GgufType, GgufValue, TensorWeight};
++
++        let mut names: Vec<String> = ["token_embd.weight", "output_norm.weight", "output.weight"]
++            .iter()
++            .map(|s| s.to_string())
++            .collect();
++        for i in 0..2 {
++            for n in [
++                "attn_norm.weight",
++                "attn_q.weight",
++                "attn_k.weight",
++                "attn_v.weight",
++                "attn_output.weight",
++                "ffn_norm.weight",
++                "ffn_gate.weight",
++                "ffn_up.weight",
++                "ffn_down.weight",
++            ] {
++                names.push(format!("blk.{i}.{n}"));
++            }
++            if with_wo_bias {
++                names.push(format!("blk.{i}.attn_output.bias"));
++            }
++        }
++
++        let mut file_bytes: Vec<u8> = Vec::new();
++        let mut weights_map = std::collections::HashMap::new();
++        let mut expected: std::collections::HashMap<String, Vec<u8>> =
++            std::collections::HashMap::new();
++        let mut tag: u8 = 1;
++        for name in &names {
++            let offs = file_bytes.len() as u64;
++            let bytes = vec![tag; 4];
++            tag = tag.wrapping_add(1);
++            file_bytes.extend_from_slice(&bytes);
++            expected.insert(name.clone(), bytes);
++            let w = TensorWeight {
++                idx: 0,
++                offs,
++                name: name.clone(),
++                ne: vec![1],
++                ggml_type: GgmlType::F32,
++                n_bytes: 4,
++            };
++            weights_map.insert(name.clone(), w);
++        }
++
++        let mut path = std::env::temp_dir();
++        path.push(format!(
++            "llama_rs_paddleocr_{}_{}.bin",
++            std::process::id(),
++            tag
++        ));
++        std::fs::write(&path, &file_bytes).unwrap();
++
++        let kvs: Vec<(&str, GgufValue)> = vec![
++            ("paddleocr.block_count", GgufValue::U32(2)),
++            ("paddleocr.context_length", GgufValue::U32(256)),
++            ("paddleocr.embedding_length", GgufValue::U32(64)),
++            ("paddleocr.feed_forward_length", GgufValue::U32(256)),
++            ("paddleocr.attention.head_count", GgufValue::U32(4)),
++            ("paddleocr.attention.head_count_kv", GgufValue::U32(2)),
++            ("paddleocr.attention.key_length", GgufValue::U32(8)),
++            ("paddleocr.attention.value_length", GgufValue::U32(8)),
++            (
++                "paddleocr.attention.layer_norm_rms_epsilon",
++                GgufValue::F32(1e-6),
++            ),
++            ("paddleocr.rope.dimension_count", GgufValue::U32(8)),
++            ("paddleocr.rope.freq_base", GgufValue::F32(10000.0)),
++            (
++                "paddleocr.rope.dimension_sections",
++                GgufValue::Array(
++                    GgufType::I32,
++                    vec![
++                        crate::model_loader::GgufScalar::I32(24),
++                        crate::model_loader::GgufScalar::I32(20),
++                        crate::model_loader::GgufScalar::I32(20),
++                        crate::model_loader::GgufScalar::I32(0),
++                    ],
++                ),
++            ),
++        ];
++        let mut metadata = GgufContext::new();
++        for (i, (k, v)) in kvs.iter().enumerate() {
++            metadata.kv_index.insert(k.to_string(), i);
++            metadata.kv_pairs.push(GgufKvPair {
++                key: k.to_string(),
++                value: v.clone(),
++            });
++        }
++
++        let loader = crate::model_loader::ModelLoader {
++            metadata,
++            fver: crate::model_loader::FileVersion::V3,
++            ftype: crate::ggml::GgmlFtype::AllF32,
++            arch_name: "paddleocr".to_string(),
++            arch: LlmArch::Paddleocr,
++            llm_kv: crate::arch::LlmKvBuilder::new(LlmArch::Paddleocr),
++            weights_map,
++            kv_overrides: std::collections::HashMap::new(),
++            n_tensors: names.len() as i32,
++            n_kv: kvs.len() as i32,
++            n_elements: names.len() as u64,
++            n_bytes: file_bytes.len() as u64,
++            use_mmap: false,
++            check_tensors: false,
++            no_alloc: true,
++            file_paths: vec![path.to_string_lossy().to_string()],
++        };
++        (loader, path, expected)
++    }
++
++    #[test]
++    fn test_from_loader_paddleocr_populates_fields() {
++        let (loader, path, expected) = build_paddleocr_loader(false);
++        let model = LlamaModel::from_loader(&loader).expect("from_loader ok");
++
++        assert_eq!(model.arch, LlmArch::Paddleocr);
++        assert_eq!(model.layers.len(), 2);
++        // rope_sections: the 4-entry i32 array read via the inherited
++        // ernie4_5 hparams path (ernie4-5.cpp:5).
++        assert_eq!(model.hparams.rope_sections, [24, 20, 20, 0]);
++        assert_eq!(model.hparams.rope_type, crate::hparams::RopeType::NeoX);
++
++        for i in 0..2 {
++            let l = &model.layers[i];
++            for (slot, name) in [
++                (&l.attn_norm, format!("blk.{i}.attn_norm.weight")),
++                (&l.wq, format!("blk.{i}.attn_q.weight")),
++                (&l.wk, format!("blk.{i}.attn_k.weight")),
++                (&l.wv, format!("blk.{i}.attn_v.weight")),
++                (&l.wo, format!("blk.{i}.attn_output.weight")),
++                (&l.ffn_norm, format!("blk.{i}.ffn_norm.weight")),
++                (&l.ffn_gate, format!("blk.{i}.ffn_gate.weight")),
++                (&l.ffn_up, format!("blk.{i}.ffn_up.weight")),
++                (&l.ffn_down, format!("blk.{i}.ffn_down.weight")),
++            ] {
++                assert_eq!(
++                    slot.as_ref()
++                        .unwrap_or_else(|| panic!("{name} not loaded"))
++                        .data,
++                    *expected.get(&name).unwrap(),
++                    "{name} bytes"
++                );
++            }
++            // Dense arch via the ernie4_5 inheritance (ernie4-5.cpp:49 gates
++            // the MoE branch on arch == MOE) — no MoE tensors, and absent
++            // NOT_REQUIRED biases stay None.
++            assert!(
++                l.ffn_gate_inp.is_none() && l.ffn_up_exps.is_none(),
++                "dense arch must not load MoE tensors on layer {i}"
++            );
++            assert!(l.wo_b.is_none(), "absent NOT_REQUIRED wo_b must stay None");
++            assert!(
++                l.wq_b.is_none() && l.wk_b.is_none() && l.wv_b.is_none(),
++                "absent NOT_REQUIRED qkv biases must stay None"
++            );
++        }
++        assert_eq!(
++            model.output.as_ref().unwrap().data,
++            *expected.get("output.weight").unwrap()
++        );
++
++        let _ = std::fs::remove_file(&path);
++    }
++
++    #[test]
++    fn test_from_loader_paddleocr_loads_wo_bias_when_present() {
++        // wo_b is NOT_REQUIRED (ernie4-5.cpp:45, "bias tensors are
++        // optional" per paddleocr.cpp:10) but MUST load when the GGUF
++        // carries it — the graph passes it to build_attn
++        // (paddleocr.cpp:62).
++        let (loader, path, expected) = build_paddleocr_loader(true);
++        let model = LlamaModel::from_loader(&loader).expect("from_loader ok");
++
++        for i in 0..2 {
++            let name = format!("blk.{i}.attn_output.bias");
++            assert_eq!(
++                model.layers[i]
++                    .wo_b
++                    .as_ref()
++                    .unwrap_or_else(|| panic!("{name} not loaded"))
++                    .data,
++                *expected.get(&name).unwrap(),
++                "{name} bytes"
++            );
++        }
++        let _ = std::fs::remove_file(&path);
++    }
++
+     // EuroBERT loader fixture — eurobert.cpp:11-32 (`load_arch_tensors`).
+     // Globals: tok_embd (:13), output_norm (:15) — NO output/lm_head tensor
+     // AT ALL (the graph emits embeddings, eurobert.cpp:114-119). Per layer:
+diff --git a/src/models/part4.rs b/src/models/part4.rs
+index c75c0c7..77ef293 100644
+--- a/src/models/part4.rs
++++ b/src/models/part4.rs
+@@ -15944,6 +16173,282 @@ mod tests {
+         );
+     }
+ 
++    // PaddleOCR ground truth (paddleocr.cpp:7-107): qwen2vl-shaped decoder
++    // with OPTIONAL biases (:10 — "same with qwen2vl.cpp, but bias tensors
++    // are optional"), pre-attention RMS norm (:37), rope on Q/K
++    // (ggml_rope_multi unconditionally upstream, :45-57 — numerically
++    // identical to rope_ext on the 1-D text position stream this port
++    // feeds; hunyuan-vl/qwen35 precedent), kq_scale = 1/sqrt(n_embd_head)
++    // (:63), wo bias passed to build_attn (:62), RMS-normed dense SiLU PAR
++    // FFN (:75-83), final RMS norm + lm_head (:95-103). KV cache via
++    // build_attn_inp_kv (:28). Pins: 4 ropes each fed by the Q/K reshape
++    // through the optional bias Add (NO qk norms on this arch), the
++    // wo-bias Add right after the wo MulMat, the pre-norm wq read, and a
++    // full execute with finite non-zero logits + written caches.
++    #[test]
++    fn test_paddleocr_graph_optional_biases_and_kv_path() {
++        use crate::ggml::GgmlOp;
++        use crate::ggml::GgmlType;
++        use crate::model::WeightTensor;
++
++        const N_VOCAB: i64 = 64;
++        let f32_bytes = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|f| f.to_ne_bytes()).collect() };
++
++        // dims: n_embd=32, n_head=4, n_head_kv=2, n_embd_head=8 == n_rot
++        // (paddleocr.cpp:14-15 asserts all equal), n_ff=128.
++        let mut model = make_test_model(2, 4, 32);
++        model.arch = crate::arch::LlmArch::Paddleocr;
++        model.hparams.n_head_arr[1] = 4;
++        model.hparams.n_head_kv_arr[0] = 2;
++        model.hparams.n_head_kv_arr[1] = 2;
++        model.hparams.n_embd_head_k_full = 8;
++        model.hparams.n_embd_head_v_full = 8;
++        model.hparams.n_rot_full = 8;
++        model.hparams.n_ff_arr[0] = 128;
++        model.hparams.n_ff_arr[1] = 128;
++        model.hparams.rope_type = crate::hparams::RopeType::NeoX;
++        model.hparams.rope_freq_scale_train = 1.0;
++        for (il, layer) in model.layers.iter_mut().enumerate() {
++            let bias = il as f32;
++            let gen = |n: usize, scale: f32| -> Vec<u8> {
++                let v: Vec<f32> = (0..n)
++                    .map(|i| (((i % 97) as f32 - 48.0) / 48.0) * scale + bias * 0.01)
++                    .collect();
++                f32_bytes(&v)
++            };
++            let wt = |name: &str, ne: Vec<i64>, n: usize, scale: f32| WeightTensor {
++                name: format!("blk.{il}.{name}"),
++                ne,
++                ggml_type: GgmlType::F32,
++                data: gen(n, scale),
++            };
++            layer.attn_norm = Some(wt("attn_norm.weight", vec![32], 32, 0.1));
++            // Optional qkv + wo biases PRESENT (NOT_REQUIRED upstream —
++            // the inherited ernie4-5 loader — but the graph applies them
++            // when loaded, paddleocr.cpp:10,42,62).
++            layer.wq = Some(wt("attn_q.weight", vec![32, 32], 32 * 32, 0.02));
++            layer.wq_b = Some(wt("attn_q.bias", vec![32], 32, 0.02));
++            layer.wk = Some(wt("attn_k.weight", vec![32, 16], 32 * 16, 0.02));
++            layer.wk_b = Some(wt("attn_k.bias", vec![16], 16, 0.02));
++            layer.wv = Some(wt("attn_v.weight", vec![32, 16], 32 * 16, 0.02));
++            layer.wv_b = Some(wt("attn_v.bias", vec![16], 16, 0.02));
++            layer.wo = Some(wt("attn_output.weight", vec![32, 32], 32 * 32, 0.02));
++            layer.wo_b = Some(wt("attn_output.bias", vec![32], 32, 0.02));
++            layer.ffn_norm = Some(wt("ffn_norm.weight", vec![32], 32, 0.1));
++            layer.ffn_gate = Some(wt("ffn_gate.weight", vec![32, 128], 32 * 128, 0.02));
++            layer.ffn_up = Some(wt("ffn_up.weight", vec![32, 128], 32 * 128, 0.02));
++            layer.ffn_down = Some(wt("ffn_down.weight", vec![128, 32], 128 * 32, 0.02));
++        }
++        model.output_norm = Some(WeightTensor {
++            name: "output_norm.weight".into(),
++            ne: vec![32],
++            ggml_type: GgmlType::F32,
++            data: f32_bytes(&vec![0.5f32; 32]),
++        });
++        model.output = Some(WeightTensor {
++            name: "output.weight".into(),
++            ne: vec![32, N_VOCAB],
++            ggml_type: GgmlType::F32,
++            data: f32_bytes(
++                &(0..32 * N_VOCAB as usize)
++                    .map(|i| ((i % 53) as f32 - 26.0) / 260.0)
++                    .collect::<Vec<f32>>(),
++            ),
++        });
++
++        let (n_tokens, n_kv, n_ctx) = (2i64, 2i64, 16i64);
++        let mut ctx = GgmlContextState::new(1024 * 1024 * 1024, false);
++        let (logits, _norm, stores, caches) =
++            build_paddleocr_graph_kv(&mut ctx, &model, n_tokens, n_kv, n_ctx, N_VOCAB);
++
++        let lt = ctx.get_tensor(logits).unwrap();
++        assert_eq!(lt.op, GgmlOp::MulMat, "logits must be the lm_head MulMat");
++        assert_eq!(lt.name, "result_output");
++        assert_eq!(lt.ne, [N_VOCAB, n_tokens, 1, 1], "logits shape");
++
++        // Liveness is the union over the runner's roots: logits AND the
++        // cache stores — the K-side chain (k_rope) feeds only store_k.
++        let mut live = live_tensors(&ctx, logits);
++        for &s in &stores {
++            live.extend(live_tensors(&ctx, s));
++        }
++
++        // Exactly 4 Ropes (2 layers x Q,K), each fed by the 3D reshape of
++        // the optional bias Add over the projection MulMat — NO qk norms
++        // on this arch (paddleocr.cpp:42-57).
++        let rope_ids: Vec<i64> = ctx
++            .tensors
++            .iter()
++            .enumerate()
++            .filter(|(_, t)| t.op == GgmlOp::Rope)
++            .map(|(i, _)| i as i64)
++            .collect();
++        assert_eq!(rope_ids.len(), 4, "one rope per Q/K per layer");
++        for rid in &rope_ids {
++            let reshape = ctx
++                .get_tensor(ctx.get_tensor(*rid).unwrap().src[0])
++                .unwrap();
++            assert_eq!(
++                reshape.op,
++                GgmlOp::Reshape,
++                "rope must be fed by the Q/K reshape (no qk norms, paddleocr.cpp:42-57)"
++            );
++            let add = ctx.get_tensor(reshape.src[0]).unwrap();
++            assert_eq!(
++                add.op,
++                GgmlOp::Add,
++                "reshape src must be the optional qkv bias Add (paddleocr.cpp:10)"
++            );
++            assert_eq!(
++                ctx.get_tensor(add.src[0]).unwrap().op,
++                GgmlOp::MulMat,
++                "bias Add src[0] must be the projection MulMat"
++            );
++            assert!(live.contains(rid), "rope {rid} not on the live graph");
++        }
++
++        // Pre-norm pin: layer-0's wq matmul reads the attn_norm output
++        // (Mul over RmsNorm), not the raw inp_embd leaf (paddleocr.cpp:37).
++        let wq_leaf = ctx
++            .tensors
++            .iter()
++            .position(|t| t.name == "blk.0.attn_q.weight")
++            .expect("wq leaf") as i64;
++        let wq_mm = ctx
++            .tensors
++            .iter()
++            .position(|t| t.op == GgmlOp::MulMat && t.src[0] == wq_leaf)
++            .expect("wq mul_mat") as i64;
++        let wq_src = ctx
++            .get_tensor(ctx.get_tensor(wq_mm).unwrap().src[1])
++            .unwrap();
++        assert_eq!(
++            wq_src.op,
++            GgmlOp::Mul,
++            "pre-norm: wq matmul must read the attn_norm output, not the raw input"
++        );
++        assert_eq!(
++            ctx.get_tensor(wq_src.src[0]).unwrap().op,
++            GgmlOp::RmsNorm,
++            "attn_norm weight Mul must sit on an RmsNorm"
++        );
++
++        // wo bias pin: the wo MulMat's consumer is an Add whose other
++        // operand is the wo_b leaf (paddleocr.cpp:62).
++        let wo_leaf = ctx
++            .tensors
++            .iter()
++            .position(|t| t.name == "blk.0.attn_output.weight")
++            .expect("wo leaf") as i64;
++        let wo_b_leaf = ctx
++            .tensors
++            .iter()
++            .position(|t| t.name == "blk.0.attn_output.bias")
++            .expect("wo_b leaf") as i64;
++        let wo_mm = ctx
++            .tensors
++            .iter()
++            .position(|t| t.op == GgmlOp::MulMat && t.src[0] == wo_leaf)
++            .expect("wo mul_mat") as i64;
++        let wo_bias_add = ctx
++            .tensors
++            .iter()
++            .position(|t| t.op == GgmlOp::Add && t.src[0] == wo_mm && t.src[1] == wo_b_leaf)
++            .expect("wo bias Add (paddleocr.cpp:62)") as i64;
++        assert!(
++            live.contains(&wo_bias_add),
++            "wo bias Add not on the live graph"
++        );
++        assert!(live.contains(&wo_b_leaf), "wo_b leaf not on the live graph");
++
++        // Runner contract: 2 attention layers -> 2 cache pairs + 4 stores.
++        assert_eq!(caches.len(), 2, "one cache pair per layer");
++        assert_eq!(stores.len(), 4, "store_k/store_v per layer");
++
++        // Fill the runner inputs (same contract as the chameleon KV test).
++        {
++            let inp = ctx
++                .tensors
++                .iter()
++                .position(|t| t.name == "inp_embd")
++                .expect("inp_embd leaf") as i64;
++            let t = ctx.get_tensor_mut(inp).unwrap();
++            let f: &mut [f32] =
++                unsafe { std::slice::from_raw_parts_mut(t.data.as_mut_ptr() as *mut f32, 32 * 2) };
++            for (i, v) in f.iter_mut().enumerate() {
++                *v = ((i % 31) as f32 - 15.0) / 75.0;
++            }
++            let pos = ctx
++                .tensors
++                .iter()
++                .position(|t| t.name == "inp_pos")
++                .unwrap() as i64;
++            let t = ctx.get_tensor_mut(pos).unwrap();
++            let p: &mut [i32] =
++                unsafe { std::slice::from_raw_parts_mut(t.data.as_mut_ptr() as *mut i32, 2) };
++            p.copy_from_slice(&[0, 1]);
++            let kvi = ctx
++                .tensors
++                .iter()
++                .position(|t| t.name == "kv_idxs")
++                .unwrap() as i64;
++            let t = ctx.get_tensor_mut(kvi).unwrap();
++            let k: &mut [i64] =
++                unsafe { std::slice::from_raw_parts_mut(t.data.as_mut_ptr() as *mut i64, 2) };
++            k.copy_from_slice(&[0, 1]);
++            let mask = ctx
++                .tensors
++                .iter()
++                .position(|t| t.name == "kq_mask")
++                .unwrap() as i64;
++            let t = ctx.get_tensor_mut(mask).unwrap();
++            let m: &mut [f32] =
++                unsafe { std::slice::from_raw_parts_mut(t.data.as_mut_ptr() as *mut f32, 4) };
++            m.copy_from_slice(&[0.0, f32::NEG_INFINITY, 0.0, 0.0]);
++        }
++
++        let mut cgraph = Cgraph::new(8192);
++        for &s in &stores {
++            build_forward_expand(&ctx, &mut cgraph, s);
++        }
++        build_forward_expand(&ctx, &mut cgraph, logits);
++        crate::compute::graph_compute(&mut ctx, &cgraph);
++
++        let t = ctx.get_tensor(logits).unwrap();
++        let out: &[f32] = unsafe {
++            std::slice::from_raw_parts(t.data.as_ptr() as *const f32, (N_VOCAB * n_tokens) as usize)
++        };
++        assert!(
++            out.iter().all(|v| v.is_finite()),
++            "logits must be finite after a full paddleocr forward"
++        );
++        assert!(
++            out.iter().any(|v| v.abs() > 1e-6),
++            "logits all zero — the paddleocr path did not carry signal"
++        );
++
++        // Both layers' caches were written by the execute.
++        for il in 0..2 {
++            for kind in ["k", "v"] {
++                let name = format!("cache_{kind}_{il}");
++                let id = ctx
++                    .tensors
++                    .iter()
++                    .position(|t| t.name == name)
++                    .unwrap_or_else(|| panic!("{name} leaf missing"))
++                    as i64;
++                let t = ctx.get_tensor(id).unwrap();
++                let data: &[f32] = unsafe {
++                    std::slice::from_raw_parts(t.data.as_ptr() as *const f32, (16 * n_ctx) as usize)
++                };
++                assert!(
++                    data.iter().any(|v| v.abs() > 1e-6),
++                    "{name} never written by the execute"
++                );
++            }
++        }
++    }
++
+     // LLaDA ground truth (llada.cpp:66-151): LLaMA-shaped dense topology
+     // but a DIFFUSION model — NON-CAUSAL attention with NO KV cache
+     // (build_attn_inp_no_cache, :80), separate Q/K/V with NO biases

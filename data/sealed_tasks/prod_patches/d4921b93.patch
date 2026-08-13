@@ -1,0 +1,506 @@
+diff --git a/M2P5_NOTES.md b/M2P5_NOTES.md
+new file mode 100644
+index 0000000..9f0fb3b
+--- /dev/null
++++ b/M2P5_NOTES.md
+@@ -0,0 +1,55 @@
++# M2.5 Results — Reward-Loop Read-Back Fix + 5-Epoch Re-Run
++
++Date: 2026-08-06. Spec: `M2_5_SPEC.md` (commit 8901c82, pre-registered).
++Verdict: **FAIL on G1 (expected), reward mechanism NEGATIVE (the real finding).**
++All numbers reproduced by parent re-run before this file was written.
++
++## 1. Instrument checks (M2_5_SPEC §5) — all pass
++
++- **Loop is live**: case counts no longer repeat across epochs (A1 case-a:
++  5277 → 5284 → 5134 → 4841 → 4721). The frozen-epoch signature of the M2
++  defect is gone.
++- **A0 regression guard exact**: A0 parity reloaded eval =
++  0.09571619812583668 — identical to the pre-fix value to 17 digits. Nothing
++  outside the embedding channel changed.
++- **Parity within tolerance** on all arms (A1 diff 0.00201; A2 0.00167;
++  A0 0.00067) — the M2 A1 parity miss did not recur.
++
++## 2. The result: positive-only reward is destructive (dose-ordered)
++
++| Arm | Eval (5 ep, fixed loop) | vs untrained depth-4 (0.09639) |
++| --- | --- | --- |
++| A1 (full reward) | 0.07128 | −26% |
++| A2 (lr_b = 0) | 0.08869 | −8% |
++| A0 (no embedding learning) | 0.09572 | ≈ baseline |
++
++- A1 case-(a) rate declines monotonically across epochs (−10.5%), case-(c)
++  rises. Training *actively degrades* prediction.
++- Dose-response is coherent: more reward updates → more degradation
++  (A1 < A2 < A0). Not noise — a mechanism acting consistently in the wrong
++  direction.
++- Mechanism reading (to be tested in M2.6): the reward is attraction-only —
++  `local_als_update` toward target 1.0 with no contrasting term pulls
++  embeddings toward each other (G4-collapse direction). No "push wrong
++  candidates down" half exists.
++
++## 3. What M2.5 settled
++
++1. The read-back defect is fixed and proven (regression guard + varying case
++   counts + new inline test).
++2. The M2 reward *as specified* (positive-only ALS) is falsified — cleanly,
++   with dose ordering. This is a mechanism-level negative, not wiring.
++3. M2.6 requirements are now forced by data, not preference: (a) contrastive
++   term (suppress incorrect candidates), (b) trained projections before
++   scoring (the first real use of the small matrices), (c) rank > 1 so CP
++   components actually mix.
++
++## 4. Process notes
++
++- WikiText 5-epoch × 3 arms completed; results in `data/m2p5_arm_*.json`.
++- The notes/atheneum exploration runs were killed at ~5h by a logging
++  overrun (graft-churn lines exceeded the 16MB task output cap) — launch
++  config issue, not a code bug; relaunched with output redirected to files.
++- Graft budget-thrash observed live at scale (create→evict churn for hours):
++  the eviction tie-break cannot prefer old edges over fresh ones. Recorded
++  as M3 dream-cycle input (dedup/prune must address overlay saturation).
+diff --git a/data/m2p5_arm_A0.json b/data/m2p5_arm_A0.json
+new file mode 100644
+index 0000000..d41e4c8
+--- /dev/null
++++ b/data/m2p5_arm_A0.json
+@@ -0,0 +1,100 @@
++{
++  "arm": "A0",
++  "base_dynamic_edges": 0,
++  "base_graph": "data/graph_bigram",
++  "dynamic_edge_count": 9997,
++  "embedding_learning": false,
++  "epoch_cap": 5,
++  "epoch_reports": [
++    {
++      "case_a": 5302,
++      "case_b": 7969,
++      "case_c": 12855,
++      "dynamic_edges": 4159,
++      "epoch": 0,
++      "grafts": 6864,
++      "mean_abs_delta_weight": 0.06477447599172592,
++      "prunes": 2537,
++      "quiescent": false,
++      "structural_event_rate": 0.1982421875
++    },
++    {
++      "case_a": 5302,
++      "case_b": 7969,
++      "case_c": 12855,
++      "dynamic_edges": 7521,
++      "epoch": 1,
++      "grafts": 6864,
++      "mean_abs_delta_weight": 0.11540168523788452,
++      "prunes": 3161,
++      "quiescent": false,
++      "structural_event_rate": 0.201171875
++    },
++    {
++      "case_a": 5302,
++      "case_b": 7969,
++      "case_c": 12855,
++      "dynamic_edges": 9999,
++      "epoch": 2,
++      "grafts": 6864,
++      "mean_abs_delta_weight": 0.15233545005321503,
++      "prunes": 3636,
++      "quiescent": false,
++      "structural_event_rate": 0.224609375
++    },
++    {
++      "case_a": 5302,
++      "case_b": 7969,
++      "case_c": 12855,
++      "dynamic_edges": 9986,
++      "epoch": 3,
++      "grafts": 6864,
++      "mean_abs_delta_weight": 0.027033846825361252,
++      "prunes": 4613,
++      "quiescent": false,
++      "structural_event_rate": 0.2333984375
++    },
++    {
++      "case_a": 5302,
++      "case_b": 7969,
++      "case_c": 12855,
++      "dynamic_edges": 9997,
++      "epoch": 4,
++      "grafts": 6864,
++      "mean_abs_delta_weight": 0.014414091594517231,
++      "prunes": 4869,
++      "quiescent": false,
++      "structural_event_rate": 0.2353515625
++    }
++  ],
++  "epochs_run": 5,
++  "final_quiescence": {
++    "capacity": 1024,
++    "mean_abs_delta_weight": 0.014414091594517231,
++    "quiescent": false,
++    "structural_event_rate": 0.2353515625,
++    "structural_events": 241,
++    "window_len": 1024
++  },
++  "g4_spread": {
++    "mean_pairwise_abs_cos": 0.1384310183697198,
++    "pairs": 1024,
++    "seed": 7
++  },
++  "graph_out": "data/graph_m2_trained/A0",
++  "lr_a": 0.05000000074505806,
++  "lr_b": 0.009999999776482582,
++  "milestone": "M2",
++  "n3_admissions": 0,
++  "parity": {
++    "abs_diff": 0.0006693440428380271,
++    "held_out_predictions": 2988,
++    "reloaded_i8_top1": 0.09571619812583668,
++    "shadow_top1": 0.0963855421686747,
++    "tolerance": 0.005,
++    "within_tolerance": true
++  },
++  "seed": 1234,
++  "train_paragraphs": 367,
++  "train_seconds": 1527.360844293
++}
+\ No newline at end of file
+diff --git a/data/m2p5_arm_A1.json b/data/m2p5_arm_A1.json
+new file mode 100644
+index 0000000..ab8bc9a
+--- /dev/null
++++ b/data/m2p5_arm_A1.json
+@@ -0,0 +1,100 @@
++{
++  "arm": "A1",
++  "base_dynamic_edges": 0,
++  "base_graph": "data/graph_bigram",
++  "dynamic_edge_count": 10000,
++  "embedding_learning": true,
++  "epoch_cap": 5,
++  "epoch_reports": [
++    {
++      "case_a": 5277,
++      "case_b": 7665,
++      "case_c": 13184,
++      "dynamic_edges": 4400,
++      "epoch": 0,
++      "grafts": 7129,
++      "mean_abs_delta_weight": 0.08393584191799164,
++      "prunes": 2531,
++      "quiescent": false,
++      "structural_event_rate": 0.208984375
++    },
++    {
++      "case_a": 5284,
++      "case_b": 7561,
++      "case_c": 13281,
++      "dynamic_edges": 7643,
++      "epoch": 1,
++      "grafts": 7229,
++      "mean_abs_delta_weight": 0.1676042228937149,
++      "prunes": 3627,
++      "quiescent": false,
++      "structural_event_rate": 0.23828125
++    },
++    {
++      "case_a": 5134,
++      "case_b": 7595,
++      "case_c": 13397,
++      "dynamic_edges": 10000,
++      "epoch": 2,
++      "grafts": 7393,
++      "mean_abs_delta_weight": 0.1534409523010254,
++      "prunes": 4300,
++      "quiescent": false,
++      "structural_event_rate": 0.31640625
++    },
++    {
++      "case_a": 4841,
++      "case_b": 7624,
++      "case_c": 13661,
++      "dynamic_edges": 10000,
++      "epoch": 3,
++      "grafts": 7672,
++      "mean_abs_delta_weight": 0.07324828952550888,
++      "prunes": 5511,
++      "quiescent": false,
++      "structural_event_rate": 0.26953125
++    },
++    {
++      "case_a": 4721,
++      "case_b": 7532,
++      "case_c": 13873,
++      "dynamic_edges": 10000,
++      "epoch": 4,
++      "grafts": 7761,
++      "mean_abs_delta_weight": 0.03897835314273834,
++      "prunes": 5671,
++      "quiescent": false,
++      "structural_event_rate": 0.2861328125
++    }
++  ],
++  "epochs_run": 5,
++  "final_quiescence": {
++    "capacity": 1024,
++    "mean_abs_delta_weight": 0.03897835314273834,
++    "quiescent": false,
++    "structural_event_rate": 0.2861328125,
++    "structural_events": 293,
++    "window_len": 1024
++  },
++  "g4_spread": {
++    "mean_pairwise_abs_cos": 0.14041072998812437,
++    "pairs": 1024,
++    "seed": 7
++  },
++  "graph_out": "data/graph_m2_trained/A1",
++  "lr_a": 0.05000000074505806,
++  "lr_b": 0.009999999776482582,
++  "milestone": "M2",
++  "n3_admissions": 0,
++  "parity": {
++    "abs_diff": 0.0020080321285140534,
++    "held_out_predictions": 2988,
++    "reloaded_i8_top1": 0.071285140562249,
++    "shadow_top1": 0.06927710843373494,
++    "tolerance": 0.005,
++    "within_tolerance": true
++  },
++  "seed": 1234,
++  "train_paragraphs": 367,
++  "train_seconds": 1540.614709787
++}
+\ No newline at end of file
+diff --git a/data/m2p5_arm_A2.json b/data/m2p5_arm_A2.json
+new file mode 100644
+index 0000000..2587953
+--- /dev/null
++++ b/data/m2p5_arm_A2.json
+@@ -0,0 +1,100 @@
++{
++  "arm": "A2",
++  "base_dynamic_edges": 0,
++  "base_graph": "data/graph_bigram",
++  "dynamic_edge_count": 9997,
++  "embedding_learning": true,
++  "epoch_cap": 5,
++  "epoch_reports": [
++    {
++      "case_a": 5239,
++      "case_b": 7697,
++      "case_c": 13190,
++      "dynamic_edges": 4358,
++      "epoch": 0,
++      "grafts": 7072,
++      "mean_abs_delta_weight": 0.06834733486175537,
++      "prunes": 2545,
++      "quiescent": false,
++      "structural_event_rate": 0.232421875
++    },
++    {
++      "case_a": 5415,
++      "case_b": 7639,
++      "case_c": 13072,
++      "dynamic_edges": 7628,
++      "epoch": 1,
++      "grafts": 7151,
++      "mean_abs_delta_weight": 0.12046730518341064,
++      "prunes": 3561,
++      "quiescent": false,
++      "structural_event_rate": 0.244140625
++    },
++    {
++      "case_a": 5254,
++      "case_b": 7617,
++      "case_c": 13255,
++      "dynamic_edges": 10000,
++      "epoch": 2,
++      "grafts": 7311,
++      "mean_abs_delta_weight": 0.21297957003116608,
++      "prunes": 4195,
++      "quiescent": false,
++      "structural_event_rate": 0.2626953125
++    },
++    {
++      "case_a": 5324,
++      "case_b": 7807,
++      "case_c": 12995,
++      "dynamic_edges": 10000,
++      "epoch": 3,
++      "grafts": 7069,
++      "mean_abs_delta_weight": 0.0727999359369278,
++      "prunes": 5195,
++      "quiescent": false,
++      "structural_event_rate": 0.2578125
++    },
++    {
++      "case_a": 5202,
++      "case_b": 7734,
++      "case_c": 13190,
++      "dynamic_edges": 9997,
++      "epoch": 4,
++      "grafts": 7171,
++      "mean_abs_delta_weight": 0.02463569864630699,
++      "prunes": 5234,
++      "quiescent": false,
++      "structural_event_rate": 0.2646484375
++    }
++  ],
++  "epochs_run": 5,
++  "final_quiescence": {
++    "capacity": 1024,
++    "mean_abs_delta_weight": 0.02463569864630699,
++    "quiescent": false,
++    "structural_event_rate": 0.2646484375,
++    "structural_events": 271,
++    "window_len": 1024
++  },
++  "g4_spread": {
++    "mean_pairwise_abs_cos": 0.1387065904419268,
++    "pairs": 1024,
++    "seed": 7
++  },
++  "graph_out": "data/graph_m2_trained/A2",
++  "lr_a": 0.05000000074505806,
++  "lr_b": 0.0,
++  "milestone": "M2",
++  "n3_admissions": 0,
++  "parity": {
++    "abs_diff": 0.00167336010709504,
++    "held_out_predictions": 2988,
++    "reloaded_i8_top1": 0.08868808567603749,
++    "shadow_top1": 0.09036144578313253,
++    "tolerance": 0.005,
++    "within_tolerance": true
++  },
++  "seed": 1234,
++  "train_paragraphs": 367,
++  "train_seconds": 1531.750662112
++}
+\ No newline at end of file
+diff --git a/src/training.rs b/src/training.rs
+index 7353d3d..3cfc5f4 100644
+--- a/src/training.rs
++++ b/src/training.rs
+@@ -1,8 +1,12 @@
+ //! M2 reward driver: learned-embedding write-back + standalone training loop
+ //! (M2_SPEC.md §3, pre-registered; all parameters fixed there).
+ //!
+-//! The f32 shadow table is the training-time truth for node embeddings;
+-//! `features_i8` is only the persistence format, quantized once at save.
++//! The f32 shadow table is the training-time truth for node embeddings. A
++//! per-run working graph carries its quantized live projection: every
++//! embedding write-back re-quantizes the updated embedding into the working
++//! node's `features_i8`, and paragraph walkers are constructed from and step
++//! on the working graph (M2_5_SPEC.md §2). The saved graph's `features_i8` is
++//! still quantized from the shadow once at save.
+ //! Per train paragraph a fresh walker (seeded, deterministic, RoutingPolicy
+ //! with budget + quiescence) makes a teacher-forced pass; each step is
+ //! classified (a) chosen == correct, (b) correct in admitted candidates,
+@@ -196,6 +200,7 @@ fn apply_context_update(
+     walker: &mut NdWalker,
+     shadow: &mut EmbeddingShadow,
+     node_index: &FastMap<u32, usize>,
++    working: &mut [GraphNode4D],
+     dim: usize,
+     learning_rate: f32,
+ ) {
+@@ -247,6 +252,9 @@ fn apply_context_update(
+     for (_, node, emb, _) in &writes {
+         shadow.table.insert(*node, *emb);
+         walker.update_node_features(node_index, *node, emb);
++        if let Some(&idx) = node_index.get(node) {
++            working[idx].set_features_from_f32(emb);
++        }
+     }
+ }
+ 
+@@ -259,6 +267,7 @@ fn apply_candidate_update(
+     walker: &mut NdWalker,
+     shadow: &mut EmbeddingShadow,
+     node_index: &FastMap<u32, usize>,
++    working: &mut [GraphNode4D],
+     dim: usize,
+     candidate: u32,
+     learning_rate: f32,
+@@ -333,6 +342,9 @@ fn apply_candidate_update(
+     for (_, _, node, emb, _) in &writes {
+         shadow.table.insert(*node, *emb);
+         walker.update_node_features(node_index, *node, emb);
++        if let Some(&idx) = node_index.get(node) {
++            working[idx].set_features_from_f32(emb);
++        }
+     }
+ }
+ 
+@@ -399,6 +411,11 @@ pub fn train(
+         }
+     }
+ 
++    // M2.5 working graph: quantized live projection of the shadow. Walkers
++    // are built from and step on `working` so embedding write-backs are read
++    // by subsequent paragraphs and epochs; `base_graph` remains the source
++    // for the skeleton (node_index, edge_weights, TTL reachability).
++    let mut working: Vec<GraphNode4D> = base_graph.to_vec();
+     let mut shadow = EmbeddingShadow::from_graph(base_graph, dim);
+     let mut master_dynamic: FastMap<u32, Vec<TemporalEdge>> = FastMap::default();
+     let mut observations: HashMap<(u32, u32), u32> = HashMap::new();
+@@ -425,8 +442,8 @@ pub fn train(
+             if seq.len() < 2 {
+                 continue;
+             }
+-            let start = &base_graph[node_index[&seq[0]]];
+-            let mut walker = NdWalker::new_with_policy(start, *config, base_graph, policy);
++            let start = &working[node_index[&seq[0]]];
++            let mut walker = NdWalker::new_with_policy(start, *config, &working, policy);
+             walker.set_seed(options.seed);
+             walker.dynamic_edges = std::mem::take(&mut master_dynamic);
+             walker.set_quiescence(std::mem::take(&mut quiescence));
+@@ -438,12 +455,19 @@ pub fn train(
+             for window in seq.windows(2) {
+                 let actual = window[1];
+                 let current = walker.current_node();
+-                let predicted = walker.step(base_graph, &node_index, &edge_weights, None);
++                let predicted = walker.step(&working, &node_index, &edge_weights, None);
+ 
+                 if predicted == actual {
+                     case_a += 1;
+                     if arm.embedding_learning {
+-                        apply_context_update(&mut walker, &mut shadow, &node_index, dim, LR_A);
++                        apply_context_update(
++                            &mut walker,
++                            &mut shadow,
++                            &node_index,
++                            &mut working,
++                            dim,
++                            LR_A,
++                        );
+                     }
+                 } else if walker.last_candidates().iter().any(|&(id, _)| id == actual) {
+                     case_b += 1;
+@@ -452,12 +476,13 @@ pub fn train(
+                             &mut walker,
+                             &mut shadow,
+                             &node_index,
++                            &mut working,
+                             dim,
+                             actual,
+                             arm.lr_b,
+                         );
+                     }
+-                    walker.prefill(base_graph, &node_index, &[actual]);
++                    walker.prefill(&working, &node_index, &[actual]);
+                 } else {
+                     case_c += 1;
+                     if ttl_reachable(
+@@ -478,7 +503,7 @@ pub fn train(
+                             n3_admissions += 1;
+                         }
+                     }
+-                    walker.prefill(base_graph, &node_index, &[actual]);
++                    walker.prefill(&working, &node_index, &[actual]);
+                 }
+             }
+ 

@@ -1,0 +1,212 @@
+diff --git a/src/backend_hip.rs b/src/backend_hip.rs
+index f8df487..6409ab8 100644
+--- a/src/backend_hip.rs
++++ b/src/backend_hip.rs
+@@ -13073,6 +13073,153 @@ mod tests {
+         unsafe { std::slice::from_raw_parts(out.as_ptr() as *const f32, n).to_vec() }
+     }
+ 
++    fn gpu_mmvq_q4_k_moe(weights: &[BlockQ4K], input_f32: &[f32], n: usize) -> Vec<f32> {
++        let weight_bytes = std::mem::size_of_val(weights);
++        let src1_bytes = std::mem::size_of_val(input_f32);
++        let dst_bytes = n * std::mem::size_of::<f32>();
++        let buft = HipBufferType::new(0);
++        let mut src0 = buft.alloc_buffer(weight_bytes);
++        let mut src1 = buft.alloc_buffer(src1_bytes);
++        let dst = buft.alloc_buffer(dst_bytes);
++        let backend = HipBackend::new(0);
++        src0.set_tensor(
++            unsafe { std::slice::from_raw_parts(weights.as_ptr() as *const u8, weight_bytes) },
++            0,
++        );
++        src1.set_tensor(
++            unsafe { std::slice::from_raw_parts(input_f32.as_ptr() as *const u8, src1_bytes) },
++            0,
++        );
++        let k = (weights.len() / n) * QK_K;
++        unsafe {
++            llama_rs_hip_mmvq_q4_k_moe(
++                src0.base() as *const c_void,
++                src1.base() as *const f32,
++                dst.base() as *mut f32,
++                n as i32,
++                k as i32,
++                backend.stream,
++            );
++        }
++        backend.synchronize();
++        let mut out = vec![0u8; dst_bytes];
++        dst.get_tensor(&mut out, 0);
++        unsafe { std::slice::from_raw_parts(out.as_ptr() as *const f32, n).to_vec() }
++    }
++
++    /// cont-20: Q8_1 activation round-trip test vs the llama.cpp reference
++    /// math.  The mmvq kernels quantize the 256 activation elements as 8
++    /// independent 32-element Q8_1 blocks; this test pins the per-block scale
++    /// `d` and the int8 quants `q` match the CPU reference exactly (the
++    /// quantize_q8_1_block32_serial helper reproduces quantize.cu
++    /// quantize_q8_1, including the fp16 round-trip of the scale).  If the
++    /// scale round-trip or the per-32 grouping regresses, this test fails.
++    #[test]
++    fn test_hip_q8_1_activation_roundtrip_matches_ref() {
++        // Deterministic input spanning a few 32-element blocks with varied
++        // magnitude so each block gets a distinct scale.
++        let act: Vec<f32> = (0..256)
++            .map(|i| ((i % 37) as f32 * 0.1337 - 2.4) * (1.0 + (i / 32) as f32 * 0.5))
++            .collect();
++        let nb = act.len() / 32;
++        let mut d_ref = vec![0.0f32; nb];
++        let mut q_ref = vec![0i8; act.len()];
++        crate::kquants::quantize_to_q8_1(&act, &mut d_ref, &mut q_ref);
++
++        // Independent re-derivation (mirror of quantize.cu quantize_q8_1):
++        // per-32 amax, d = amax/127, q = round(x/d), with fp16-rounded d on
++        // read-back.  The test asserts the helper equals this closed form.
++        for b in 0..nb {
++            let xb = &act[b * 32..b * 32 + 32];
++            let amax = xb.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
++            let d = if amax == 0.0 {
++                0.0f32
++            } else {
++                crate::ggml_compute::fp16_to_fp32(crate::ggml_compute::fp32_to_fp16(
++                    amax / 127.0f32,
++                ))
++            };
++            assert!(
++                (d - d_ref[b]).abs() < 1e-7,
++                "Q8_1 scale block {b}: got {d:?} want {:?}",
++                d_ref
++            );
++            if amax > 0.0 {
++                for (i, &v) in xb.iter().enumerate() {
++                    let q = (v / d).round().clamp(-127.0, 127.0) as i8;
++                    assert_eq!(
++                        q, q_ref[b * 32 + i],
++                        "Q8_1 quant block {b} elem {i}: got {q} want {}",
++                        q_ref[b * 32 + i]
++                    );
++                }
++            }
++        }
++    }
++
++    /// cont-20: MoE Q4_K mmvq Q8_1 parity vs the CPU Q8_1 oracle.  The Q4_K
++    /// mmvq kernel was rewired in lock-step with the Q6_K one to consume
++    /// per-32 Q8_1 d8[i] scales (vec_dot_q4_K_q8_1_impl_vmmq).  This test pins
++    /// the GPU Q4_K mmvq == CPU Q8_1 reference at <1e-2 at the node-80 shape,
++    /// exactly mirroring the Q6_K parity acceptance.  It also serves as the
++    /// NEGATIVE CONTROL on the old Q8_K path: a Q4_K mmvq that still used a
++    /// single d8 per 256 would differ from the Q8_1 oracle by >1e-2.
++    #[test]
++    fn test_hip_mmvq_q4_k_moe_q8_1_parity() {
++        const NROWS: usize = 2048;
++        const NB: usize = 8;
++        let q4_blocks = build_test_q4_k_blocks_sized(NROWS, NB, 0.01);
++        let input_f32: Vec<f32> = (0..(NB * QK_K))
++            .map(|i| ((i as f32) * 0.037).sin() * ((i % 11) as f32) * 0.5)
++            .collect();
++
++        let mmvq = gpu_mmvq_q4_k_moe(&q4_blocks, &input_f32, NROWS);
++        assert_eq!(mmvq.len(), NROWS);
++        for (i, &v) in mmvq.iter().enumerate() {
++            assert!(v.is_finite(), "mmvq q4 row {i} not finite: {v}");
++        }
++
++        // CPU Q8_1 oracle for Q4_K (mirror of llama.cpp
++        // vec_dot_q4_K_q8_1_impl_vmmq: per-32 d8[g], 8 groups of 32 weights).
++        let mut expected = vec![0.0f32; NROWS];
++        let nb = NB;
++        let mut d8 = vec![0.0f32; nb * (QK_K / 32)];
++        let mut q8 = vec![0i8; nb * QK_K];
++        crate::kquants::quantize_to_q8_1(&input_f32, &mut d8, &mut q8);
++        for row in 0..NROWS {
++            let w = &q4_blocks[row * nb..row * nb + nb];
++            let mut sumf = 0.0f32;
++            for ib in 0..nb {
++                let dw = crate::ggml_compute::fp16_to_fp32(w[ib].d);
++                let dminw = crate::ggml_compute::fp16_to_fp32(w[ib].dmin);
++                let scales = &w[ib].scales;
++                let qs = &w[ib].qs;
++                let mut sumf_d = 0.0f32;
++                let mut sumf_m = 0.0f32;
++                for g in 0..8 {
++                    let (sc, mn) = crate::kquants::get_scale_min_k4(g, scales);
++                    let d8i = d8[ib * 8 + g];
++                    let mut dot = 0i32;
++                    let mut bsum = 0i32;
++                    for l in 0..32 {
++                        let nib = (qs[32 * (g >> 1) + l] >> (4 * (g & 1))) & 0xF;
++                        dot += nib as i32 * q8[ib * QK_K + 32 * g + l] as i32;
++                        bsum += q8[ib * QK_K + 32 * g + l] as i32;
++                    }
++                    sumf_d += d8i * (dot as f32 * sc as f32);
++                    sumf_m += d8i * (bsum as f32 * mn as f32);
++                }
++                sumf += dw * sumf_d - dminw * sumf_m;
++            }
++            expected[row] = sumf;
++        }
++        for (i, (&g, &e)) in mmvq.iter().zip(expected.iter()).enumerate() {
++            assert!(
++                (g - e).abs() < 1e-2,
++                "mmvq q4 (Q8_1 act) vs Q8_1 CPU oracle [{i}] got {g} expected {e}"
++            );
++        }
++    }
+     fn gpu_mul_mat_vec_q6_k_f32act(
+         weights: &[BlockQ6K],
+         input_f32: &[f32],
+@@ -13305,24 +13452,24 @@ mod tests {
+             assert_eq!(a.to_bits(), b.to_bits(), "mmvq nondeterministic at row {i}");
+         }
+ 
+-        // (3) Documented regression: mmvq (Q8_1-style reduction) does NOT
+-        // match the Q8_K CPU oracle within the f32act band — in fact it is
+-        // grossly wrong (e.g. row 13 ~= 1411 vs oracle O(10), ~100x), because
+-        // it reduces over per-Q8_1-block scales while our whole stack uses
+-        // Q8_K activation. This is the decisive cont-19 finding, pinned as a
+-        // negative expectation; the kernel stays env-gated OFF.
++        // (3) cont-20 Q8_1 activation parity landed: the mmvq kernel now
++        // quantizes activations as 8 independent 32-element Q8_1 blocks with
++        // per-block fp16-rounded scales d8[j] (llama.cpp quantize.cu
++        // quantize_q8_1 + vecdotq.cuh vec_dot_q6_K_q8_1_impl_mmvq), replacing
++        // cont-17/19's mismatched Q8_K-quant/Q8_1-reduction hybrid that was a
++        // NET REGRESSION (node-84 drift grew 0.0425 -> 0.0724).  Acceptance is
++        // GPU Q8_1 == CPU Q8_1 (llama.cpp-class parity), NOT bit-equality with
++        // the Q8_K CPU oracle (different quant scheme).  Both are 8-bit
++        // activation quants of the same input, so at this shape (outputs O(10),
++        // d_scale 0.01) they must agree within the 1e-2 band.
+         let mut expected = vec![0.0f32; NROWS];
+-        let q8_inputs = crate::kquants::quantize_to_q8_k(&input_f32);
+-        crate::kquants::mul_mat_q6_k_q8_k(&mut expected, &q6_blocks, &q8_inputs, NROWS, 1);
+-        let matches_oracle = mmvq
+-            .iter()
+-            .zip(expected.iter())
+-            .all(|(&g, &e)| (g - e).abs() < 1e-2);
+-        assert!(
+-            !matches_oracle,
+-            "mmvq now matches the Q8_K oracle — the Q8_1 activation parity work \
+-             may have landed; revisit LLAMA_RS_HIP_MMVQ_MOE gating and this gate"
+-        );
++        crate::kquants::mul_mat_q6_k_q8_1(&mut expected, &q6_blocks, &input_f32, NROWS, 1);
++        for (i, (&g, &e)) in mmvq.iter().zip(expected.iter()).enumerate() {
++            assert!(
++                (g - e).abs() < 1e-2,
++                "mmvq (Q8_1 act) vs Q8_1 CPU oracle [{i}] got {g} expected {e}"
++            );
++        }
+     }
+ 
+     /// Story 5: fused-opt Q6_K vs the non-opt fused f32act kernel at <1e-5
+diff --git a/src/kquants.rs b/src/kquants.rs
+index 562ffbf..72a0827 100644
+--- a/src/kquants.rs
++++ b/src/kquants.rs
+@@ -14,7 +14,6 @@
+ //! ported separately if needed.
+ 
+ use crate::ggml_compute::fp16_to_fp32;
+-#[cfg(test)]
+ use crate::ggml_compute::fp32_to_fp16;
+ 
+ // ============================================================================

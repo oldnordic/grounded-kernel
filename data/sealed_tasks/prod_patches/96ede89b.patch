@@ -1,0 +1,69 @@
+diff --git a/src/backend_hip.rs b/src/backend_hip.rs
+index 76c77cc..e976861 100644
+--- a/src/backend_hip.rs
++++ b/src/backend_hip.rs
+@@ -92,6 +92,11 @@ fn pad_tier(n_kv_actual: i64, n_ctx: i64) -> i64 {
+ /// `compute_flash_attn_ext` (which runs inside the captured dispatch loop,
+ /// where `GRAPH_CACHE` is already borrowed).  Checks ONLY the two env vars —
+ /// `GRAPH_CACHE` presence is enforced separately at the `graph_compute` entry.
++/// A third engagement condition, the per-arch replay allowlist
++/// (`crate::runner::hip_graph_replay_arch_allowed`), is enforced by the runner:
++/// it refuses to populate `GRAPH_CACHE` for archs whose replay is not
++/// verified bit-identical (e.g. qwen35/ornith-9B), so this predicate's true
++/// result alone never enables capture/replay for a denied arch.
+ /// (Bug #5 diagnosis §3a: `hip_graph_mode_active` MIR confirms it checks only
+ /// `LLAMA_RS_HIP_GRAPH` is_some and `LLAMA_RS_DEBUG_DIVERGENCE` is_none.)
+ fn hip_graph_mode_active() -> bool {
+diff --git a/src/runner.rs b/src/runner.rs
+index d805e35..2533f2d 100644
+--- a/src/runner.rs
++++ b/src/runner.rs
+@@ -131,6 +131,29 @@ thread_local! {
+     pub(crate) static GRAPH_CACHE: std::cell::RefCell<Option<CgraphCache>> = std::cell::RefCell::new(None);
+ }
+ 
++/// Whether HIP graph capture/replay is numerically verified bit-identical for
++/// `arch` (Story 1, `specs/big_model_decode_perf_plan.md`; finding R2 in
++/// `docs/big_model_decode_perf_design.md`).  Replay may engage only for archs
++/// whose temp=0 decode output was measured byte-identical between
++/// `LLAMA_RS_HIP_GRAPH=1` and the no-flags path: `Qwen2` (Qwen2.5-7B), `Llama`
++/// (shares `build_qwen2_graph_kv` with Qwen2), and `Gemma4` (replay identity
++/// measured 2026-07-19, `specs/full_stack_reprofiling_findings.md`).  Every
++/// other arch — notably the hybrid GatedDeltaNet archs (`Qwen35` /
++/// `Qwen35moe`, ornith-9B), whose per-step recurrent state the capture
++/// machinery does not cover and which diverges within 10 tokens under replay —
++/// is denied until replay is proven bit-identical for that arch.
++#[cfg(feature = "hip")]
++pub(crate) fn hip_graph_replay_arch_allowed(arch: crate::arch::LlmArch) -> bool {
++    matches!(
++        arch,
++        crate::arch::LlmArch::Qwen2 | crate::arch::LlmArch::Llama | crate::arch::LlmArch::Gemma4
++    )
++}
++
++/// Emits the graph-replay-declined stderr line at most once per process.
++#[cfg(feature = "hip")]
++static HIP_GRAPH_DECLINED_LOGGED: std::sync::Once = std::sync::Once::new();
++
+ // Reusable candidate buffer for sampling.  Allocating a Vec for the full
+ // vocab on every token is a measurable per-step overhead; keeping one
+ // per-thread buffer amortizes that cost.
+@@ -1495,7 +1518,17 @@ fn decode_step_pass(
+     // nodes are expanded; the final micro-batch also expands logits.
+     #[cfg(feature = "hip")]
+     let (cgraph, _cache_hit) = {
+-        let can_cache = need_logits && step_tokens.len() == 1 && !weight_store.is_empty();
++        let arch_allowed = hip_graph_replay_arch_allowed(model.arch);
++        if !arch_allowed && std::env::var_os("LLAMA_RS_HIP_GRAPH").is_some() {
++            HIP_GRAPH_DECLINED_LOGGED.call_once(|| {
++                eprintln!(
++                    "[hip-graph] replay declined: arch '{}' is not verified bit-identical under replay; running without graph mode",
++                    crate::arch::llm_arch_name(model.arch)
++                );
++            });
++        }
++        let can_cache =
++            need_logits && step_tokens.len() == 1 && !weight_store.is_empty() && arch_allowed;
+         #[cfg(feature = "debug-diag")]
+         crate::diag!(
+             "[can_cache-diag] thread={:?} need_logits={} tokens_len={} weight_store_empty={} can_cache={}",

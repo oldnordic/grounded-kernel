@@ -1,0 +1,497 @@
+diff --git a/M2_7_SPEC.md b/M2_7_SPEC.md
+index 4b7547e..78015af 100644
+--- a/M2_7_SPEC.md
++++ b/M2_7_SPEC.md
+@@ -101,3 +101,29 @@ scope — recorded as the M2.8 question.
+   same W hash); A0 regression unchanged.
+ - `data/m2p7_arm_{A0,A1CEP}.json`, evals, `M2P7_NOTES.md`.
+ - Gates: full suite, clippy `-D warnings`, fmt clean, no banned patterns.
++
++## Amendment 2026-08-10 — Frobenius-constrained projection update
++
++The 12k-node notes-corpus A1CEP run (14h, no-amortize) panicked at ~98%:
++`walker.rs` sort `partial_cmp().unwrap()` on a NaN distance. Root cause:
++the pre-registered `ProjectionPair::update` is an unbounded Hebbian
++accumulator (`W += lr·m·(x ⊗ W·x)`, never renormalized) — quadratic
++blow-up with a finite-time singularity. Once ‖W‖ ≈ 1e19 the projected
++scoring dot overflows f32 → inf score → `inf − inf = NaN` in the
++max-subtracted reward softmax → NaN magnitudes → NaN factor writes
++(zero-norm guards used `< 1e-9`, which is false for NaN) → poisoned
++coord_cache → sort panic. Shorter runs (WikiText, atheneum) completed
++because they never reached the singularity.
++
++Amendment: `update` is now projected gradient on the fixed-norm sphere —
++after each finite update, W_Q and W_K are rescaled to their construction
++Frobenius norms (direction is the learned content; norm is gauge; score
++scale ‖W_Q‖·‖W_K‖ stays constant through training). Containment (skip +
++count non-finite updates/writes, `total_cmp` sorts) is retained as
++observability: `numerical_hygiene` counters in the train report.
++Justification: the unconstrained rule has a finite-time singularity, i.e.
++it is not a runnable algorithm on long horizons; the constrained rule is
++the closest runnable refinement (identical direction field, fixed gauge).
++Regression evidence: direction-learning and determinism tests pass;
++`a1cep_mperf_regression_guard` projection hash re-pinned to the
++constrained-path value (expected signature of the amendment).
+diff --git a/src/bin/train_standalone.rs b/src/bin/train_standalone.rs
+index b3cfc01..e52ef8a 100644
+--- a/src/bin/train_standalone.rs
++++ b/src/bin/train_standalone.rs
+@@ -288,6 +288,11 @@ fn run() -> Result<()> {
+         "base_dynamic_edges": base_dynamic,
+         "dynamic_edge_count": outcome.dynamic_edge_count,
+         "n3_admissions": outcome.n3_admissions,
++        "numerical_hygiene": {
++            "nonfinite_als_deltas": outcome.hygiene.nonfinite_als_deltas,
++            "nonfinite_projection_updates": outcome.hygiene.nonfinite_projection_updates,
++            "nonfinite_embedding_writes": outcome.hygiene.nonfinite_embedding_writes,
++        },
+         "epoch_reports": epoch_reports,
+         "final_quiescence": {
+             "window_len": q.window_len,
+diff --git a/src/projections.rs b/src/projections.rs
+index 8c32cd6..7ed8bc0 100644
+--- a/src/projections.rs
++++ b/src/projections.rs
+@@ -40,10 +40,19 @@ const FILE_LEN: u64 = 8 + 4 + 2 * 32 * 32 * 4;
+ 
+ /// W_Q (context side) and W_K (candidate side), row-major:
+ /// `(apply_q(v))[i] = Σ_j w_q[i][j] * v[j]`.
++///
++/// `init_norm_q`/`init_norm_k` pin each matrix's Frobenius norm to its value
++/// at construction (protocol amendment 2026-08-10, see [`update`]): the
++/// update rule is projected gradient on the fixed-norm sphere — direction is
++/// the learned content, the norm is gauge.
+ #[derive(Debug, Clone, Copy)]
+ pub struct ProjectionPair {
+     pub w_q: [[f32; 32]; 32],
+     pub w_k: [[f32; 32]; 32],
++    /// Frobenius norm W_Q is constrained to (captured at construction).
++    init_norm_q: f32,
++    /// Frobenius norm W_K is constrained to (captured at construction).
++    init_norm_k: f32,
+ }
+ 
+ impl ProjectionPair {
+@@ -54,12 +63,19 @@ impl ProjectionPair {
+         for (i, row) in w.iter_mut().enumerate() {
+             row[i] = 1.0;
+         }
+-        Self { w_q: w, w_k: w }
++        let init_norm = frobenius_norm(&w);
++        Self {
++            w_q: w,
++            w_k: w,
++            init_norm_q: init_norm,
++            init_norm_k: init_norm,
++        }
+     }
+ 
+     /// Pre-registered init: identity + N(0, 0.01), Box-Muller over a seeded
+     /// StdRng, filled row-major W_Q then W_K. Deterministic across processes
+-    /// and platforms (StdRng is a specified algorithm, not OS entropy).
++    /// and platforms (StdRng is a specified algorithm, not OS entropy). The
++    /// Frobenius-norm targets are captured after the noise is added.
+     pub fn seeded(seed: u64) -> Self {
+         let mut rng = StdRng::seed_from_u64(seed);
+         let mut pair = Self::identity();
+@@ -77,6 +93,8 @@ impl ProjectionPair {
+                 }
+             }
+         }
++        pair.init_norm_q = frobenius_norm(&pair.w_q);
++        pair.init_norm_k = frobenius_norm(&pair.w_k);
+         pair
+     }
+ 
+@@ -103,9 +121,38 @@ impl ProjectionPair {
+     /// first-order score change is magnitude × [(x_q·W_K x_k)² +
+     /// (x_k·W_Q x_q)²], a sum of squares, so a positive magnitude raises the
+     /// pair's contraction score and a negative one lowers it.
+-    pub fn update(&mut self, x_q: &[f32; 32], x_k: &[f32; 32], magnitude: f32) {
++    ///
++    /// Protocol amendment 2026-08-10: the pre-registered M2.7 update rule is
++    /// now Frobenius-constrained — projected gradient on the fixed-norm
++    /// sphere. After the finite update above is applied, each matrix is
++    /// rescaled to the Frobenius norm it had at construction. The raw rule is
++    /// Hebbian (deltas scale with the matrices themselves) and the matrices
++    /// are run-persistent, so unconstrained it has a quadratic finite-time
++    /// singularity: this was observed on the 12k-node notes run (arm A1CEP),
++    /// where ‖W‖ drifted until the scoring dots overflowed f32 late in a 14h
++    /// run. Direction of W is the learned content; the norm is gauge, and
++    /// pinning it also keeps the score scale (‖W_Q‖·‖W_K‖) constant through
++    /// training.
++    ///
++    /// Numerical hygiene: a non-finite magnitude, input, or projected vector
++    /// means overflow has already happened (or a NaN score propagated into
++    /// the reward magnitudes); the event is skipped and `false` returned so
++    /// the caller can count it, instead of writing NaN/inf into the matrices.
++    /// Renormalization is skipped if a norm is non-finite or zero (unreachable
++    /// after the guards above, but exact).
++    pub fn update(&mut self, x_q: &[f32; 32], x_k: &[f32; 32], magnitude: f32) -> bool {
++        if !magnitude.is_finite()
++            || !x_q.iter().all(|v| v.is_finite())
++            || !x_k.iter().all(|v| v.is_finite())
++        {
++            return false;
++        }
+         let k_projected = self.apply_k(x_k);
+         let q_projected = self.apply_q(x_q);
++        if !k_projected.iter().all(|v| v.is_finite()) || !q_projected.iter().all(|v| v.is_finite())
++        {
++            return false;
++        }
+         let lr = LR_PROJ * magnitude;
+         for i in 0..32 {
+             for j in 0..32 {
+@@ -113,6 +160,24 @@ impl ProjectionPair {
+                 self.w_k[i][j] += lr * x_k[i] * q_projected[j];
+             }
+         }
++        Self::renormalize(&mut self.w_q, self.init_norm_q);
++        Self::renormalize(&mut self.w_k, self.init_norm_k);
++        true
++    }
++
++    /// Rescale `w` to the Frobenius norm `target`. A non-finite or zero
++    /// current norm (or target) leaves the matrix untouched.
++    fn renormalize(w: &mut [[f32; 32]; 32], target: f32) {
++        let norm = frobenius_norm(w);
++        if !norm.is_finite() || norm == 0.0 || !target.is_finite() || target == 0.0 {
++            return;
++        }
++        let scale = target / norm;
++        for row in w.iter_mut() {
++            for val in row.iter_mut() {
++                *val *= scale;
++            }
++        }
+     }
+ 
+     /// Frobenius norm of the deviation from identity, both matrices stacked:
+@@ -161,7 +226,9 @@ impl ProjectionPair {
+     }
+ 
+     /// Load a file written by [`ProjectionPair::save`]. Magic, version, and
+-    /// exact length are validated.
++    /// exact length are validated. The Frobenius-norm targets are recomputed
++    /// from the loaded matrices (the file format stores only the matrices, so
++    /// the loaded norm becomes the constraint target for further training).
+     pub fn load(path: &Path) -> std::io::Result<Self> {
+         let buf = std::fs::read(path)?;
+         let invalid = |msg: &str| {
+@@ -194,6 +261,8 @@ impl ProjectionPair {
+                 }
+             }
+         }
++        pair.init_norm_q = frobenius_norm(&pair.w_q);
++        pair.init_norm_k = frobenius_norm(&pair.w_k);
+         Ok(pair)
+     }
+ }
+@@ -219,6 +288,17 @@ fn apply(w: &[[f32; 32]; 32], v: &[f32; 32]) -> [f32; 32] {
+     out
+ }
+ 
++/// ‖W‖_F.
++fn frobenius_norm(w: &[[f32; 32]; 32]) -> f32 {
++    let mut sum = 0.0f32;
++    for row in w.iter() {
++        for &val in row.iter() {
++            sum += val * val;
++        }
++    }
++    sum.sqrt()
++}
++
+ /// ‖W − I‖_F.
+ fn frobenius_deviation(w: &[[f32; 32]; 32]) -> f32 {
+     let mut sum = 0.0f32;
+diff --git a/src/tensor_network.rs b/src/tensor_network.rs
+index 97b40dc..1eae6f7 100644
+--- a/src/tensor_network.rs
++++ b/src/tensor_network.rs
+@@ -94,17 +94,28 @@ impl CpTensorNode {
+         total
+     }
+ 
+-    /// Performs an online local ALS update towards a target value
++    /// Performs an online local ALS update towards a target value.
++    ///
++    /// Numerical hygiene: a non-finite prediction (overflowed lambda/factor
++    /// product) or a non-finite per-slot delta is skipped, not applied —
++    /// applying it would poison the slot with NaN and, via the training
++    /// write-back, the embedding shadow and the walker's coord cache. Returns
++    /// the number of skipped (rejected) updates so callers can surface the
++    /// event rate; zero on a clean update.
+     pub fn local_als_update(
+         &mut self,
+         coords: &[IndexValue],
+         target_value: f32,
+         learning_rate: f32,
+-    ) {
++    ) -> u64 {
+         assert_eq!(coords.len(), self.ports.len());
+         let current_pred = self.evaluate_at(coords);
+         let error = target_value - current_pred;
++        if !error.is_finite() {
++            return 1;
++        }
+ 
++        let mut skipped = 0u64;
+         // Perform coordinating gradient updates per port and component
+         for r in 0..self.components.len() {
+             let lambda = self.components[r].lambda;
+@@ -126,6 +137,11 @@ impl CpTensorNode {
+             }
+ 
+             for p in 0..self.ports.len() {
++                let delta = learning_rate * error * other_products[p];
++                if !delta.is_finite() {
++                    skipped += 1;
++                    continue;
++                }
+                 // Retrieve and update the active factor vector value
+                 let active_idx = coords[p];
+                 let factor_ref = self.components[r].factors[p]
+@@ -133,9 +149,10 @@ impl CpTensorNode {
+                     .entry(active_idx)
+                     .or_insert(0.0);
+ 
+-                *factor_ref += learning_rate * error * other_products[p];
++                *factor_ref += delta;
+             }
+         }
++        skipped
+     }
+ 
+     /// Contracts this CP node with another CP node along shared port wires.
+diff --git a/src/training.rs b/src/training.rs
+index 6ee1ce3..9a3a115 100644
+--- a/src/training.rs
++++ b/src/training.rs
+@@ -157,8 +157,11 @@ impl EmbeddingShadow {
+ 
+     /// Write an embedding, L2-renormalized (M2_SPEC.md §3.1). Zero-norm
+     /// writes (empty/padded factor slots) are rejected and the previous
+-    /// embedding is kept. Returns the stored unit-norm vector and the norm
+-    /// that was divided out, or `None` for a rejected write.
++    /// embedding is kept; non-finite norms/values (NaN or inf from an
++    /// overflowed upstream update) are likewise rejected — `norm < 1e-9`
++    /// alone is false for NaN and would write the poison through. Returns
++    /// the stored unit-norm vector and the norm that was divided out, or
++    /// `None` for a rejected write.
+     pub fn write(&mut self, node_id: u32, values: &[f32]) -> Option<([f32; 32], f32)> {
+         let norm: f32 = values
+             .iter()
+@@ -166,7 +169,7 @@ impl EmbeddingShadow {
+             .map(|v| v * v)
+             .sum::<f32>()
+             .sqrt();
+-        if norm < 1e-9 {
++        if !norm.is_finite() || norm < 1e-9 {
+             return None;
+         }
+         let mut emb = [0.0f32; 32];
+@@ -194,6 +197,23 @@ pub struct EpochReport {
+     pub dynamic_edges: usize,
+ }
+ 
++/// Run-total counts of rejected non-finite numerical events (M2.7 overflow
++/// containment). Every rejected event would otherwise have written NaN/inf
++/// into persistent state (factor slots, embeddings, projections); the counts
++/// make the event rate observable in the run report instead of silent.
++#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
++pub struct NumericalHygieneReport {
++    /// Per-slot ALS deltas rejected because the prediction, reward magnitude,
++    /// or resulting delta was non-finite (`local_als_update`).
++    pub nonfinite_als_deltas: u64,
++    /// Projection updates skipped because the magnitude, inputs, or projected
++    /// vectors were non-finite (`ProjectionPair::update`).
++    pub nonfinite_projection_updates: u64,
++    /// Embedding write-backs rejected because the mutated slot norm was
++    /// non-finite (would have poisoned the shadow and the coord cache).
++    pub nonfinite_embedding_writes: u64,
++}
++
+ /// Result of a training run: the merged, quantized graph (ready for
+ /// `save_graph4d`), the f32 shadow, and the reporting data.
+ #[derive(Debug)]
+@@ -209,6 +229,8 @@ pub struct TrainOutcome {
+     pub final_quiescence: QuiescenceReport,
+     /// (current, correct) pairs admitted by the N=3 observation rule.
+     pub n3_admissions: usize,
++    /// Run-total rejected non-finite numerical events (overflow containment).
++    pub hygiene: NumericalHygieneReport,
+ }
+ 
+ /// Knobs that are run mechanics, not training parameters.
+@@ -254,6 +276,7 @@ fn apply_context_update(
+     working: &mut [GraphNode4D],
+     dim: usize,
+     learning_rate: f32,
++    hygiene: &mut NumericalHygieneReport,
+ ) {
+     let h = walker.context_tensor.ports.len();
+     if h == 0 || walker.context_tensor.components.is_empty() {
+@@ -262,9 +285,10 @@ fn apply_context_update(
+     let mut coords = vec![0u32; h];
+     for d in 0..dim {
+         coords.fill(d as u32);
+-        walker
+-            .context_tensor
+-            .local_als_update(&coords, REWARD_TARGET, learning_rate);
++        hygiene.nonfinite_als_deltas +=
++            walker
++                .context_tensor
++                .local_als_update(&coords, REWARD_TARGET, learning_rate);
+     }
+ 
+     let trajectory = walker.get_trajectory().to_vec();
+@@ -282,6 +306,10 @@ fn apply_context_update(
+                 *v = slot.values.get(&(d as u32)).copied().unwrap_or(0.0);
+             }
+             let norm = emb.iter().map(|v| v * v).sum::<f32>().sqrt();
++            if !norm.is_finite() {
++                hygiene.nonfinite_embedding_writes += 1;
++                continue;
++            }
+             if norm < 1e-9 {
+                 continue;
+             }
+@@ -331,6 +359,7 @@ fn apply_candidate_update(
+     working: &mut [GraphNode4D],
+     dim: usize,
+     reward: CandidateReward,
++    hygiene: &mut NumericalHygieneReport,
+ ) {
+     let candidate = reward.candidate;
+     let Some(paths) = walker.node_tensor_paths.get(&candidate) else {
+@@ -352,7 +381,8 @@ fn apply_candidate_update(
+             .expect("paths and tensors are built together");
+         for d in 0..dim {
+             coords.fill(d as u32);
+-            tensor.local_als_update(&coords, reward.target, reward.magnitude);
++            hygiene.nonfinite_als_deltas +=
++                tensor.local_als_update(&coords, reward.target, reward.magnitude);
+         }
+     }
+ 
+@@ -375,6 +405,10 @@ fn apply_candidate_update(
+                     *v = slot.values.get(&(d as u32)).copied().unwrap_or(0.0);
+                 }
+                 let norm = emb.iter().map(|v| v * v).sum::<f32>().sqrt();
++                if !norm.is_finite() {
++                    hygiene.nonfinite_embedding_writes += 1;
++                    continue;
++                }
+                 if norm < 1e-9 {
+                     continue;
+                 }
+@@ -469,6 +503,7 @@ fn apply_contrastive_update(
+     dim: usize,
+     correct: u32,
+     projections: Option<&mut ProjectionPair>,
++    hygiene: &mut NumericalHygieneReport,
+ ) {
+     let rewards = contrastive_magnitudes(walker.last_candidates(), correct);
+     // M2.7: projection-update inputs come from the pre-update scoring
+@@ -477,11 +512,13 @@ fn apply_contrastive_update(
+         .is_some()
+         .then(|| projection_inputs(walker, &rewards));
+     for reward in rewards {
+-        apply_candidate_update(walker, shadow, node_index, working, dim, reward);
++        apply_candidate_update(walker, shadow, node_index, working, dim, reward, hygiene);
+     }
+     if let (Some(proj), Some(inputs)) = (projections, proj_inputs) {
+         for (x_q, x_k, signed_magnitude) in inputs {
+-            proj.update(&x_q, &x_k, signed_magnitude);
++            if !proj.update(&x_q, &x_k, signed_magnitude) {
++                hygiene.nonfinite_projection_updates += 1;
++            }
+         }
+         // The walker scores through its own policy copy; hand it the updated
+         // matrices so later steps of this paragraph see the trained lens.
+@@ -629,6 +666,7 @@ pub fn train(
+     // every contrastive reward event. Each paragraph walker snapshots the
+     // current matrices into its policy at construction.
+     let mut projections = arm.projections.then(ProjectionPair::new);
++    let mut hygiene = NumericalHygieneReport::default();
+ 
+     // M-PERF P1: canonical node-tensor cache, built once from the initial
+     // working graph and synced between paragraphs. The working graph's
+@@ -722,6 +760,7 @@ pub fn train(
+                                 dim,
+                                 actual,
+                                 projections.as_mut(),
++                                &mut hygiene,
+                             );
+                         } else {
+                             apply_context_update(
+@@ -731,6 +770,7 @@ pub fn train(
+                                 &mut working,
+                                 dim,
+                                 LR_A,
++                                &mut hygiene,
+                             );
+                         }
+                     }
+@@ -746,6 +786,7 @@ pub fn train(
+                                 dim,
+                                 actual,
+                                 projections.as_mut(),
++                                &mut hygiene,
+                             );
+                         } else if arm.lr_b > 0.0 {
+                             apply_candidate_update(
+@@ -759,6 +800,7 @@ pub fn train(
+                                     target: REWARD_TARGET,
+                                     magnitude: arm.lr_b,
+                                 },
++                                &mut hygiene,
+                             );
+                         }
+                     }
+@@ -836,6 +878,7 @@ pub fn train(
+         epoch_reports,
+         final_quiescence: quiescence.report(),
+         n3_admissions,
++        hygiene,
+     }
+ }
+ 
+diff --git a/src/walker.rs b/src/walker.rs
+index 5e60e38..867d672 100644
+--- a/src/walker.rs
++++ b/src/walker.rs
+@@ -534,7 +534,7 @@ impl NdWalker {
+         // (map iteration order is not stable across processes, and G4 seeded
+         // replay requires identical evictions).
+         by_weight.sort_by(|a, b| {
+-            a.0.partial_cmp(&b.0).unwrap().then_with(|| {
++            a.0.total_cmp(&b.0).then_with(|| {
+                 match (
+                     self.graft_order.get(a.1, a.2),
+                     self.graft_order.get(b.1, b.2),
+@@ -1003,11 +1003,11 @@ impl NdWalker {
+                     (n.id, 1.0 / (dist + 1e-6))
+                 })
+                 .collect();
+-            escape.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
++            escape.sort_by(|a, b| b.1.total_cmp(&a.1));
+             scored_knn = escape.into_iter().take(self.config.knn).collect();
+         }
+ 
+-        scored_knn.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
++        scored_knn.sort_by(|a, b| b.1.total_cmp(&a.1));
+         self.last_candidates = scored_knn.clone();
+ 
+         // Temperature sampling
+@@ -1122,7 +1122,7 @@ impl NdWalker {
+             })
+             .collect();
+ 
+-        distances.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap());
++        distances.sort_by(|a, b| a.1.total_cmp(&b.1));
+         distances
+             .into_iter()
+             .take(self.config.knn)

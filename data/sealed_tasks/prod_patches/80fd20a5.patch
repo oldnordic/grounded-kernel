@@ -1,0 +1,275 @@
+diff --git a/src/bin/pathseeker_host.rs b/src/bin/pathseeker_host.rs
+index 5a0fb24..314ece5 100644
+--- a/src/bin/pathseeker_host.rs
++++ b/src/bin/pathseeker_host.rs
+@@ -229,7 +229,17 @@ struct TrustGraph {
+     coord_cache: HashMap<u64, Vec<f32>>,
+     /// from-token -> [(to-token, weight)]; upsert replaces in place
+     /// (alpha=1.0 last-wins, matching update_node_coord's semantics).
++    /// Retained for compatibility/inspection; the blind walk NO LONGER
++    /// uses this map for replay (it looped on repeated tokens — see
++    /// `trajectory` below and PS-FIX t_9ff91bff).
+     edges: HashMap<u64, Vec<(u64, f32)>>,
++    /// The taught generation trajectory in emission order
++    /// (g0, g1, ..., g_{n-1}). This is what makes replay POSITION-AWARE:
++    /// a token recurring in the trajectory with different successors no
++    /// longer collapses to one out-edge (the token-keyed `edges` bug that
++    /// made long replays loop). Replay walks this ordered list by index,
++    /// so it is byte-exact regardless of repeated tokens.
++    trajectory: Vec<u64>,
+ }
+ 
+ impl TrustGraph {
+@@ -237,6 +247,7 @@ impl TrustGraph {
+         Self {
+             coord_cache: HashMap::new(),
+             edges: HashMap::new(),
++            trajectory: Vec::new(),
+         }
+     }
+ 
+@@ -259,6 +270,13 @@ impl TrustGraph {
+ 
+     /// Top-`max_len` outgoing edges by weight, descending; ties broken by
+     /// lowest token id so the walk is deterministic across runs.
++    ///
++    /// PS-FIX t_9ff91bff: no longer used on the replay hot path (the
++    /// token-keyed walk that looped on repeated tokens has been replaced by
++    /// position-aware `replay_continuation`). Retained for the
++    /// `old_token_keyed_walk_would_loop` negative-control test and graph
++    /// inspection.
++    #[cfg_attr(not(test), allow(dead_code))]
+     fn get_candidates(&self, token: u64, max_len: usize) -> Vec<(u64, f32)> {
+         let mut outs = self.edges.get(&token).cloned().unwrap_or_default();
+         outs.sort_by(|a, b| {
+@@ -270,6 +288,41 @@ impl TrustGraph {
+         outs
+     }
+ 
++    /// Record a taught generation token in emission order (PS-FIX
++    /// t_9ff91bff). This ordered list is the position-aware replay source
++    /// that replaces the token-keyed `edges` walk.
++    fn push_trajectory(&mut self, token: u64) {
++        self.trajectory.push(token);
++    }
++
++    /// POSITION-AWARE replay (PS-FIX t_9ff91bff, replaces the token-keyed
++    /// `get_candidates` blind walk).
++    ///
++    /// Given the real sampled token at generation index `gen_pos`, return
++    /// the taught continuation `trajectory[gen_pos+1..]` IFF the entry
++    /// identity matches (`trajectory[gen_pos] == token`).
++    ///
++    /// Returns `None` when the trajectory has no such position OR the
++    /// identity check fails. Two properties fall out of this:
++    ///
++    /// 1. **Byte-identity on repeated tokens.** Replay indexes an ordered
++    ///    list by position, so a token recurring in the taught trajectory
++    ///    with different successors no longer collapses to one out-edge —
++    ///    the loop bug that made "…world by population" replay forever.
++    ///
++    /// 2. **Spurious cross-prompt passes replay nothing.** The cosine gate
++    ///    can clear 0.70 on common function words across unrelated prompts
++    ///    (anisotropy, §5 of the bench report), but an unrelated prompt's
++    ///    real sampled token will not equal the taught token at this
++    ///    position, so identity fails, `None` is returned, and the caller
++    ///    falls through to a normal forward pass — 0 tokens injected.
++    fn replay_continuation(&self, gen_pos: usize, token: u64) -> Option<&[u64]> {
++        if self.trajectory.get(gen_pos).copied() != Some(token) {
++            return None;
++        }
++        Some(&self.trajectory[gen_pos + 1..])
++    }
++
+     fn load(path: &str) -> Self {
+         let Ok(bytes) = std::fs::read(path) else {
+             return Self::new();
+@@ -323,6 +376,27 @@ impl TrustGraph {
+             }
+             g.coord_cache.insert(tok, v);
+         }
++        // PS-FIX t_9ff91bff: optional position-aware trajectory section,
++        // appended after coords. Older PSG1 files (pre-fix) simply end
++        // here; a missing/short trajectory section is not an error — the
++        // reader tolerates its absence for backward compatibility.
++        if let Some(n_traj) = u64b(&mut cur) {
++            let mut traj = Vec::with_capacity(n_traj as usize);
++            let mut ok = true;
++            for _ in 0..n_traj {
++                match u64b(&mut cur) {
++                    Some(t) => traj.push(t),
++                    None => {
++                        eprintln!("pathseeker_host: {path}: truncated trajectory, ignoring it");
++                        ok = false;
++                        break;
++                    }
++                }
++            }
++            if ok {
++                g.trajectory = traj;
++            }
++        }
+         g
+     }
+ 
+@@ -347,6 +421,11 @@ impl TrustGraph {
+                 buf.extend_from_slice(&x.to_le_bytes());
+             }
+         }
++        // PS-FIX t_9ff91bff: position-aware trajectory (emission order).
++        buf.extend_from_slice(&(self.trajectory.len() as u64).to_le_bytes());
++        for tok in &self.trajectory {
++            buf.extend_from_slice(&tok.to_le_bytes());
++        }
+         let mut f = std::fs::File::create(path)?;
+         f.write_all(&buf)
+     }
+@@ -598,6 +677,12 @@ fn main() {
+                     graph.update_node_coord(prev_token as u64, h_last);
+                 }
+                 graph.upsert_edge(prev_token as u64, token as u64, 1.0);
++                // PS-FIX t_9ff91bff: record the taught generation token in
++                // emission order for position-aware replay. `token` is the
++                // token this step just sampled (g0 at step 0, g1 at step 1,
++                // ...), matching the recall-side `gen_pos = generated.len()`
++                // index exactly.
++                graph.push_trajectory(token as u64);
+             } else {
+                 // Recall-only gate (see header): never checked while
+                 // teaching — that self-compares against the value just
+@@ -610,51 +695,92 @@ fn main() {
+                         );
+                     }
+                     if sim >= trust_threshold {
+-                        // Trust fires: emit this step's real token, then
+-                        // walk the taught trajectory blind, zero further
+-                        // forward passes, until it runs out or EOS/-n.
+-                        monitor.stderr_verification(step, token, sim, trust_threshold);
+-                        emit(&model, token, &mut generated);
+-                        let mut cur = token as u64;
+-                        while generated.len() < n_gen {
+-                            let Some((next_tok, _)) =
+-                                graph.get_candidates(cur, 1).into_iter().next()
+-                            else {
+-                                break;
+-                            };
+-                            let next_token = next_tok as LlamaToken;
+-                            emit(&model, next_token, &mut generated);
+-                            skipped += 1;
+-                            if model.vocab.is_eog(next_token) {
+-                                break;
++                        // Gate cleared: the live h_t matches the taught
++                        // fingerprint at this position. Attempt a
++                        // POSITION-AWARE replay (PS-FIX t_9ff91bff).
++                        //
++                        // `gen_pos` is this step's generation index — the
++                        // number of tokens already emitted equals the teach
++                        // step that produced `trajectory[gen_pos]`.
++                        // `replay_continuation` returns the taught tail ONLY
++                        // if the real sampled `token` equals the taught token
++                        // at this position (identity guard). This does two
++                        // things at once:
++                        //   * repeated tokens no longer collapse to one
++                        //     successor (byte-exact long replay), and
++                        //   * spurious cross-prompt cosine passes replay
++                        //     nothing (identity fails) and fall through.
++                        let gen_pos = generated.len();
++                        let cont: Option<Vec<u64>> = graph
++                            .replay_continuation(gen_pos, token as u64)
++                            .map(|s| s.to_vec());
++                        match cont {
++                            Some(tail) if !tail.is_empty() => {
++                                // Trust fires with a non-empty walk: emit
++                                // this step's real token, then replay the
++                                // taught tail with ZERO forward passes.
++                                monitor.stderr_verification(step, token, sim, trust_threshold);
++                                emit(&model, token, &mut generated);
++                                for &next_tok in &tail {
++                                    if generated.len() >= n_gen {
++                                        break;
++                                    }
++                                    let next_token = next_tok as LlamaToken;
++                                    emit(&model, next_token, &mut generated);
++                                    skipped += 1;
++                                    if model.vocab.is_eog(next_token) {
++                                        break;
++                                    }
++                                }
++                                // Live dashboard: the gate fired -> `skipped`
++                                // tokens served with ZERO forward passes.
++                                monitor.stderr_skip_hit(
++                                    token,
++                                    sim,
++                                    trust_threshold,
++                                    skipped as usize,
++                                );
++                                let elapsed = t_start.elapsed().as_secs_f32();
++                                monitor.write_metrics(
++                                    &format!("{:?}", model.arch),
++                                    prompt_ids.len() as u32,
++                                    generated.len() as u32,
++                                    elapsed,
++                                    skipped as u32,
++                                    sim,
++                                );
++                                eprintln!(
++                                    "trust gate fired at step {step} (sim={sim:.4} >= {trust_threshold}): {skipped} tokens replayed with 0 forward passes"
++                                );
++                                println!();
++                                eprintln!(
++                                    "done: {} tokens generated in {:?} ({} skipped via trust gate)",
++                                    generated.len(),
++                                    t_start.elapsed(),
++                                    skipped
++                                );
++                                return;
++                            }
++                            _ => {
++                                // Gate cleared but the walk is EMPTY (no
++                                // taught continuation at this position, or
++                                // the identity guard rejected a spurious
++                                // cross-prompt pass). PS-FIX t_9ff91bff:
++                                // FALL THROUGH to a normal forward pass
++                                // instead of returning early (the old
++                                // gate-fire path returned immediately, so a
++                                // spurious pass truncated decode). No tokens
++                                // are injected; the real forward pass this
++                                // step already produced `token` drives
++                                // generation normally.
++                                if std::env::var_os("PATHSEEKER_DEBUG").is_some() {
++                                    eprintln!(
++                                        "[step {step}] gate cleared (sim={sim:.4}) but empty/mismatched walk at gen_pos={gen_pos} — falling through to normal decode"
++                                    );
++                                }
++                                monitor.stderr_verification(step, token, sim, trust_threshold);
+                             }
+-                            cur = next_tok;
+                         }
+-                        // Live dashboard: the gate fired -> `skipped` tokens
+-                        // served with ZERO forward passes. Every number is
+-                        // measured this run (score=real entry cosine,
+-                        // multi_n=real replay count).
+-                        monitor.stderr_skip_hit(token, sim, trust_threshold, skipped as usize);
+-                        let elapsed = t_start.elapsed().as_secs_f32();
+-                        monitor.write_metrics(
+-                            &format!("{:?}", model.arch),
+-                            prompt_ids.len() as u32,
+-                            generated.len() as u32,
+-                            elapsed,
+-                            skipped as u32,
+-                            sim,
+-                        );
+-                        eprintln!(
+-                            "trust gate fired at step {step} (sim={sim:.4} >= {trust_threshold}): {skipped} tokens replayed with 0 forward passes"
+-                        );
+-                        println!();
+-                        eprintln!(
+-                            "done: {} tokens generated in {:?} ({} skipped via trust gate)",
+-                            generated.len(),
+-                            t_start.elapsed(),
+-                            skipped
+-                        );
+-                        return;
+                     } else {
+                         // Gate declined this step: a real forward pass will
+                         // produce the next token. Surface the EXECUTE

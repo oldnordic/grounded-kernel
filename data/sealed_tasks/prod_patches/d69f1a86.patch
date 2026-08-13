@@ -1,0 +1,269 @@
+diff --git a/scripts/paged_kv_s3_gate.sh b/scripts/paged_kv_s3_gate.sh
+new file mode 100755
+index 0000000..d20b519
+--- /dev/null
++++ b/scripts/paged_kv_s3_gate.sh
+@@ -0,0 +1,88 @@
++#!/usr/bin/env bash
++# paged_kv_s3_gate.sh — Gate S3 (specs/paged-kv-implementation-plan.md §5) for
++# the block-table leaf + host-side translated SetRows story (G3+G4).
++#
++# Legs (per the pre-registered gate):
++#   (i)  identity-table byte-identity: leg A below pins the default path
++#        against the blessed perf_gate refs; the FULL 9-row perf gate is run
++#        separately (scripts/perf_gate.sh) and is part of the story's gate.
++#   (ii) translated-ids unit tests (host translation vs reference modular
++#        arithmetic, tail blocks, n_ctx boundary) — run below via cargo test.
++#   (iii) negative control: PERMUTED writes (LLAMA_RS_KV_BLOCK_PERMUTE=1,
++#        block-reversal table drives the host-translated kv_idxs) against the
++#        still-contiguous read kernel MUST diverge — permuted writes + linear
++#        reads = scrambled KV by construction. A harness that cannot detect a
++#        layout mismatch would make S5's byte-identity PASS vacuous.
++# NOTE on the (removed) round-trip leg: an earlier WIP draft added a leg
++#   (iv) "permuted writes + PAGED reads == baseline". That round trip is NOT
++#   part of the plan's pre-registered Gate S3 and CANNOT pass before S5: the
++#   paged gather (llama_rs_hip_flash_attn_ext_paged_f32) only serves the
++#   fused single-token flash-attn decode path — PREFILL uses the decomposed
++#   attention graph, which reads KV contiguously, so permuted writes scramble
++#   the prompt's KV at step 0 no matter what LLAMA_RS_PAGED_KV is set to
++#   (verified empirically: C diverged from A at step-0 logits on both gate
++#   models). The full-read-path round trip is exactly S5 leg 2
++#   ("PERMUTED table ... byte-identical") and stays there.
++#
++# Per-model legs:
++#   A: default env, LLAMA_RS_HIP_GRAPH=0, DEBUG_LOGITS — baseline; text must
++#      equal blessed perf_gate ref (identity block table active by default).
++#   B: LLAMA_RS_KV_BLOCK_PERMUTE=1, HIP_GRAPH=0 — MUST diverge from A (leg iii).
++#
++# Run under the GPU lock, from anywhere:
++#   flock -w 900 /tmp/llama-rs-gpu.lock scripts/paged_kv_s3_gate.sh
++set -uo pipefail
++SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
++REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
++BIN="$REPO_ROOT/target/release/llama-rs"
++MODELS_DIR=/home/feanor/Projects/models
++REF_DIR="$SCRIPT_DIR/perf_gate_refs"
++LOG=/tmp/s3_gate
++mkdir -p "$LOG"
++PROMPT="The capital of France is"
++N=60
++
++export SCCACHE_DISABLE=1
++cd "$REPO_ROOT"
++
++echo "== build =="
++cargo build --release --features 'hip,opt-gemv' 2>&1 | tail -2 || exit 1
++
++echo "== S3 unit tests (block table translation) =="
++cargo test --release --features 'hip,opt-gemv' --lib block_table -- --test-threads=1 2>&1 \
++    | grep -E "^test .*block_table|test result" || exit 1
++
++extract_text() {
++    grep -v -e '^\[' -e '^loading' -e '^arch' -e '^kv cache' -e '^prompt' \
++        -e '^sampler' -e 'graph-replay-diag' -e '^done:' -e '^[[:space:]]*$' "$1"
++}
++logits() { grep '^\[debug-logits' "$1"; }
++
++run() { # <logfile> <model-path> <env...>
++    local log="$1" model="$2"; shift 2
++    echo "== run $(basename "$log") : $* =="
++    timeout -s KILL 300 env "$@" "$BIN" --model "$model" --prompt "$PROMPT" \
++        -n "$N" --temp 0 --n-gpu-layers 999 >"$log" 2>&1
++    local ec=$?
++    echo "   exit=$ec"
++    return $ec
++}
++
++fail=0
++for name in qwen25_05b ornith_9b; do
++    case $name in
++        qwen25_05b) M="$MODELS_DIR/qwen2.5-0.5b-instruct-q4_k_m.gguf" ;;
++        ornith_9b)  M="$MODELS_DIR/ornith-1.0-9b-Q4_K_M.gguf" ;;
++    esac
++    run "$LOG/$name.A.log" "$M" LLAMA_RS_DEBUG_LOGITS=1 LLAMA_RS_HIP_GRAPH=0 || { echo "A run failed"; fail=1; continue; }
++    run "$LOG/$name.B.log" "$M" LLAMA_RS_KV_BLOCK_PERMUTE=1 LLAMA_RS_HIP_GRAPH=0 || { echo "B run failed"; fail=1; continue; }
++
++    for leg in A B; do extract_text "$LOG/$name.$leg.log" > "$LOG/$name.$leg.txt"; done
++
++    echo "-- $name checks --"
++    if cmp -s "$LOG/$name.A.txt" "$REF_DIR/$name.txt"; then echo "PASS A==blessed-ref (identity table, default path)"; else echo "FAIL A vs blessed ref"; fail=1; fi
++    if cmp -s "$LOG/$name.A.txt" "$LOG/$name.B.txt"; then echo "FAIL negative control: permuted writes + contiguous reads did NOT diverge (vacuous harness)"; fail=1; else echo "PASS negative control: permuted writes + contiguous reads diverged"; fi
++    echo "   B text head: $(head -c 120 "$LOG/$name.B.txt" | tr '\n' ' ')"
++done
++if [ $fail -eq 0 ]; then echo "GATE_RESULT=PASS"; else echo "GATE_RESULT=FAIL"; fi
++exit $fail
+diff --git a/src/runner.rs b/src/runner.rs
+index 5896485..45b0bbf 100644
+--- a/src/runner.rs
++++ b/src/runner.rs
+@@ -781,15 +781,127 @@ fn record_kv_seq_ids(kv_data: &mut [KvSlot], n_past: i64, seq_ids: &[LlamaSeqId]
+ 
+ /// The single logical-position → physical-row mapping seam.
+ ///
+-/// S1: identity (contiguous cells). S2 introduces the pool base and S3 swaps
+-/// this for a block-table lookup — every caller (the `kv_idxs` fill and view
+-/// resolution) goes through this one function, so flipping to paged changes
+-/// the map's implementation, not its call sites (plan §3.3 direction-of-travel
+-/// guard). Keeping it a free function (not a method) keeps the S1 diff a pure
+-/// address-identity transform with no behavioural change.
++/// S1: identity (contiguous cells). S2 introduced the pool base. S3 (this
++/// story) swaps the implementation for a block-table lookup — every caller
++/// (the `kv_idxs` fill, `cells_apply`, and `cells_cached_seq_ids`) goes
++/// through this one function, so the flip to paged changed the map's
++/// implementation, not its call sites (plan §3.3 direction-of-travel guard).
++///
++/// The per-sequence block table has FIXED shape `ceil(n_ctx / 16)` (plan G6
++/// replay rule) and is maintained beside the cells layer: built by
++/// `ensure_kv_block_table` at the top of every decode pass, reset at the
++/// same sequence boundary as the cells (`reset_kv_cells`). The default table
++/// is the identity (`bt[i] == i`), under which
++/// `phys_row(j) == bt[j/16]*16 + j%16 == j` — byte-identical to S1/S2 by
++/// construction. The test-only `LLAMA_RS_KV_BLOCK_PERMUTE` knob installs a
++/// block-reversal table instead (see `kv_block_permute_active`).
+ #[inline]
+ pub fn phys_row(logical: i64) -> i64 {
+-    logical
++    KV_BLOCK_TABLE.with(|t| match t.borrow().as_ref() {
++        Some(bt) => block_table_phys_row(bt, logical),
++        // Before the first decode pass of a run (unit tests, cold paths) no
++        // table exists yet — the map is the identity, exactly as in S1/S2.
++        None => logical,
++    })
++}
++
++/// Pure block-table address transform: logical row `j` → physical row via
++/// `bt[j / BS] * BS + j % BS` with BLOCK_SIZE 16. This is the HOST-side twin
++/// of the device transform in `ops.cpp` (`paged_phys_row` mirror in
++/// backend_hip) — S3's G4 option (a): ids are translated on the host when
++/// filling `kv_idxs`, the SetRows kernel never learns about blocks.
++#[inline]
++pub(crate) fn block_table_phys_row(bt: &[i32], logical: i64) -> i64 {
++    const BS: i64 = 16;
++    let block_idx = (logical / BS) as usize;
++    debug_assert!(
++        block_idx < bt.len(),
++        "logical row {logical} beyond block table ({} blocks)",
++        bt.len()
++    );
++    bt[block_idx] as i64 * BS + (logical % BS)
++}
++
++/// Test-only knob (S3 gate leg iii / negative control): when
++/// `LLAMA_RS_KV_BLOCK_PERMUTE` is set (to anything but "0"), the per-sequence
++/// block table is a block REVERSAL (`bt[i] == n_blocks-1-i`) instead of the
++/// identity. Writes then land at permuted physical rows; a contiguous read
++/// path MUST produce diverged output (scrambled KV by construction), which is
++/// exactly the negative control the plan pre-registers. (The full permuted
++/// round trip — paged reads fed the same table byte-identical to baseline —
++/// is S5's gate, not S3's: prefill still reads KV contiguously.) Never set
++/// outside the gate harness.
++fn kv_block_permute_active() -> bool {
++    match std::env::var_os("LLAMA_RS_KV_BLOCK_PERMUTE") {
++        Some(v) if v.as_os_str() == "0" => false,
++        Some(_) => true,
++        None => false,
++    }
++}
++
++/// Build the per-sequence block table for `n_blocks` blocks: identity by
++/// default, block reversal under the permute knob. Pure so the table
++/// construction is unit-testable without env manipulation.
++fn build_kv_block_table(n_blocks: usize, permute: bool) -> Vec<i32> {
++    if permute {
++        (0..n_blocks).map(|i| (n_blocks - 1 - i) as i32).collect()
++    } else {
++        (0..n_blocks).map(|i| i as i32).collect()
++    }
++}
++
++thread_local! {
++    /// Per-run, per-sequence block table (paged-KV plan S3, G3): fixed shape
++    /// `ceil(n_ctx/16)`, carried across decode steps beside the KV cells and
++    /// reset at the same sequence boundary (`reset_kv_cells`). `None` until
++    /// the first decode pass sizes it.
++    static KV_BLOCK_TABLE: std::cell::RefCell<Option<Vec<i32>>> =
++        const { std::cell::RefCell::new(None) };
++}
++
++/// Ensure the per-sequence block table exists with the G6 fixed shape
++/// `ceil(n_ctx/16)`. Called at the top of every decode pass (the same
++/// lifecycle point as the cells resize). When the (test-only) permute knob is
++/// active and the paged read path is compiled in, the SAME table is installed
++/// as the backend's paged block table so the fused decode gather agrees with
++/// the write translation (pre-staging S5's round trip; NOTE: it does NOT make
++/// a permuted end-to-end run byte-identical yet, because prefill reads KV via
++/// the decomposed contiguous graph until S5). The contiguous read path is
++/// left untouched — that mismatch IS the pre-registered negative control.
++fn ensure_kv_block_table(n_ctx: i64) {
++    let n_blocks = ((n_ctx + 15) / 16) as usize;
++    let rebuild = KV_BLOCK_TABLE.with(|t| match t.borrow().as_ref() {
++        Some(bt) => bt.len() != n_blocks,
++        None => true,
++    });
++    if !rebuild {
++        return;
++    }
++    let permute = kv_block_permute_active();
++    // Block reversal of a TAIL block (n_ctx not a multiple of 16) would map
++    // logical tail rows past n_ctx — an OOB write into the KV tensor. The
++    // knob is test-only and the gate models all use 16-aligned n_ctx; refuse
++    // loudly rather than corrupt memory.
++    assert!(
++        !permute || n_ctx % 16 == 0,
++        "LLAMA_RS_KV_BLOCK_PERMUTE requires n_ctx % 16 == 0 (got {n_ctx})"
++    );
++    let bt = build_kv_block_table(n_blocks, permute);
++    #[cfg(feature = "hip")]
++    if permute {
++        // Feed the identical table to the paged read dispatch so
++        // `LLAMA_RS_KV_BLOCK_PERMUTE=1 LLAMA_RS_PAGED_KV=1` proves the
++        // write-translate + paged-gather round trip byte-identical.
++        crate::backend_hip::paged_block_table_override(Some(bt.clone()));
++    }
++    KV_BLOCK_TABLE.with(|t| *t.borrow_mut() = Some(bt));
++}
++
++/// Reset the per-run block table (sequence boundary, alongside the cells).
++fn reset_kv_block_table() {
++    KV_BLOCK_TABLE.with(|t| *t.borrow_mut() = None);
++    #[cfg(feature = "hip")]
++    crate::backend_hip::paged_block_table_override(None);
+ }
+ 
+ thread_local! {
+@@ -873,11 +985,7 @@ fn kv_pool_layout(sizes: &[(usize, usize)]) -> (usize, Vec<(usize, usize)>) {
+ /// per-pass realloc branches in swap-in/harvest are dead — byte-identical to
+ /// the contiguous path by the address-only argument.
+ #[cfg(feature = "hip")]
+-fn ensure_kv_pool(
+-    kv_data: &mut [KvSlot],
+-    ctx: &GgmlContextState,
+-    caches: &[(i64, i64)],
+-) {
++fn ensure_kv_pool(kv_data: &mut [KvSlot], ctx: &GgmlContextState, caches: &[(i64, i64)]) {
+     if crate::model::n_gpu_layers() == 0 {
+         return;
+     }
+@@ -1136,6 +1244,12 @@ fn decode_step_pass(
+         }
+     }
+ 
++    // Paged-KV S3: ensure the fixed-shape (ceil(n_ctx/16)) per-sequence block
++    // table exists before any leaf fill reads `phys_row`. Identity table by
++    // default (byte-identical to S2 by construction); permuted under the
++    // test-only LLAMA_RS_KV_BLOCK_PERMUTE knob.
++    ensure_kv_block_table(n_ctx);
++
+     let persistent_ctx_enabled = persistent_ctx_enabled();
+     if !persistent_ctx_enabled || n_past == 0 || step_tokens.len() > 1 {
+         DECODE_CTX_CACHE.with(|c| *c.borrow_mut() = None);
+@@ -2852,6 +2966,9 @@ pub fn decode_step(
+     // the reused positions 0..n_past, exactly as it retains the KV slots.
+     if step == 0 && n_past == 0 {
+         reset_kv_cells();
++        // Paged-KV S3: the per-sequence block table resets at the same
++        // boundary as the cells it belongs to.
++        reset_kv_block_table();
+         // Paged-KV S2: drop the owning pool at the same sequence boundary the
+         // cells layer resets on. A fresh sequence gets fresh `kv_data`, so the
+         // per-layer views drop with it and the pool is rebuilt on the next

@@ -1,0 +1,515 @@
+diff --git a/src/projections.rs b/src/projections.rs
+index 8c32cd6..7ed8bc0 100644
+--- a/src/projections.rs
++++ b/src/projections.rs
+@@ -313,6 +393,147 @@ mod tests {
+         );
+     }
+ 
++    /// Overflow containment: the update is Hebbian, and even with the
++    /// Frobenius constraint a non-finite magnitude or input (or a score-side
++    /// NaN propagated into the reward magnitudes) must be rejected (returns
++    /// false, matrices untouched) rather than written into W as NaN/inf.
++    #[test]
++    fn update_rejects_nonfinite() {
++        let mut pair = ProjectionPair::new();
++        let before = pair.state_hash();
++
++        assert!(
++            !pair.update(&test_vec(1), &test_vec(2), f32::NAN),
++            "NaN magnitude must be rejected"
++        );
++        let mut nan_vec = test_vec(3);
++        nan_vec[0] = f32::NAN;
++        assert!(
++            !pair.update(&nan_vec, &test_vec(2), 0.5),
++            "NaN input must be rejected"
++        );
++        assert!(
++            !pair.update(&test_vec(1), &nan_vec, 0.5),
++            "NaN input must be rejected on either side"
++        );
++        assert_eq!(
++            pair.state_hash(),
++            before,
++            "rejected updates must leave the matrices untouched"
++        );
++
++        // Matrices already drifted to overflow: applying W_K to a large
++        // input overflows to inf, so the event is skipped instead of
++        // compounding inf into both matrices.
++        let mut blown = ProjectionPair::identity();
++        blown.w_k[0][0] = f32::MAX;
++        let mut huge = [0.0f32; 32];
++        huge[0] = 2.0;
++        let blown_before = blown.state_hash();
++        assert!(
++            !blown.update(&huge, &huge, 0.5),
++            "overflowing projected vectors must be rejected"
++        );
++        assert_eq!(blown.state_hash(), blown_before);
++
++        // Finite updates still apply.
++        assert!(pair.update(&test_vec(1), &test_vec(2), 0.5));
++        assert_ne!(pair.state_hash(), before);
++    }
++
++    /// Protocol amendment 2026-08-10 (a): under sustained aligned updates —
++    /// the regime that blew up unconstrained on the 12k-node notes run — both
++    /// matrices' Frobenius norms stay pinned at their construction values and
++    /// every entry stays finite. Without the constraint this loop diverges:
++    /// deltas scale with ‖W‖, so growth is super-exponential.
++    #[test]
++    fn update_holds_frobenius_norm_under_aligned_updates() {
++        let mut pair = ProjectionPair::new();
++        let (target_q, target_k) = (pair.init_norm_q, pair.init_norm_k);
++        let (x_q, x_k) = (test_vec(7), test_vec(8));
++
++        for step in 0..10_000 {
++            assert!(pair.update(&x_q, &x_k, 1.0), "step {step} must apply");
++        }
++
++        let norm_q = frobenius_norm(&pair.w_q);
++        let norm_k = frobenius_norm(&pair.w_k);
++        assert!(
++            (norm_q / target_q - 1.0).abs() < 1e-4,
++            "‖W_Q‖_F drifted: init {target_q} vs {norm_q}"
++        );
++        assert!(
++            (norm_k / target_k - 1.0).abs() < 1e-4,
++            "‖W_K‖_F drifted: init {target_k} vs {norm_k}"
++        );
++        assert!(
++            pair.w_q
++                .iter()
++                .chain(pair.w_k.iter())
++                .flatten()
++                .all(|v| v.is_finite()),
++            "all entries must stay finite under the constraint"
++        );
++    }
++
++    /// Protocol amendment 2026-08-10 (b): direction learning survives the
++    /// constraint — repeated positive-magnitude updates still raise the
++    /// pair's contraction score while the norm stays pinned.
++    #[test]
++    fn constrained_update_still_learns_direction() {
++        let x_q = test_vec(11);
++        let x_k = test_vec(22);
++        let score = |p: &ProjectionPair| -> f32 {
++            let q = p.apply_q(&x_q);
++            let k = p.apply_k(&x_k);
++            q.iter().zip(k.iter()).map(|(a, b)| a * b).sum()
++        };
++
++        let mut pair = ProjectionPair::new();
++        let target_q = pair.init_norm_q;
++        let before = score(&pair);
++        for _ in 0..50 {
++            assert!(pair.update(&x_q, &x_k, 0.5));
++        }
++        let after = score(&pair);
++        assert!(
++            after > before,
++            "positive magnitudes must still raise the score under the constraint: {before} -> {after}"
++        );
++        assert!(
++            (frobenius_norm(&pair.w_q) / target_q - 1.0).abs() < 1e-4,
++            "norm must stay pinned while the direction learns"
++        );
++    }
++
++    /// Protocol amendment 2026-08-10 (c): init-norm capture — a freshly
++    /// constructed pair is already at its target norm, so renormalizing it is
++    /// a bitwise no-op; `identity` targets sqrt(32); `load` recomputes the
++    /// targets from the loaded matrices.
++    #[test]
++    fn init_norm_capture_is_idempotent() {
++        let pair = ProjectionPair::new();
++        let mut copy = pair;
++        ProjectionPair::renormalize(&mut copy.w_q, copy.init_norm_q);
++        ProjectionPair::renormalize(&mut copy.w_k, copy.init_norm_k);
++        assert_eq!(
++            copy.state_hash(),
++            pair.state_hash(),
++            "renormalizing a fresh pair must be a bitwise no-op"
++        );
++
++        let identity = ProjectionPair::identity();
++        assert_eq!(identity.init_norm_q, (32.0f32).sqrt());
++        assert_eq!(identity.init_norm_k, (32.0f32).sqrt());
++
++        let dir = tempfile::tempdir().expect("tempdir");
++        let path = dir.path().join("projections.bin");
++        pair.save(&path).expect("save");
++        let loaded = ProjectionPair::load(&path).expect("load");
++        assert_eq!(loaded.init_norm_q, frobenius_norm(&loaded.w_q));
++        assert_eq!(loaded.init_norm_k, frobenius_norm(&loaded.w_k));
++    }
++
+     #[test]
+     fn save_load_bitwise_roundtrip() {
+         let dir = tempfile::tempdir().expect("tempdir");
+diff --git a/src/tensor_network.rs b/src/tensor_network.rs
+index 97b40dc..1eae6f7 100644
+--- a/src/tensor_network.rs
++++ b/src/tensor_network.rs
+@@ -512,4 +529,64 @@ mod tests {
+             updated_val
+         );
+     }
++
++    /// Overflow containment: adversarial magnitudes must not push NaN/inf
++    /// into the factor slots, and every rejection must be counted in the
++    /// return value. Three regimes: an overflowed prediction (error
++    /// non-finite → whole update skipped), a finite prediction with an
++    /// overflowing delta (per-slot skip), and a NaN learning rate (the
++    /// upstream reward-softmax `inf - inf` case).
++    #[test]
++    fn test_local_als_update_rejects_nonfinite() {
++        let wire_i = PortId(1);
++        let wire_j = PortId(2);
++        let build = |lambda: f32| {
++            let mut node = CpTensorNode::new("T", vec![wire_i, wire_j]);
++            let mut f_i = FactorVector::default();
++            f_i.values.insert(0, 1.0);
++            let mut f_j = FactorVector::default();
++            f_j.values.insert(1, 1.0);
++            node.add_rank_component(lambda, vec![f_i, f_j]);
++            node
++        };
++        let slots_finite = |node: &CpTensorNode| {
++            node.components
++                .iter()
++                .flat_map(|c| c.factors.iter())
++                .flat_map(|f| f.values.values())
++                .all(|v| v.is_finite())
++        };
++
++        // Finite baseline: nothing is skipped.
++        let mut clean = build(1.0);
++        assert_eq!(clean.local_als_update(&[0, 1], 5.0, 0.1), 0);
++
++        // Overflowed prediction: lambda * factors overflows f32 in
++        // evaluate_at, so the error is non-finite and the update is skipped.
++        let mut overflowed_pred = build(f32::MAX);
++        overflowed_pred.components[0].factors[0]
++            .values
++            .insert(0, 2.0);
++        let skipped = overflowed_pred.local_als_update(&[0, 1], 1.0, 0.1);
++        assert!(skipped > 0, "non-finite prediction must be reported");
++        assert!(slots_finite(&overflowed_pred));
++
++        // Finite prediction, overflowing delta: lambda ~1e38 keeps
++        // evaluate_at finite, but lr * error * other_product overflows.
++        let mut overflowed_delta = build(1e38);
++        let skipped = overflowed_delta.local_als_update(&[0, 1], 1.0, 0.1);
++        assert!(skipped > 0, "non-finite deltas must be reported");
++        assert!(slots_finite(&overflowed_delta));
++
++        // NaN learning rate (reward magnitude NaN from an inf score).
++        let mut nan_lr = build(1.0);
++        let skipped = nan_lr.local_als_update(&[0, 1], 1.0, f32::NAN);
++        assert_eq!(skipped, 2, "one rejected delta per port");
++        assert_eq!(
++            nan_lr.evaluate_at(&[0, 1]),
++            1.0,
++            "rejected updates must leave the tensor untouched"
++        );
++        assert!(slots_finite(&nan_lr));
++    }
+ }
+diff --git a/src/training.rs b/src/training.rs
+index 6ee1ce3..9a3a115 100644
+--- a/src/training.rs
++++ b/src/training.rs
+@@ -1102,6 +1145,7 @@ mod tests {
+             &mut working,
+             32,
+             LR_A,
++            &mut NumericalHygieneReport::default(),
+         );
+ 
+         let after = *shadow.get(1).unwrap();
+@@ -1238,6 +1282,7 @@ mod tests {
+             &mut working,
+             32,
+             LR_A,
++            &mut NumericalHygieneReport::default(),
+         );
+ 
+         let updated = *shadow.get(1).unwrap();
+@@ -1367,6 +1412,7 @@ mod tests {
+             32,
+             3,
+             None,
++            &mut NumericalHygieneReport::default(),
+         );
+ 
+         let after = *shadow.get(2).unwrap();
+@@ -1388,6 +1434,195 @@ mod tests {
+         );
+     }
+ 
++    /// Overflow containment: a NaN reward magnitude (produced upstream when a
++    /// projection-overflowed score hits `inf - inf` in the reward softmax)
++    /// must not reach the factor slots, the shadow, or the walker's coord
++    /// cache — and the rejection must be counted, not silent.
++    #[test]
++    fn nan_reward_magnitude_is_contained_and_counted() {
++        let graph = vec![
++            test_node(1, &[(2, 1.0), (3, 0.4)], 1),
++            test_node(2, &[(2, 1.0)], 2),
++            test_node(3, &[(4, 1.0)], 3),
++            test_node(4, &[(1, 1.0)], 4),
++        ];
++        let config = test_config();
++        let node_index: FastMap<u32, usize> =
++            graph.iter().enumerate().map(|(i, n)| (n.id, i)).collect();
++        let edge_weights: FastMap<(u32, u32), f32> = graph
++            .iter()
++            .flat_map(|n| n.successors.iter().map(move |e| ((n.id, e.dst), e.weight)))
++            .collect();
++        let mut working = graph.clone();
++        let mut shadow = EmbeddingShadow::from_graph(&working, 32);
++
++        let mut walker = NdWalker::new_with_policy(&working[0], config, &working, test_policy());
++        walker.set_seed(TRAIN_SEED);
++        walker.step(&working, &node_index, &edge_weights, None);
++        let candidate = walker
++            .last_candidates()
++            .first()
++            .map(|&(id, _)| id)
++            .expect("setup: at least one admitted candidate");
++
++        let mut hygiene = NumericalHygieneReport::default();
++        apply_candidate_update(
++            &mut walker,
++            &mut shadow,
++            &node_index,
++            &mut working,
++            32,
++            CandidateReward {
++                candidate,
++                target: 1.0,
++                magnitude: f32::NAN,
++            },
++            &mut hygiene,
++        );
++
++        assert!(
++            hygiene.nonfinite_als_deltas > 0,
++            "the NaN-magnitude deltas must be rejected and counted"
++        );
++        assert_eq!(
++            hygiene.nonfinite_embedding_writes, 0,
++            "containment at the ALS layer must keep NaN out of the write-back"
++        );
++        for node in &graph {
++            let emb = shadow.get(node.id).expect("shadow covers every node");
++            assert!(
++                emb.iter().all(|v| v.is_finite()),
++                "node {} shadow embedding must stay finite",
++                node.id
++            );
++            let cached = walker
++                .cached_features_for_test(&node_index, node.id)
++                .expect("coord_cache covers every node");
++            assert!(
++                cached.iter().all(|v| v.is_finite()),
++                "node {} coord_cache row must stay finite",
++                node.id
++            );
++        }
++    }
++
++    /// Write-back guard: a factor slot already holding NaN (e.g. poisoned by
++    /// an overflowed prediction before containment engaged) must be rejected
++    /// at the embedding write-back and counted — never normalized through
++    /// (`NaN < 1e-9` is false, the original write-through hole) into the
++    /// shadow, the working graph, or the coord cache.
++    #[test]
++    fn nan_factor_slot_write_back_is_rejected_and_counted() {
++        let graph = vec![
++            test_node(1, &[(2, 1.0), (3, 0.4)], 1),
++            test_node(2, &[(2, 1.0)], 2),
++            test_node(3, &[(4, 1.0)], 3),
++            test_node(4, &[(1, 1.0)], 4),
++        ];
++        let config = test_config();
++        let node_index: FastMap<u32, usize> =
++            graph.iter().enumerate().map(|(i, n)| (n.id, i)).collect();
++        let edge_weights: FastMap<(u32, u32), f32> = graph
++            .iter()
++            .flat_map(|n| n.successors.iter().map(move |e| ((n.id, e.dst), e.weight)))
++            .collect();
++        let mut working = graph.clone();
++        let mut shadow = EmbeddingShadow::from_graph(&working, 32);
++
++        let mut walker = NdWalker::new_with_policy(&working[0], config, &working, test_policy());
++        walker.set_seed(TRAIN_SEED);
++        walker.step(&working, &node_index, &edge_weights, None);
++        assert!(
++            walker.last_candidates().iter().any(|&(id, _)| id == 2),
++            "setup: node 2 must be an admitted candidate"
++        );
++
++        // Inject NaN directly into every factor slot of the candidate's
++        // tensor component 0 (the slot set the write-back reads).
++        for slot in &mut walker
++            .node_tensors
++            .get_mut(&2)
++            .expect("candidate tensor exists")
++            .components[0]
++            .factors
++        {
++            slot.values.insert(0, f32::NAN);
++        }
++
++        let mut hygiene = NumericalHygieneReport::default();
++        apply_candidate_update(
++            &mut walker,
++            &mut shadow,
++            &node_index,
++            &mut working,
++            32,
++            CandidateReward {
++                candidate: 2,
++                target: 1.0,
++                magnitude: LR_POS,
++            },
++            &mut hygiene,
++        );
++
++        assert!(
++            hygiene.nonfinite_embedding_writes > 0,
++            "the NaN slot's write-back must be rejected and counted"
++        );
++        for node in &graph {
++            let emb = shadow.get(node.id).expect("shadow covers every node");
++            assert!(
++                emb.iter().all(|v| v.is_finite()),
++                "node {} shadow embedding must stay finite",
++                node.id
++            );
++            let cached = walker
++                .cached_features_for_test(&node_index, node.id)
++                .expect("coord_cache covers every node");
++            assert!(
++                cached.iter().all(|v| v.is_finite()),
++                "node {} coord_cache row must stay finite",
++                node.id
++            );
++        }
++        for node in &working {
++            assert!(
++                extract_features_for_node(node, 32)
++                    .iter()
++                    .all(|v| v.is_finite()),
++                "node {} working-graph features must stay finite",
++                node.id
++            );
++        }
++    }
++
++    /// The shadow's own write API rejects non-finite norms/values: NaN and
++    /// inf both fail `norm < 1e-9`-style guards, so the check must be
++    /// explicit. Finite writes are unaffected.
++    #[test]
++    fn embedding_shadow_write_rejects_nonfinite() {
++        let graph = chain_graph();
++        let mut shadow = EmbeddingShadow::from_graph(&graph, 32);
++        let before = *shadow.get(1).unwrap();
++
++        let mut nan_emb = [0.0f32; 32];
++        nan_emb[0] = f32::NAN;
++        assert!(shadow.write(1, &nan_emb).is_none(), "NaN must be rejected");
++
++        let mut inf_emb = [0.0f32; 32];
++        inf_emb[0] = f32::INFINITY;
++        assert!(shadow.write(1, &inf_emb).is_none(), "inf must be rejected");
++
++        assert_eq!(
++            *shadow.get(1).unwrap(),
++            before,
++            "rejected writes must leave the previous embedding in place"
++        );
++        assert!(
++            shadow.write(1, &[1.0f32; 32]).is_some(),
++            "finite writes must still land"
++        );
++    }
++
+     /// M2.6 (ii): symmetric-zero. With n uniform-scored candidates the
+     /// softmax is uniform (p_j = 1/n), so the correct candidate's update
+     /// magnitude is (1-1/n)*LR_POS and every other candidate's is
+@@ -1529,7 +1764,11 @@ mod tests {
+     /// insertion order + batched WAL (P4). Same-seed output must remain
+     /// bit-identical to the pre-M-PERF code path. Constants captured from
+     /// the pre-P2 code at the M-PERF baseline (this fixture never fills the
+-    /// edge budget, so the P4 tie-break does not fire here).
++    /// edge budget, so the P4 tie-break does not fire here). The projection
++    /// hash was re-pinned 2026-08-10 for the Frobenius-constraint protocol
++    /// amendment (see `ProjectionPair::update`), which deliberately changes
++    /// the trained matrices; the graph hash, case counts, and determinism
++    /// assertions still pin the rest of the pipeline.
+     #[test]
+     fn a1cep_mperf_regression_guard() {
+         let mut graph = chain_graph();
+@@ -1561,8 +1800,8 @@ mod tests {
+             out.projections
+                 .expect("A1CEP trains projections")
+                 .state_hash(),
+-            3065831013526303727,
+-            "A1CEP trained projection matrices regressed vs the pre-M-PERF path"
++            15906034951708667795,
++            "A1CEP trained projection matrices regressed vs the Frobenius-constrained path"
+         );
+         let cases: Vec<(usize, usize, usize)> = out
+             .epoch_reports
+diff --git a/src/walker.rs b/src/walker.rs
+index 5e60e38..867d672 100644
+--- a/src/walker.rs
++++ b/src/walker.rs
+@@ -2295,6 +2295,41 @@ mod tests {
+         Ok(())
+     }
+ 
++    /// Regression for the walker.rs:1125 panic: a non-finite coord_cache row
++    /// (a poisoned embedding written back upstream) must not panic the O(N)
++    /// TurboVec fallback sort. `total_cmp` keeps the order total and
++    /// deterministic: NaN distances sort after every finite one.
++    #[test]
++    fn test_find_nearest_candidates_tolerates_nonfinite_cache() {
++        let mut graph: Vec<GraphNode4D> = (0..4).map(make_node).collect();
++        // Nodes 1 and 2 carry successors so the fallback filter admits them;
++        // node 3 is successor-less and filtered out.
++        for id in [1usize, 2] {
++            graph[id].successors.push(TemporalEdge {
++                dst: 99,
++                weight: 1.0,
++                begin_ts: 0,
++                end_ts: 0,
++            });
++        }
++
++        let config = make_config(10);
++        let mut walker = NdWalker::new(&graph[0], config, &graph);
++        let node_index = build_index(&graph);
++
++        let mut poisoned = vec![0.0f32; config.feature_dim];
++        poisoned[0] = f32::NAN;
++        walker.update_node_features(&node_index, 1, &poisoned);
++
++        let candidates =
++            walker.find_nearest_candidates(&graph, &vec![0.0f32; config.feature_dim], &node_index);
++        assert_eq!(
++            candidates,
++            vec![2, 1],
++            "finite node 2 must rank first; NaN-poisoned node 1 sorts last, no panic"
++        );
++    }
++
+     #[test]
+     fn test_seq_cap_limits_candidates() {
+         const SEQ_CAP: usize = 2048;

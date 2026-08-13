@@ -1,0 +1,390 @@
+diff --git a/PORT_STATUS.md b/PORT_STATUS.md
+index 1896f32..d20fa3b 100644
+--- a/PORT_STATUS.md
++++ b/PORT_STATUS.md
+@@ -7466,3 +7466,64 @@ full_attention_interval=4).
+ **Tests:** 968 -> 973 (+5). `cargo test --release --lib -j 4 --
+ --test-threads=1`: 973 passed, 0 failed. fmt clean, `cargo build --release
+ -j 4 --bins --examples` 0 warnings, banned scans 0/0.
++
++## Slice 40b (2026-07-13) — qwen35 (Qwen3.5 dense hybrid) loader wiring in model.rs
++
++**Why:** `from_loader` had no Qwen35 arm — the 4B GGUF (arch "qwen35",
++DeltaNet + full attention every 4th layer + NextN/MTP draft block) could not
++load at all. Ground truth: llama.cpp/src/models/qwen35.cpp (this fork's
++dedicated file; NOT qwen3next.cpp, which is the MoE arch).
++
++**What was built:**
++- `from_loader` qwen35 hparams block (qwen35.cpp:5-37): rope.dimension_sections
++  REQUIRED (get_key_or_arr n=4, :7 — real 4B GGUF ships [11,11,10,0]); all
++  five ssm.* keys REQUIRED (:10-14 — conv_kernel, inner_size, state_size,
++  time_step_rank, group_count); nextn_predict_layers optional (:17) with the
++  n_layer_nextn < block_count assert (:18); is_recr from
++  attention.recurrent_layers override or the (i+1)%interval!=0 pattern with
++  full_attention_interval default 4, MTP layers (i >= n_layer()) forced
++  non-recurrent (:21-29).
++- rope_type: Qwen35 -> RopeType::Imrope unconditionally
++  (llama-model.cpp:2534-2537; Imrope=40 already existed in hparams.rs and
++  the rope executor handles ROPE_TYPE_IMROPE, ops.rs:1352).
++- `load_qwen35_weights(loader, &hparams)` (qwen35.cpp:40-144): tok_embd +
++  output_norm required, output.weight NOT_REQUIRED with the tok_embd tie
++  (:50-53 — the real 4B GGUF ships no output.weight); mtp_only branch
++  (:42-43) makes trunk tensors NOT_REQUIRED for draft-only GGUFs; trunk
++  attention layers load create_tensor_qkv (fused preferred, else separate
++  wq/wk/wv — joint Q+gate projection :84-86) + wo + per-head q/k norms;
++  recurrent layers load wqkv + wqkv_gate (both NOT_REQUIRED :98-99) +
++  ssm_conv1d/ssm_dt.bias/ssm_a/ssm_beta/ssm_alpha/ssm_norm/ssm_out (:98-105),
++  where ssm_a is LLM_TENSOR_SSM_A_NOSCAN with a BARE name "blk.%d.ssm_a"
++  (no suffix — new need_bare path via LlmTn::build(role, None, ...));
++  dense SiLU FFN on every trunk layer (:108-117); MTP blocks load a
++  full-attention block + nextn.eh_proj/enorm/hnorm required and
++  embed_tokens/shared_head_head/shared_head_norm NOT_REQUIRED (:120-141 —
++  the real 4B GGUF ships shared_head_norm only).
++- Dispatch arm + from_gguf arch list + both "implemented: ..." error strings
++  updated (Qwen35 added).
++
++**Fixture tests (real Qwen3.5-4B layout, 5 blocks = 4 trunk + 1 MTP):**
++`test_from_loader_qwen35_populates_fields` asserts all hparams, the is_recr
++pattern [T,T,T,F,F], Imrope, output tie, per-byte tensor placement on a
++recurrent layer (incl. bare ssm_a), an attention layer (no SSM tensors),
++and the MTP block (nextn fields, absent NOT_REQUIRED tensors stay None);
++`test_from_loader_qwen35_missing_rope_sections_errors` asserts the required
++rope.dimension_sections guard names the key.
++
++**Verified against llama.cpp:** qwen35.cpp:5-144 (hparams + tensor list),
++llama-model.cpp:2534-2537 (rope type); real GGUF keys/tensor names confirmed
++via strings on models/qwen3.5-4b-q4_k_m.gguf (ssm.time_step_rank present,
++blk.32 nextn set, no output.weight).
++
++**Known follow-ups:** 40c = faithful build_qwen35_graph (replaces the
++standard_rms_transformer delegate in part4.rs:4756) + hybrid runner
++carrying conv_state_{il}/ssm_state_{il} leaves (DeltaNet layers use the
++slice-40a gated_delta_net arm; attention layers are qwen3-style with joint
++Q+gate, per-head norms, IMROPE). MTP graph_mtp is a separate draft head —
++deferred (base model generates without it upstream too). 40d = E2E vs
++llama-server.
++
++**Tests:** 973 -> 975 (+2). `cargo test --release --lib -j 4 --
++--test-threads=1`: 975 passed, 0 failed. fmt clean, `cargo build --release
++-j 4 --bins --examples` 0 warnings, banned scans 0/0.
+diff --git a/src/model.rs b/src/model.rs
+index 6f21fed..87f32f6 100644
+--- a/src/model.rs
++++ b/src/model.rs
+@@ -1204,6 +1204,81 @@ impl LlamaModel {
+             }
+         }
+ 
++        // Qwen3.5 arch-specific hparams (llama.cpp/src/models/qwen35.cpp:
++        // 5-37):
++        // - rope.dimension_sections REQUIRED (get_key_or_arr n=4, :7) —
++        //   Qwen3.5 uses IMROPE (llama-model.cpp:2534-2537).
++        // - ssm.conv_kernel / ssm.inner_size / ssm.state_size /
++        //   ssm.time_step_rank / ssm.group_count all REQUIRED (:10-14 —
++        //   upstream get_key with no fallback).
++        // - nextn_predict_layers optional, default 0 (:17); upstream asserts
++        //   n_layer_nextn < n_layer_all (:18).
++        // - is_recr_impl: attention.recurrent_layers array override when
++        //   present, else (i < n_layer()) && ((i + 1) % interval != 0) with
++        //   full_attention_interval optional, default 4 (:21-29). MTP
++        //   layers (i >= n_layer()) stay non-recurrent (:23-24).
++        if loader.arch == crate::arch::LlmArch::Qwen35 {
++            match loader.get_arr_i32(&key(LlmKv::RopeDimensionSections)) {
++                Some(v) if v.len() == 4 => {
++                    hparams.rope_sections = [v[0], v[1], v[2], v[3]];
++                }
++                _ => {
++                    return Err(std::io::Error::new(
++                        std::io::ErrorKind::InvalidData,
++                        "from_loader: qwen35 requires rope.dimension_sections [4] (qwen35.cpp:7)",
++                    ));
++                }
++            }
++            for (kv, field, line) in [
++                (LlmKv::SsmConvKernel, "ssm_d_conv", 10),
++                (LlmKv::SsmInnerSize, "ssm_d_inner", 11),
++                (LlmKv::SsmStateSize, "ssm_d_state", 12),
++                (LlmKv::SsmTimeStepRank, "ssm_dt_rank", 13),
++                (LlmKv::SsmGroupCount, "ssm_n_group", 14),
++            ] {
++                let v = match loader.get_key_u32(&key(kv)) {
++                    Some(v) => v,
++                    None => {
++                        return Err(std::io::Error::new(
++                            std::io::ErrorKind::InvalidData,
++                            format!("from_loader: qwen35 requires {field} (qwen35.cpp:{line})"),
++                        ));
++                    }
++                };
++                match field {
++                    "ssm_d_conv" => hparams.ssm_d_conv = v,
++                    "ssm_d_inner" => hparams.ssm_d_inner = v,
++                    "ssm_d_state" => hparams.ssm_d_state = v,
++                    "ssm_dt_rank" => hparams.ssm_dt_rank = v,
++                    _ => hparams.ssm_n_group = v,
++                }
++            }
++            hparams.n_layer_nextn = loader
++                .get_key_u32(&key(LlmKv::NextnPredictLayers))
++                .unwrap_or(0);
++            if hparams.n_layer_nextn >= hparams.n_layer_all {
++                return Err(std::io::Error::new(
++                    std::io::ErrorKind::InvalidData,
++                    "from_loader: qwen35 requires n_layer_nextn < block_count (qwen35.cpp:18)",
++                ));
++            }
++            if let Some(arr) = loader.get_arr_u32(&key(LlmKv::AttentionRecurrentLayers)) {
++                for (i, &v) in arr.iter().enumerate() {
++                    if i < hparams.is_recr_impl.len() {
++                        hparams.is_recr_impl[i] = v;
++                    }
++                }
++            } else {
++                let full_attn_interval = loader
++                    .get_key_u32(&key(LlmKv::FullAttentionInterval))
++                    .unwrap_or(4);
++                for i in 0..hparams.n_layer_all {
++                    hparams.is_recr_impl[i as usize] =
++                        (i < hparams.n_layer() && (i + 1) % full_attn_interval != 0) as u32;
++                }
++            }
++        }
++
+         // RoPE type per arch — `llama_model_rope_type`
+         // (llama-model.cpp:2380-2560), restricted to the arches this port
+         // routes. Without this, `rope_type` stayed at the default `None`
+@@ -1226,6 +1301,9 @@ impl LlamaModel {
+                     crate::hparams::RopeType::Norm
+                 }
+             }
++            // Qwen3.5: IMROPE (interleaved MRoPE), unconditionally
++            // (llama-model.cpp:2534-2537).
++            crate::arch::LlmArch::Qwen35 => crate::hparams::RopeType::Imrope,
+             _ => crate::hparams::RopeType::NeoX,
+         };
+ 
+@@ -1245,6 +1323,7 @@ impl LlamaModel {
+             crate::arch::LlmArch::Qwen3 => Self::load_qwen3_weights(loader)?,
+             crate::arch::LlmArch::Qwen3moe => Self::load_qwen3moe_weights(loader)?,
+             crate::arch::LlmArch::Lfm2moe => Self::load_lfm2moe_weights(loader)?,
++            crate::arch::LlmArch::Qwen35 => Self::load_qwen35_weights(loader, &hparams)?,
+             crate::arch::LlmArch::Olmo2 => Self::load_olmo2_weights(loader)?,
+             crate::arch::LlmArch::Glm4 => Self::load_glm4_weights(loader)?,
+             crate::arch::LlmArch::Exaone => Self::load_exaone_weights(loader)?,
+@@ -1260,7 +1339,7 @@ impl LlamaModel {
+                 return Err(std::io::Error::new(
+                     std::io::ErrorKind::InvalidData,
+                     format!(
+-                        "from_loader: architecture '{}' not yet supported (implemented: LLAMA, Qwen, Qwen2, Gptneox, Gpt2, Falcon, Bloom, Mpt, Phi2, Stablelm, Gemma2, Cohere2, Qwen3, Qwen3moe, Lfm2moe, Olmo2, Glm4, Exaone, Gemma3, Gemma4, Phi3, Gemma, Smollm3, Arcee, Openelm, Granite)",
++                        "from_loader: architecture '{}' not yet supported (implemented: LLAMA, Qwen, Qwen2, Gptneox, Gpt2, Falcon, Bloom, Mpt, Phi2, Stablelm, Gemma2, Cohere2, Qwen3, Qwen3moe, Lfm2moe, Qwen35, Olmo2, Glm4, Exaone, Gemma3, Gemma4, Phi3, Gemma, Smollm3, Arcee, Openelm, Granite)",
+                         loader.arch_name
+                     ),
+                 ));
+@@ -2517,6 +2596,191 @@ impl LlamaModel {
+         Ok(model)
+     }
+ 
++    // Qwen3.5 weight loader — translated from
++    // llama.cpp/src/models/qwen35.cpp:40-144 (`load_arch_tensors` with
++    // `load_block_trunk` / `load_block_mtp`).
++    // Globals: tok_embd + output_norm required; output.weight NOT_REQUIRED
++    // with the tok_embd tie fallback (:50-53).
++    // `mtp_only` (:42): a draft-only GGUF (nextn_predict_layers > 0 but no
++    // blk.0.attn_norm.weight) makes every trunk tensor NOT_REQUIRED.
++    // Per trunk layer (0..n_layer()): attn_norm + attn_post_norm always;
++    // attention layers (!is_recr) load QKV via create_tensor_qkv (fused
++    // attn_qkv preferred, else separate wq/wk/wv — the joint Q+gate
++    // projection :84-86), wo, per-head attn_q_norm/attn_k_norm (:90-91);
++    // recurrent (gated delta net) layers load wqkv + wqkv_gate (both
++    // NOT_REQUIRED, :98-99), ssm_conv1d, ssm_dt bias, ssm_a
++    // (LLM_TENSOR_SSM_A_NOSCAN — bare name "blk.%d.ssm_a", no suffix),
++    // ssm_beta, ssm_alpha, ssm_norm, ssm_out (:98-105). Dense SiLU FFN
++    // (ffn_gate/ffn_up/ffn_down, :108-117) on every trunk layer — Qwen3.5
++    // dense has no MoE FFN (:478).
++    // Per MTP layer (n_layer()..n_layer_all): full-attention block like a
++    // trunk attention layer (:120-133) plus nextn.eh_proj/enorm/hnorm
++    // required and nextn.embed_tokens/shared_head_head/shared_head_norm
++    // NOT_REQUIRED (:136-141 — the real 4B GGUF ships only
++    // shared_head_norm; the graph falls back to tok_embd/output).
++    // n_layer()/n_layer_all from block_count + nextn_predict_layers, and
++    // is_recr from from_loader's qwen35 hparams block (qwen35.cpp:21-29).
++    fn load_qwen35_weights(
++        loader: &crate::model_loader::ModelLoader,
++        hparams: &crate::hparams::LlamaHparams,
++    ) -> std::io::Result<Self> {
++        use crate::arch::LlmTensor;
++
++        let load_tw = |tw: &crate::model_loader::TensorWeight| -> std::io::Result<WeightTensor> {
++            let data = loader.read_tensor_bytes(tw)?;
++            Ok(WeightTensor {
++                name: tw.name.clone(),
++                ne: tw.ne.clone(),
++                ggml_type: tw.ggml_type,
++                data,
++            })
++        };
++
++        let get =
++            |role: LlmTensor, suffix: &str, bid: i32| -> std::io::Result<Option<WeightTensor>> {
++                match loader.resolve_weight(role, suffix, bid, -1) {
++                    None => Ok(None),
++                    Some(tw) => Ok(Some(load_tw(tw)?)),
++                }
++            };
++
++        let need = |role: LlmTensor, suffix: &str, bid: i32| -> std::io::Result<WeightTensor> {
++            get(role, suffix, bid)?.ok_or_else(|| {
++                let name = crate::arch::LlmTn::new(loader.arch).build(role, Some(suffix), bid, -1);
++                std::io::Error::new(
++                    std::io::ErrorKind::InvalidData,
++                    format!("missing required tensor '{}'", name),
++                )
++            })
++        };
++
++        // Bare-name tensors (no ".weight" suffix) — LLM_TENSOR_SSM_A_NOSCAN
++        // is created with tn(role, i), no suffix (qwen35.cpp:101).
++        let need_bare = |role: LlmTensor, bid: i32| -> std::io::Result<WeightTensor> {
++            let name = crate::arch::LlmTn::new(loader.arch).build(role, None, bid, -1);
++            match loader.get_weight(&name) {
++                Some(tw) => load_tw(tw),
++                None => Err(std::io::Error::new(
++                    std::io::ErrorKind::InvalidData,
++                    format!("missing required tensor '{}'", name),
++                )),
++            }
++        };
++
++        // qwen35.cpp:42-43: a nextn-only GGUF has no trunk tensors.
++        let mtp_only =
++            hparams.n_layer_nextn > 0 && loader.get_weight("blk.0.attn_norm.weight").is_none();
++
++        let mut model = LlamaModel::default();
++        model.arch = loader.arch;
++        model.name = loader.arch_name.clone();
++
++        model.tok_embd = Some(need(LlmTensor::TokenEmbd, "weight", -1)?);
++        model.output_norm = Some(need(LlmTensor::OutputNorm, "weight", -1)?);
++        // output.weight optional; absent -> tie to tok_embd (qwen35.cpp:50-53).
++        model.output = match get(LlmTensor::Output, "weight", -1)? {
++            Some(w) => Some(w),
++            None => Some(need(LlmTensor::TokenEmbd, "weight", -1)?),
++        };
++
++        let n_layer_all = hparams.n_layer_all as usize;
++        let n_layer = hparams.n_layer() as usize;
++        let mut layers = Vec::with_capacity(n_layer_all);
++
++        // Trunk blocks (qwen35.cpp:55-118).
++        for i in 0..n_layer {
++            let bid = i as i32;
++            let mut layer = Layer::default();
++            // trunk_flags (:43): NOT_REQUIRED in mtp_only mode.
++            if mtp_only {
++                layer.attn_norm = get(LlmTensor::AttnNorm, "weight", bid)?;
++                layer.attn_post_norm = get(LlmTensor::AttnPostNorm, "weight", bid)?;
++            } else {
++                layer.attn_norm = Some(need(LlmTensor::AttnNorm, "weight", bid)?);
++                layer.attn_post_norm = Some(need(LlmTensor::AttnPostNorm, "weight", bid)?);
++            }
++
++            if !hparams.is_recr(i as u32) {
++                // Attention layers (qwen35.cpp:83-91): joint Q+gate
++                // projection via create_tensor_qkv — fused attn_qkv
++                // preferred, else separate wq/wk/wv.
++                if let Some(wqkv) = get(LlmTensor::AttnQkv, "weight", bid)? {
++                    layer.wqkv = Some(wqkv);
++                } else if !mtp_only {
++                    layer.wq = Some(need(LlmTensor::AttnQ, "weight", bid)?);
++                    layer.wk = Some(need(LlmTensor::AttnK, "weight", bid)?);
++                    layer.wv = Some(need(LlmTensor::AttnV, "weight", bid)?);
++                }
++                if mtp_only {
++                    layer.wo = get(LlmTensor::AttnOut, "weight", bid)?;
++                    layer.attn_q_norm = get(LlmTensor::AttnQNorm, "weight", bid)?;
++                    layer.attn_k_norm = get(LlmTensor::AttnKNorm, "weight", bid)?;
++                } else {
++                    layer.wo = Some(need(LlmTensor::AttnOut, "weight", bid)?);
++                    layer.attn_q_norm = Some(need(LlmTensor::AttnQNorm, "weight", bid)?);
++                    layer.attn_k_norm = Some(need(LlmTensor::AttnKNorm, "weight", bid)?);
++                }
++            } else {
++                // Gated delta net layers (qwen35.cpp:97-105).
++                layer.wqkv = get(LlmTensor::AttnQkv, "weight", bid)?;
++                layer.wqkv_gate = get(LlmTensor::AttnGate, "weight", bid)?;
++                if !mtp_only {
++                    layer.ssm_conv1d = Some(need(LlmTensor::SsmConv1d, "weight", bid)?);
++                    layer.ssm_dt = Some(need(LlmTensor::SsmDt, "bias", bid)?);
++                    layer.ssm_a = Some(need_bare(LlmTensor::SsmANoscan, bid)?);
++                    layer.ssm_beta = Some(need(LlmTensor::SsmBeta, "weight", bid)?);
++                    layer.ssm_alpha = Some(need(LlmTensor::SsmAlpha, "weight", bid)?);
++                    layer.ssm_norm = Some(need(LlmTensor::SsmNorm, "weight", bid)?);
++                    layer.ssm_out = Some(need(LlmTensor::SsmOut, "weight", bid)?);
++                }
++            }
++
++            // Dense SiLU FFN (qwen35.cpp:108-117).
++            if mtp_only {
++                layer.ffn_gate = get(LlmTensor::FfnGate, "weight", bid)?;
++                layer.ffn_down = get(LlmTensor::FfnDown, "weight", bid)?;
++                layer.ffn_up = get(LlmTensor::FfnUp, "weight", bid)?;
++            } else {
++                layer.ffn_gate = Some(need(LlmTensor::FfnGate, "weight", bid)?);
++                layer.ffn_down = Some(need(LlmTensor::FfnDown, "weight", bid)?);
++                layer.ffn_up = Some(need(LlmTensor::FfnUp, "weight", bid)?);
++            }
++            layers.push(layer);
++        }
++
++        // MTP / NextN blocks (qwen35.cpp:120-142): a full-attention Qwen3.5
++        // decoder block plus the NextN-specific tensors.
++        for i in n_layer..n_layer_all {
++            let bid = i as i32;
++            let mut layer = Layer::default();
++            layer.attn_norm = Some(need(LlmTensor::AttnNorm, "weight", bid)?);
++            layer.attn_post_norm = Some(need(LlmTensor::AttnPostNorm, "weight", bid)?);
++            if let Some(wqkv) = get(LlmTensor::AttnQkv, "weight", bid)? {
++                layer.wqkv = Some(wqkv);
++            } else {
++                layer.wq = Some(need(LlmTensor::AttnQ, "weight", bid)?);
++                layer.wk = Some(need(LlmTensor::AttnK, "weight", bid)?);
++                layer.wv = Some(need(LlmTensor::AttnV, "weight", bid)?);
++            }
++            layer.wo = Some(need(LlmTensor::AttnOut, "weight", bid)?);
++            layer.attn_q_norm = Some(need(LlmTensor::AttnQNorm, "weight", bid)?);
++            layer.attn_k_norm = Some(need(LlmTensor::AttnKNorm, "weight", bid)?);
++            layer.ffn_gate = Some(need(LlmTensor::FfnGate, "weight", bid)?);
++            layer.ffn_down = Some(need(LlmTensor::FfnDown, "weight", bid)?);
++            layer.ffn_up = Some(need(LlmTensor::FfnUp, "weight", bid)?);
++            layer.nextn.eh_proj = Some(need(LlmTensor::NextnEhProj, "weight", bid)?);
++            layer.nextn.enorm = Some(need(LlmTensor::NextnEnorm, "weight", bid)?);
++            layer.nextn.hnorm = Some(need(LlmTensor::NextnHnorm, "weight", bid)?);
++            layer.nextn.embed_tokens = get(LlmTensor::NextnEmbedTokens, "weight", bid)?;
++            layer.nextn.shared_head_head = get(LlmTensor::NextnSharedHeadHead, "weight", bid)?;
++            layer.nextn.shared_head_norm = get(LlmTensor::NextnSharedHeadNorm, "weight", bid)?;
++            layers.push(layer);
++        }
++        model.layers = layers;
++
++        Ok(model)
++    }
++
+     // OLMo-2 weight loader — translated from
+     // llama.cpp/src/models/olmo2.cpp:28-48 (`load_arch_tensors`).
+     // Globals: tok_embd + output_norm (weight only) + output.weight ALL
+@@ -3615,12 +3879,13 @@ impl LlamaModel {
+             | crate::arch::LlmArch::Arcee
+             | crate::arch::LlmArch::Openelm
+             | crate::arch::LlmArch::Granite
+-            | crate::arch::LlmArch::Lfm2moe => {}
++            | crate::arch::LlmArch::Lfm2moe
++            | crate::arch::LlmArch::Qwen35 => {}
+             _ => {
+                 return Err(std::io::Error::new(
+                     std::io::ErrorKind::InvalidData,
+                     format!(
+-                        "from_gguf: unsupported architecture '{}' (implemented: LLAMA, Qwen, Qwen2, Gptneox, Gpt2, Falcon, Bloom, Mpt, Phi2, Stablelm, Gemma2, Cohere2, Qwen3, Qwen3moe, Lfm2moe, Olmo2, Glm4, Exaone, Gemma3, Gemma4, Phi3, Gemma, Smollm3, Arcee, Openelm, Granite; extend from_loader per-arch first)",
++                        "from_gguf: unsupported architecture '{}' (implemented: LLAMA, Qwen, Qwen2, Gptneox, Gpt2, Falcon, Bloom, Mpt, Phi2, Stablelm, Gemma2, Cohere2, Qwen3, Qwen3moe, Lfm2moe, Qwen35, Olmo2, Glm4, Exaone, Gemma3, Gemma4, Phi3, Gemma, Smollm3, Arcee, Openelm, Granite; extend from_loader per-arch first)",
+                         loader.arch_name
+                     ),
+                 ));

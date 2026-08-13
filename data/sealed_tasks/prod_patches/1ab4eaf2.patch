@@ -1,0 +1,219 @@
+diff --git a/PORT_STATUS.md b/PORT_STATUS.md
+index a5e246c..347a116 100644
+--- a/PORT_STATUS.md
++++ b/PORT_STATUS.md
+@@ -6926,3 +6926,87 @@ must be the bare MulMat with no "out_ids" leaf. Mirrors the fused_qkv fixture.
+ 
+ **Note:** delegator builders inherit the gather — no double-gather risk since
+ each wrapped builder is the only one that names `n_outputs` in its body.
++
++## Slice 36 — Residual-drift claim re-verified (stale); MulMat silent fallthroughs hardened into loud aborts (2026-07-12)
++
++### The slice-31 claim is stale — mechanism already faithful
++
++Slice 31's known follow-up attributed the residual tail-token drift to
++"port uses f32 activation vec_dot where upstream uses q8_k". Re-verified at
++HEAD instead of trusting the note (AGENTS.md: verify the instrumentation):
++
++- The vec_dot_type conversion (numerics slice) already routes EVERY F32 src1
++  through Q8_0/Q8_1/Q8_K quantization before dispatch
++  (`src/compute.rs`, `quantize_row_to_vec_dot_type`, mirroring
++  ggml-cpu.c:1428-1463). No f32-activation-vs-quantized-weight path exists
++  in the executor.
++- `kquants::quantize_row_q8_k_ref` is bit-faithful to
++  `quantize_row_q8_K_ref` (ggml-quants.c:2696-2733), including the
++  sign-tracking amax, `iscale = -127/max`, `MIN(127, v)`, bsums, and the
++  magic-number `nearest_int` (ggml-quants.c:563-567).
++
++### Fresh measurement at HEAD (both sides re-run today)
++
++llama-server `-ctk f32 -ctv f32 -fa off` vs `examples/logit_dump`, same
++prompt, pairwise logit-gap drift per token (LSE cancels):
++
++- qwen2.5-0.5b-instruct-q4_k_m (24 layers), "The capital of France is":
++  0.02-0.36 nats across the top-8; top-1 ` Paris` identical (~1.5-nat margin).
++- gemma4-coding-Q4_K_M (48 layers), France chat prompt: 0.02-0.76 nats;
++  top-1 `<|channel>` identical (26.068062, ~11.3-nat margin).
++
++Drift scales with depth (0.36 at 24 layers, 0.76 at 48) — consistent with
++accumulated float accumulation-order noise (upstream AVX2/AVX512 vec_dot
++kernels vs the port's scalar loops), the same class and order as llama.cpp's
++OWN 0.3+ nat f16/f32-cache self-noise (numerics slice). The documented
++parity standard — same greedy token sequence vs the f32-cache no-FA
++reference — holds. No code change was warranted for the drift itself; the
++follow-up note is corrected, not actioned.
++
++### What the audit DID find (and fix): silent MulMat fallthroughs
++
++The dispatch audit found four ways a MulMat node could produce ZERO rows
++with no signal — the exact failure mode behind the earlier "!!!!!!!!!!!!!!!!"
++lm-head bug and the BF16 zero-path bug. All now abort loudly, mirroring
++ggml's asserts/aborts:
++
++- Missing src0/src1 tensor: panic (ggml-cpu.c:1362-1363 reads both
++  unconditionally).
++- k mismatch (src0.ne[0] != src1.ne[0]): explicit panic
++  (ggml-cpu.c:1381 GGML_ASSERT(ne0 == ne01)) — previously only the
++  buffer-size guard caught it, with a misleading message.
++- Batch broadcast indivisibility: panic (ggml_can_mul_mat,
++  ggml.c:3293-3299).
++- Buffer too small / k not block-aligned: hoisted asserts before dispatch
++  (ggml-cpu.c:1381-1389) — previously per-arm size guards silently skipped.
++- Unsupported (src0, src1) type pair after vec_dot_type conversion: panic
++  naming the pair — was `_ => {}`.
++
++**Enforced at execution, not graph build** (deviation from ggml.c:3305,
++documented in `ggml_graph.rs::mul_mat`): a build-side ggml_can_mul_mat
++assert was implemented first and REVERTED — it tripped 137 topology-only
++fixture tests whose placeholder hparams are dimensionally inconsistent by
++construction (e.g. `make_test_model(2, 16, 2048)` hardcodes
++`n_embd_head_k_full = 64` → n_embd_gqa 1024 != n_embd 2048; such graphs
++never execute, and real GGUF-loaded graphs are consistent). The executor
++net catches every graph that actually runs; a fixture-wide shape refactor
++is the only way to enable a build-side assert and is not worth it.
++
++### Tests: +4 (938 -> 942)
++
++- `mul_mat_unsupported_type_pair_aborts` (compute.rs): (Q4_0, Q8_1) panics.
++- `mul_mat_k_mismatch_aborts_at_execution` (compute.rs): [64,2]x[32,1] panics.
++- `mul_mat_bad_broadcast_aborts_at_execution` (compute.rs): batch 3 vs 2 panics.
++- `mul_mat_gqa_broadcast_builds` (ggml_graph.rs): GQA result-dims pin
++  (ggml.c:3308, batch dims from src1).
++
++### Verified
++
++- `cargo test --release --lib -j 4 -- --test-threads=1` → 942 passed, 0 failed.
++- 0 warnings (`cargo build --release -j 4 --bins --examples`); fmt + scan gates clean.
++- E2E through the hardened executor: qwen2.5-0.5b-q4_k_m greedy
++  ` Paris\n.\n It\n is` (matches known-good); gemma4-coding greedy
++  `<|channel> thought \n` (matches slice-31 verified sequence). No panics on
++  real graphs.
++- Regressions byte-exact: gemma-4 E2B prompt-token golden (14/14), LFM2.5
++  tokenize golden (16/16).
+diff --git a/src/compute.rs b/src/compute.rs
+index 2ef4f6d..780d594 100644
+--- a/src/compute.rs
++++ b/src/compute.rs
+@@ -217,6 +217,7 @@ pub fn graph_compute(ctx: &mut GgmlContextState, cgraph: &Cgraph) {
+                         a.ne[1] as usize,
+                         b.ne[1] as usize,
+                         a.ne[0] as usize,
++                        b.ne[0] as usize,
+                         a.data.as_ptr(),
+                         a.data.len(),
+                         b.data.as_ptr(),
+@@ -229,8 +230,18 @@ pub fn graph_compute(ctx: &mut GgmlContextState, cgraph: &Cgraph) {
+                 } else {
+                     None
+                 };
+-                if let Some((t0, t1, n, m, k, s0p, s0len, s1p, s1len, a2, a3, b2, b3)) = plan {
++                if let Some((t0, t1, n, m, k, kb, s0p, s0len, s1p, s1len, a2, a3, b2, b3)) = plan {
+                     if let Some(d) = get_f32_mut_ptr(ctx, node_idx) {
++                        // ggml-cpu.c:1381: GGML_ASSERT(ne0 == ne01) — the k
++                        // dims must match. Checked before the batch loop with
++                        // an explicit message; the buffer-size asserts below
++                        // would otherwise catch this with a misleading
++                        // "buffer too small" report.
++                        assert!(
++                            k == kb,
++                            "mul_mat: k mismatch src0 ne[0] {k} != src1 ne[0] {kb} \
++                             (ggml-cpu.c:1381 GGML_ASSERT(ne0 == ne01))"
++                        );
+                         // Batched mul_mat (ggml-cpu.c:1399-1405): broadcast
+                         // factors r2 = ne12/ne02, r3 = ne13/ne03; the src0
+                         // slice for output batch (i12, i13) is (i12/r2,
+@@ -303,6 +314,35 @@ pub fn graph_compute(ctx: &mut GgmlContextState, cgraph: &Cgraph) {
+                                     } else {
+                                         (t1, s1p, s1len)
+                                     };
++                                    // ggml_compute_forward_mul_mat asserts the
++                                    // operand buffers match the dispatched
++                                    // shapes (ggml-cpu.c:1381-1389: nb00 ==
++                                    // ggml_type_size(src0->type) and friends).
++                                    // A too-small buffer or misaligned k here
++                                    // is a builder bug: abort like ggml
++                                    // instead of letting the per-arm size
++                                    // guards skip the node and emit zero rows.
++                                    let bs0 = crate::ggml_compute::ggml_blck_size(t0) as usize;
++                                    let bs1 = crate::ggml_compute::ggml_blck_size(t1) as usize;
++                                    assert!(
++                                        k % bs0 == 0 && k % bs1 == 0,
++                                        "mul_mat: k {k} not aligned to block sizes \
++                                         ({t0:?} bs {bs0}, {t1:?} bs {bs1})"
++                                    );
++                                    let need0 =
++                                        n * crate::ggml_compute::ggml_type_size(t0) * k / bs0;
++                                    let need1 =
++                                        m * crate::ggml_compute::ggml_type_size(t1) * k / bs1;
++                                    assert!(
++                                        s0len >= need0,
++                                        "mul_mat: src0 buffer {s0len} < {need0} for \
++                                         {n}x{k} {t0:?}"
++                                    );
++                                    assert!(
++                                        s1len >= need1,
++                                        "mul_mat: src1 buffer {s1len} < {need1} for \
++                                         {m}x{k} {t1:?}"
++                                    );
+                                     match (t0, t1) {
+                                         (GgmlType::Q4_0, GgmlType::Q8_0) if k % 32 == 0 => {
+                                             let nb = k / 32;
+@@ -596,12 +636,36 @@ pub fn graph_compute(ctx: &mut GgmlContextState, cgraph: &Cgraph) {
+                                                 ops::mul_mat_f32_f32(d_slice, s0, s1, n, m, k);
+                                             }
+                                         }
+-                                        _ => {}
++                                        unsupported => panic!(
++                                            "mul_mat: no executor arm for {unsupported:?} \
++                                             (ggml's type_traits_cpu has no vec_dot for this \
++                                             pair; the CPU backend aborts on unsupported \
++                                             dispatch instead of emitting zero rows)"
++                                        ),
+                                     }
+                                 }
+                             }
++                        } else {
++                            // ggml_can_mul_mat (ggml.c:3293-3299, asserted at
++                            // build by ggml_mul_mat :3305) requires src1's
++                            // batch dims divisible by src0's. A graph reaching
++                            // the executor in violation (hand-built, or a
++                            // builder that bypassed ggml_graph::mul_mat) aborts
++                            // here instead of emitting zero rows.
++                            panic!(
++                                "mul_mat: src1 batch ({b2},{b3}) not divisible by src0 \
++                                 batch ({a2},{a3}) (ggml_can_mul_mat, ggml.c:3293-3299)"
++                            );
+                         }
+                     }
++                } else {
++                    // ggml-cpu.c:1362-1363 reads dst->src[0]/src[1]
++                    // unconditionally — a node with a missing operand is graph
++                    // corruption, not a skippable node.
++                    panic!(
++                        "mul_mat node {node_idx} missing src0/src1 tensor in context \
++                         (ggml-cpu.c:1362-1363)"
++                    );
+                 }
+             }
+             GgmlOp::GetRows => {
+diff --git a/src/ggml_graph.rs b/src/ggml_graph.rs
+index 308c55c..ba3922e 100644
+--- a/src/ggml_graph.rs
++++ b/src/ggml_graph.rs
+@@ -975,6 +975,16 @@ impl GgmlContextState {
+         // [hd, t, n_head] must yield [t, t, n_head]).
+         let (ne0, ne1, ne2, ne3) =
+             if let (Some(ta), Some(tb)) = (self.get_tensor(a), self.get_tensor(b)) {
++                // NOTE: ggml_mul_mat additionally asserts ggml_can_mul_mat at
++                // build time (ggml.c:3305 + :3293-3299). The port enforces the
++                // same constraints at EXECUTION instead (compute.rs MulMat:
++                // broadcast divisibility, k alignment, buffer sizes, and a
++                // supported (src0, src1) type pair all panic loudly) — the
++                // model test fixtures build topology-only graphs whose
++                // placeholder hparams (e.g. n_embd != n_head*head_dim) violate
++                // can_mul_mat without ever executing, so a build-side assert
++                // would require fixture-wide shape surgery for no runtime
++                // gain. See PORT_STATUS.md slice 36.
+                 (ta.ne[1], tb.ne[1], tb.ne[2], tb.ne[3])
+             } else {
+                 (1, 1, 1, 1)

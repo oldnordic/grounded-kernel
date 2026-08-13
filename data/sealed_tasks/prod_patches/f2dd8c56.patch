@@ -1,0 +1,440 @@
+diff --git a/src/backend.rs b/src/backend.rs
+index 54b9118..2abcda5 100644
+--- a/src/backend.rs
++++ b/src/backend.rs
+@@ -382,25 +382,6 @@ impl Backend for CpuBackend {
+     }
+ 
+     fn graph_compute(&self, ctx: &mut GgmlContextState, cgraph: &Cgraph) {
+-        if std::env::var_os("LLAMA_RS_DBG_CPU").is_some() {
+-            for &n in &cgraph.nodes[..cgraph.n_nodes] {
+-                if let Some(t) = ctx.get_tensor(n) {
+-                    for &sidx in &t.src {
+-                        if sidx >= 0 {
+-                            if let Some(st) = ctx.get_tensor(sidx) {
+-                                let f: &[f32] = unsafe {
+-                                    std::slice::from_raw_parts(
+-                                        st.data.as_ptr() as *const f32,
+-                                        (st.data.len() / 4).min(4),
+-                                    )
+-                                };
+-                                eprintln!("[cpu-dbg] node={} op={:?} src={}({} op={:?}) src_data[0..4]={:?}", n, t.op, sidx, st.name, st.op, f);
+-                            }
+-                        }
+-                    }
+-                }
+-            }
+-        }
+         crate::compute::graph_compute(ctx, cgraph);
+ 
+         // Mark every tensor computed by the CPU backend as host-authoritative.
+diff --git a/src/backend_hip.rs b/src/backend_hip.rs
+index 01a7a48..dd149a5 100644
+--- a/src/backend_hip.rs
++++ b/src/backend_hip.rs
+@@ -1303,14 +1303,18 @@ extern "C" {
+         stream: hip_runtime_sys::hipStream_t,
+     );
+ 
+-    /// GPU row gather for F32 src0 (output-logits gather, models/mod.rs:285).
+-    /// dst[flat,:] = src0[ids[flat],:]; one block per output row.
++    /// GPU row gather for F32 src0.  dst[flat,:] = src0[e + i11*ne01 +
++    /// i12*ne01*ne02, :] where e = ids[flat] and (i11,i12) decode from the ids
++    /// layout (flat = i10 + i11*n0 + i12*n0*n1).  One block per output row.
+     fn llama_rs_hip_get_rows_f32(
+         src0: *const c_void,
+         ids: *const i32,
+         dst: *mut f32,
+         nc: i32,
+         ne01: i32,
++        ne02: i32,
++        n0: i32,
++        n1: i32,
+         n_ids: i32,
+         stream: hip_runtime_sys::hipStream_t,
+     );
+@@ -3753,12 +3757,13 @@ impl HipBackend {
+             crate::compute::resolve_view(ctx, node_idx).expect("GetRows dst resolve_view failed");
+ 
+         // Snapshot metadata before mutably borrowing for buffer upload.
+-        let (nc, ne01, src0_type, ids_type) = {
++        let (nc, ne01, ne02, src0_type, ids_type) = {
+             let s0_t = ctx.get_tensor(src0).expect("missing GetRows src0");
+             let ids_t = ctx.get_tensor(src1).expect("missing GetRows ids");
+             (
+                 s0_t.ne[0] as usize,
+                 s0_t.ne[1] as usize,
++                s0_t.ne[2] as usize,
+                 s0_t.type_,
+                 ids_t.type_,
+             )
+@@ -3774,12 +3779,16 @@ impl HipBackend {
+             "HIP GetRows: ids must be I32 (ggml contract)"
+         );
+ 
+-        // ids count = product of its ne[0..3]; for the output-logits gather
+-        // at models/mod.rs:285 this is 1 (single token), but the kernel
+-        // handles arbitrary n_ids.
+-        let n_ids = {
++        // ids count = product of its ne[0..3]; also capture n0/n1 so the
++        // kernel can decode the (i11,i12) batch coordinates that select the
++        // src0 slice (compute.rs:1181, getrows.cu:69-72).
++        let (n_ids, ids_n0, ids_n1) = {
+             let ids_t = ctx.get_tensor(src1).expect("missing GetRows ids");
+-            (ids_t.ne[0] * ids_t.ne[1] * ids_t.ne[2] * ids_t.ne[3]) as usize
++            (
++                (ids_t.ne[0] * ids_t.ne[1] * ids_t.ne[2] * ids_t.ne[3]) as usize,
++                ids_t.ne[0] as usize,
++                ids_t.ne[1] as usize,
++            )
+         };
+ 
+         let dst_bytes = n_ids * nc * std::mem::size_of::<f32>();
+@@ -3788,26 +3797,6 @@ impl HipBackend {
+         let ids_buf = self.tensor_buffer_or_upload(ctx, src1);
+         let dst_buf = self.tensor_buffer_dst(ctx, node_idx, dst_bytes);
+ 
+-        if std::env::var_os("LLAMA_RS_DEBUG_MOE").is_some() {
+-            // B8-S4 diagnostic: dump the ids actually on device.
+-            let mut ids_host = vec![0i32; n_ids];
+-            unsafe {
+-                let e = hip_runtime_sys::hipMemcpy(
+-                    ids_host.as_mut_ptr() as *mut c_void,
+-                    ids_buf.base() as *const c_void,
+-                    n_ids * 4,
+-                    hip_runtime_sys::hipMemcpyKind::hipMemcpyDeviceToHost,
+-                );
+-                let _ = e;
+-            }
+-            let t2 = ctx.get_tensor(node_idx).unwrap();
+-            eprintln!(
+-                "[getrows-dbg] node={} nc={} ne01={} n_ids={} s0_off={} d_off={} ids_dev[0..8]={:?} src1_view={:?} dst_name={}",
+-                node_idx, nc, ne01, n_ids, s0_off, d_off, &ids_host[..n_ids.min(8)],
+-                crate::compute::resolve_view(ctx, src1), t2.name
+-            );
+-        }
+-
+         let src0_ptr = unsafe { (src0_buf.base() as *const u8).add(s0_off) } as *const f32;
+         let ids_ptr = unsafe { (ids_buf.base() as *const u8).add(0) } as *const i32;
+         let dst_ptr = unsafe { (dst_buf.base() as *const u8).add(d_off) } as *mut f32;
+@@ -3819,37 +3808,14 @@ impl HipBackend {
+                 dst_ptr,
+                 nc as i32,
+                 ne01 as i32,
++                ne02 as i32,
++                ids_n0 as i32,
++                ids_n1 as i32,
+                 n_ids as i32,
+                 self.stream,
+             );
+         }
+ 
+-        if std::env::var_os("LLAMA_RS_DEBUG_MOE").is_some() {
+-            unsafe {
+-                hip_runtime_sys::hipStreamSynchronize(self.stream);
+-            }
+-            let mut out_host = vec![0f32; (n_ids * nc).min(16)];
+-            let mut src_host = vec![0f32; (nc * ne01).min(16)];
+-            unsafe {
+-                hip_runtime_sys::hipMemcpy(
+-                    out_host.as_mut_ptr() as *mut c_void,
+-                    dst_ptr as *const c_void,
+-                    out_host.len() * 4,
+-                    hip_runtime_sys::hipMemcpyKind::hipMemcpyDeviceToHost,
+-                );
+-                hip_runtime_sys::hipMemcpy(
+-                    src_host.as_mut_ptr() as *mut c_void,
+-                    src0_ptr as *const c_void,
+-                    src_host.len() * 4,
+-                    hip_runtime_sys::hipMemcpyKind::hipMemcpyDeviceToHost,
+-                );
+-            }
+-            eprintln!(
+-                "[getrows-dbg]   src0_dev[0..16]={:?} dst_dev[0..16]={:?}",
+-                src_host, out_host
+-            );
+-        }
+-
+         if write_back {
+             let out_data = &mut ctx.get_tensor_mut(node_idx).expect("missing dst").data;
+             self.read_back(&*dst_buf, out_data, d_off);
+diff --git a/src/hip_kernels/ops.cpp b/src/hip_kernels/ops.cpp
+index f1468aa..e429924 100644
+--- a/src/hip_kernels/ops.cpp
++++ b/src/hip_kernels/ops.cpp
+@@ -5758,23 +5758,34 @@ extern "C" void llama_rs_hip_glu_fused(const float* a, const float* b,
+ // ============================================================================
+ 
+ // F32 GetRows: copy src0 row [e + i11*ne01 + i12*ne01*ne02] to dst row [flat].
+-// ids holds n0*n1*n2 row indices in flat order (i10 + i11*n0 + i12*n0*n1).
++// ids holds n0*n1*n2 row indices in flat order (i10 + i11*n0 + i12*n0*n1); the
++// batch coordinates (i11, i12) are decoded from the flat index and applied to
++// src0 exactly as the CPU oracle (compute.rs:1181-1191) and the CUDA reference
++// k_get_rows_float (llama.cpp getrows.cu:69-72) do — src0 batch slice must be
++// honored, otherwise every token past token 0 reads token 0's expert block.
+ __global__ __launch_bounds__(256, 4)
+ void kernel_get_rows_f32(const float* __restrict__ src0,
+                          const int* __restrict__ ids, float* __restrict__ dst,
+-                         int nc, int ne01, int n_ids) {
++                         int nc, int ne01, int ne02, int n0, int n1,
++                         int n_ids) {
+     const int flat = blockIdx.x;
+     if (flat >= n_ids) {
+         return;
+     }
++    // Decode ids layout coordinates (compute.rs:1181): flat = i10 + i11*n0 +
++    // i12*n0*n1.  i11/i12 select the src0 batch slice.
++    const int i11 = (flat / n0) % n1;
++    const int i12 = flat / (n0 * n1);
+     const int e = ids[flat];
+     // Bounds check mirrors compute.rs:1183-1186.  Out-of-range indices are
+     // clamped to zero rather than panicking — the CPU oracle asserts, but on
+     // the GPU we cannot panic mid-grid; the assert is preserved on the CPU
+     // fallback path which still runs for any op GetRows doesn't claim.
+     const int row = (e >= 0 && e < ne01) ? e : 0;
+-    const float* src_row = src0 + row * nc;
+-    float* dst_row = dst + flat * nc;
++    const long src_off = ((long) row + (long) i11 * ne01
++                          + (long) i12 * ne01 * ne02) * nc;
++    const float* src_row = src0 + src_off;
++    float* dst_row = dst + (long) flat * nc;
+     for (int i = threadIdx.x; i < nc; i += blockDim.x) {
+         dst_row[i] = src_row[i];
+     }
+@@ -5782,12 +5793,13 @@ void kernel_get_rows_f32(const float* __restrict__ src0,
+ 
+ extern "C" void llama_rs_hip_get_rows_f32(const void* src0, const int* ids,
+                                           float* dst, int nc, int ne01,
+-                                          int n_ids, hipStream_t stream) {
++                                          int ne02, int n0, int n1, int n_ids,
++                                          hipStream_t stream) {
+     constexpr int block = 256;
+     int grid = n_ids;
+     hipLaunchKernelGGL(kernel_get_rows_f32, dim3(grid), dim3(block), 0, stream,
+                        static_cast<const float*>(src0), ids, dst, nc, ne01,
+-                       n_ids);
++                       ne02, n0, n1, n_ids);
+ }
+ 
+ // GPU equivalent of compute::materialize: copy from a strided source tensor
+diff --git a/src/models/mod.rs b/src/models/mod.rs
+index e1c3c52..32e997b 100644
+--- a/src/models/mod.rs
++++ b/src/models/mod.rs
+@@ -1794,9 +1794,6 @@ pub fn build_moe_ffn(
+         n_expert,
+     );
+     let logits = ctx.mul_mat(gate_inp, cur); // [n_expert, n_tokens]
+-    if il == 0 {
+-        ctx.set_name(logits, "dbg_router_0");
+-    }
+ 
+     // Gating (llama-graph.cpp:1849-1868).
+     use crate::hparams::ExpertGatingFuncType;
+@@ -1809,9 +1806,6 @@ pub fn build_moe_ffn(
+              the architectures ported so far"
+         ),
+     };
+-    if il == 0 {
+-        ctx.set_name(probs, "dbg_probs_0");
+-    }
+ 
+     // Selection bias (llama-graph.cpp:1871-1877): the top-k selection reads
+     // probs + exp_probs_b; the gathered weights stay UNBIASED (:1932).
+@@ -1826,9 +1820,6 @@ pub fn build_moe_ffn(
+     // Top-k expert selection (llama-graph.cpp:1918) — ggml_argsort_top_k is
+     // an argsort(DESC) + a first-k view (ggml.c:5369-5382).
+     let selected = ctx.argsort_top_k(selection_probs, n_expert_used); // [n_expert_used, n_tokens] I32
+-    if il == 0 {
+-        ctx.set_name(selected, "dbg_selected_0");
+-    }
+ 
+     // Gather the selected experts' weights from the UNBIASED probs
+     // (llama-graph.cpp:1929-1932).
+@@ -1889,12 +1880,6 @@ pub fn build_moe_ffn(
+ 
+     // Down projection (llama-graph.cpp:2101) and expert weighting (:2114).
+     let experts = ctx.mul_mat_id(down_exps, act, selected); // [n_embd, n_expert_used, n_tokens]
+-    if il == 0 {
+-        ctx.set_name(up, "dbg_up_0");
+-        ctx.set_name(act, "dbg_act_0");
+-        ctx.set_name(experts, "dbg_experts_0");
+-        ctx.set_name(weights, "dbg_weights_0");
+-    }
+     let experts = ctx.mul(experts, weights);
+ 
+     // Aggregate the per-expert outputs (llama-graph.cpp:2120-2141): one 2D
+diff --git a/src/models/part4.rs b/src/models/part4.rs
+index e17d8e9..751f9e6 100644
+--- a/src/models/part4.rs
++++ b/src/models/part4.rs
+@@ -21124,14 +21124,7 @@ fn qwen35_forward(
+ 
+         // qwen35.cpp:163 — pre-attn RMS norm.
+         let cur = ctx.rms_norm(current, a.norm_eps);
+-        if il == 0 {
+-            ctx.set_name(cur, "dbg_rms_0");
+-        }
+         let cur = super::bind_norm(ctx, layer.and_then(|l| l.attn_norm.as_ref()), cur);
+-        if il == 0 {
+-            ctx.set_name(cur, "dbg_cur_0");
+-            eprintln!("[moe-debug] layer0 is_recr={}", hp.is_recr(0));
+-        }
+ 
+         let sub_out = if hp.is_recr(il as u32) {
+             // ---- linear attention (gated delta net), qwen35.cpp:339-471 ----
+@@ -21538,15 +21531,9 @@ fn qwen35_forward(
+         // Residual + post-attn RMS norm + FFN + residual (qwen35.cpp:182-199
+         // dense SiLU build_layer_ffn :474-486 / qwen35moe.cpp:205-222 MoE
+         // build_layer_ffn :497-551).
+-        if il == 0 {
+-            ctx.set_name(sub_out, "dbg_sub_out_0");
+-        }
+         let current2 = ctx.add(sub_out, inp_sa);
+         let post = ctx.rms_norm(current2, a.norm_eps);
+         let post = super::bind_norm(ctx, layer.and_then(|l| l.attn_post_norm.as_ref()), post);
+-        if il == 0 {
+-            ctx.set_name(post, "dbg_post_0");
+-        }
+         let ffn = if !moe {
+             // Dense SiLU FFN (qwen35.cpp:474-486 — LLM_FFN_SILU /
+             // LLM_FFN_PAR, no biases).
+@@ -21578,9 +21565,6 @@ fn qwen35_forward(
+                 true,
+                 hp.expert_weights_scale,
+             );
+-            if il == 0 {
+-                ctx.set_name(moe_out, "dbg_moe_out_0");
+-            }
+             if layer.and_then(|l| l.ffn_up_shexp.as_ref()).is_some() {
+                 // n_ff_shexp (:61): hparams.n_ff_shexp, else n_ff.
+                 let n_ff_shexp = if hp.n_ff_shexp != 0 {
+@@ -21623,10 +21607,6 @@ fn qwen35_forward(
+                 let shared_gate = ctx.mul_mat(gw, post); // [1, n_tokens]
+                 let shared_gate = ctx.sigmoid(shared_gate);
+                 let sh = ctx.mul(sh, shared_gate);
+-                if il == 0 {
+-                    ctx.set_name(sh, "dbg_sh_0");
+-                    ctx.set_name(shared_gate, "dbg_shgate_0");
+-                }
+                 ctx.add(moe_out, sh)
+             } else {
+                 moe_out
+diff --git a/src/runner.rs b/src/runner.rs
+index a83dcdb..0769804 100644
+--- a/src/runner.rs
++++ b/src/runner.rs
+@@ -2350,113 +2350,6 @@ fn decode_step_pass(
+     #[cfg(not(feature = "hip"))]
+     crate::compute::graph_compute(&mut ctx, &cgraph);
+     let compute_us = t_compute.elapsed().as_micros();
+-    // B8-S4 diagnostic: dump per-layer output norms to localize the
+-    // qwen35moe expert-compute collapse. Gated; never fires in normal runs.
+-    if std::env::var_os("LLAMA_RS_DEBUG_MOE").is_some() && step_tokens.len() > 1 {
+-        let mut line = String::new();
+-        use std::fmt::Write;
+-        for name in [
+-            "inp_embd",
+-            "dbg_rms_0",
+-            "dbg_cur_0",
+-            "dbg_sub_out_0",
+-            "dbg_post_0",
+-            "dbg_router_0",
+-            "dbg_probs_0",
+-            "dbg_selected_0",
+-            "dbg_weights_0",
+-            "dbg_up_0",
+-            "dbg_act_0",
+-            "dbg_experts_0",
+-            "dbg_moe_out_0",
+-            "dbg_shgate_0",
+-            "dbg_sh_0",
+-            "layer_output_0",
+-            "result_norm",
+-            "result_output",
+-        ] {
+-            if let Some(pos) = ctx.tensors.iter().position(|tt| tt.name == name) {
+-                let idx = pos as i64;
+-                let (base_idx, view_off) =
+-                    crate::compute::resolve_view(&ctx, idx).unwrap_or((idx, 0));
+-                let t = &ctx.tensors[pos];
+-                let nel = t.nelements() as usize;
+-                let base_buf = ctx.tensors[base_idx as usize].buffer.clone();
+-                let mut hostbuf: Vec<u8> = Vec::new();
+-                let raw: &[f32] = if let Some(ref buf) = base_buf {
+-                    hostbuf = vec![0u8; nel * 4];
+-                    buf.get_tensor(&mut hostbuf, view_off);
+-                    unsafe { std::slice::from_raw_parts(hostbuf.as_ptr() as *const f32, nel) }
+-                } else if !t.data.is_empty() {
+-                    unsafe { std::slice::from_raw_parts(t.data.as_ptr() as *const f32, nel) }
+-                } else {
+-                    continue;
+-                };
+-                let mut s = 0.0f32;
+-                let mut mx = 0.0f32;
+-                for &v in raw {
+-                    s += v * v;
+-                    if v.abs() > mx {
+-                        mx = v.abs();
+-                    }
+-                }
+-                if !raw.is_empty() {
+-                    let src = if t.buffer.is_some() { "dev" } else { "host" };
+-                    let _ = writeln!(
+-                        line,
+-                        "  {} [{}] norm={:.6e} max={:.6e} n={}",
+-                        name,
+-                        src,
+-                        (s / raw.len() as f32).sqrt(),
+-                        mx,
+-                        raw.len()
+-                    );
+-                }
+-                if !t.data.is_empty() && t.buffer.is_some() {
+-                    let hraw =
+-                        unsafe { std::slice::from_raw_parts(t.data.as_ptr() as *const f32, nel) };
+-                    let mut hs = 0.0f32;
+-                    let mut hmx = 0.0f32;
+-                    for &v in hraw {
+-                        hs += v * v;
+-                        if v.abs() > hmx {
+-                            hmx = v.abs();
+-                        }
+-                    }
+-                    let _ = writeln!(
+-                        line,
+-                        "    host-mirror norm={:.6e} max={:.6e}",
+-                        (hs / hraw.len() as f32).sqrt(),
+-                        hmx
+-                    );
+-                }
+-                if name == "dbg_selected_0" || name == "dbg_weights_0" || name == "dbg_probs_0" {
+-                    if !t.data.is_empty() {
+-                        if name == "dbg_selected_0" {
+-                            let ints = unsafe {
+-                                std::slice::from_raw_parts(
+-                                    t.data.as_ptr() as *const i32,
+-                                    nel.min(16),
+-                                )
+-                            };
+-                            let _ = writeln!(line, "    host ids[0..16]={:?}", ints);
+-                        } else {
+-                            let fs = unsafe {
+-                                std::slice::from_raw_parts(
+-                                    t.data.as_ptr() as *const f32,
+-                                    nel.min(8),
+-                                )
+-                            };
+-                            let _ = writeln!(line, "    host vals[0..8]={:?}", fs);
+-                        }
+-                    } else {
+-                        let _ = writeln!(line, "    (view host data EMPTY)");
+-                    }
+-                }
+-            }
+-        }
+-        eprintln!("[moe-debug]{}", line);
+-    }
+     // h_t capture must happen before buffers are harvested.
+     let probe_output = if need_logits {
+         probe_layer

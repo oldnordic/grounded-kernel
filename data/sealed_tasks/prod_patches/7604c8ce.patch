@@ -1,0 +1,15 @@
+diff --git a/src/lib.rs b/src/lib.rs
+index e791f64..497f896 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -105,6 +105,10 @@ pub mod chat;
+ pub mod kv_cells;
+ pub mod prefix_blocks;
+ 
++/// Engine-agnostic KV sidecar: disk dump/load/validate of span-cropped
++/// prefix KV host-mirror bytes (W1 of the prefix-resident recall port).
++pub mod kv_sidecar;
++
+ /// Tokenizer vocabulary types and tokenization logic.
+ /// Ported from: llama.cpp/src/llama-vocab.h + llama-vocab.cpp
+ pub mod vocab;

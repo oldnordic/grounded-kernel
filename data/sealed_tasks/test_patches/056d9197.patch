@@ -1,0 +1,16 @@
+diff --git a/src/runner.rs b/src/runner.rs
+index 9594869..6719bc3 100644
+--- a/src/runner.rs
++++ b/src/runner.rs
+@@ -3273,10 +3293,7 @@ mod tests {
+         std::env::remove_var("LLAMA_RS_HIP_GRAPH");
+         super::DECODE_CTX_CACHE.with(|c| *c.borrow_mut() = None);
+ 
+-        for (step, (rebuilt, cached)) in rebuild_logits
+-            .iter()
+-            .zip(cached_logits.iter())
+-            .enumerate()
++        for (step, (rebuilt, cached)) in rebuild_logits.iter().zip(cached_logits.iter()).enumerate()
+         {
+             assert_eq!(
+                 cached.len(),

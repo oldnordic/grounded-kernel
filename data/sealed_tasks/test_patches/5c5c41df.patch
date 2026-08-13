@@ -1,0 +1,102 @@
+diff --git a/src/model.rs b/src/model.rs
+index d229c0b..f9422a6 100644
+--- a/src/model.rs
++++ b/src/model.rs
+@@ -46340,10 +46357,15 @@ mod tests {
+             let is_full = (il + 1) % full_interval == 0; // 3,7,11,... (0-based)
+             let expected = if is_full { hf_full_kv } else { 0 };
+             assert_eq!(
+-                kvh, expected,
++                kvh,
++                expected,
+                 "layer {il}: expected head_count_kv={expected} \
+                  ({}), got {kvh}",
+-                if is_full { "full_attention" } else { "linear_attention" }
++                if is_full {
++                    "full_attention"
++                } else {
++                    "linear_attention"
++                }
+             );
+         }
+         let n_full = arr.iter().filter(|&&v| v == hf_full_kv).count();
+@@ -46367,4 +46389,79 @@ mod tests {
+             n_linear
+         );
+     }
++
++    // A3B-R (t_089f6e87): the loader must accept a len-3 rope.dimension_sections
++    // (the linear-attn hybrid layout [11,11,10]) and zero-pad the 4th section,
++    // matching llama.cpp qwen35moe.cpp:9-19 (read n_rope_sections, then
++    // std::fill the [n..4) tail with 0). Config-phase (metadata-only) parse:
++    // confirms the artifact ships the len-3 array that used to hit the hard
++    // "requires rope.dimension_sections [4]" wall. The fixed from_loader code
++    // path (zero-pad to [11,11,10,0]) is exercised end-to-end by the serve
++    // full-load attempt (see specs/qwen36-a3b-recon.md A3B-R evidence).
++    #[test]
++    fn test_a3b_len3_rope_dimension_sections_present() {
++        use crate::arch::{LlmArch, LlmKv, LlmKvBuilder};
++        let path = "/mnt/Taciboss/models/qwen3.6.gguf";
++        if !std::path::Path::new(path).exists() {
++            eprintln!("skip: {path} absent (A3B GGUF not on this host)");
++            return;
++        }
++        let loader = crate::model_loader::ModelLoader::from_file(path, false, false, true)
++            .expect("open qwen3.6.gguf metadata");
++        assert_eq!(loader.arch, LlmArch::Qwen35moe, "arch must be qwen35moe");
++
++        let kv = LlmKvBuilder::new(loader.arch);
++        let raw = loader
++            .get_arr_i32(&kv.build(LlmKv::RopeDimensionSections))
++            .expect("rope.dimension_sections must be an array on A3B");
++        assert_eq!(
++            raw,
++            vec![11, 11, 10],
++            "qwen3.6.gguf ships the len-3 linear-attn hybrid layout"
++        );
++
++        // Mirror the fix's zero-pad transform (model.rs from_loader rope block).
++        assert!(!raw.is_empty() && raw.len() <= 4, "len must be in 1..=4");
++        let mut sections = [0i32; 4];
++        sections[..raw.len()].copy_from_slice(&raw);
++        assert_eq!(
++            sections,
++            [11, 11, 10, 0],
++            "len-3 must zero-pad to [11,11,10,0] (llama.cpp qwen35moe.cpp:17-19)"
++        );
++        eprintln!("A3B rope.dimension_sections len-3 [11,11,10] -> [11,11,10,0] OK");
++    }
++
++    // A3B-R regression: a len-4 model (ornith, arch qwen35 dense - the SAME
++    // rope.dimension_sections code branch as qwen35moe) must parse identically
++    // after the len-3 fix. Guards zero behavior change for existing len-4 GGUFs.
++    #[test]
++    fn test_ornith_len4_rope_dimension_sections_unchanged() {
++        use crate::arch::{LlmArch, LlmKv, LlmKvBuilder};
++        let path = "/home/feanor/Projects/models/ornith-1.0-9b-Q4_K_M.gguf";
++        if !std::path::Path::new(path).exists() {
++            eprintln!("skip: {path} absent (ornith GGUF not on this host)");
++            return;
++        }
++        let loader = crate::model_loader::ModelLoader::from_file(path, false, false, true)
++            .expect("open ornith metadata");
++        assert_eq!(loader.arch, LlmArch::Qwen35, "ornith-9b is qwen35 (dense)");
++
++        let kv = LlmKvBuilder::new(loader.arch);
++        let raw = loader
++            .get_arr_i32(&kv.build(LlmKv::RopeDimensionSections))
++            .expect("rope.dimension_sections array on ornith");
++        assert_eq!(raw, vec![11, 11, 10, 0], "ornith ships the len-4 layout");
++
++        // The fix's transform on a len-4 array must be the identity.
++        assert!(!raw.is_empty() && raw.len() <= 4, "len must be in 1..=4");
++        let mut sections = [0i32; 4];
++        sections[..raw.len()].copy_from_slice(&raw);
++        assert_eq!(
++            sections,
++            [11, 11, 10, 0],
++            "len-4 rope.dimension_sections must be unchanged by the len-3 fix"
++        );
++        eprintln!("ornith len-4 rope.dimension_sections [11,11,10,0] unchanged OK");
++    }
+ }

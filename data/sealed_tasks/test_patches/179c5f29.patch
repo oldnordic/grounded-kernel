@@ -1,0 +1,165 @@
+diff --git a/src/models/part4.rs b/src/models/part4.rs
+index 751f9e6..71f3973 100644
+--- a/src/models/part4.rs
++++ b/src/models/part4.rs
+@@ -31850,6 +31859,160 @@ mod tests {
+         }
+     }
+ 
++    // t_40b08c64 (TQ-W2): the Qwen35-arch full-attention KV leaves must honor
++    // set_kv_cache_types (previously hardcoded GgmlType::F32 — a silent no-op
++    // that made --cache-type-k/v and --kv-quant vacuous on qwen35/qwen35moe/
++    // qwen35_9b_flash). This test asserts (a) with a non-F32 requested cache
++    // type the full-attention cache_k/cache_v leaves reflect the request, and
++    // (b) the DeltaNet recurrent state leaves (conv_state_*/ssm_state_*) stay
++    // F32 (negative control — state precision unchanged). Default (unset) keeps
++    // F32 on all leaves (zero-effect gate).
++    fn build_qwen35_kv_leaf_type_fixture() -> LlamaModel {
++        use crate::ggml::GgmlType;
++        use crate::model::WeightTensor;
++
++        const N_VOCAB: i64 = 64;
++        let f32_bytes = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|f| f.to_ne_bytes()).collect() };
++
++        let mut model = make_test_model(3, 4, 64);
++        model.arch = crate::arch::LlmArch::Qwen35;
++        model.hparams.is_recr_impl[0] = 1;
++        model.hparams.is_recr_impl[1] = 1;
++        model.hparams.is_recr_impl[2] = 0;
++        model.hparams.n_head_arr[2] = 4;
++        model.hparams.n_head_kv_arr[2] = 2;
++        model.hparams.n_embd_head_k_full = 8;
++        model.hparams.n_embd_head_v_full = 8;
++        model.hparams.n_rot_full = 8;
++        model.hparams.ssm_d_state = 8;
++        model.hparams.ssm_n_group = 2;
++        model.hparams.ssm_dt_rank = 4;
++        model.hparams.ssm_d_inner = 32;
++        model.hparams.ssm_d_conv = 4;
++        model.hparams.rope_type = crate::hparams::RopeType::Imrope;
++        model.hparams.rope_freq_scale_train = 1.0;
++        for (il, layer) in model.layers.iter_mut().enumerate() {
++            let bias = il as f32;
++            let gen = |n: usize, scale: f32| -> Vec<u8> {
++                let v: Vec<f32> = (0..n)
++                    .map(|i| (((i % 97) as f32 - 48.0) / 48.0) * scale + bias * 0.01)
++                    .collect();
++                f32_bytes(&v)
++            };
++            let wt = |name: &str, ne: Vec<i64>, n: usize, scale: f32| WeightTensor {
++                name: format!("blk.{il}.{name}"),
++                ne,
++                ggml_type: GgmlType::F32,
++                data: gen(n, scale),
++                buffer: None,
++            };
++            layer.attn_norm = Some(wt("attn_norm.weight", vec![64], 64, 0.1));
++            layer.attn_post_norm = Some(wt("attn_post_norm.weight", vec![64], 64, 0.1));
++            layer.ffn_gate = Some(wt("ffn_gate.weight", vec![64, 256], 64 * 256, 0.02));
++            layer.ffn_up = Some(wt("ffn_up.weight", vec![64, 256], 64 * 256, 0.02));
++            layer.ffn_down = Some(wt("ffn_down.weight", vec![256, 64], 256 * 64, 0.02));
++            if il < 2 {
++                layer.wqkv = Some(wt("attn_qkv.weight", vec![64, 64], 64 * 64, 0.02));
++                layer.wqkv_gate = Some(wt("attn_gate.weight", vec![64, 32], 64 * 32, 0.02));
++                layer.ssm_conv1d = Some(wt("ssm_conv1d.weight", vec![4, 64], 4 * 64, 0.05));
++                layer.ssm_dt = Some(wt("ssm_dt.bias", vec![4], 4, 0.1));
++                layer.ssm_a = Some(wt("ssm_a", vec![4], 4, -0.5));
++                layer.ssm_beta = Some(wt("ssm_beta.weight", vec![64, 4], 64 * 4, 0.05));
++                layer.ssm_alpha = Some(wt("ssm_alpha.weight", vec![64, 4], 64 * 4, 0.05));
++                layer.ssm_norm = Some(wt("ssm_norm.weight", vec![8], 8, 0.1));
++                layer.ssm_out = Some(wt("ssm_out.weight", vec![32, 64], 32 * 64, 0.02));
++            } else {
++                layer.wq = Some(wt("attn_q.weight", vec![64, 64], 64 * 64, 0.02));
++                layer.wk = Some(wt("attn_k.weight", vec![64, 16], 64 * 16, 0.02));
++                layer.wv = Some(wt("attn_v.weight", vec![64, 16], 64 * 16, 0.02));
++                layer.wo = Some(wt("attn_output.weight", vec![32, 64], 32 * 64, 0.02));
++                layer.attn_q_norm = Some(wt("attn_q_norm.weight", vec![8], 8, 0.1));
++                layer.attn_k_norm = Some(wt("attn_k_norm.weight", vec![8], 8, 0.1));
++            }
++        }
++        model.output_norm = Some(WeightTensor {
++            name: "output_norm.weight".into(),
++            ne: vec![64],
++            ggml_type: GgmlType::F32,
++            buffer: None,
++            data: f32_bytes(&vec![0.5f32; 64]),
++        });
++        model.output = Some(WeightTensor {
++            name: "output.weight".into(),
++            ne: vec![64, N_VOCAB],
++            ggml_type: GgmlType::F32,
++            buffer: None,
++            data: f32_bytes(
++                &(0..64 * N_VOCAB as usize)
++                    .map(|i| ((i % 53) as f32 - 26.0) / 260.0)
++                    .collect::<Vec<f32>>(),
++            ),
++        });
++        model
++    }
++
++    fn qwen35_kv_leaf_types(
++        type_k: Option<GgmlType>,
++        type_v: Option<GgmlType>,
++    ) -> (GgmlType, GgmlType, GgmlType, GgmlType) {
++        let model = build_qwen35_kv_leaf_type_fixture();
++        let (n_tokens, n_kv, n_ctx) = (2i64, 2i64, 16i64);
++        let mut ctx = GgmlContextState::new(1024 * 1024 * 1024, false);
++        if let (Some(k), Some(v)) = (type_k, type_v) {
++            ctx.set_kv_cache_types(k, v);
++        }
++        let (_logits, _norm, _stores, caches) =
++            build_qwen35_graph_kv(&mut ctx, &model, n_tokens, n_kv, n_ctx, 64);
++        assert_eq!(caches.len(), 1, "one full-attention cache pair");
++        let (ck, cv) = caches[0];
++        let cache_k_ty = ctx.get_tensor(ck).unwrap().type_;
++        let cache_v_ty = ctx.get_tensor(cv).unwrap().type_;
++        let conv_ty = {
++            let id = ctx
++                .tensors
++                .iter()
++                .position(|t| t.name == "conv_state_0")
++                .unwrap();
++            ctx.tensors[id].type_
++        };
++        let ssm_ty = {
++            let id = ctx
++                .tensors
++                .iter()
++                .position(|t| t.name == "ssm_state_0")
++                .unwrap();
++            ctx.tensors[id].type_
++        };
++        (cache_k_ty, cache_v_ty, conv_ty, ssm_ty)
++    }
++
++    #[test]
++    fn test_qwen35_kv_leaves_honor_cache_types() {
++        use crate::ggml::GgmlType;
++
++        // Default (unset): all leaves F32 — zero-effect gate.
++        let (ck, cv, conv, ssm) = qwen35_kv_leaf_types(None, None);
++        assert_eq!(ck, GgmlType::F32, "default cache_k must be F32");
++        assert_eq!(cv, GgmlType::F32, "default cache_v must be F32");
++        assert_eq!(conv, GgmlType::F32, "conv_state always F32");
++        assert_eq!(ssm, GgmlType::F32, "ssm_state always F32");
++
++        // F16 K/V requested: full-attention leaves now reflect the request,
++        // recurrent state stays F32 (negative control).
++        let (ck, cv, conv, ssm) =
++            qwen35_kv_leaf_types(Some(GgmlType::F16), Some(GgmlType::F16));
++        assert_eq!(ck, GgmlType::F16, "cache_k must honor requested F16");
++        assert_eq!(cv, GgmlType::F16, "cache_v must honor requested F16");
++        assert_eq!(conv, GgmlType::F32, "conv_state must stay F32 (negative control)");
++        assert_eq!(ssm, GgmlType::F32, "ssm_state must stay F32 (negative control)");
++
++        // v-only (K F32, V F16): asymmetric request honored per leaf.
++        let (ck, cv, _conv, _ssm) =
++            qwen35_kv_leaf_types(Some(GgmlType::F32), Some(GgmlType::F16));
++        assert_eq!(ck, GgmlType::F32, "v-only: cache_k stays F32");
++        assert_eq!(cv, GgmlType::F16, "v-only: cache_v honors F16");
++    }
++
+     // Qwen3.5-MoE ground truth (qwen35moe.cpp:159-253 trunk, :363-495
+     // DeltaNet layer, :282-361 attention layer, :497-551 MoE+shexp FFN).
+     // Same fixture skeleton as test_qwen35_kv_builder_executes_hybrid_path

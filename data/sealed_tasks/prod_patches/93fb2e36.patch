@@ -1,0 +1,190 @@
+diff --git a/src/backend_hip.rs b/src/backend_hip.rs
+index e2bf099..28b0162 100644
+--- a/src/backend_hip.rs
++++ b/src/backend_hip.rs
+@@ -182,7 +182,11 @@ thread_local! {
+     /// replay DEFAULT-ON for verified archs (B4-S2b): with
+     /// `LLAMA_RS_HIP_GRAPH` unset, `hip_graph_mode_active()` returns this
+     /// flag, so allowlisted archs replay by default and denied archs keep
+-    /// the exact pre-flip non-graph behavior.
++    /// the exact pre-flip non-graph behavior.  graphcache-decouple: this
++    /// verdict now gates graph mode in EVERY env case (including an explicit
++    /// `LLAMA_RS_HIP_GRAPH=1` opt-in) — it is the single device-replay
++    /// gate, since the host-side `GRAPH_CACHE` topology cache is populated
++    /// for all archs and no longer shields a denied arch from capture.
+     static HIP_GRAPH_ARCH_DEFAULT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+ }
+ 
+@@ -302,27 +306,29 @@ fn router_gpu_active() -> bool {
+ /// capture/replay lifecycle.  Mirrors `is_cache_active` but is callable from
+ /// `compute_flash_attn_ext` (which runs inside the captured dispatch loop,
+ /// where `GRAPH_CACHE` is already borrowed).  Checks ONLY the env vars and
+-/// the runner-set per-arch default flag — `GRAPH_CACHE` presence is enforced
+-/// separately at the `graph_compute` entry.  A third engagement condition,
+-/// the per-arch replay allowlist
+-/// (`crate::runner::hip_graph_replay_arch_allowed`), is enforced by the
+-/// runner two ways: it refuses to populate `GRAPH_CACHE` for archs whose
+-/// replay is not verified bit-identical, and it sets
+-/// `HIP_GRAPH_ARCH_DEFAULT` from the same verdict so the default (unset-env)
+-/// path never engages graph mode for a denied arch.
++/// the runner-set per-arch verdict — `GRAPH_CACHE` presence is enforced
++/// separately at the `graph_compute` entry.  The per-arch replay allowlist
++/// (`crate::runner::hip_graph_replay_arch_allowed`) is published by the
++/// runner every decode step via `set_hip_graph_arch_default` and is THE
++/// replay gate: a denied arch never engages graph mode, in any env
++/// configuration.  (graphcache-decouple: before the decouple the runner
++/// additionally withheld `GRAPH_CACHE` from denied archs, which was what
++/// stopped an explicit opt-in from capturing on a denied arch; the
++/// host-side topology cache is now arch-independent — it only skips
++/// rebuilding a bit-identical cgraph visit list — so the verdict itself
++/// gates replay here, and cache presence no longer carries a semantics.)
+ ///
+ /// Env semantics (B4-S2b: default-flip for allowlisted archs):
+-///   - unset:                graph mode ON iff the runner marked this
+-///                           thread's model arch as replay-verified
+-///                           (`HIP_GRAPH_ARCH_DEFAULT`); denied archs get
+-///                           the pre-flip non-graph behavior.
++///   - unset: graph mode ON iff the runner marked this thread's model arch
++///     as replay-verified (`HIP_GRAPH_ARCH_DEFAULT`); denied archs get the
++///     pre-flip non-graph behavior.
+ ///   - `LLAMA_RS_HIP_GRAPH=0`: explicit opt-out — graph mode OFF for any
+-///                           arch.
+-///   - any other set value:  legacy explicit opt-in — graph mode ON
+-///                           (capture still requires the runner's
+-///                           `GRAPH_CACHE`, so a denied arch nominally
+-///                           active this way runs uncaptured, exactly as
+-///                           before the flip).
++///     arch.
++///   - any other set value: legacy explicit opt-in — graph mode ON iff the
++///     arch verdict allows replay; a denied arch stays on the exact
++///     non-graph path (the runner logs the declined opt-in once per
++///     process).
++///
+ /// `LLAMA_RS_DEBUG_DIVERGENCE` forces graph mode off in all cases (that
+ /// harness clones contexts, which is incompatible with stream capture).
+ /// (Bug #5 diagnosis §3a: `hip_graph_mode_active` originally checked only
+@@ -331,10 +337,15 @@ fn hip_graph_mode_active() -> bool {
+     if std::env::var_os("LLAMA_RS_DEBUG_DIVERGENCE").is_some() {
+         return false;
+     }
++    // graphcache-decouple: the runner-published replay verdict gates graph
++    // mode in EVERY env case, not just the unset default.
++    if !HIP_GRAPH_ARCH_DEFAULT.with(|f| f.get()) {
++        return false;
++    }
+     match std::env::var_os("LLAMA_RS_HIP_GRAPH") {
+         Some(v) if v.as_os_str() == "0" => false,
+         Some(_) => true,
+-        None => HIP_GRAPH_ARCH_DEFAULT.with(|f| f.get()),
++        None => true,
+     }
+ }
+ 
+@@ -6974,11 +6985,14 @@ impl HipBackend {
+                     padded
+                 } else {
+                     // GRAPH_CACHE not populated while hip_graph_mode_active()
+-                    // is true.  This is the NORMAL path when
+-                    // LLAMA_RS_HIP_GRAPH is set but the model's arch is
+-                    // denied by hip_graph_replay_arch_allowed (Story 1): the
+-                    // runner never populates the cache, so graph mode is
+-                    // nominally active with no cache — fall back to unpadded.
++                    // is true: the runner only populates the cache on
++                    // single-token decode steps, so a prefill step under an
++                    // explicit LLAMA_RS_HIP_GRAPH=1 opt-in (before any
++                    // decode step has cached the topology) lands here.
++                    // (graphcache-decouple: a denied arch no longer reaches
++                    // this branch at all — hip_graph_mode_active() itself
++                    // is gated on the runner-published replay verdict.)
++                    // Fall back to unpadded.
+                     let _m_buf = self.tensor_buffer_or_upload(ctx, src_m);
+                     n_kv.max(0)
+                 }
+diff --git a/src/runner.rs b/src/runner.rs
+index 3d7c038..7a6f79b 100644
+--- a/src/runner.rs
++++ b/src/runner.rs
+@@ -339,7 +339,11 @@ pub(crate) fn gpu_argmax_enabled() -> bool {
+ /// `LLAMA_RS_HIP_GRAPH` unset, graph replay engages iff the model's arch is
+ /// allowed here (published to the backend via
+ /// `crate::backend_hip::set_hip_graph_arch_default`).  `LLAMA_RS_HIP_GRAPH=0`
+-/// is the opt-out; any other set value remains an explicit opt-in.
++/// is the opt-out.  graphcache-decouple: the verdict also gates any explicit
++/// `LLAMA_RS_HIP_GRAPH=1` opt-in (a denied arch logs the decline and stays
++/// on the non-graph path) — the allowlist is the single device-replay gate;
++/// the host-side `GRAPH_CACHE` topology cache is arch-independent (see
++/// `graph_topology_cacheable`).
+ ///
+ /// The `Qwen35` evidence is per-model, not per-arch (Story 6,
+ /// `.superpowers/sdd/task-6-report.md` §4; batch-2 Story 5,
+@@ -369,6 +373,27 @@ pub(crate) fn hip_graph_replay_arch_allowed(arch: crate::arch::LlmArch) -> bool
+     )
+ }
+ 
++/// graphcache-decouple (gap #5a, specs/speed_gap_analysis_2026-07-28.md):
++/// host-side cgraph TOPOLOGY caching is arch-INDEPENDENT.  A `GRAPH_CACHE`
++/// entry stores only the cgraph visit list (node topology); a hit skips
++/// rebuilding a structure that is bit-identical by construction for the
++/// same ctx/stores, so no per-arch replay verification applies to it.
++/// Device replay (hipGraph capture/launch) stays gated by
++/// `hip_graph_replay_arch_allowed` via the runner-published
++/// `HIP_GRAPH_ARCH_DEFAULT` verdict — see
++/// `crate::backend_hip::hip_graph_mode_active`.
++///
++/// Eligibility is purely step-shaped: logits needed (final micro-batch),
++/// single-token decode, weights already swapped into `weight_store`.
++#[cfg(feature = "hip")]
++pub(crate) fn graph_topology_cacheable(
++    need_logits: bool,
++    step_tokens_len: usize,
++    weight_store_empty: bool,
++) -> bool {
++    need_logits && step_tokens_len == 1 && !weight_store_empty
++}
++
+ /// Emits the graph-replay-declined stderr line at most once per process.
+ #[cfg(feature = "hip")]
+ static HIP_GRAPH_DECLINED_LOGGED: std::sync::Once = std::sync::Once::new();
+@@ -2553,7 +2578,9 @@ fn decode_step_pass(
+     // nodes are expanded; the final micro-batch also expands logits.
+     #[cfg(feature = "hip")]
+     let (cgraph, _cache_hit) = {
+-        let arch_allowed = hip_graph_replay_arch_allowed(model.arch)
++        // graphcache-decouple: this verdict gates DEVICE replay only.  The
++        // host-side topology cache below no longer consults it.
++        let replay_allowed = hip_graph_replay_arch_allowed(model.arch)
+             // WIRING GUARD (t_7e96e4f2): TurboQuant KV forces the per-head
+             // attention path (see build_attention_core), whose get_rows-based
+             // Turbo V dequant stages an F32 buffer via hipMalloc inside the
+@@ -2568,7 +2595,7 @@ fn decode_step_pass(
+         // allowlisted archs when `LLAMA_RS_HIP_GRAPH` is unset (`=0` opts
+         // out).  Denied archs leave the flag false and keep the exact
+         // pre-flip non-graph behavior.
+-        crate::backend_hip::set_hip_graph_arch_default(arch_allowed);
++        crate::backend_hip::set_hip_graph_arch_default(replay_allowed);
+         // cont-22: publish the qwen35moe verdict so the backend's
+         // `uniform_q8_1_mmvq_active()` can engage the uniform-Q8_1 mmvq
+         // dispatch arch-gated only (default OFF; opt-in via
+@@ -2579,7 +2606,7 @@ fn decode_step_pass(
+         // Log only an explicit opt-in that the arch verdict overrides; an
+         // unset var on a denied arch is the normal non-graph path, and `=0`
+         // is an opt-out — neither is a "declined" replay request.
+-        if !arch_allowed
++        if !replay_allowed
+             && std::env::var_os("LLAMA_RS_HIP_GRAPH").is_some_and(|v| v.as_os_str() != "0")
+         {
+             HIP_GRAPH_DECLINED_LOGGED.call_once(|| {
+@@ -2589,8 +2616,12 @@ fn decode_step_pass(
+                 );
+             });
+         }
++        // graphcache-decouple: topology caching is arch-independent — a
++        // cache hit only skips rebuilding a bit-identical cgraph visit
++        // list.  Device replay stays gated by `replay_allowed` (published
++        // above; enforced in `backend_hip::hip_graph_mode_active`).
+         let can_cache =
+-            need_logits && step_tokens.len() == 1 && !weight_store.is_empty() && arch_allowed;
++            graph_topology_cacheable(need_logits, step_tokens.len(), weight_store.is_empty());
+         #[cfg(feature = "debug-diag")]
+         crate::diag!(
+             "[can_cache-diag] thread={:?} need_logits={} tokens_len={} weight_store_empty={} can_cache={}",

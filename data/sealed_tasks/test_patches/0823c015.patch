@@ -1,0 +1,445 @@
+diff --git a/src/model.rs b/src/model.rs
+index a132d29..7dbae70 100644
+--- a/src/model.rs
++++ b/src/model.rs
+@@ -11141,6 +11260,207 @@ mod tests {
+         let _ = std::fs::remove_file(&path);
+     }
+ 
++    // LLaDA loader fixture — llada.cpp:14-62. tok_embd + output_norm
++    // required (:16-18); output.weight NOT_REQUIRED -> tie to tok_embd
++    // (:20-25). Per layer: attn_norm (:30), SEPARATE wq/wk/wv required
++    // (:32-35 — no create_tensor_qkv, no fused variant, no qkv biases),
++    // wo (:37) + wo_b NOT_REQUIRED (:38), ffn_norm (:40), rope_freqs
++    // NOT_REQUIRED + TENSOR_DUPLICATED for i > 0 (:42-43 — the port maps
++    // RopeFreqs to one global `rope_freqs.weight`, same as step35), gated
++    // dense FFN trio (:45-47) + ffn biases NOT_REQUIRED (:50-56).
++    // hparams: eps generic (:4), causal_attn=false (:15).
++    fn build_llada_loader(
++        with_output: bool,
++        with_biases: bool,
++        with_rope_freqs: bool,
++    ) -> (
++        crate::model_loader::ModelLoader,
++        std::path::PathBuf,
++        std::collections::HashMap<String, Vec<u8>>,
++    ) {
++        use crate::model_loader::{GgufContext, GgufKvPair, GgufValue, TensorWeight};
++
++        let mut names: Vec<String> = ["token_embd.weight", "output_norm.weight"]
++            .iter()
++            .map(|s| s.to_string())
++            .collect();
++        if with_output {
++            names.push("output.weight".into());
++        }
++        for n in &[
++            "blk.0.attn_norm.weight",
++            "blk.0.attn_q.weight",
++            "blk.0.attn_k.weight",
++            "blk.0.attn_v.weight",
++            "blk.0.attn_output.weight",
++        ] {
++            names.push((*n).to_string());
++        }
++        if with_biases {
++            names.push("blk.0.attn_output.bias".into());
++        }
++        for n in &[
++            "blk.0.ffn_norm.weight",
++            "blk.0.ffn_gate.weight",
++            "blk.0.ffn_down.weight",
++            "blk.0.ffn_up.weight",
++        ] {
++            names.push((*n).to_string());
++        }
++        if with_biases {
++            for n in &[
++                "blk.0.ffn_gate.bias",
++                "blk.0.ffn_down.bias",
++                "blk.0.ffn_up.bias",
++            ] {
++                names.push((*n).to_string());
++            }
++        }
++        if with_rope_freqs {
++            // Port-wide RopeFreqs mapping: one global `rope_freqs.weight`
++            // (arch.rs LlmTn — same convention as step35).
++            names.push("rope_freqs.weight".into());
++        }
++
++        let mut file_bytes: Vec<u8> = Vec::new();
++        let mut weights_map = std::collections::HashMap::new();
++        let mut expected: std::collections::HashMap<String, Vec<u8>> =
++            std::collections::HashMap::new();
++        let mut tag: u8 = 1;
++        for name in &names {
++            let offs = file_bytes.len() as u64;
++            let bytes = vec![tag; 4];
++            tag = tag.wrapping_add(1);
++            file_bytes.extend_from_slice(&bytes);
++            expected.insert(name.clone(), bytes);
++            let w = TensorWeight {
++                idx: 0,
++                offs,
++                name: name.clone(),
++                ne: vec![1],
++                ggml_type: GgmlType::F32,
++                n_bytes: 4,
++            };
++            weights_map.insert(name.clone(), w);
++        }
++
++        let mut path = std::env::temp_dir();
++        path.push(format!("llama_rs_llada_{}_{}.bin", std::process::id(), tag));
++        std::fs::write(&path, &file_bytes).unwrap();
++
++        let kvs: Vec<(&str, GgufValue)> = vec![
++            ("llada.block_count", GgufValue::U32(1)),
++            (
++                "llada.attention.layer_norm_rms_epsilon",
++                GgufValue::F32(1e-5),
++            ),
++        ];
++        let mut metadata = GgufContext::new();
++        for (i, (k, v)) in kvs.iter().enumerate() {
++            metadata.kv_index.insert(k.to_string(), i);
++            metadata.kv_pairs.push(GgufKvPair {
++                key: k.to_string(),
++                value: v.clone(),
++            });
++        }
++
++        let loader = crate::model_loader::ModelLoader {
++            metadata,
++            fver: crate::model_loader::FileVersion::V3,
++            ftype: crate::ggml::GgmlFtype::AllF32,
++            arch_name: "llada".to_string(),
++            arch: LlmArch::Llada,
++            llm_kv: crate::arch::LlmKvBuilder::new(LlmArch::Llada),
++            weights_map,
++            kv_overrides: std::collections::HashMap::new(),
++            n_tensors: names.len() as i32,
++            n_kv: kvs.len() as i32,
++            n_elements: names.len() as u64,
++            n_bytes: file_bytes.len() as u64,
++            use_mmap: false,
++            check_tensors: false,
++            no_alloc: true,
++            file_paths: vec![path.to_string_lossy().to_string()],
++        };
++        (loader, path, expected)
++    }
++
++    #[test]
++    fn test_from_loader_llada_populates_fields() {
++        let (loader, path, expected) = build_llada_loader(true, true, true);
++        let model = LlamaModel::from_loader(&loader).expect("from_loader ok");
++
++        assert_eq!(model.arch, LlmArch::Llada);
++        assert_eq!(model.n_layers(), 1);
++        // eps read generically (llada.cpp:4).
++        assert!((model.hparams.f_norm_rms_eps - 1e-5).abs() < 1e-12);
++        // Diffusion model: non-causal attention (llada.cpp:15).
++        assert!(!model.hparams.causal_attn, "llada sets causal_attn=false");
++        // output.weight present -> used directly, not the tie (:20-25).
++        assert_eq!(
++            model.output.as_ref().unwrap().data,
++            *expected.get("output.weight").unwrap()
++        );
++        let layer = &model.layers[0];
++        for (slot, name) in [
++            (&layer.attn_norm, "blk.0.attn_norm.weight"),
++            (&layer.wq, "blk.0.attn_q.weight"),
++            (&layer.wk, "blk.0.attn_k.weight"),
++            (&layer.wv, "blk.0.attn_v.weight"),
++            (&layer.wo, "blk.0.attn_output.weight"),
++            (&layer.wo_b, "blk.0.attn_output.bias"),
++            (&layer.ffn_norm, "blk.0.ffn_norm.weight"),
++            (&layer.ffn_gate, "blk.0.ffn_gate.weight"),
++            (&layer.ffn_down, "blk.0.ffn_down.weight"),
++            (&layer.ffn_up, "blk.0.ffn_up.weight"),
++            (&layer.ffn_gate_b, "blk.0.ffn_gate.bias"),
++            (&layer.ffn_down_b, "blk.0.ffn_down.bias"),
++            (&layer.ffn_up_b, "blk.0.ffn_up.bias"),
++            (&layer.rope_freqs, "rope_freqs.weight"),
++        ] {
++            assert_eq!(
++                slot.as_ref()
++                    .unwrap_or_else(|| panic!("{name} not loaded"))
++                    .data,
++                *expected.get(name).unwrap(),
++                "{name} bytes"
++            );
++        }
++        // Separate QKV only — no fused wqkv variant, no q/k/v biases
++        // (llada.cpp:32-35, include_qkv_bias=false).
++        assert!(layer.wqkv.is_none());
++        assert!(layer.wq_b.is_none() && layer.wk_b.is_none() && layer.wv_b.is_none());
++
++        let _ = std::fs::remove_file(&path);
++    }
++
++    #[test]
++    fn test_from_loader_llada_tied_output_fallback() {
++        // output.weight absent -> tie to tok_embd (llada.cpp:20-25).
++        let (loader, path, _expected) = build_llada_loader(false, false, false);
++        let model = LlamaModel::from_loader(&loader).expect("from_loader ok");
++        assert_eq!(
++            model.output.as_ref().unwrap().data,
++            model.tok_embd.as_ref().unwrap().data
++        );
++        let _ = std::fs::remove_file(&path);
++    }
++
++    #[test]
++    fn test_from_loader_llada_optional_tensors_absent() {
++        // wo_b / ffn_*_b / rope_freqs are TENSOR_NOT_REQUIRED
++        // (llada.cpp:38,42-43,50-56) — real LLaDA GGUFs ship none.
++        let (loader, path, _expected) = build_llada_loader(true, false, false);
++        let model = LlamaModel::from_loader(&loader).expect("from_loader ok");
++        let layer = &model.layers[0];
++        assert!(layer.wo_b.is_none());
++        assert!(
++            layer.ffn_gate_b.is_none() && layer.ffn_down_b.is_none() && layer.ffn_up_b.is_none()
++        );
++        assert!(layer.rope_freqs.is_none());
++        let _ = std::fs::remove_file(&path);
++    }
++
+     fn build_olmo2_loader(
+         fused_qkv: bool,
+     ) -> (
+diff --git a/src/models/part4.rs b/src/models/part4.rs
+index f724883..1223a82 100644
+--- a/src/models/part4.rs
++++ b/src/models/part4.rs
+@@ -11883,6 +12031,228 @@ mod tests {
+         }
+     }
+ 
++    // LLaDA ground truth (llada.cpp:66-151): LLaMA-shaped dense topology
++    // but a DIFFUSION model — NON-CAUSAL attention with NO KV cache
++    // (build_attn_inp_no_cache, :80), separate Q/K/V with NO biases
++    // (:32-35), RoPE applied DIRECTLY to Q/K (:96-102 — no per-head Q/K
++    // norms, unlike rnd1/maincoder), kq_scale = 1/sqrt unconditional
++    // (:108), wo/ffn biases never passed to the graph (:107,121-127), SiLU
++    // gated dense FFN (:121-127). Pins: no cache leaves, no Q/K-norm
++    // leaves, RoPE fed straight from the Q/K reshape, the dense
++    // silu(gate)*up -> down chain, and a full execute with finite non-zero
++    // logits.
++    #[test]
++    fn test_llada_graph_executes_dense_diffusion_path() {
++        use crate::ggml::GgmlOp;
++        use crate::ggml::GgmlType;
++        use crate::model::WeightTensor;
++
++        const N_VOCAB: i64 = 64;
++        let f32_bytes = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|f| f.to_ne_bytes()).collect() };
++
++        // 2 layers, n_embd=512, 8 heads, head dim 64 == n_rot
++        // (llada.cpp:73-74 asserts all equal), n_ff = 4*n_embd = 2048.
++        let mut model = make_test_model(2, 8, 512);
++        model.arch = crate::arch::LlmArch::Llada;
++        model.hparams.causal_attn = false;
++        // Llada lands in the `_ => NeoX` rope_type dispatch (model.rs
++        // from_loader) — same as rnd1/maincoder.
++        model.hparams.rope_type = crate::hparams::RopeType::NeoX;
++        model.hparams.rope_freq_scale_train = 1.0;
++        // Deterministic non-zero weights on every live path so the output
++        // cannot be trivially zero.
++        for (il, layer) in model.layers.iter_mut().enumerate() {
++            let bias = il as f32;
++            let gen = |n: usize, scale: f32| -> Vec<u8> {
++                let v: Vec<f32> = (0..n)
++                    .map(|i| (((i % 97) as f32 - 48.0) / 48.0) * scale + bias * 0.01)
++                    .collect();
++                f32_bytes(&v)
++            };
++            let wt = |name: &str, ne: Vec<i64>, n: usize, scale: f32| WeightTensor {
++                name: format!("blk.{il}.{name}"),
++                ne,
++                ggml_type: GgmlType::F32,
++                data: gen(n, scale),
++            };
++            layer.attn_norm = Some(wt("attn_norm.weight", vec![512], 512, 0.1));
++            layer.wq = Some(wt("attn_q.weight", vec![512, 512], 512 * 512, 0.02));
++            layer.wk = Some(wt("attn_k.weight", vec![512, 512], 512 * 512, 0.02));
++            layer.wv = Some(wt("attn_v.weight", vec![512, 512], 512 * 512, 0.02));
++            // wo with its real [n_embd_head*n_head, n_embd] shape
++            // (llada.cpp:37) — the square fallback is not acceptable here.
++            layer.wo = Some(wt("attn_output.weight", vec![512, 512], 512 * 512, 0.02));
++            layer.ffn_norm = Some(wt("ffn_norm.weight", vec![512], 512, 0.1));
++            layer.ffn_gate = Some(wt("ffn_gate.weight", vec![512, 2048], 512 * 2048, 0.02));
++            layer.ffn_up = Some(wt("ffn_up.weight", vec![512, 2048], 512 * 2048, 0.02));
++            layer.ffn_down = Some(wt("ffn_down.weight", vec![2048, 512], 2048 * 512, 0.02));
++        }
++        model.output_norm = Some(WeightTensor {
++            name: "output_norm.weight".into(),
++            ne: vec![512],
++            ggml_type: GgmlType::F32,
++            data: f32_bytes(&vec![0.5f32; 512]),
++        });
++        model.output = Some(WeightTensor {
++            name: "output.weight".into(),
++            ne: vec![512, N_VOCAB],
++            ggml_type: GgmlType::F32,
++            data: f32_bytes(
++                &(0..512 * N_VOCAB as usize)
++                    .map(|i| ((i % 53) as f32 - 26.0) / 260.0)
++                    .collect::<Vec<f32>>(),
++            ),
++        });
++
++        let (n_tokens, n_outputs) = (2i64, 2i64);
++        let mut ctx = GgmlContextState::new(1024 * 1024 * 1024, false);
++        let logits = build_llada_graph(&mut ctx, &model, n_tokens, n_outputs, N_VOCAB);
++
++        // NO KV cache anywhere (build_attn_inp_no_cache, llada.cpp:80) — a
++        // diffusion model attends over the full sequence every pass.
++        for t in &ctx.tensors {
++            assert!(
++                !t.name.starts_with("cache_k_") && !t.name.starts_with("cache_v_"),
++                "llada has no KV cache, found {}",
++                t.name
++            );
++        }
++
++        let live = live_tensors(&ctx, logits);
++
++        // (1) NO per-head Q/K norms on the live path (llada.cpp:96-102 —
++        // rope directly on Q/K, unlike rnd1.cpp:99,108).
++        for t in &ctx.tensors {
++            assert!(
++                !(t.name.contains("attn_q_norm") || t.name.contains("attn_k_norm")),
++                "llada wires no Q/K norms, found live leaf {}",
++                t.name
++            );
++        }
++
++        // (2) RoPE fed straight from the Q/K reshape: Rope <- Reshape <-
++        // MulMat(attn_q.weight) per layer (llada.cpp:93-102).
++        for il in 0..2 {
++            for kind in ["attn_q", "attn_k"] {
++                let want = format!("blk.{il}.{kind}.weight");
++                let leaf = ctx
++                    .tensors
++                    .iter()
++                    .position(|t| t.name == want)
++                    .unwrap_or_else(|| panic!("fixture populates {want}"))
++                    as i64;
++                let mm = ctx
++                    .tensors
++                    .iter()
++                    .enumerate()
++                    .find(|(id, t)| {
++                        live.contains(&(*id as i64)) && t.op == GgmlOp::MulMat && t.src[0] == leaf
++                    })
++                    .map(|(id, _)| id as i64)
++                    .unwrap_or_else(|| panic!("{want} must feed a live MulMat"));
++                let reshape = ctx
++                    .tensors
++                    .iter()
++                    .enumerate()
++                    .find(|(id, t)| {
++                        live.contains(&(*id as i64)) && t.op == GgmlOp::Reshape && t.src[0] == mm
++                    })
++                    .map(|(id, _)| id as i64)
++                    .unwrap_or_else(|| panic!("{kind} MulMat must feed a Reshape"));
++                let feeds_rope = ctx.tensors.iter().enumerate().any(|(id, t)| {
++                    live.contains(&(id as i64)) && t.op == GgmlOp::Rope && t.src[0] == reshape
++                });
++                assert!(
++                    feeds_rope,
++                    "layer {il}: {kind} reshape must feed RoPE DIRECTLY \
++                     (llada.cpp:96-102: no Q/K norm in between)"
++                );
++            }
++        }
++
++        // (3) Dense SiLU gated FFN chain (llada.cpp:121-127):
++        // silu(gate) * up -> ffn_down MulMat, per layer.
++        for il in 0..2 {
++            let want = format!("blk.{il}.ffn_down.weight");
++            let leaf =
++                ctx.tensors
++                    .iter()
++                    .position(|t| t.name == want)
++                    .unwrap_or_else(|| panic!("fixture populates {want}")) as i64;
++            let down_mm = ctx
++                .tensors
++                .iter()
++                .enumerate()
++                .find(|(id, t)| {
++                    live.contains(&(*id as i64)) && t.op == GgmlOp::MulMat && t.src[0] == leaf
++                })
++                .map(|(id, _)| id as i64)
++                .unwrap_or_else(|| panic!("{want} must feed a live MulMat"));
++            let mul = &ctx.tensors[down_mm as usize];
++            let silu_feeds_mul = [mul.src[0], mul.src[1]].iter().any(|s| {
++                ctx.get_tensor(*s)
++                    .map(|m| {
++                        m.op == GgmlOp::Mul
++                            && [m.src[0], m.src[1]].iter().any(|ss| {
++                                ctx.get_tensor(*ss)
++                                    .map(|x| {
++                                        x.op == GgmlOp::Unary
++                                            && x.op_params[0]
++                                                == crate::ggml::GgmlUnaryOp::Silu as i32
++                                    })
++                                    .unwrap_or(false)
++                            })
++                    })
++                    .unwrap_or(false)
++            });
++            assert!(
++                silu_feeds_mul,
++                "layer {il}: ffn_down MulMat must consume silu(gate)*up \
++                 (llada.cpp:121-127, LLM_FFN_SILU + LLM_FFN_PAR)"
++            );
++        }
++
++        // Execute: fill the unnamed graph inputs. build_llada_graph creates
++        // inp_embd (id 0) and inp_pos (id 1) before anything else; the
++        // shared kq_mask leaf stays zero-initialized = all-allowed =
++        // non-causal (build_attn_inp_no_cache, llada.cpp:80).
++        {
++            assert_eq!(
++                ctx.tensors[0].ne,
++                [512, n_tokens, 1, 1],
++                "tensor 0 is inp_embd"
++            );
++            let t = ctx.get_tensor_mut(0).unwrap();
++            let f: &mut [f32] =
++                unsafe { std::slice::from_raw_parts_mut(t.data.as_mut_ptr() as *mut f32, 512 * 2) };
++            for (i, v) in f.iter_mut().enumerate() {
++                *v = ((i % 31) as f32 - 15.0) / 75.0;
++            }
++            let t = ctx.get_tensor_mut(1).unwrap();
++            let p: &mut [i32] =
++                unsafe { std::slice::from_raw_parts_mut(t.data.as_mut_ptr() as *mut i32, 2) };
++            p.copy_from_slice(&[0, 1]);
++        }
++
++        let mut cgraph = Cgraph::new(8192);
++        build_forward_expand(&ctx, &mut cgraph, logits);
++        crate::compute::graph_compute(&mut ctx, &cgraph);
++
++        let t = ctx.get_tensor(logits).unwrap();
++        assert_eq!(t.ne, [N_VOCAB, n_tokens, 1, 1], "logits shape");
++        let out: &[f32] = unsafe {
++            std::slice::from_raw_parts(t.data.as_ptr() as *const f32, (N_VOCAB * n_tokens) as usize)
++        };
++        assert!(
++            out.iter().all(|v| v.is_finite()),
++            "logits must be finite after a full llada forward"
++        );
++        assert!(
++            out.iter().any(|v| v.abs() > 1e-6),
++            "logits all zero — the llada path did not carry signal"
++        );
++    }
++
+     // Llada-MoE ground truth (llada-moe.cpp:54-162). Same skeleton as
+     // qwen3moe EXCEPT: no weight renormalization (norm_w=false,
+     // llada-moe.cpp:133) and tie=Never lm_head (llada-moe.cpp:23). The old

@@ -1,0 +1,25 @@
+diff --git a/src/models/part4.rs b/src/models/part4.rs
+index 751f9e6..71f3973 100644
+--- a/src/models/part4.rs
++++ b/src/models/part4.rs
+@@ -21483,9 +21483,18 @@ fn qwen35_forward(
+ 
+             let gate = ctx.sigmoid(gate);
+             if with_cache {
+-                let cache_k = ctx.new_tensor_2d(GgmlType::F32, kv_dim, n_ctx);
++                // FULL-ATTENTION KV leaves honor set_kv_cache_types via the
++                // shared new_kv_cache_tensor_2d helper (mod.rs:136-143), the
++                // same pattern the Qwen2/Llama builders use (llama.rs:666-668).
++                // This ends the silent no-op where --cache-type-k/v and
++                // --kv-quant were ignored on Qwen35-arch models (t_40b08c64).
++                // NOTE: DeltaNet/linear-attention recurrent state leaves
++                // (conv_state_{il} / ssm_state_{il}, created above at F32) are
++                // deliberately LEFT at F32 for state precision — the KV cache
++                // type only applies to the full-attention K/V cache.
++                let cache_k = super::new_kv_cache_tensor_2d(ctx, false, kv_dim, n_ctx);
+                 ctx.set_name(cache_k, &format!("cache_k_{}", il));
+-                let cache_v = ctx.new_tensor_2d(GgmlType::F32, kv_dim, n_ctx);
++                let cache_v = super::new_kv_cache_tensor_2d(ctx, true, kv_dim, n_ctx);
+                 ctx.set_name(cache_v, &format!("cache_v_{}", il));
+                 let (attn_out, store_k, store_v) = super::build_attention_core_kv_gated(
+                     ctx,

@@ -1,0 +1,721 @@
+diff --git a/src/telemetry.rs b/src/telemetry.rs
+new file mode 100644
+index 0000000..9ca2643
+--- /dev/null
++++ b/src/telemetry.rs
+@@ -0,0 +1,715 @@
++//! Live telemetry snapshot + HTTP exposure (the producer half of the unified
++//! TUI architecture: "llama-rs exposes, pathseeker tui reads").
++//!
++//! This module is the versioned CONTRACT (schema `v:1`) between llama-rs and
++//! any consumer (pathseeker-monitor polls `GET /telemetry`). It has ZERO new
++//! crate dependencies — JSON is hand-serialized and the HTTP responder is a
++//! hand-rolled `std::net::TcpListener` loop (same doctrine as `src/bin/serve.rs`).
++//!
++//! Design source: `docs/TUI_REPORTING_DESIGN.md`. Fields are filled from the
++//! existing env-gated hooks; the three gaps the design names (G1 per-component
++//! split, G2 live KV usage, G3 direction-split PCIe) are closed by dedicated
++//! atomics updated at the real emit sites. **Fields with no data source yet
++//! emit JSON `null`, never a fake value** — each such field carries a comment
++//! naming the missing hook.
++//!
++//! Threading model: the decode loop calls `snapshot::publish(TelemetrySnapshot)`
++//! once per decode step (cheap: swaps a value behind a `Mutex`). The HTTP
++//! server thread reads the latest published snapshot on each `GET /telemetry`.
++//! When `--telemetry-http` is not passed, nothing is spawned and `publish` is a
++//! near-free store, so default runs are unaffected.
++
++use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
++use std::sync::Mutex;
++
++// ---------------------------------------------------------------------------
++// Schema v1 — the contract. Keep field names + nesting STABLE; bump `v` on any
++// breaking change.
++// ---------------------------------------------------------------------------
++
++/// Top-level telemetry snapshot, schema version 1.
++#[derive(Clone, Debug, Default)]
++pub struct TelemetrySnapshot {
++    pub ts_ms: u64,
++    pub run: RunInfo,
++    pub decode: DecodeStats,
++    pub components: ComponentTimes,
++    pub kv: KvStats,
++    pub experts: ExpertStats,
++    pub pcie: PcieStats,
++}
++
++/// Static run identity (set once at startup).
++#[derive(Clone, Debug, Default)]
++pub struct RunInfo {
++    pub model: Option<String>,
++    pub mode: Option<String>, // "cli" | "serve"
++    pub seed: Option<u64>,
++    pub ctx: Option<u64>,
++}
++
++/// Per-decode-step throughput.
++#[derive(Clone, Debug, Default)]
++pub struct DecodeStats {
++    pub pos: Option<u64>,        // current decode position (n_past)
++    pub tok_per_s: Option<f64>,  // steady-state tokens/sec (1000/ms_per_tok)
++    pub ms_per_tok: Option<f64>, // last step compute ms
++    pub ttft_ms: Option<f64>,    // time-to-first-token (prefill wall ms)
++}
++
++/// G1: per-component GPU time split (attn / MoE / router / lm_head / sync_wait).
++/// `null` when the `debug-diag`+`LLAMA_RS_OP_TIMING` component-tagged timeline
++/// is not active (see `backend_hip.rs` `component_timing_*`).
++#[derive(Clone, Debug, Default)]
++pub struct ComponentTimes {
++    pub attn_ms: Option<f64>,
++    pub moe_ms: Option<f64>,
++    pub router_ms: Option<f64>,
++    pub lm_head_ms: Option<f64>,
++    pub sync_wait_ms: Option<f64>,
++}
++
++/// G2: live KV-cache usage. Filled from `KV_USED_TOKENS`/`KV_CAPACITY`/
++/// `KV_BYTES` atomics updated in the decode path. `type_k`/`type_v` are the KV
++/// dtype names.
++#[derive(Clone, Debug, Default)]
++pub struct KvStats {
++    pub used_tokens: Option<u64>,
++    pub capacity: Option<u64>,
++    pub bytes: Option<u64>,
++    pub type_k: Option<String>,
++    pub type_v: Option<String>,
++}
++
++/// Expert residency LRU stats (from `expert_residency::residency_stats()`).
++/// `prefetch_hits` has no dedicated counter yet — the residency cache does not
++/// distinguish prefetch-satisfied from demand hits, so it emits `null`.
++#[derive(Clone, Debug, Default)]
++pub struct ExpertStats {
++    pub resident: Option<u64>,
++    pub total: Option<u64>, // total experts in model (null: not plumbed to snapshot)
++    pub lru_hits: Option<u64>,
++    pub lru_misses: Option<u64>, // == loads (slot misses that got a device slot)
++    pub prefetch_hits: Option<u64>, // null: no prefetch-vs-demand counter exists
++}
++
++/// G3: direction-split PCIe byte counters (from `SYNC_TRACE_H2D_BYTES` /
++/// `SYNC_TRACE_D2H_BYTES`).
++#[derive(Clone, Debug, Default)]
++pub struct PcieStats {
++    pub h2d_bytes: Option<u64>,
++    pub d2h_bytes: Option<u64>,
++}
++
++// ---------------------------------------------------------------------------
++// Global latest-snapshot cell (published by the decode loop, read by HTTP).
++// ---------------------------------------------------------------------------
++
++mod snapshot {
++    use super::TelemetrySnapshot;
++    use std::sync::Mutex;
++    use std::sync::OnceLock;
++
++    fn cell() -> &'static Mutex<Option<TelemetrySnapshot>> {
++        static CELL: OnceLock<Mutex<Option<TelemetrySnapshot>>> = OnceLock::new();
++        CELL.get_or_init(|| Mutex::new(None))
++    }
++
++    /// Publish the latest snapshot (called once per decode step).
++    pub fn publish(s: TelemetrySnapshot) {
++        if let Ok(mut g) = cell().lock() {
++            *g = Some(s);
++        }
++    }
++
++    /// Read the latest published snapshot, if any.
++    pub fn latest() -> Option<TelemetrySnapshot> {
++        cell().lock().ok().and_then(|g| g.clone())
++    }
++}
++
++pub use snapshot::{latest, publish};
++
++/// Whether an HTTP telemetry server is enabled (set true once spawned). Guards
++/// against publishing overhead in the common no-telemetry case being anything
++/// more than a cheap store — publishing always happens, but callers may skip
++/// building the snapshot when this is false.
++static HTTP_ENABLED: AtomicBool = AtomicBool::new(false);
++
++/// True after `serve_http` has been started for this process.
++pub fn http_enabled() -> bool {
++    HTTP_ENABLED.load(Ordering::Relaxed)
++}
++
++// ---------------------------------------------------------------------------
++// G2 live KV usage atomics (updated in the decode path; read into KvStats).
++// Zero cost when never written.
++// ---------------------------------------------------------------------------
++
++/// KV tokens currently in the cache (n_past + current pass tokens).
++pub static KV_USED_TOKENS: AtomicU64 = AtomicU64::new(0);
++/// KV capacity in tokens (n_ctx).
++pub static KV_CAPACITY: AtomicU64 = AtomicU64::new(0);
++/// KV cache byte footprint (both K and V across all layers). 0 == unknown.
++pub static KV_BYTES: AtomicU64 = AtomicU64::new(0);
++/// Set true once at least one KV update has happened, so unwritten == null.
++static KV_SEEN: AtomicBool = AtomicBool::new(false);
++
++/// Record live KV usage. Called from the decode loop each step. `bytes` may be
++/// 0 when the footprint is not computed by the caller (emits `null`).
++pub fn record_kv_usage(used_tokens: u64, capacity: u64, bytes: u64) {
++    KV_USED_TOKENS.store(used_tokens, Ordering::Relaxed);
++    KV_CAPACITY.store(capacity, Ordering::Relaxed);
++    KV_BYTES.store(bytes, Ordering::Relaxed);
++    KV_SEEN.store(true, Ordering::Relaxed);
++}
++
++fn kv_stats(type_k: Option<String>, type_v: Option<String>) -> KvStats {
++    if !KV_SEEN.load(Ordering::Relaxed) {
++        return KvStats {
++            type_k,
++            type_v,
++            ..Default::default()
++        };
++    }
++    let bytes = KV_BYTES.load(Ordering::Relaxed);
++    KvStats {
++        used_tokens: Some(KV_USED_TOKENS.load(Ordering::Relaxed)),
++        capacity: Some(KV_CAPACITY.load(Ordering::Relaxed)),
++        bytes: if bytes == 0 { None } else { Some(bytes) }, // null: footprint not computed
++        type_k,
++        type_v,
++    }
++}
++
++// ---------------------------------------------------------------------------
++// Snapshot assembly from the live hooks. This is the single place that reads
++// the process-global counters and builds a schema-v1 snapshot.
++// ---------------------------------------------------------------------------
++
++/// Static run identity, set once at startup by the CLI/serve entrypoint.
++static RUN_INFO: Mutex<Option<RunInfo>> = Mutex::new(None);
++
++/// Record the static run identity (model/mode/seed/ctx). Call once at startup.
++pub fn set_run_info(info: RunInfo) {
++    if let Ok(mut g) = RUN_INFO.lock() {
++        *g = Some(info);
++    }
++}
++
++fn run_info() -> RunInfo {
++    RUN_INFO
++        .lock()
++        .ok()
++        .and_then(|g| g.clone())
++        .unwrap_or_default()
++}
++
++fn now_ms() -> u64 {
++    std::time::SystemTime::now()
++        .duration_since(std::time::UNIX_EPOCH)
++        .map(|d| d.as_millis() as u64)
++        .unwrap_or(0)
++}
++
++/// Build a fresh snapshot from the live hooks + the per-step decode/kv values
++/// the caller passes in. This is what the decode loop calls each step.
++///
++/// `type_k`/`type_v` are the KV dtype names (e.g. "f16"). `decode` carries the
++/// per-step throughput the runner just measured. Component and expert/pcie
++/// counters are read from the process-global hooks.
++pub fn build_snapshot(
++    decode: DecodeStats,
++    type_k: Option<String>,
++    type_v: Option<String>,
++) -> TelemetrySnapshot {
++    TelemetrySnapshot {
++        ts_ms: now_ms(),
++        run: run_info(),
++        decode,
++        components: read_components(),
++        kv: kv_stats(type_k, type_v),
++        experts: read_experts(),
++        pcie: read_pcie(),
++    }
++}
++
++// The component/expert/pcie readers are `#[cfg(feature = "hip")]`-aware: on a
++// non-hip build there is no GPU backend, so those sections are all `null`.
++
++#[cfg(feature = "hip")]
++fn read_components() -> ComponentTimes {
++    // G1: filled from the component-tagged OP_TIMING drain (backend_hip). The
++    // drain publishes per-component microsecond totals into these atomics only
++    // when `debug-diag` + LLAMA_RS_OP_TIMING are active; otherwise all null.
++    crate::backend_hip::component_timing_snapshot()
++}
++
++#[cfg(not(feature = "hip"))]
++fn read_components() -> ComponentTimes {
++    ComponentTimes::default() // no GPU backend: all null
++}
++
++#[cfg(feature = "hip")]
++fn read_experts() -> ExpertStats {
++    let s = crate::expert_residency::residency_stats();
++    ExpertStats {
++        resident: Some(s.resident as u64),
++        total: None, // null: model expert count not plumbed into the snapshot yet
++        lru_hits: Some(s.hits as u64),
++        lru_misses: Some(s.loads as u64),
++        prefetch_hits: None, // null: no prefetch-vs-demand-hit counter exists
++    }
++}
++
++#[cfg(not(feature = "hip"))]
++fn read_experts() -> ExpertStats {
++    ExpertStats::default()
++}
++
++#[cfg(feature = "hip")]
++fn read_pcie() -> PcieStats {
++    // G3: direction-split byte counters live beside SYNC_TRACE_BYTES.
++    let h2d = crate::backend_hip::SYNC_TRACE_H2D_BYTES.load(Ordering::Relaxed);
++    let d2h = crate::backend_hip::SYNC_TRACE_D2H_BYTES.load(Ordering::Relaxed);
++    let seen = crate::backend_hip::sync_trace_bytes_seen();
++    PcieStats {
++        h2d_bytes: if seen { Some(h2d) } else { None },
++        d2h_bytes: if seen { Some(d2h) } else { None },
++    }
++}
++
++#[cfg(not(feature = "hip"))]
++fn read_pcie() -> PcieStats {
++    PcieStats::default()
++}
++
++// ---------------------------------------------------------------------------
++// Hand-rolled JSON serialization (schema v1). No serde, no new deps.
++// ---------------------------------------------------------------------------
++
++fn push_opt_u64(out: &mut String, key: &str, v: Option<u64>, comma: bool) {
++    match v {
++        Some(n) => out.push_str(&format!("\"{key}\":{n}")),
++        None => out.push_str(&format!("\"{key}\":null")),
++    }
++    if comma {
++        out.push(',');
++    }
++}
++
++fn push_opt_f64(out: &mut String, key: &str, v: Option<f64>, comma: bool) {
++    match v {
++        // Guard non-finite so the JSON stays valid.
++        Some(n) if n.is_finite() => out.push_str(&format!("\"{key}\":{n}")),
++        _ => out.push_str(&format!("\"{key}\":null")),
++    }
++    if comma {
++        out.push(',');
++    }
++}
++
++fn json_escape(s: &str) -> String {
++    let mut o = String::with_capacity(s.len() + 2);
++    for c in s.chars() {
++        match c {
++            '"' => o.push_str("\\\""),
++            '\\' => o.push_str("\\\\"),
++            '\n' => o.push_str("\\n"),
++            '\r' => o.push_str("\\r"),
++            '\t' => o.push_str("\\t"),
++            c if (c as u32) < 0x20 => o.push_str(&format!("\\u{:04x}", c as u32)),
++            c => o.push(c),
++        }
++    }
++    o
++}
++
++fn push_opt_str(out: &mut String, key: &str, v: &Option<String>, comma: bool) {
++    match v {
++        Some(s) => out.push_str(&format!("\"{key}\":\"{}\"", json_escape(s))),
++        None => out.push_str(&format!("\"{key}\":null")),
++    }
++    if comma {
++        out.push(',');
++    }
++}
++
++/// Serialize a snapshot to schema-v1 JSON.
++pub fn to_json(s: &TelemetrySnapshot) -> String {
++    let mut o = String::with_capacity(768);
++    o.push('{');
++    o.push_str(&format!("\"v\":1,\"ts_ms\":{},", s.ts_ms));
++
++    // run
++    o.push_str("\"run\":{");
++    push_opt_str(&mut o, "model", &s.run.model, true);
++    push_opt_str(&mut o, "mode", &s.run.mode, true);
++    push_opt_u64(&mut o, "seed", s.run.seed, true);
++    push_opt_u64(&mut o, "ctx", s.run.ctx, false);
++    o.push_str("},");
++
++    // decode
++    o.push_str("\"decode\":{");
++    push_opt_u64(&mut o, "pos", s.decode.pos, true);
++    push_opt_f64(&mut o, "tok_per_s", s.decode.tok_per_s, true);
++    push_opt_f64(&mut o, "ms_per_tok", s.decode.ms_per_tok, true);
++    push_opt_f64(&mut o, "ttft_ms", s.decode.ttft_ms, false);
++    o.push_str("},");
++
++    // components
++    o.push_str("\"components\":{");
++    push_opt_f64(&mut o, "attn_ms", s.components.attn_ms, true);
++    push_opt_f64(&mut o, "moe_ms", s.components.moe_ms, true);
++    push_opt_f64(&mut o, "router_ms", s.components.router_ms, true);
++    push_opt_f64(&mut o, "lm_head_ms", s.components.lm_head_ms, true);
++    push_opt_f64(&mut o, "sync_wait_ms", s.components.sync_wait_ms, false);
++    o.push_str("},");
++
++    // kv
++    o.push_str("\"kv\":{");
++    push_opt_u64(&mut o, "used_tokens", s.kv.used_tokens, true);
++    push_opt_u64(&mut o, "capacity", s.kv.capacity, true);
++    push_opt_u64(&mut o, "bytes", s.kv.bytes, true);
++    push_opt_str(&mut o, "type_k", &s.kv.type_k, true);
++    push_opt_str(&mut o, "type_v", &s.kv.type_v, false);
++    o.push_str("},");
++
++    // experts
++    o.push_str("\"experts\":{");
++    push_opt_u64(&mut o, "resident", s.experts.resident, true);
++    push_opt_u64(&mut o, "total", s.experts.total, true);
++    push_opt_u64(&mut o, "lru_hits", s.experts.lru_hits, true);
++    push_opt_u64(&mut o, "lru_misses", s.experts.lru_misses, true);
++    push_opt_u64(&mut o, "prefetch_hits", s.experts.prefetch_hits, false);
++    o.push_str("},");
++
++    // pcie
++    o.push_str("\"pcie\":{");
++    push_opt_u64(&mut o, "h2d_bytes", s.pcie.h2d_bytes, true);
++    push_opt_u64(&mut o, "d2h_bytes", s.pcie.d2h_bytes, false);
++    o.push('}');
++
++    o.push('}');
++    o
++}
++
++// ---------------------------------------------------------------------------
++// Hand-rolled HTTP responder. GET /telemetry -> latest snapshot JSON.
++// One accept-thread; each connection handled inline (requests are tiny and
++// infrequent — pathseeker-monitor polls at ~1 Hz).
++// ---------------------------------------------------------------------------
++
++use std::io::{Read, Write};
++use std::net::TcpListener;
++
++/// Spawn the telemetry HTTP server on `127.0.0.1:port` in a background thread.
++/// Returns the bound port on success. Errors (e.g. port in use) are returned
++/// so the caller can surface them without aborting the run.
++pub fn serve_http(port: u16) -> std::io::Result<u16> {
++    let listener = TcpListener::bind(("127.0.0.1", port))?;
++    let bound = listener.local_addr()?.port();
++    HTTP_ENABLED.store(true, Ordering::Relaxed);
++    std::thread::Builder::new()
++        .name("telemetry-http".to_string())
++        .spawn(move || {
++            for stream in listener.incoming() {
++                match stream {
++                    Ok(mut s) => {
++                        let _ = handle_conn(&mut s);
++                    }
++                    Err(_) => continue,
++                }
++            }
++        })?;
++    Ok(bound)
++}
++
++fn handle_conn(stream: &mut std::net::TcpStream) -> std::io::Result<()> {
++    // Read the request head (enough to see the request line). We don't need the
++    // body; a single small read covers the request line for GET.
++    let mut buf = [0u8; 1024];
++    let n = stream.read(&mut buf)?;
++    let head = String::from_utf8_lossy(&buf[..n]);
++    let mut line = head.lines().next().unwrap_or("");
++    line = line.trim();
++
++    let (status, body) = if line.starts_with("GET /telemetry") {
++        let snap = latest().unwrap_or_default();
++        ("200 OK", to_json(&snap))
++    } else if line.starts_with("GET /health") {
++        ("200 OK", "{\"status\":\"ok\"}".to_string())
++    } else {
++        ("404 Not Found", "{\"error\":\"not found\"}".to_string())
++    };
++
++    let resp = format!(
++        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\nAccess-Control-Allow-Origin: *\r\n\r\n{body}",
++        body.len()
++    );
++    stream.write_all(resp.as_bytes())?;
++    stream.flush()?;
++    Ok(())
++}
++
++// ---------------------------------------------------------------------------
++// P1 report generator: benchmark markdown with the FULL measurement-config
++// block + a telemetry summary table. Pure string builder — testable, no I/O.
++// ---------------------------------------------------------------------------
++
++/// Everything needed to render the `--report-md` benchmark markdown. The
++/// measurement-config block is the user's standing rule: every number carries
++/// the config that produced it (model, quant, offload regime, batch, card,
++/// seed, flags).
++#[derive(Clone, Debug, Default)]
++pub struct ReportConfig {
++    pub model: String,
++    pub quant_k: String,
++    pub quant_v: String,
++    pub n_gpu_layers: String, // offload regime
++    pub expert_vram_gb: Option<String>,
++    pub n_batch: u64,
++    pub n_ubatch: u64,
++    pub n_ctx: u64,
++    pub seed: u64,
++    pub card: String,
++    pub build_features: String,
++    pub extra_flags: Vec<String>,
++}
++
++/// Render the P1 report markdown from a config block, a decode/throughput
++/// summary and the latest telemetry snapshot.
++pub fn render_report_md(
++    cfg: &ReportConfig,
++    ttft_ms: Option<f64>,
++    steady_ms_per_tok: Option<f64>,
++    tokens_generated: usize,
++    snap: &TelemetrySnapshot,
++) -> String {
++    let mut o = String::with_capacity(2048);
++    let ts = now_ms();
++    o.push_str("# llama-rs benchmark report\n\n");
++    o.push_str(&format!("_Generated: {ts} (unix ms)_\n\n"));
++
++    // Measurement-config block (standing rule: config attached to every number)
++    o.push_str("## Measurement config\n\n");
++    o.push_str("| field | value |\n|---|---|\n");
++    o.push_str(&format!("| model | `{}` |\n", cfg.model));
++    o.push_str(&format!(
++        "| quant (K/V) | {} / {} |\n",
++        cfg.quant_k, cfg.quant_v
++    ));
++    o.push_str(&format!(
++        "| offload regime (n_gpu_layers) | {} |\n",
++        cfg.n_gpu_layers
++    ));
++    o.push_str(&format!(
++        "| expert VRAM budget | {} |\n",
++        cfg.expert_vram_gb
++            .as_deref()
++            .unwrap_or("(unset / all resident)")
++    ));
++    o.push_str(&format!(
++        "| n_batch / n_ubatch | {} / {} |\n",
++        cfg.n_batch, cfg.n_ubatch
++    ));
++    o.push_str(&format!("| n_ctx | {} |\n", cfg.n_ctx));
++    o.push_str(&format!("| seed | {} |\n", cfg.seed));
++    o.push_str(&format!("| card | {} |\n", cfg.card));
++    o.push_str(&format!("| build features | {} |\n", cfg.build_features));
++    let flags = if cfg.extra_flags.is_empty() {
++        "(none)".to_string()
++    } else {
++        cfg.extra_flags.join(" ")
++    };
++    o.push_str(&format!("| extra flags | {} |\n\n", flags));
++
++    // Throughput
++    o.push_str("## Throughput\n\n");
++    o.push_str("| metric | value |\n|---|---|\n");
++    o.push_str(&format!("| tokens generated | {} |\n", tokens_generated));
++    o.push_str(&format!(
++        "| TTFT (prefill wall) | {} |\n",
++        ttft_ms
++            .map(|v| format!("{v:.2} ms"))
++            .unwrap_or_else(|| "n/a".into())
++    ));
++    o.push_str(&format!(
++        "| steady-state ms/token | {} |\n",
++        steady_ms_per_tok
++            .map(|v| format!("{v:.3} ms"))
++            .unwrap_or_else(|| "n/a".into())
++    ));
++    o.push_str(&format!(
++        "| steady-state tok/s | {} |\n\n",
++        steady_ms_per_tok
++            .filter(|v| *v > 0.0)
++            .map(|v| format!("{:.2}", 1000.0 / v))
++            .unwrap_or_else(|| "n/a".into())
++    ));
++
++    // Telemetry summary table (from the latest snapshot; null where no hook)
++    o.push_str("## Telemetry summary (latest snapshot, schema v1)\n\n");
++    o.push_str("| section | field | value |\n|---|---|---|\n");
++    let fu = |v: Option<u64>| v.map(|x| x.to_string()).unwrap_or_else(|| "null".into());
++    let ff = |v: Option<f64>| {
++        v.map(|x| format!("{x:.3}"))
++            .unwrap_or_else(|| "null".into())
++    };
++    let fs = |v: &Option<String>| v.clone().unwrap_or_else(|| "null".into());
++    o.push_str(&format!("| decode | pos | {} |\n", fu(snap.decode.pos)));
++    o.push_str(&format!(
++        "| decode | tok_per_s | {} |\n",
++        ff(snap.decode.tok_per_s)
++    ));
++    o.push_str(&format!(
++        "| decode | ms_per_tok | {} |\n",
++        ff(snap.decode.ms_per_tok)
++    ));
++    o.push_str(&format!(
++        "| decode | ttft_ms | {} |\n",
++        ff(snap.decode.ttft_ms)
++    ));
++    o.push_str(&format!(
++        "| components | attn_ms | {} |\n",
++        ff(snap.components.attn_ms)
++    ));
++    o.push_str(&format!(
++        "| components | moe_ms | {} |\n",
++        ff(snap.components.moe_ms)
++    ));
++    o.push_str(&format!(
++        "| components | router_ms | {} |\n",
++        ff(snap.components.router_ms)
++    ));
++    o.push_str(&format!(
++        "| components | lm_head_ms | {} |\n",
++        ff(snap.components.lm_head_ms)
++    ));
++    o.push_str(&format!(
++        "| components | sync_wait_ms | {} |\n",
++        ff(snap.components.sync_wait_ms)
++    ));
++    o.push_str(&format!(
++        "| kv | used_tokens | {} |\n",
++        fu(snap.kv.used_tokens)
++    ));
++    o.push_str(&format!("| kv | capacity | {} |\n", fu(snap.kv.capacity)));
++    o.push_str(&format!("| kv | bytes | {} |\n", fu(snap.kv.bytes)));
++    o.push_str(&format!("| kv | type_k | {} |\n", fs(&snap.kv.type_k)));
++    o.push_str(&format!("| kv | type_v | {} |\n", fs(&snap.kv.type_v)));
++    o.push_str(&format!(
++        "| experts | resident | {} |\n",
++        fu(snap.experts.resident)
++    ));
++    o.push_str(&format!(
++        "| experts | total | {} |\n",
++        fu(snap.experts.total)
++    ));
++    o.push_str(&format!(
++        "| experts | lru_hits | {} |\n",
++        fu(snap.experts.lru_hits)
++    ));
++    o.push_str(&format!(
++        "| experts | lru_misses | {} |\n",
++        fu(snap.experts.lru_misses)
++    ));
++    o.push_str(&format!(
++        "| experts | prefetch_hits | {} |\n",
++        fu(snap.experts.prefetch_hits)
++    ));
++    o.push_str(&format!(
++        "| pcie | h2d_bytes | {} |\n",
++        fu(snap.pcie.h2d_bytes)
++    ));
++    o.push_str(&format!(
++        "| pcie | d2h_bytes | {} |\n\n",
++        fu(snap.pcie.d2h_bytes)
++    ));
++
++    o.push_str("## Raw snapshot JSON\n\n```json\n");
++    o.push_str(&to_json(snap));
++    o.push_str("\n```\n\n");
++    o.push_str(&format!(
++        "_`null` fields have no live data source in this run — see `src/telemetry.rs` for the hook each traces to (e.g. component split needs `--features debug-diag` + `LLAMA_RS_OP_TIMING`; `prefetch_hits`/`experts.total` have no counter yet)._\n"
++    ));
++    o
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn json_all_null_is_valid_schema_v1() {
++        let s = TelemetrySnapshot::default();
++        let j = to_json(&s);
++        assert!(j.starts_with("{\"v\":1,"));
++        // every nested object present with null leaves
++        assert!(j.contains("\"run\":{\"model\":null"));
++        assert!(j.contains("\"decode\":{\"pos\":null"));
++        assert!(j.contains("\"components\":{\"attn_ms\":null"));
++        assert!(j.contains("\"kv\":{\"used_tokens\":null"));
++        assert!(j.contains("\"experts\":{\"resident\":null"));
++        assert!(j.contains("\"pcie\":{\"h2d_bytes\":null"));
++        assert!(j.ends_with('}'));
++    }
++
++    #[test]
++    fn json_filled_values() {
++        let s = TelemetrySnapshot {
++            ts_ms: 123,
++            run: RunInfo {
++                model: Some("q.gguf".into()),
++                mode: Some("cli".into()),
++                seed: Some(42),
++                ctx: Some(2048),
++            },
++            decode: DecodeStats {
++                pos: Some(10),
++                tok_per_s: Some(88.5),
++                ms_per_tok: Some(11.3),
++                ttft_ms: Some(30.0),
++            },
++            kv: KvStats {
++                used_tokens: Some(20),
++                capacity: Some(2048),
++                bytes: Some(4096),
++                type_k: Some("f16".into()),
++                type_v: Some("f16".into()),
++            },
++            ..Default::default()
++        };
++        let j = to_json(&s);
++        assert!(j.contains("\"ts_ms\":123"));
++        assert!(j.contains("\"model\":\"q.gguf\""));
++        assert!(j.contains("\"seed\":42"));
++        assert!(j.contains("\"tok_per_s\":88.5"));
++        assert!(j.contains("\"used_tokens\":20"));
++        assert!(j.contains("\"type_k\":\"f16\""));
++        // component G1 still null in this snapshot
++        assert!(j.contains("\"attn_ms\":null"));
++    }
++
++    #[test]
++    fn kv_null_until_recorded() {
++        // NB: this test relies on process-global state; it asserts the shape
++        // logic in kv_stats, not cross-test ordering.
++        let s = kv_stats(Some("f16".into()), Some("f16".into()));
++        // type carried through even before a usage record
++        assert_eq!(s.type_k.as_deref(), Some("f16"));
++    }
++
++    #[test]
++    fn json_escapes_model_path() {
++        let s = TelemetrySnapshot {
++            run: RunInfo {
++                model: Some("a\"b\\c".into()),
++                ..Default::default()
++            },
++            ..Default::default()
++        };
++        let j = to_json(&s);
++        assert!(j.contains("\"model\":\"a\\\"b\\\\c\""));
++    }
++}

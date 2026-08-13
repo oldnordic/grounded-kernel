@@ -1,0 +1,49 @@
+diff --git a/src/bin/serve.rs b/src/bin/serve.rs
+index ea20a49..c9cbd89 100644
+--- a/src/bin/serve.rs
++++ b/src/bin/serve.rs
+@@ -1505,7 +1505,13 @@ fn generation_worker(
+                             token_id,
+                             h_t: step_h_t,
+                             dh_t,
+-                            terminal_eos: model.vocab.is_eog(token_id as llama_rs::vocab::LlamaToken),
++                            // terminal_eos is NOT set per-step here: an
++                            // EOG-type token inside the prompt (e.g. the chat
++                            // template's <|im_end|>) does not terminate the
++                            // trajectory. It is set once, retroactively, on
++                            // the last recorded step when generation actually
++                            // terminates at an EOG sample.
++                            terminal_eos: false,
+                         });
+                     }
+                 }
+@@ -1721,6 +1727,14 @@ fn generation_worker(
+             // part of the returned content.
+             if model.vocab.is_eog(token) {
+                 finish_reason = "stop";
++                // LRSW01: the sampled EOG token is never fed back in, so it
++                // never becomes a walker step itself. The trajectory ends
++                // here — mark the last recorded step terminal so recall can
++                // short-circuit instead of paying the materialization
++                // prefill + one live step.
++                if let Some(last) = walker_steps.last_mut() {
++                    last.terminal_eos = true;
++                }
+                 break;
+             }
+             let piece = model.vocab.token_to_piece_bytes(token, true);
+diff --git a/src/walker_store.rs b/src/walker_store.rs
+index c07c6eb..c349697 100644
+--- a/src/walker_store.rs
++++ b/src/walker_store.rs
+@@ -137,8 +137,8 @@ pub fn write_walker_store(
+         }
+         buf.extend_from_slice(&step.position.to_le_bytes());
+         buf.extend_from_slice(&step.token_id.to_le_bytes());
+-        let flags = (if step.dh_t.is_some() { 1 } else { 0 })
+-            | if step.terminal_eos { 2 } else { 0 };
++        let flags =
++            (if step.dh_t.is_some() { 1 } else { 0 }) | if step.terminal_eos { 2 } else { 0 };
+         buf.extend_from_slice(&(flags as u32).to_le_bytes());
+         for &v in &step.h_t {
+             buf.extend_from_slice(&v.to_le_bytes());

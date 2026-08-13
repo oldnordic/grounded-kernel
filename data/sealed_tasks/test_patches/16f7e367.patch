@@ -1,0 +1,40 @@
+diff --git a/src/backend_hip.rs b/src/backend_hip.rs
+index b7f7b88..1fc12ff 100644
+--- a/src/backend_hip.rs
++++ b/src/backend_hip.rs
+@@ -19498,6 +19515,35 @@ mod tests {
+         }
+     }
+ 
++    /// SPEED-10: the dense Q6_K decode GEMV shapes the retired n>=32768
++    /// gate used to keep on the moe kernel — n = 8192 / 2048 / 512 at
++    /// nb = 8 (35B attn/SSM projections, 40 calls/step, 5.07 ms/step on
++    /// the post-SPEED-9 trace) — must be BIT-IDENTICAL between the staged
++    /// large-n kernel and the moe kernel. The dispatch change flips kernel
++    /// selection only; the kernels share the lane map, per-lane serial
++    /// order, and butterfly fold, so every output row must match to_bits.
++    #[test]
++    fn test_hip_mmvq_q6_k_large_n_bit_identical_dense_shapes() {
++        const NB: usize = 8; // k = 2048
++        let input_f32: Vec<f32> = (0..(NB * QK_K))
++            .map(|i| ((i as f32) * 0.037).sin() * ((i % 11) as f32) * 0.5)
++            .collect();
++        for nrows in [8192usize, 2048, 512] {
++            let q6_blocks = build_test_q6_blocks_sized(nrows, NB, 0.01);
++            let old = gpu_mmvq_q6_k_moe(&q6_blocks, &input_f32, nrows);
++            let new = gpu_mmvq_q6_k_large_n(&q6_blocks, &input_f32, nrows);
++            assert_eq!(new.len(), nrows);
++            for (i, (&a, &b)) in new.iter().zip(old.iter()).enumerate() {
++                assert!(a.is_finite(), "q6 dense n={nrows} row {i} not finite: {a}");
++                assert_eq!(
++                    a.to_bits(),
++                    b.to_bits(),
++                    "q6 dense large_n vs moe bit mismatch at n={nrows} row {i}: {a} vs {b}"
++                );
++            }
++        }
++    }
++
+     /// SPEED-9: the dense Q4_K large-n mmvq kernel must be BIT-IDENTICAL to
+     /// `kernel_mmvq_q4_k_moe` at representative 35B dense shapes (n = 4096,
+     /// k = 2048 covers the SSM/attn projections; the router gate n = 256

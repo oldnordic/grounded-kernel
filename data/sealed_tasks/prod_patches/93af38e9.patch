@@ -1,0 +1,75 @@
+diff --git a/src/hip_kernels/ops.cpp b/src/hip_kernels/ops.cpp
+index 1cf75a4..8e171eb 100644
+--- a/src/hip_kernels/ops.cpp
++++ b/src/hip_kernels/ops.cpp
+@@ -1354,6 +1354,15 @@ extern "C" void llama_rs_hip_dequantize_row_turbo4_0(const void* src, float* dst
+ // kernel exposes both so parity can be asserted on the exact reference math.
+ // ============================================================================
+ 
++// The QJL reference codec must be BIT-IDENTICAL to the scalar CPU oracle in
++// turboquant.rs (ref_qjl_quantize / ref_qjl_score). The CPU path evaluates
++// every mul-then-add with an intermediate f32 rounding step; if the GPU
++// compiler contracts `a*b + c` into a single FMA it skips that rounding and
++// the per-row RMS drifts by ~1 ULP, which flips boundary nearest-centroid
++// indices and the derived QJL sign bits. Disable FP contraction for the whole
++// reference-codec section so the on-device math matches the oracle exactly.
++#pragma clang fp contract(off)
++
+ // LCG projection sign — bit-exact port of get_random_projection_sign
+ // (turboquant_common.hip:190-194).
+ __device__ inline float qjl_ref_proj_sign(int i, int j) {
+@@ -1510,6 +1519,10 @@ extern "C" void llama_rs_hip_qjl_ref_score(const float* d_qy, const uint8_t* d_p
+                        pack_bytes, qjl_bytes, row_bytes, use_qjl, d_q_signs);
+ }
+ 
++// End of the QJL reference codec — restore default FP contraction for the rest
++// of the translation unit (perf-sensitive kernels below rely on FMA fusion).
++#pragma clang fp contract(fast)
++
+ // ============================================================================
+ // Fused quantized-weight GEMV (decode path, m == 1)
+ //
+diff --git a/src/turboquant.rs b/src/turboquant.rs
+index 6392a44..b48d142 100644
+--- a/src/turboquant.rs
++++ b/src/turboquant.rs
+@@ -905,7 +905,11 @@ pub fn ref_qjl_dequantize_v(enc: &RefQjlEnc, bits: u8) -> Result<Vec<f32>, Turbo
+     let centroids = ref_centroids(bits)?;
+     let d = enc.idx.len();
+     let inv = enc.rms / (d as f32).sqrt();
+-    let mut v: Vec<f32> = enc.idx.iter().map(|&i| centroids[i as usize] * inv).collect();
++    let mut v: Vec<f32> = enc
++        .idx
++        .iter()
++        .map(|&i| centroids[i as usize] * inv)
++        .collect();
+     ref_fwht_unnorm(&mut v);
+     Ok(v)
+ }
+@@ -918,7 +922,12 @@ pub fn ref_qjl_dequantize_v(enc: &RefQjlEnc, bits: u8) -> Result<Vec<f32>, Turbo
+ /// NOTE: `qjl=true` reproduces the reference math faithfully and is WORSE than
+ /// `qjl=false` at KV dimensions — see the module-level finding. It exists for
+ /// parity/reference completeness, not because it improves quality here.
+-pub fn ref_qjl_score(q: &[f32], enc: &RefQjlEnc, bits: u8, qjl: bool) -> Result<f32, TurboQuantError> {
++pub fn ref_qjl_score(
++    q: &[f32],
++    enc: &RefQjlEnc,
++    bits: u8,
++    qjl: bool,
++) -> Result<f32, TurboQuantError> {
+     let centroids = ref_centroids(bits)?;
+     let d = q.len();
+     let mut qy = q.to_vec();
+@@ -1045,7 +1054,11 @@ pub fn ref_unpack_nbit(src: &[u8], d: usize, bits: u8) -> Vec<u8> {
+ 
+ /// Reconstruct a `RefQjlEnc` from a packed reference row (self-contained
+ /// layout produced by `ref_qjl_pack`).
+-pub fn ref_qjl_unpack(packed: &[u8], d: usize, bits: u8) -> Result<(RefQjlEnc, f32), TurboQuantError> {
++pub fn ref_qjl_unpack(
++    packed: &[u8],
++    d: usize,
++    bits: u8,
++) -> Result<(RefQjlEnc, f32), TurboQuantError> {
+     let (pack_bytes, qjl_bytes, _aligned) = ref_layout(d, bits);
+     let total = pack_bytes + qjl_bytes + REF_RMS_SCALE_BYTES;
+     if packed.len() != total {

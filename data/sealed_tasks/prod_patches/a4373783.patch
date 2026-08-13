@@ -1,0 +1,283 @@
+diff --git a/specs/perf_phase2_get_rows.md b/specs/perf_phase2_get_rows.md
+new file mode 100644
+index 0000000..66709c7
+--- /dev/null
++++ b/specs/perf_phase2_get_rows.md
+@@ -0,0 +1,74 @@
++# Phase 2 — GPU GetRows F32 kernel (kill the last per-token CPU split)
++
++**Date:** 2026-07-17
++**Phase goal:** Implement a GPU GetRows kernel so the output-logits gather (`models/mod.rs:285`) stops falling back to CPU every decode step. Phase 0 confirmed this was the sole per-token CPU split for all 4 target models.
++**Build:** `cargo build --release --features "hip,opt-gemv"` / `--features "hip,opt-gemv,debug-diag"`
++
++---
++
++## Result — the CPU split is gone, decode is now 100% GPU for the 4 target models
++
++### Headline proof (`LLAMA_RS_DUMP_SPLITS=1`, Qwen2.5-0.5B, `-n 3`)
++
++| | Phase 0 | Phase 2 |
++|---|---|---|
++| Prefill splits | `[HIP 0..939] [CPU 939..940]` | **`[HIP 0..940]`** (single split) |
++| Decode splits | `[HIP 0..699] [CPU ...]` | **`[HIP 0..699]`** (single split) |
++| CPU-backend nodes/step | 1 (`Node 1282: op=GetRows`) | **0** |
++
++The prefill range grew from `end=939` to `end=940` — the GetRows node was absorbed into the HIP split. Decode is now a single HIP split with no CPU round-trip.
++
++### tok/s impact
++
++| Model | Phase 0 step | Phase 1.A step | Phase 2 step | Δ vs Phase 0 |
++|---|---|---|---|---|
++| Qwen2.5-0.5B | 24 ms/tok | 25 ms/tok | **25 ms/tok** | within noise |
++| Ornith-9B | 64 ms/tok | 58 ms/tok | **56 ms/tok** | **−12.5%** |
++
++The raw tok/s gain is modest because the single GetRows node was cheap relative to the GEMV/norm work — but the structural win is significant: **no more scheduler split boundary, no more coherent-CPU safety net for any of the 4 target models' decode.** Qwen2.5-0.5B decode is now a single contiguous HIP graph; the allocator's positional cache and the HIP Graph capture path (commit `23fa30f`) can now see the whole step as one unit.
++
++**Test suite:** 1594/1594 pass (was 1593; +1 GetRows regression test).
++
++---
++
++## What changed
++
++### New device kernel (`src/hip_kernels/ops.cpp`, after `llama_rs_hip_glu_fused`)
++
++- `kernel_get_rows_f32` — F32 src0 row gather. One block per output row, 256 threads cooperatively copy `nc` floats from `src0[ids[flat]*nc]` to `dst[flat*nc]`. `__launch_bounds__(256, 4)`. Out-of-range indices clamp to row 0 (GPU can't panic mid-grid; the CPU path's assert is preserved for any op GetRows doesn't claim).
++
++### New host wrapper
++
++- `llama_rs_hip_get_rows_f32(src0, ids, dst, nc, ne01, n_ids, stream)`
++
++### FFI + dispatch + gate (`src/backend_hip.rs`)
++
++- `extern "C"` declaration next to `llama_rs_hip_glu_fused`.
++- `GgmlOp::GetRows` added to `supports_op` as a dedicated branch with an F32-src0 + I32-ids type guard. Quantized src0 arms deferred (only MoE `get_rows(probs3, selected)` hits them; not exercised by the 4 target models — see `specs/gpu_completeness_plan.md`).
++- Dispatch arm `GgmlOp::GetRows => self.compute_get_rows(...)` in the compute match.
++- `compute_get_rows` mirrors `compute_set_rows`'s resolve-view + buffer-upload + FFI + conditional-readback pattern.
++
++### New regression test
++
++- `test_hip_backend_get_rows_f32_matches_cpu_oracle` — builds the GetRows graph twice (HIP scheduler vs CPU-only scheduler), asserts **bit-equality** (gather is exact, no float math). Exercises out-of-order ids `[3, 0, 3, 2]` + duplicate selection + a value-correctness sanity check (each gathered value must equal `row*100 + col`), so a degenerate always-zero or wrong-index kernel cannot pass.
++
++---
++
++## Design notes
++
++- **Why F32 only for v1.** The output-logits gather at `models/mod.rs:285` is `ctx.get_rows(output, out_ids)` where `output` is the F32 logits tensor. That's the universal decode path for all 4 target models. Quantized src0 GetRows only fires for MoE routing (`get_rows(probs3, selected)` at `models/mod.rs:1827`+) — none of the 4 target models are MoE. Adding quantized arms is deferred until a MoE model enters scope.
++- **Why the structural win matters more than tok/s here.** A single CPU split forces the graph allocator to treat the step as 2+ independent subgraphs, defeating the positional cache's structural-match fast path and preventing HIP Graph capture from spanning the whole step. Killing the split unblocks both optimizations for future phases. The modest raw-speed delta understates the architectural improvement.
++- **Gather is exact.** Unlike the GEMV opt work (Phase 1.A, where float-reduction order introduces <1e-5 drift), GetRows is a pure index-and-copy. The regression test asserts bit-equality (`g == c`), not approximate equality.
++
++---
++
++## Definition of Done — Phase 2
++
++- [x] `kernel_get_rows_f32` + host wrapper implemented, builds clean
++- [x] FFI declaration + `supports_op` gate (F32 + I32) + dispatch arm + `compute_get_rows`
++- [x] Regression test passes (bit-exact vs CPU oracle)
++- [x] `LLAMA_RS_DUMP_SPLITS` shows 0 CPU splits on Qwen2.5-0.5B (was 1)
++- [x] Full test suite green (1594/1594)
++- [x] Both models still produce coherent output
++- [x] Ornith-9B step −12.5% vs Phase 0 baseline (64→56 ms/tok cumulative with Phase 1.A)
++- [ ] Commit (pending)
+diff --git a/src/backend_hip.rs b/src/backend_hip.rs
+index c0efe6f..514c99b 100644
+--- a/src/backend_hip.rs
++++ b/src/backend_hip.rs
+@@ -751,6 +751,18 @@ extern "C" {
+         stream: hip_runtime_sys::hipStream_t,
+     );
+ 
++    /// GPU row gather for F32 src0 (output-logits gather, models/mod.rs:285).
++    /// dst[flat,:] = src0[ids[flat],:]; one block per output row.
++    fn llama_rs_hip_get_rows_f32(
++        src0: *const c_void,
++        ids: *const i32,
++        dst: *mut f32,
++        nc: i32,
++        ne01: i32,
++        n_ids: i32,
++        stream: hip_runtime_sys::hipStream_t,
++    );
++
+     /// Strided-to-contiguous tensor materialize (View/Reshape/Permute/Transpose/Cont).
+     fn llama_rs_hip_materialize(
+         src: *const c_void,
+@@ -2198,6 +2210,91 @@ impl HipBackend {
+         }
+     }
+ 
++    /// Execute a GetRows node on the GPU (F32 src0 only).
++    ///
++    /// Mirrors the CPU oracle at compute.rs:1178-1210: dst[flat, :] =
++    /// src0[ids[flat] + i11*ne01 + i12*ne01*ne02, :].  The batch coordinates
++    /// (i11, i12) are folded into the flat ids index because the ids tensor
++    /// is materialized contiguous by the time it reaches this op (the same
++    /// assumption the CPU path makes at compute.rs:1140-1141).
++    ///
++    /// One block per output row; 256 threads cooperatively copy `nc` floats.
++    fn compute_get_rows(
++        &self,
++        ctx: &mut GgmlContextState,
++        node_idx: i64,
++        write_back: bool,
++    ) {
++        let t = ctx.get_tensor(node_idx).expect("missing GetRows node");
++        let src0 = t.src[0];
++        let src1 = t.src[1];
++        if src0 < 0 || src1 < 0 {
++            panic!("HIP GetRows: missing src0/src1");
++        }
++
++        let (s0_base, s0_off) =
++            crate::compute::resolve_view(ctx, src0).expect("GetRows src0 resolve_view failed");
++        let (_d_base, d_off) =
++            crate::compute::resolve_view(ctx, node_idx).expect("GetRows dst resolve_view failed");
++
++        // Snapshot metadata before mutably borrowing for buffer upload.
++        let (nc, ne01, src0_type, ids_type) = {
++            let s0_t = ctx.get_tensor(src0).expect("missing GetRows src0");
++            let ids_t = ctx.get_tensor(src1).expect("missing GetRows ids");
++            (
++                s0_t.ne[0] as usize,
++                s0_t.ne[1] as usize,
++                s0_t.type_,
++                ids_t.type_,
++            )
++        };
++        debug_assert_eq!(
++            src0_type,
++            GgmlType::F32,
++            "HIP GetRows: only F32 src0 supported (supports_op gate)"
++        );
++        debug_assert_eq!(
++            ids_type,
++            GgmlType::I32,
++            "HIP GetRows: ids must be I32 (ggml contract)"
++        );
++
++        // ids count = product of its ne[0..3]; for the output-logits gather
++        // at models/mod.rs:285 this is 1 (single token), but the kernel
++        // handles arbitrary n_ids.
++        let n_ids = {
++            let ids_t = ctx.get_tensor(src1).expect("missing GetRows ids");
++            (ids_t.ne[0] * ids_t.ne[1] * ids_t.ne[2] * ids_t.ne[3]) as usize
++        };
++
++        let dst_bytes = n_ids * nc * std::mem::size_of::<f32>();
++
++        let src0_buf = self.tensor_buffer_or_upload(ctx, s0_base);
++        let ids_buf = self.tensor_buffer_or_upload(ctx, src1);
++        let dst_buf = self.tensor_buffer_dst(ctx, node_idx, dst_bytes);
++
++        let src0_ptr = unsafe { (src0_buf.base() as *const u8).add(s0_off) } as *const f32;
++        let ids_ptr = unsafe { (ids_buf.base() as *const u8).add(0) } as *const i32;
++        let dst_ptr = unsafe { (dst_buf.base() as *const u8).add(d_off) } as *mut f32;
++
++        unsafe {
++            llama_rs_hip_get_rows_f32(
++                src0_ptr as *const c_void,
++                ids_ptr,
++                dst_ptr,
++                nc as i32,
++                ne01 as i32,
++                n_ids as i32,
++                self.stream,
++            );
++        }
++
++        if write_back {
++            let out_data = &mut ctx.get_tensor_mut(node_idx).expect("missing dst").data;
++            self.read_back(&*dst_buf, out_data, d_off);
++        }
++    }
++
+     /// Execute a Cpy node on the GPU: copy `src0` into the view described by
+     /// `node_idx` (typically a slice of the KV cache).
+     ///
+@@ -5403,6 +5500,9 @@ impl Backend for HipBackend {
+                 GgmlOp::SetRows => {
+                     self.compute_set_rows(ctx, node_idx);
+                 }
++                GgmlOp::GetRows => {
++                    self.compute_get_rows(ctx, node_idx, write_back);
++                }
+                 GgmlOp::Cpy => {
+                     self.compute_cpy(ctx, node_idx, tensor_src0);
+                 }
+@@ -5710,6 +5810,18 @@ impl Backend for HipBackend {
+             } else {
+                 false
+             }
++        } else if op == GgmlOp::GetRows {
++            // F32-src0 row gather only (the output-logits path at
++            // models/mod.rs:285).  Quantized src0 arms are deferred — only
++            // MoE get_rows(probs3, selected) hits them; not exercised by the
++            // 4 target models.  ids must be I32 (ggml contract).
++            if let (Some(src0_t), Some(ids_t)) =
++                (ctx.get_tensor(t.src[0]), ctx.get_tensor(t.src[1]))
++            {
++                src0_t.type_ == GgmlType::F32 && ids_t.type_ == GgmlType::I32
++            } else {
++                false
++            }
+         } else {
+             matches!(
+                 op,
+diff --git a/src/hip_kernels/ops.cpp b/src/hip_kernels/ops.cpp
+index 8cbac79..1acc2d8 100644
+--- a/src/hip_kernels/ops.cpp
++++ b/src/hip_kernels/ops.cpp
+@@ -2974,6 +2974,54 @@ extern "C" void llama_rs_hip_glu_fused(const float* a, const float* b,
+                        b, dst, n);
+ }
+ 
++// ============================================================================
++// GetRows — GPU row gather (Phase 2, 2026-07-17).
++//
++// Mirrors the CPU oracle at compute.rs:1095-1213 (GgmlOp::GetRows F32 arm).
++// dst[flat, :] = src0[e + i11*ne01 + i12*ne01*ne02, :] where flat iterates
++// the ids layout and e = ids[flat].  This kernel implements the F32-src0
++// case (the output-logits gather at models/mod.rs:285) — a plain row copy,
++// no dequantization.  Quantized src0 variants are deferred (only MoE
++// get_rows(probs3, selected) hits them; not exercised by the 4 target
++// models — see specs/gpu_completeness_plan.md).
++//
++// One block per output row; 256 threads cooperatively copy the nc floats.
++// __launch_bounds__(256, 4) matches the GEMV opt kernels' occupancy target.
++// ============================================================================
++
++// F32 GetRows: copy src0 row [e + i11*ne01 + i12*ne01*ne02] to dst row [flat].
++// ids holds n0*n1*n2 row indices in flat order (i10 + i11*n0 + i12*n0*n1).
++__global__ __launch_bounds__(256, 4)
++void kernel_get_rows_f32(const float* __restrict__ src0,
++                         const int* __restrict__ ids, float* __restrict__ dst,
++                         int nc, int ne01, int n_ids) {
++    const int flat = blockIdx.x;
++    if (flat >= n_ids) {
++        return;
++    }
++    const int e = ids[flat];
++    // Bounds check mirrors compute.rs:1183-1186.  Out-of-range indices are
++    // clamped to zero rather than panicking — the CPU oracle asserts, but on
++    // the GPU we cannot panic mid-grid; the assert is preserved on the CPU
++    // fallback path which still runs for any op GetRows doesn't claim.
++    const int row = (e >= 0 && e < ne01) ? e : 0;
++    const float* src_row = src0 + row * nc;
++    float* dst_row = dst + flat * nc;
++    for (int i = threadIdx.x; i < nc; i += blockDim.x) {
++        dst_row[i] = src_row[i];
++    }
++}
++
++extern "C" void llama_rs_hip_get_rows_f32(const void* src0, const int* ids,
++                                          float* dst, int nc, int ne01,
++                                          int n_ids, hipStream_t stream) {
++    constexpr int block = 256;
++    int grid = n_ids;
++    hipLaunchKernelGGL(kernel_get_rows_f32, dim3(grid), dim3(block), 0, stream,
++                       static_cast<const float*>(src0), ids, dst, nc, ne01,
++                       n_ids);
++}
++
+ // GPU equivalent of compute::materialize: copy from a strided source tensor
+ // (with arbitrary per-dimension byte strides) into a contiguous destination
+ // tensor.  Handles View/Reshape/Permute/Transpose/Cont without a round-trip

@@ -1,0 +1,160 @@
+diff --git a/CHANGELOG.md b/CHANGELOG.md
+index 927fa25..469aee0 100644
+--- a/CHANGELOG.md
++++ b/CHANGELOG.md
+@@ -4,12 +4,13 @@
+ 
+ ### Added
+ 
+-- **Semantic routing protocol** (`1729f87`)
++- **Semantic routing protocol & Phase 0b Feature-Filled Tensors** (`1729f87`, Phase 0b: `fbb5d8b`)
+   - `NdWalker` config gains `enable_semantic_routing`, `routing_ttl`, `routing_threshold` (`src/walker.rs`).
+   - `articulation_hubs: FastSet<u32>` computed once at `NdWalker::new` via `articulation_points_4d` (`src/graph.rs`).
+   - When sequential (harvested + grafted) successors are all recent or score `<= 0.0`, `step` runs a TTL-bounded BFS flood from `current_node` instead of falling straight to KNN: frontier nodes are scored by CP-tensor contraction (`context_tensor.contract`) against each candidate's `node_tensors`, hub nodes are visited first (`next_nodes.sort_by_key(|dst| !articulation_hubs.contains(dst))`), and candidates clearing `routing_threshold` are softmax-sampled.
+   - The winning candidate is grafted onto `dynamic_edges` at `grafting_initial_weight` — same edge store and persistence path as dynamic grafting.
+-  - **Validation status: synthetic fixtures only.** `test_semantic_routing_resolves_gap` and `test_ttl_controlled_flooding` (`src/walker.rs`) use small hand-built graphs to prove the flooding/TTL/threshold mechanics work. Discrimination on real activation data (does the contraction score actually separate a correct hop from a wrong one on a trained graph) is **not yet tested** — that's `lab/routing_phase0`, still pending.
++  - **Phase 0b Feature-Filled Factors**: Merged the discrete path algebra channel (CP tensor) with the geometric coordinate channel by loading the actual 32D features (`extract_features_for_node`) into the tensor factor values instead of one-hot token IDs. The contraction operation now evaluates true semantic inner products over the sequences.
++  - **Validation status**: Upgraded unit tests `test_tensor_context_disambiguation` and `test_semantic_routing_resolves_gap` in `src/walker.rs` to populate nodes with distinct baseline coordinates (`base = 1.0` vs `base = -1.0`), verifying that the walker successfully disambiguates and routes paths semantically based on history contraction scores.
+   - Not yet wired to a CLI flag: `src/bin/serve.rs` hardcodes `enable_semantic_routing: false` in both `NdWalkerConfig` construction sites (streaming + non-streaming). Enabling it today requires a library-level config change, not a server flag.
+ 
+ - **Graft persistence + structural plasticity** (`8883f29`, spec pre-registered in `45e81e9`)
+diff --git a/src/bin/serve.rs b/src/bin/serve.rs
+index 68fff32..3de9c34 100644
+--- a/src/bin/serve.rs
++++ b/src/bin/serve.rs
+@@ -105,6 +105,18 @@ struct Cli {
+     /// Directory for the graft WAL. Defaults to `<graph>/graft`.
+     #[arg(long)]
+     graft_dir: Option<String>,
++
++    /// Enable BGP/DHT-style semantic routing fallback when path is blocked.
++    #[arg(long)]
++    enable_semantic_routing: bool,
++
++    /// Time-to-Live (TTL) / maximum hops for semantic routing query flooding.
++    #[arg(long, default_value_t = 3)]
++    routing_ttl: usize,
++
++    /// Minimum tensor contraction score to respond to a routing query.
++    #[arg(long, default_value_t = 0.10)]
++    routing_threshold: f32,
+ }
+ 
+ #[derive(Clone)]
+@@ -125,6 +137,9 @@ struct AppState {
+     max_prefill_tokens: usize,
+     enable_grafting: bool,
+     graft_log: Arc<GraftLog>,
++    enable_semantic_routing: bool,
++    routing_ttl: usize,
++    routing_threshold: f32,
+ }
+ 
+ #[derive(Serialize)]
+@@ -368,6 +383,9 @@ async fn main() -> anyhow::Result<()> {
+         max_prefill_tokens: cli.max_prefill_tokens,
+         enable_grafting: cli.enable_grafting,
+         graft_log,
++        enable_semantic_routing: cli.enable_semantic_routing,
++        routing_ttl: cli.routing_ttl,
++        routing_threshold: cli.routing_threshold,
+     };
+ 
+     // Build the router with all three endpoints
+@@ -771,6 +789,9 @@ fn generate_tokens_streaming(
+     prefill_tokens: Vec<u32>,
+     enable_grafting: bool,
+     graft_log: Arc<GraftLog>,
++    enable_semantic_routing: bool,
++    routing_ttl: usize,
++    routing_threshold: f32,
+ ) {
+     // Find start node
+     let start_node = if let Some(&idx) = node_index.get(&start_node_id) {
+@@ -801,9 +822,9 @@ fn generate_tokens_streaming(
+             enable_dynamic_grafting: enable_grafting,
+             grafting_threshold: 0.70,
+             grafting_initial_weight: 0.10,
+-            enable_semantic_routing: false,
+-            routing_ttl: 3,
+-            routing_threshold: 0.10,
++            enable_semantic_routing,
++            routing_ttl,
++            routing_threshold,
+     };
+ 
+     // Initialize generation session (wraps walker + trace buffer)
+@@ -1018,9 +1039,9 @@ async fn chat_completions_handler(
+             enable_dynamic_grafting: state.enable_grafting,
+             grafting_threshold: 0.70,
+             grafting_initial_weight: 0.10,
+-            enable_semantic_routing: false,
+-            routing_ttl: 3,
+-            routing_threshold: 0.10,
++            enable_semantic_routing: state.enable_semantic_routing,
++            routing_ttl: state.routing_ttl,
++            routing_threshold: state.routing_threshold,
+     };
+ 
+     // Initialize generation session (wraps walker + trace buffer)
+@@ -1214,6 +1235,9 @@ async fn handle_streaming_request(
+             prefill_tokens,
+             state.enable_grafting,
+             state.graft_log,
++            state.enable_semantic_routing,
++            state.routing_ttl,
++            state.routing_threshold,
+         );
+     });
+ 
+diff --git a/src/walker.rs b/src/walker.rs
+index 1b959d4..8ce5c32 100644
+--- a/src/walker.rs
++++ b/src/walker.rs
+@@ -155,7 +155,7 @@ impl NdWalker {
+                 }
+                 CpTensorNode::new("ctx", ports)
+             },
+-            node_tensors: build_node_tensors(graph, config.history_depth),
++            node_tensors: build_node_tensors(graph, config.history_depth, dim),
+             dynamic_edges: FastMap::default(),
+             articulation_hubs: articulation_points_4d(graph, &TraversalContext4D::default()).into_iter().collect(),
+             graft_log: None,
+@@ -822,7 +822,13 @@ impl NdWalker {
+         for comp in &mut self.context_tensor.components {
+             comp.factors.pop();
+             let mut new_factor = FactorVector::default();
+-            new_factor.values.insert(next_id, 1.0);
++            if let Some(&idx) = node_index.get(&next_id) {
++                let feat_dim = self.feat_dim;
++                let features = &self.coord_cache[idx * feat_dim..(idx + 1) * feat_dim];
++                for (i, &val) in features.iter().enumerate() {
++                    new_factor.values.insert(i as u32, val);
++                }
++            }
+             comp.factors.insert(0, new_factor);
+         }
+         self.context_tensor.truncate(self.config.max_rank);
+@@ -999,7 +1005,7 @@ fn softmax_sample(candidates: &[(u32, f32)], temperature: f32) -> u32 {
+ 
+ /// Dynamically builds context-pinned tensor representations for every node in the graph
+ /// by tracing historical predecessor paths up to `history_depth`.
+-fn build_node_tensors(graph: &[GraphNode4D], history_depth: usize) -> HashMap<u32, CpTensorNode> {
++fn build_node_tensors(graph: &[GraphNode4D], history_depth: usize, feat_dim: usize) -> HashMap<u32, CpTensorNode> {
+     let mut node_tensors = HashMap::new();
+     if history_depth == 0 {
+         return node_tensors;
+@@ -1083,7 +1089,12 @@ fn build_node_tensors(graph: &[GraphNode4D], history_depth: usize) -> HashMap<u3
+             for &node_id in &path_nodes {
+                 let mut f = FactorVector::default();
+                 if node_id != 0 {
+-                    f.values.insert(node_id, 1.0);
++                    if let Some(node) = graph.iter().find(|n| n.id == node_id) {
++                        let features = extract_features_for_node(node, feat_dim);
++                        for (i, &feat) in features.iter().enumerate() {
++                            f.values.insert(i as u32, feat);
++                        }
++                    }
+                 }
+                 factors.push(f);
+             }

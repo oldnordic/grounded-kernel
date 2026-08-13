@@ -1,0 +1,457 @@
+diff --git a/src/bin/serve.rs b/src/bin/serve.rs
+index 539b35c..1852aad 100644
+--- a/src/bin/serve.rs
++++ b/src/bin/serve.rs
+@@ -1109,13 +1109,30 @@ fn generation_worker(
+                 }
+             }
+             if let Some((traj_idx, pos)) = best_match {
++                let init_pos = if pos > 0 { pos - 1 } else { pos };
++                eprintln!(
++                    "[walker] best_match found: traj_idx={}, pos={}, init_pos={}, prompt_ids len={}, trajectories={}",
++                    traj_idx, pos, init_pos, prompt_ids.len(), graph.trajectories.len()
++                );
++                eprintln!("[walker] prompt_ids: {:?}", prompt_ids);
++                eprintln!(
++                    "[walker] trajectory: {:?}",
++                    &graph.trajectories[traj_idx]
++                        [..std::cmp::min(30, graph.trajectories[traj_idx].len())]
++                );
+                 active_walker = Some(llama_rs::walker::Walker::new(
+                     graph,
+                     walker_gate,
+                     walker_threshold,
+                     traj_idx,
+-                    pos,
++                    init_pos,
+                 ));
++            } else {
++                eprintln!(
++                    "[walker] best_match NOT found: prompt_ids len={}, trajectories={}",
++                    prompt_ids.len(),
++                    graph.trajectories.len()
++                );
+             }
+         }
+ 
+@@ -1160,71 +1177,69 @@ fn generation_worker(
+                 break;
+             }
+ 
+-            if active_walker.is_some() && step > 0 {
+-                let live_h: Option<Vec<f32>>;
+-                if let Some(ref h) = last_real_h_t {
+-                    if h.len() >= n_embd {
+-                        live_h = Some(h[h.len() - n_embd..].to_vec());
+-                    } else {
+-                        live_h = None;
++            let get_stored_coord = |tok: u32, prev: Option<u32>| -> Option<Vec<f32>> {
++                if let Some(ref graph) = walker_graph {
++                    if let Some(p) = prev {
++                        if let Some(c) = graph.edge_next_coord_map.get(&(p, tok)) {
++                            return Some(c.clone());
++                        }
+                     }
++                    graph
++                        .node_index
++                        .get(&tok)
++                        .map(|&row| graph.coord_cache[row].clone())
+                 } else {
+-                    live_h = None;
++                    None
+                 }
++            };
+ 
+-                let walk_live_h: Option<Vec<f32>>;
+-                let walk_live_h_prev: Option<Vec<f32>>;
+-
+-                let get_stored_coord = |tok: u32, prev: Option<u32>| -> Option<Vec<f32>> {
+-                    if let Some(ref graph) = walker_graph {
+-                        if let Some(p) = prev {
+-                            if let Some(c) = graph.edge_next_coord_map.get(&(p, tok)) {
+-                                return Some(c.clone());
+-                            }
++            let get_state_at_pos = |pos: usize,
++                                    w: &llama_rs::walker::Walker,
++                                    last_real: &Option<Vec<f32>>,
++                                    _walked: &[u32],
++                                    _step: u64|
++             -> Option<Vec<f32>> {
++                if let Some(ref h) = last_real {
++                    let prefill_len = h.len() / n_embd;
++                    if pos < prefill_len {
++                        let start = pos * n_embd;
++                        let end = start + n_embd;
++                        if end <= h.len() {
++                            return Some(h[start..end].to_vec());
+                         }
+-                        graph
+-                            .node_index
+-                            .get(&tok)
+-                            .map(|&row| graph.coord_cache[row].clone())
+-                    } else {
+-                        None
+                     }
+-                };
+-
+-                let proposed_tok = active_walker.as_ref().and_then(|w| w.propose_next());
+-
+-                if walked_span.is_empty() {
+-                    if let (Some(ref h), Some(ref w)) = (&last_real_h_t, &active_walker) {
+-                        let prefill_len = h.len() / n_embd;
+-                        let target_pos = w.current_pos + 1;
+-                        if prefill_len > target_pos {
+-                            walk_live_h =
+-                                Some(h[target_pos * n_embd..(target_pos + 1) * n_embd].to_vec());
+-                            walk_live_h_prev =
+-                                Some(h[(target_pos - 1) * n_embd..target_pos * n_embd].to_vec());
+-                        } else {
+-                            walk_live_h = proposed_tok.and_then(|tok| {
+-                                let prev_tok = w.graph.trajectories[w.current_traj][w.current_pos];
+-                                get_stored_coord(tok, Some(prev_tok))
+-                            });
+-                            walk_live_h_prev = live_h.clone();
++                }
++                if w.graph.conflicts > 0 {
++                    if let Some(traj_c) = w.graph.trajectory_coords.get(w.current_traj) {
++                        if let Some(c) = traj_c.get(pos) {
++                            return Some(c.clone());
+                         }
+-                    } else {
+-                        walk_live_h = None;
+-                        walk_live_h_prev = None;
+                     }
+-                } else {
+-                    let prev_tok = *walked_span.last().unwrap();
+-                    let prev_prev_tok = if walked_span.len() >= 2 {
+-                        Some(walked_span[walked_span.len() - 2])
++                }
++                let traj = &w.graph.trajectories[w.current_traj];
++                if pos >= traj.len() {
++                    return None;
++                }
++                let token_at_pos = traj[pos];
++                let token_at_prev_pos = if pos > 0 { Some(traj[pos - 1]) } else { None };
++                get_stored_coord(token_at_pos, token_at_prev_pos)
++            };
++
++            if active_walker.is_some() && step > 0 {
++                let walk_live_h: Option<Vec<f32>>;
++                let walk_live_h_prev: Option<Vec<f32>>;
++
++                if let Some(ref w) = active_walker {
++                    walk_live_h =
++                        get_state_at_pos(w.current_pos + 1, w, &last_real_h_t, &walked_span, step);
++                    walk_live_h_prev = if w.current_pos > 0 {
++                        get_state_at_pos(w.current_pos, w, &last_real_h_t, &walked_span, step)
+                     } else {
+-                        active_walker
+-                            .as_ref()
+-                            .map(|w| w.graph.trajectories[w.current_traj][w.current_pos])
++                        None
+                     };
+-                    walk_live_h =
+-                        proposed_tok.and_then(|tok| get_stored_coord(tok, Some(prev_tok)));
+-                    walk_live_h_prev = get_stored_coord(prev_tok, prev_prev_tok);
++                } else {
++                    walk_live_h = None;
++                    walk_live_h_prev = None;
+                 }
+ 
+                 let mut walked_token = None;
+@@ -1409,7 +1424,7 @@ fn generation_worker(
+                 }
+             }
+             n_past += t;
+-            let token = result.token;
++            let mut token = result.token;
+             generated.push(token);
+             last_real_h_t = result.walker_h_t.clone();
+             if step == 0 {
+@@ -1434,6 +1449,140 @@ fn generation_worker(
+                         &kv_store_lease_path,
+                     );
+                 }
++
++                // Consult the walker from step 0 (RC1)
++                if let Some(ref mut w) = active_walker {
++                    let live_h =
++                        get_state_at_pos(w.current_pos + 1, w, &last_real_h_t, &walked_span, step);
++                    let live_h_prev = if w.current_pos > 0 {
++                        get_state_at_pos(w.current_pos, w, &last_real_h_t, &walked_span, step)
++                    } else {
++                        None
++                    };
++
++                    eprintln!("[walker] step 0 trace: w.current_pos={}, live_h.is_some()={}, live_h_prev.is_some()={}",
++                        w.current_pos, live_h.is_some(), live_h_prev.is_some());
++
++                    let mut verified = false;
++                    if let Some(ref lh) = live_h {
++                        let proposed = w.propose_next();
++                        eprintln!(
++                            "[walker] step 0 trace: proposed={:?}, last_real_h_t len={:?}",
++                            proposed,
++                            last_real_h_t.as_ref().map(|h| h.len())
++                        );
++                        if let Some(prop) = proposed {
++                            let prev_tok = w.graph.trajectories[w.current_traj][w.current_pos];
++                            let stored_c = if w.graph.conflicts > 0 {
++                                w.graph.trajectory_coords[w.current_traj]
++                                    .get(w.current_pos + 1)
++                                    .cloned()
++                            } else {
++                                get_stored_coord(prop, Some(prev_tok))
++                            };
++                            let stored_disp_vec = if w.graph.conflicts > 0 {
++                                w.graph.trajectory_disps[w.current_traj]
++                                    .get(w.current_pos + 1)
++                                    .and_then(|opt_v| opt_v.as_ref())
++                                    .cloned()
++                            } else {
++                                w.graph.edge_disp_map.get(&(prev_tok, prop)).cloned()
++                            };
++                            let stored_d = stored_disp_vec.as_ref();
++
++                            let sim_c = stored_c.as_ref().map(|sc| {
++                                let dot: f32 = lh.iter().zip(sc.iter()).map(|(x, y)| x * y).sum();
++                                let na: f32 = lh.iter().map(|x| x * x).sum::<f32>().sqrt();
++                                let nb: f32 = sc.iter().map(|x| x * x).sum::<f32>().sqrt();
++                                if na == 0.0 || nb == 0.0 {
++                                    (na, nb, 0.0)
++                                } else {
++                                    (na, nb, dot / (na * nb))
++                                }
++                            });
++
++                            let sim_d = if let (Some(ref hp), Some(sd)) = (&live_h_prev, stored_d) {
++                                let dh: Vec<f32> =
++                                    lh.iter().zip(hp.iter()).map(|(x, y)| x - y).collect();
++                                let dot: f32 = dh.iter().zip(sd.iter()).map(|(x, y)| x * y).sum();
++                                let na: f32 = dh.iter().map(|x| x * x).sum::<f32>().sqrt();
++                                let nb: f32 = sd.iter().map(|x| x * x).sum::<f32>().sqrt();
++                                if na == 0.0 || nb == 0.0 {
++                                    Some((na, nb, 0.0))
++                                } else {
++                                    Some((na, nb, dot / (na * nb)))
++                                }
++                            } else {
++                                None
++                            };
++
++                            eprintln!(
++                                "[walker] step 0 trace: sim_c={:?}, sim_d={:?}, threshold={}",
++                                sim_c, sim_d, w.threshold
++                            );
++
++                            let walked_tok = w.walk_step(lh, live_h_prev.as_deref(), 4);
++                            eprintln!(
++                                "[walker] step 0 trace: verification walk_step result={:?}",
++                                walked_tok
++                            );
++                            if walked_tok.is_some() {
++                                verified = true;
++                            }
++                        }
++                    }
++
++                    let mut walked_token = None;
++                    if verified {
++                        let proposed = w.propose_next();
++                        eprintln!(
++                            "[walker] step 0 trace: verified=true, second proposed={:?}",
++                            proposed
++                        );
++                        if let Some(prop) = proposed {
++                            let prev_tok = w.graph.trajectories[w.current_traj][w.current_pos];
++                            let stored_c = if w.graph.conflicts > 0 {
++                                w.graph.trajectory_coords[w.current_traj]
++                                    .get(w.current_pos + 1)
++                                    .cloned()
++                            } else {
++                                get_stored_coord(prop, Some(prev_tok))
++                            };
++                            eprintln!(
++                                "[walker] step 0 trace: stored_c.is_some()={}",
++                                stored_c.is_some()
++                            );
++                            if let Some(ref sc) = stored_c {
++                                let walk_live_h_prev = if w.graph.conflicts > 0 {
++                                    w.graph.trajectory_coords[w.current_traj]
++                                        .get(w.current_pos)
++                                        .cloned()
++                                } else {
++                                    let prev_prev_tok =
++                                        w.graph.trajectories[w.current_traj][w.current_pos - 1];
++                                    get_stored_coord(prev_tok, Some(prev_prev_tok))
++                                };
++                                walked_token = w.walk_step(sc, walk_live_h_prev.as_deref(), 4);
++                                eprintln!(
++                                    "[walker] step 0 trace: second walk_step result={:?}",
++                                    walked_token
++                                );
++                            }
++                        }
++                    }
++
++                    if let Some(tok) = walked_token {
++                        let walked_tok = tok as llama_rs::vocab::LlamaToken;
++                        generated.pop(); // discard the live sampled token
++                        generated.push(walked_tok);
++                        token = walked_tok;
++                        walked_span.push(tok);
++                        n_past += 1;
++                        walked_steps_count += 1;
++                    } else {
++                        active_walker = None;
++                    }
++                }
+             }
+ 
+             // Telemetry publish (schema v1) + G2 live KV usage — same hooks as
+diff --git a/src/walker/mod.rs b/src/walker/mod.rs
+index 8395881..ef580fa 100644
+--- a/src/walker/mod.rs
++++ b/src/walker/mod.rs
+@@ -17,6 +17,8 @@ pub struct WalkerGraph {
+     pub edge_disp_map: HashMap<(u32, u32), Vec<f32>>,
+     pub trajectories: Vec<Vec<u32>>,
+     pub conflicts: usize,
++    pub trajectory_coords: Vec<Vec<Vec<f32>>>,
++    pub trajectory_disps: Vec<Vec<Option<Vec<f32>>>>,
+ }
+ 
+ impl WalkerGraph {
+@@ -28,6 +30,8 @@ impl WalkerGraph {
+         let mut edge_disp_map = HashMap::new();
+         let mut trajectories = Vec::new();
+         let mut conflicts = 0;
++        let mut trajectory_coords = Vec::new();
++        let mut trajectory_disps = Vec::new();
+         let hidden_dim = store.hidden_dim as usize;
+ 
+         if store.steps.is_empty() {
+@@ -39,6 +43,8 @@ impl WalkerGraph {
+                 edge_disp_map,
+                 trajectories,
+                 conflicts,
++                trajectory_coords,
++                trajectory_disps,
+             };
+         }
+ 
+@@ -58,6 +64,15 @@ impl WalkerGraph {
+                         .map(|s: &&crate::walker_store::WalkerStep| s.token_id)
+                         .collect::<Vec<u32>>(),
+                 );
++                let mut traj_coords = Vec::new();
++                let mut traj_disps = Vec::new();
++                for step in &current_traj_steps {
++                    traj_coords.push(step.h_t.clone());
++                    traj_disps.push(step.dh_t.clone());
++                }
++                trajectory_coords.push(traj_coords);
++                trajectory_disps.push(traj_disps);
++
+                 Self::load_trajectory_steps(
+                     &current_traj_steps,
+                     &mut node_index,
+@@ -79,6 +94,15 @@ impl WalkerGraph {
+                     .map(|s: &&crate::walker_store::WalkerStep| s.token_id)
+                     .collect::<Vec<u32>>(),
+             );
++            let mut traj_coords = Vec::new();
++            let mut traj_disps = Vec::new();
++            for step in &current_traj_steps {
++                traj_coords.push(step.h_t.clone());
++                traj_disps.push(step.dh_t.clone());
++            }
++            trajectory_coords.push(traj_coords);
++            trajectory_disps.push(traj_disps);
++
+             Self::load_trajectory_steps(
+                 &current_traj_steps,
+                 &mut node_index,
+@@ -97,6 +121,8 @@ impl WalkerGraph {
+             edge_disp_map,
+             trajectories,
+             conflicts,
++            trajectory_coords,
++            trajectory_disps,
+         }
+     }
+ 
+@@ -243,23 +269,56 @@ impl<'a> Walker<'a> {
+             let src = traj[start_pos + i];
+             let dst = traj[start_pos + i + 1];
+ 
+-            let stored_coord = self
+-                .graph
+-                .edge_next_coord_map
+-                .get(&(src, dst))
+-                .map(|v| v.as_slice())
+-                .or_else(|| {
+-                    self.graph
+-                        .node_index
+-                        .get(&dst)
+-                        .map(|&row| self.graph.coord_cache[row].as_slice())
+-                });
+-
+-            let stored_disp = self
+-                .graph
+-                .edge_disp_map
+-                .get(&(src, dst))
+-                .map(|v| v.as_slice());
++            let stored_coord = if self.graph.conflicts > 0 {
++                self.graph
++                    .trajectory_coords
++                    .get(self.current_traj)
++                    .and_then(|c| c.get(start_pos + i + 1))
++                    .map(|v| v.as_slice())
++                    .or_else(|| {
++                        self.graph
++                            .edge_next_coord_map
++                            .get(&(src, dst))
++                            .map(|v| v.as_slice())
++                            .or_else(|| {
++                                self.graph
++                                    .node_index
++                                    .get(&dst)
++                                    .map(|&row| self.graph.coord_cache[row].as_slice())
++                            })
++                    })
++            } else {
++                self.graph
++                    .edge_next_coord_map
++                    .get(&(src, dst))
++                    .map(|v| v.as_slice())
++                    .or_else(|| {
++                        self.graph
++                            .node_index
++                            .get(&dst)
++                            .map(|&row| self.graph.coord_cache[row].as_slice())
++                    })
++            };
++
++            let stored_disp = if self.graph.conflicts > 0 {
++                self.graph
++                    .trajectory_disps
++                    .get(self.current_traj)
++                    .and_then(|d| d.get(start_pos + i + 1))
++                    .and_then(|opt_v| opt_v.as_ref())
++                    .map(|v| v.as_slice())
++                    .or_else(|| {
++                        self.graph
++                            .edge_disp_map
++                            .get(&(src, dst))
++                            .map(|v| v.as_slice())
++                    })
++            } else {
++                self.graph
++                    .edge_disp_map
++                    .get(&(src, dst))
++                    .map(|v| v.as_slice())
++            };
+ 
+             let score = gate_score(
+                 self.gate_input,

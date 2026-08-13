@@ -1,0 +1,13 @@
+diff --git a/src/backend_hip.rs b/src/backend_hip.rs
+index 923b82e..c5db014 100644
+--- a/src/backend_hip.rs
++++ b/src/backend_hip.rs
+@@ -13385,7 +13385,7 @@ mod tests {
+             eprintln!("[gpu-argmax-test] no HIP device, skipping");
+             return;
+         }
+-        let cases: Vec<Vec<f32>> = vec![
++        let mut cases: Vec<Vec<f32>> = vec![
+             vec![1.0, 5.0, 3.0, 2.0],                // distinct max
+             vec![0.0, 9.0, 1.0, 9.0, 2.0, 9.0, 0.5], // ties: 1,3,5 -> 5
+             vec![-0.0, 0.0, -0.0],                   // mixed-sign zeros -> 2

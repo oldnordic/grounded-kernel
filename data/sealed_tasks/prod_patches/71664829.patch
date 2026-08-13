@@ -1,0 +1,503 @@
+diff --git a/src/backend_hip.rs b/src/backend_hip.rs
+index 81aacf2..020e8a5 100644
+--- a/src/backend_hip.rs
++++ b/src/backend_hip.rs
+@@ -580,6 +580,162 @@ pub static SYNC_TRACE_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::A
+ pub static SYNC_TRACE_STAGED_US: std::sync::atomic::AtomicU64 =
+     std::sync::atomic::AtomicU64::new(0);
+ 
++/// G3 (direction-split PCIe telemetry). `SYNC_TRACE_BYTES` above counts only the
++/// aggregate D2H drain bytes; these two split PCIe traffic by direction so the
++/// telemetry snapshot can report H2D vs D2H separately. H2D is incremented at
++/// the async H2D staging copy sites (expert weights, KV, weights); D2H at the
++/// drain writeback. Updated unconditionally (cheap relaxed adds) so the
++/// telemetry HTTP snapshot has data even without LLAMA_RS_SYNC_TRACE — but see
++/// `sync_trace_bytes_seen()` for the null-vs-zero distinction.
++pub static SYNC_TRACE_H2D_BYTES: std::sync::atomic::AtomicU64 =
++    std::sync::atomic::AtomicU64::new(0);
++pub static SYNC_TRACE_D2H_BYTES: std::sync::atomic::AtomicU64 =
++    std::sync::atomic::AtomicU64::new(0);
++/// True once any PCIe byte (either direction) has been recorded, so the
++/// telemetry snapshot can emit `null` (never observed) vs `0` (observed zero).
++static SYNC_TRACE_BYTES_SEEN: std::sync::atomic::AtomicBool =
++    std::sync::atomic::AtomicBool::new(false);
++
++/// Whether any direction-split PCIe byte has been recorded (G3 null-vs-zero).
++pub fn sync_trace_bytes_seen() -> bool {
++    SYNC_TRACE_BYTES_SEEN.load(std::sync::atomic::Ordering::Relaxed)
++}
++
++/// Record `n` bytes of host->device transfer (G3). Cheap relaxed add.
++#[inline]
++pub fn record_h2d_bytes(n: u64) {
++    if n == 0 {
++        return;
++    }
++    SYNC_TRACE_H2D_BYTES.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
++    SYNC_TRACE_BYTES_SEEN.store(true, std::sync::atomic::Ordering::Relaxed);
++}
++
++/// Record `n` bytes of device->host transfer (G3). Cheap relaxed add.
++#[inline]
++pub fn record_d2h_bytes(n: u64) {
++    if n == 0 {
++        return;
++    }
++    SYNC_TRACE_D2H_BYTES.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
++    SYNC_TRACE_BYTES_SEEN.store(true, std::sync::atomic::Ordering::Relaxed);
++}
++
++// ---------------------------------------------------------------------------
++// G1: per-component GPU time split. OP_TIMING aggregates by op NAME only; these
++// atomics bucket the same per-op microseconds into pipeline COMPONENTS
++// (attn / MoE / router / lm_head / sync_wait) so the telemetry snapshot can
++// answer "is my step bound by attention or MoE?". Populated by the OP_TIMING
++// drain when `debug-diag` + LLAMA_RS_OP_TIMING are active; otherwise never
++// written and the snapshot reports `null` for every component (see
++// `component_timing_snapshot`). Microsecond accumulators, latest-step values
++// (reset at the start of each drain).
++pub static COMPONENT_ATTN_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
++pub static COMPONENT_MOE_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
++pub static COMPONENT_ROUTER_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
++pub static COMPONENT_LM_HEAD_US: std::sync::atomic::AtomicU64 =
++    std::sync::atomic::AtomicU64::new(0);
++static COMPONENT_SEEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
++
++/// Pipeline component an op belongs to (G1). `Misc` ops are not surfaced as a
++/// snapshot field (they fold into no component bucket).
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum Component {
++    Attn,
++    Moe,
++    Router,
++    LmHead,
++    Misc,
++}
++
++/// Classify an op into a pipeline component from its op name + tensor name.
++/// The tensor name carries the ggml node label (e.g. "attn_norm-0",
++/// "ffn_moe_gate-3", "result_output"), which is how llama.cpp graphs tag
++/// pipeline stages; op name is the fallback signal.
++pub fn classify_component(op_name: &str, tensor_name: &str) -> Component {
++    let t = tensor_name.to_ascii_lowercase();
++    let o = op_name.to_ascii_lowercase();
++    // lm_head / output projection
++    if t.contains("result_output") || t == "result" || t.starts_with("output") {
++        return Component::LmHead;
++    }
++    // router: MoE gate/probs/argsort/topk selection
++    if t.contains("ffn_moe_gate")
++        || t.contains("ffn_moe_probs")
++        || t.contains("ffn_moe_weights")
++        || t.contains("moe_argsort")
++        || t.contains("router")
++        || o.contains("argsort")
++        || o.contains("topk")
++        || o.contains("top_k")
++    {
++        return Component::Router;
++    }
++    // MoE experts (FFN via MulMatId over experts)
++    if t.contains("ffn_moe") || o.contains("mulmatid") || o.contains("mul_mat_id") {
++        return Component::Moe;
++    }
++    // attention: kq/kqv/flash/rope/kv views
++    if t.contains("attn")
++        || t.contains("kq")
++        || t.contains("kqv")
++        || t.contains("cache_k")
++        || t.contains("cache_v")
++        || o.contains("flashattn")
++        || o.contains("flash_attn")
++        || o.contains("rope")
++        || o.contains("softmax")
++        || o.contains("soft_max")
++    {
++        return Component::Attn;
++    }
++    Component::Misc
++}
++
++/// Record per-component microseconds for the latest step (G1). Called once by
++/// the OP_TIMING drain with the fully-bucketed totals; `sync_wait_us` is the
++/// drain wait time. Resets the accumulators to the passed-in values (latest
++/// step, not cumulative — the snapshot wants the current step's split).
++pub fn publish_component_timing(attn_us: u64, moe_us: u64, router_us: u64, lm_head_us: u64) {
++    COMPONENT_ATTN_US.store(attn_us, std::sync::atomic::Ordering::Relaxed);
++    COMPONENT_MOE_US.store(moe_us, std::sync::atomic::Ordering::Relaxed);
++    COMPONENT_ROUTER_US.store(router_us, std::sync::atomic::Ordering::Relaxed);
++    COMPONENT_LM_HEAD_US.store(lm_head_us, std::sync::atomic::Ordering::Relaxed);
++    COMPONENT_SEEN.store(true, std::sync::atomic::Ordering::Relaxed);
++}
++
++/// Build the G1 component-time snapshot (ms). Every field is `null` until the
++/// component-tagged drain has published at least once (requires `debug-diag` +
++/// LLAMA_RS_OP_TIMING); `sync_wait_ms` comes from SYNC_TRACE_WAIT_US.
++pub fn component_timing_snapshot() -> crate::telemetry::ComponentTimes {
++    use std::sync::atomic::Ordering::Relaxed;
++    if !COMPONENT_SEEN.load(Relaxed) {
++        // sync_wait_ms can still be present from the sync-trace hook even when
++        // component tagging (debug-diag) is off.
++        let w = SYNC_TRACE_WAIT_US.load(Relaxed);
++        return crate::telemetry::ComponentTimes {
++            sync_wait_ms: if w == 0 {
++                None
++            } else {
++                Some(w as f64 / 1000.0)
++            },
++            ..Default::default()
++        };
++    }
++    let w = SYNC_TRACE_WAIT_US.load(Relaxed);
++    crate::telemetry::ComponentTimes {
++        attn_ms: Some(COMPONENT_ATTN_US.load(Relaxed) as f64 / 1000.0),
++        moe_ms: Some(COMPONENT_MOE_US.load(Relaxed) as f64 / 1000.0),
++        router_ms: Some(COMPONENT_ROUTER_US.load(Relaxed) as f64 / 1000.0),
++        lm_head_ms: Some(COMPONENT_LM_HEAD_US.load(Relaxed) as f64 / 1000.0),
++        sync_wait_ms: if w == 0 {
++            None
++        } else {
++            Some(w as f64 / 1000.0)
++        },
++    }
++}
++
+ #[inline]
+ fn sync_trace_active() -> bool {
+     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+@@ -2077,6 +2233,7 @@ pub fn residency_dequant_into(
+             stream,
+         ))
+         .expect("residency_dequant_into: H2D staging copy failed");
++        record_h2d_bytes(quant_bytes as u64); // G3: expert quant staging H2D
+         dequant(dev_src as *const c_void, dev_dst as *mut f32, n, k, stream);
+         // The dequant is enqueued on `stream` after the copy on the same
+         // stream, so ordering is guaranteed. Synchronize before dropping the
+@@ -3203,6 +3360,9 @@ impl HipBackend {
+             }
+             traced_bytes += n as u64;
+         }
++        // G3: record D2H drain bytes unconditionally (direction split), even
++        // when LLAMA_RS_SYNC_TRACE is off, so the telemetry snapshot has data.
++        record_d2h_bytes(traced_bytes);
+         if let Some(t) = t_copy {
+             SYNC_TRACE_COPY_US.fetch_add(t.elapsed().as_micros() as u64, Ordering::Relaxed);
+             SYNC_TRACE_BYTES.fetch_add(traced_bytes, Ordering::Relaxed);
+@@ -7893,6 +8053,7 @@ impl HipBackend {
+                             self.stream,
+                         ))
+                         .expect("HIP MulMatId: expert quant H2D staging failed");
++                        record_h2d_bytes(qbytes as u64); // G3: expert quant staging H2D
+                     }
+                     q_base.push(buf.base() as *const u8);
+                     staged.push(buf);
+@@ -11916,17 +12077,30 @@ impl Backend for HipBackend {
+             }
+             let mut acc: std::collections::HashMap<String, (f32, u64)> =
+                 std::collections::HashMap::new();
++            // G1: bucket the same per-op us into pipeline components.
++            let (mut c_attn, mut c_moe, mut c_router, mut c_lm) = (0u64, 0u64, 0u64, 0u64);
+             let mut prev = op_timing_base;
+             for (name, ev) in &op_markers {
+                 let mut ms: f32 = 0.0;
+                 unsafe {
+                     hip_runtime_sys::hipEventElapsedTime(&mut ms, prev, *ev);
+                 }
++                let us = (ms * 1000.0) as u64;
++                // The marker name is the op label (may embed the tensor name for
++                // fused ops); classify on it for the component split.
++                match classify_component(name, name) {
++                    Component::Attn => c_attn += us,
++                    Component::Moe => c_moe += us,
++                    Component::Router => c_router += us,
++                    Component::LmHead => c_lm += us,
++                    Component::Misc => {}
++                }
+                 let e = acc.entry(name.clone()).or_insert((0.0, 0));
+                 e.0 += ms * 1000.0; // ms -> us
+                 e.1 += 1;
+                 prev = *ev;
+             }
++            publish_component_timing(c_attn, c_moe, c_router, c_lm);
+             // Destroy all events (base + markers).
+             unsafe {
+                 hip_runtime_sys::hipEventDestroy(op_timing_base);
+diff --git a/src/bin/serve.rs b/src/bin/serve.rs
+index c4a14c5..464e8b7 100644
+--- a/src/bin/serve.rs
++++ b/src/bin/serve.rs
+@@ -561,6 +561,39 @@ fn generation_worker(
+             let token = result.token;
+             generated.push(token);
+ 
++            // Telemetry publish (schema v1) + G2 live KV usage — same hooks as
++            // the CLI runner, so pathseeker-monitor sees the same schema whether
++            // it polls a `serve` or an `llama-rs` process.
++            {
++                let kv_bytes = {
++                    let per_tok_k = (hp.n_embd_k_gqa(0) as usize)
++                        * llama_rs::ggml_compute::ggml_type_size(cache_type_k) as usize
++                        / (llama_rs::ggml_compute::ggml_blck_size(cache_type_k) as usize).max(1);
++                    let per_tok_v = (hp.n_embd_v_gqa(0) as usize)
++                        * llama_rs::ggml_compute::ggml_type_size(cache_type_v) as usize
++                        / (llama_rs::ggml_compute::ggml_blck_size(cache_type_v) as usize).max(1);
++                    (n_past as usize * n_layer * (per_tok_k + per_tok_v)) as u64
++                };
++                llama_rs::telemetry::record_kv_usage(n_past as u64, n_ctx as u64, kv_bytes);
++                let ms_per_tok = result.compute_ms as f64;
++                let decode = llama_rs::telemetry::DecodeStats {
++                    pos: Some(n_past as u64),
++                    tok_per_s: if ms_per_tok > 0.0 {
++                        Some(1000.0 / ms_per_tok)
++                    } else {
++                        None
++                    },
++                    ms_per_tok: Some(ms_per_tok),
++                    ttft_ms: None, // serve does not track prefill wall separately
++                };
++                let snap = llama_rs::telemetry::build_snapshot(
++                    decode,
++                    Some(llama_rs::ggml_compute::ggml_type_name(cache_type_k).to_string()),
++                    Some(llama_rs::ggml_compute::ggml_type_name(cache_type_v).to_string()),
++                );
++                llama_rs::telemetry::publish(snap);
++            }
++
+             // llama-server semantics: the end-of-generation token is not
+             // part of the returned content.
+             if model.vocab.is_eog(token) {
+@@ -1055,6 +1088,30 @@ fn main() {
+         .parse()
+         .expect("--seed must be a u32");
+ 
++    // --telemetry-http PORT: expose the live telemetry snapshot (schema v1)
++    // over a separate hand-rolled HTTP server (GET /telemetry). Distinct from
++    // the OpenAI server port so pathseeker-monitor can poll telemetry without
++    // touching the inference API. Zero new crate deps.
++    let telemetry_http_port: Option<u16> = args
++        .iter()
++        .position(|a| a == "--telemetry-http")
++        .and_then(|i| args.get(i + 1))
++        .map(|p| p.parse().expect("--telemetry-http must be a u16 port"));
++    llama_rs::telemetry::set_run_info(llama_rs::telemetry::RunInfo {
++        model: Some(model_path.clone()),
++        mode: Some("serve".to_string()),
++        seed: Some(seed as u64),
++        ctx: Some(n_ctx as u64),
++    });
++    if let Some(tport) = telemetry_http_port {
++        match llama_rs::telemetry::serve_http(tport) {
++            Ok(bound) => {
++                eprintln!("[telemetry] HTTP server on http://127.0.0.1:{bound}/telemetry")
++            }
++            Err(e) => eprintln!("[telemetry] failed to bind port {tport}: {e}"),
++        }
++    }
++
+     let (gen_tx, gen_rx) = mpsc::channel::<GenRequest>();
+     let (info_tx, info_rx) = mpsc::channel::<ModelInfo>();
+     {
+diff --git a/src/lib.rs b/src/lib.rs
+index 6a34e46..879f9ca 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -172,3 +172,8 @@ pub mod models;
+ pub mod runner;
+ 
+ pub mod bench_util;
++
++/// Live telemetry snapshot (schema v1) + hand-rolled HTTP exposure. The
++/// producer half of the unified TUI architecture — pathseeker-monitor polls
++/// `GET /telemetry`. Zero new crate deps.
++pub mod telemetry;
+diff --git a/src/main.rs b/src/main.rs
+index 0b052cf..98e2cb8 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -256,6 +256,38 @@ fn main() {
+         ggml_type_name(cache_type_v)
+     );
+ 
++    // --telemetry-http PORT: expose the live telemetry snapshot (schema v1)
++    // over a hand-rolled HTTP server (GET /telemetry). Zero new crate deps.
++    // Off unless the flag is present; pathseeker-monitor polls the endpoint.
++    let telemetry_http_port: Option<u16> = args
++        .iter()
++        .position(|a| a == "--telemetry-http")
++        .and_then(|i| args.get(i + 1))
++        .map(|p| p.parse().expect("--telemetry-http must be a u16 port"));
++    // --report-md PATH: at run end, emit a benchmark markdown report with the
++    // full measurement-config block + telemetry summary table.
++    let report_md_path: Option<String> = args
++        .iter()
++        .position(|a| a == "--report-md")
++        .and_then(|i| args.get(i + 1))
++        .cloned();
++
++    // Record static run identity for the telemetry snapshot.
++    llama_rs::telemetry::set_run_info(llama_rs::telemetry::RunInfo {
++        model: Some(model_path.clone()),
++        mode: Some("cli".to_string()),
++        seed: Some(seed as u64),
++        ctx: Some(n_ctx as u64),
++    });
++    if let Some(port) = telemetry_http_port {
++        match llama_rs::telemetry::serve_http(port) {
++            Ok(bound) => eprintln!("[telemetry] HTTP server on http://127.0.0.1:{bound}/telemetry"),
++            Err(e) => eprintln!("[telemetry] failed to bind port {port}: {e}"),
++        }
++    }
++    let kv_type_k_name = ggml_type_name(cache_type_k).to_string();
++    let kv_type_v_name = ggml_type_name(cache_type_v).to_string();
++
+     // llama-cli contract: add_special + parse_special both true
+     // (common/common.cpp common_tokenize) — chat markup like `<turn|>`
+     // in the prompt becomes control tokens, not raw text.
+@@ -389,6 +421,12 @@ fn main() {
+     let mut prefix_store = llama_rs::prefix_blocks::PrefixBlockStore::new();
+     let t_start = std::time::Instant::now();
+ 
++    // Telemetry/report accumulators (per whole process; the report uses the
++    // last decode run's steady-state numbers).
++    let mut report_ttft_ms: Option<f64> = None;
++    let mut report_step_ms: Vec<f64> = Vec::new();
++    let mut report_tokens_generated: usize = 0;
++
+     let mut run_idx: u64 = 0;
+     let mut stdin = std::io::BufReader::new(std::io::stdin());
+     loop {
+@@ -529,6 +567,47 @@ fn main() {
+ 
+             n_past = n_kv;
+ 
++            // Telemetry publish (schema v1) + G2 live KV usage. Emitted every
++            // step; cheap when no HTTP server is running (a Mutex swap).
++            {
++                if step == 0 {
++                    report_ttft_ms =
++                        Some(t_prefill_wall.unwrap_or_default().as_secs_f64() * 1000.0);
++                } else {
++                    report_step_ms.push(compute_ms as f64);
++                }
++                // G2: KV cache byte footprint = n_kv tokens * per-token KV bytes
++                // across all layers (K + V). Uses the ggml type sizes so it is
++                // exact for f16/f32/turbo. n_head_kv * head_dim per layer.
++                let kv_bytes = {
++                    let per_tok_k = (hp.n_embd_k_gqa(0) as usize)
++                        * ggml_type_size(cache_type_k) as usize
++                        / (ggml_blck_size(cache_type_k) as usize).max(1);
++                    let per_tok_v = (hp.n_embd_v_gqa(0) as usize)
++                        * ggml_type_size(cache_type_v) as usize
++                        / (ggml_blck_size(cache_type_v) as usize).max(1);
++                    (n_kv as usize * n_layer * (per_tok_k + per_tok_v)) as u64
++                };
++                llama_rs::telemetry::record_kv_usage(n_kv as u64, n_ctx as u64, kv_bytes);
++                let ms_per_tok = compute_ms as f64;
++                let decode = llama_rs::telemetry::DecodeStats {
++                    pos: Some(n_past as u64),
++                    tok_per_s: if ms_per_tok > 0.0 {
++                        Some(1000.0 / ms_per_tok)
++                    } else {
++                        None
++                    },
++                    ms_per_tok: Some(ms_per_tok),
++                    ttft_ms: report_ttft_ms,
++                };
++                let snap = llama_rs::telemetry::build_snapshot(
++                    decode,
++                    Some(kv_type_k_name.clone()),
++                    Some(kv_type_v_name.clone()),
++                );
++                llama_rs::telemetry::publish(snap);
++            }
++
+             {
+                 // Stream the raw byte piece, as llama.cpp does — multi-byte
+                 // UTF-8 may be split across consecutive tokens, so lossy
+@@ -585,6 +664,7 @@ fn main() {
+             generated.len(),
+             t_start.elapsed()
+         );
++        report_tokens_generated = generated.len();
+ 
+         if prefix_cache {
+             // Retain this request's full history (prompt + generated): its
+@@ -608,6 +688,78 @@ fn main() {
+             break;
+         }
+     }
++
++    // --report-md PATH: emit the benchmark markdown (config block + telemetry
++    // summary) after the run finishes.
++    if let Some(path) = report_md_path {
++        // Steady-state ms/token = median of decode-step (step>0) compute ms.
++        let steady = if report_step_ms.is_empty() {
++            None
++        } else {
++            let mut v = report_step_ms.clone();
++            v.sort_by(|a, b| a.partial_cmp(b).unwrap());
++            Some(v[v.len() / 2])
++        };
++        let card = {
++            // Best-effort card identity without a new dep: honor an explicit
++            // override, else a generic hip/CPU label. (A hipDeviceGetName
++            // wrapper does not exist in backend_hip yet — null-safe default.)
++            std::env::var("LLAMA_RS_CARD").unwrap_or_else(|_| {
++                if cfg!(feature = "hip") {
++                    "AMD GPU (hip backend)".to_string()
++                } else {
++                    "CPU (no hip feature)".to_string()
++                }
++            })
++        };
++        let build_features = {
++            let mut f = Vec::new();
++            if cfg!(feature = "hip") {
++                f.push("hip");
++            }
++            if cfg!(feature = "opt-gemv") {
++                f.push("opt-gemv");
++            }
++            if cfg!(feature = "debug-diag") {
++                f.push("debug-diag");
++            }
++            if f.is_empty() {
++                "(none)".to_string()
++            } else {
++                f.join(",")
++            }
++        };
++        let cfg = llama_rs::telemetry::ReportConfig {
++            model: model_path.clone(),
++            quant_k: kv_type_k_name.clone(),
++            quant_v: kv_type_v_name.clone(),
++            n_gpu_layers: if n_gpu_layers == i64::MAX {
++                "all".to_string()
++            } else {
++                n_gpu_layers.to_string()
++            },
++            expert_vram_gb: std::env::var("LLAMA_RS_EXPERT_VRAM_GB").ok(),
++            n_batch: n_ubatch as u64,
++            n_ubatch: n_ubatch as u64,
++            n_ctx: n_ctx as u64,
++            seed: seed as u64,
++            card,
++            build_features,
++            extra_flags: Vec::new(),
++        };
++        let snap = llama_rs::telemetry::latest().unwrap_or_default();
++        let md = llama_rs::telemetry::render_report_md(
++            &cfg,
++            report_ttft_ms,
++            steady,
++            report_tokens_generated,
++            &snap,
++        );
++        match std::fs::write(&path, md) {
++            Ok(()) => eprintln!("[report] wrote benchmark markdown to {path}"),
++            Err(e) => eprintln!("[report] failed to write {path}: {e}"),
++        }
++    }
+     #[cfg(feature = "hip")]
+     if std::env::var_os("LLAMA_RS_VRAM_PEAK").is_some() {
+         eprintln!(

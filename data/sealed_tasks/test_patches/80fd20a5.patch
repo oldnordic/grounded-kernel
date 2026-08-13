@@ -1,0 +1,167 @@
+diff --git a/src/bin/pathseeker_host.rs b/src/bin/pathseeker_host.rs
+index 5a0fb24..314ece5 100644
+--- a/src/bin/pathseeker_host.rs
++++ b/src/bin/pathseeker_host.rs
+@@ -721,3 +847,162 @@ fn emit(model: &LlamaModel, token: LlamaToken, generated: &mut Vec<LlamaToken>)
+     let _ = out.flush();
+     generated.push(token);
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    // Simulate the recall replay loop over a TrustGraph: given a graph and
++    // the real sampled tokens the model produces at each step, return the
++    // full emitted sequence. This exercises exactly the position-aware
++    // `replay_continuation` logic used by the gate-fire path (identity
++    // guard + tail replay + empty-walk fall-through), without a GPU.
++    fn simulate_replay(
++        graph: &TrustGraph,
++        real_tokens: &[u64], // what a forward pass would sample at each gen step
++        n_gen: usize,
++    ) -> Vec<u64> {
++        let mut generated: Vec<u64> = Vec::new();
++        let mut step = 0usize;
++        while generated.len() < n_gen {
++            // The real forward pass for this step yields real_tokens[step].
++            let Some(&token) = real_tokens.get(step) else {
++                break;
++            };
++            let gen_pos = generated.len();
++            match graph.replay_continuation(gen_pos, token) {
++                Some(tail) if !tail.is_empty() => {
++                    generated.push(token);
++                    for &next in tail {
++                        if generated.len() >= n_gen {
++                            break;
++                        }
++                        generated.push(next);
++                    }
++                    break; // gate-fire path returns after replay
++                }
++                _ => {
++                    // empty/mismatched walk: fall through, normal decode
++                    generated.push(token);
++                    step += 1;
++                }
++            }
++        }
++        generated
++    }
++
++    fn teach(traj: &[u64]) -> TrustGraph {
++        let mut g = TrustGraph::new();
++        let mut prev = 999u64; // stand-in for last prompt token
++        for &t in traj {
++            g.upsert_edge(prev, t, 1.0);
++            g.push_trajectory(t);
++            prev = t;
++        }
++        g
++    }
++
++    // NEGATIVE CONTROL (fails on the unfixed token-keyed build): a taught
++    // trajectory with a REPEATED token that has two different successors.
++    // The old `get_candidates(cur,1)` walk collapsed to one out-edge and
++    // looped; position-aware replay reproduces it byte-exactly.
++    #[test]
++    fn repeated_token_trajectory_replays_byte_exact() {
++        // "the world by the population" — token `the`(10) recurs with two
++        // different successors (world=20 then population=40). Token-keyed
++        // replay from `the` would always pick one successor and loop.
++        let traj = vec![10u64, 20, 30, 10, 40, 50];
++        let g = teach(&traj);
++        // Recall: the real model reproduces g0 on the first step; replay
++        // supplies the rest.
++        let out = simulate_replay(&g, &[10], traj.len());
++        assert_eq!(out, traj, "repeated-token replay must be byte-exact");
++    }
++
++    // Prove the OLD token-keyed walk would have looped on the same data —
++    // documents the defect the fix removes.
++    #[test]
++    fn old_token_keyed_walk_would_loop() {
++        let traj = vec![10u64, 20, 30, 10, 40, 50];
++        let g = teach(&traj);
++        // Emulate the removed walk: follow single top-weight out-edge.
++        let mut cur = 10u64;
++        let mut walk = vec![10u64];
++        for _ in 0..8 {
++            let Some((next, _)) = g.get_candidates(cur, 1).into_iter().next() else {
++                break;
++            };
++            walk.push(next);
++            cur = next;
++        }
++        // `the`(10)->? collapsed: upsert last-wins kept 10->40 (population),
++        // so from 40->50, 50->(none). The walk does NOT equal the taught
++        // trajectory — the exact loop/divergence defect.
++        assert_ne!(walk, traj, "token-keyed walk must diverge (it's the bug)");
++    }
++
++    // Spurious cross-prompt gate pass: the cosine cleared threshold but the
++    // real sampled token does NOT match the taught token at this position.
++    // Identity guard returns None -> 0 tokens replayed -> fall through.
++    #[test]
++    fn spurious_pass_replays_nothing() {
++        let traj = vec![10u64, 20, 30];
++        let g = teach(&traj);
++        // Unrelated prompt: real token at gen_pos 0 is 77, not 10.
++        assert_eq!(g.replay_continuation(0, 77), None);
++        // And the simulate loop injects nothing from replay: with a novel
++        // real stream it just passes tokens through (no early return).
++        let out = simulate_replay(&g, &[77, 88, 99, 111], 4);
++        assert_eq!(
++            out,
++            vec![77, 88, 99, 111],
++            "spurious pass must inject 0 replay tokens"
++        );
++    }
++
++    // Empty-walk at the LAST taught position: identity matches but there is
++    // no continuation. Must return Some(empty) so the caller falls through
++    // (the empty-walk early-return bug: old code returned & truncated).
++    #[test]
++    fn empty_walk_at_end_falls_through() {
++        let traj = vec![10u64, 20, 30];
++        let g = teach(&traj);
++        // At the final taught position, identity matches (30) but tail empty.
++        assert_eq!(g.replay_continuation(2, 30), Some(&[][..]));
++        // Simulated: real stream continues past the taught end; no early
++        // truncation, decode proceeds normally.
++        let out = simulate_replay(&g, &[10, 20, 30, 60, 61], 5);
++        // First step gen_pos0 token10 matches -> replays tail [20,30] then
++        // returns. That's the correct byte-exact behavior for a matching
++        // re-entry (loop-free short traj).
++        assert_eq!(out, vec![10, 20, 30]);
++    }
++
++    // Loop-free happy path still byte-exact (regression guard).
++    #[test]
++    fn loop_free_trajectory_replays_byte_exact() {
++        let traj = vec![100u64, 101, 102, 103, 104];
++        let g = teach(&traj);
++        let out = simulate_replay(&g, &[100], traj.len());
++        assert_eq!(out, traj);
++    }
++
++    // PSG round-trip preserves the trajectory (backward-compat load of a
++    // file WITHOUT the section is covered by tolerant load; here we prove
++    // save->load keeps it).
++    #[test]
++    fn psg_roundtrip_preserves_trajectory() {
++        let mut g = TrustGraph::new();
++        g.update_node_coord(10, &[0.1, 0.2, 0.3]);
++        g.upsert_edge(10, 20, 1.0);
++        g.trajectory = vec![10, 20, 10, 30];
++        let dir = std::env::temp_dir();
++        let p = dir.join(format!("psfix_roundtrip_{}.psg", std::process::id()));
++        let ps = p.to_str().unwrap();
++        g.save(ps).unwrap();
++        let g2 = TrustGraph::load(ps);
++        assert_eq!(g2.trajectory, vec![10, 20, 10, 30]);
++        assert_eq!(g2.coord_cache.get(&10).unwrap(), &vec![0.1, 0.2, 0.3]);
++        let _ = std::fs::remove_file(ps);
++    }
++}

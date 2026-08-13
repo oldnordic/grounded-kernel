@@ -1,0 +1,41 @@
+diff --git a/src/backend_hip.rs b/src/backend_hip.rs
+index d4050d0..a7ffd43 100644
+--- a/src/backend_hip.rs
++++ b/src/backend_hip.rs
+@@ -21695,8 +21695,7 @@ mod tests {
+                     qjl_bytes as i32,
+                     row_bytes as i32,
+                 );
+-                hip_result(hip_runtime_sys::hipDeviceSynchronize())
+-                    .expect("sync after qjl encode");
++                hip_result(hip_runtime_sys::hipDeviceSynchronize()).expect("sync after qjl encode");
+             }
+ 
+             let mut gpu_packed = vec![0u8; n_rows * row_bytes];
+@@ -21711,7 +21710,9 @@ mod tests {
+ 
+             // Score parity: build a query, rotate it once on host (kernel takes
+             // the pre-FWHT'd query), compute q_signs, run both use_qjl modes.
+-            let q: Vec<f32> = (0..d).map(|i| ((i as f32) * 0.07 - 0.5).cos() * 0.6).collect();
++            let q: Vec<f32> = (0..d)
++                .map(|i| ((i as f32) * 0.07 - 0.5).cos() * 0.6)
++                .collect();
+             let mut qy = q.clone();
+             ref_fwht_unnorm(&mut qy);
+             let q_signs: Vec<i32> = (0..d)
+diff --git a/src/turboquant.rs b/src/turboquant.rs
+index 6392a44..b48d142 100644
+--- a/src/turboquant.rs
++++ b/src/turboquant.rs
+@@ -1538,7 +1551,10 @@ mod tests {
+             assert_eq!(packed.len(), pack_bytes + qjl_bytes + REF_RMS_SCALE_BYTES);
+             let (dec, got_rms_v) = ref_qjl_unpack(&packed, d, bits).unwrap();
+             assert_eq!(dec.idx, enc.idx, "idx survives pack roundtrip");
+-            assert_eq!(dec.qjl_sign, enc.qjl_sign, "qjl bits survive pack roundtrip");
++            assert_eq!(
++                dec.qjl_sign, enc.qjl_sign,
++                "qjl bits survive pack roundtrip"
++            );
+             assert!((dec.rms - enc.rms).abs() < 1e-6);
+             assert!((got_rms_v - rms_v).abs() < 1e-6);
+         }

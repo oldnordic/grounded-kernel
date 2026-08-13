@@ -1,0 +1,348 @@
+diff --git a/M2_9_SPEC.md b/M2_9_SPEC.md
+new file mode 100644
+index 0000000..2d9d58d
+--- /dev/null
++++ b/M2_9_SPEC.md
+@@ -0,0 +1,100 @@
++# M2.9 Spec — Harm Decomposition (Pre-Registered)
++
++Date: 2026-08-13. Status: PRE-REGISTERED — commit-before-run. Trigger: M2.8
++fixed-placebo verdict (M2P8_NOTES.md §2, memory 781580): the training loop's
++write-back machinery harms the walker by ~0.012 vs A0 **regardless of reward
++content** (fixed SHUFFLE 0.084337 ≈ broken SHUFFLE 0.087015, both << A0
++0.0963855). Spec §4 of M2.8 commands: placebo fails → stop, instrument audit
++before interpretation. This milestone IS that audit. Nothing in prior specs
++is altered.
++
++## 0. Channel inventory (code-verified 2026-08-13, training.rs)
++
++The training driver writes back through exactly three channels:
++
++1. **Edge-weight plasticity** — inside `walker.step`, always on, all arms
++   including A0.
++2. **Grafting** — case-(c): `graft_edge(current, actual)` + N=3 observation
++   admission (training.rs:1060+). Unconditional today: every arm grafts
++   (~35k grafts, ~20k prunes per 5-epoch run).
++3. **Feature/tensor write-backs** — cases (a)/(b): contrastive /
++   local_als updates, gated by `arm.embedding_learning`
++   (training.rs:994,1033). A0 has none; every learning arm has them.
++
++Known reads: A0 (1+2) = 0.0963855 ≈ no-training static level.
++SHUFFLE-FIXED (2+3, noise) = 0.084337. The factorial gap: channel 3 alone,
++and channel 3 with real signal minus channel 2.
++
++## 1. Thesis
++
++If the ~0.012 harm decomposes cleanly, exactly one channel carries it, and
++the fix targets that channel instead of the reward math. The candidates are
++feature write-backs (ALS + L2-norm folding into shadow/quantized copies) and
++graft churn (insert/tombstone/budget-eviction dynamics reshaping the walker's
++edge set under it). Edge plasticity is exonerated by A0 ≈ static.
++
++## 2. Arms (fixed, no sweeps)
++
++Same protocol as M2.8: WikiText, seed 1234, 5 epochs, eval deterministic /
++recent-window 0 / history-depth 4, in-run ablation per arm.
++
++- **A0-HEAD** — retrain A0 at HEAD (channels 1+2). Re-baseline + sanity:
++  grafting dynamics changed since the committed A0 graph (M-PERF P4
++  eviction tie-break), so the decomposition needs a same-HEAD control.
++- **P-FEAT** (new) — placebo SHUFFLE with `grafting=false` (channels 1+3,
++  noise reward). Isolates feature write-back harm from graft churn.
++- **A1CE-NOG** (new) — real contrastive A1CE with `grafting=false`
++  (channels 1+3, real reward). The decisive arm for the roadmap: if real
++  signal helps once grafting is off, the channel was the villain, not the
++  reward.
++- Reference (already run, no re-run): SHUFFLE-FIXED = 0.084337 (channels
++  1+2+3, noise).
++
++New mechanism: one `ArmConfig` field, `grafting: bool` (default true, all
++existing arms unchanged). When false, case-(c) events are still counted but
++neither `graft_edge` nor the N=3 observation admission fires; teacher
++forcing (prefill) is unaffected.
++
++## 3. Bars (falsifiable)
++
++- **B1 (sanity)**: A0-HEAD within 0.002 of 0.0963855 (the HEAD-rebaselined
++  A0 eval). Failure → the driver changed A0 itself; stop, bisect before
++  any further read.
++- **B2 (feature channel)**: P-FEAT ≤ A0-HEAD − 0.004 → feature write-backs
++  harm even with grafting off. P-FEAT within 0.002 of A0-HEAD → feature
++  noise alone is harmless; the harm is grafting or interaction.
++- **B3 (roadmap)**: A1CE-NOG > A0-HEAD + 0.004 → real signal HELPS with
++  grafting off; graft churn is the harm. A1CE-NOG within 0.002 of
++  SHUFFLE-FIXED (0.084337) → the feature channel harms identically under
++  real and noise reward; the reward content is irrelevant, the write-back
++  is pure damage.
++
++PASS = B1 holds and at least one of B2/B3 resolves a direction. FAIL /
++INCONCLUSIVE. No "promising".
++
++## 4. Failure pivots (pre-registered)
++
++- B2 harm + B3 harm (feature channel guilty both ways) → next milestone
++  dissects the write-back itself: ALS diagonal update vs L2-norm folding
++  vs shadow→quantized copy. Path B (route (p−y) through ∂S/∂f) becomes the
++  leading repair candidate.
++- B2 clean + B3 helps (grafting guilty) → next milestone audits graft
++  dynamics: budget eviction, tombstone reuse, weight re-init at 0.1,
++  TTL reachability. Flood-assisted admission (former M2.9 candidate)
++  is reframed as a graft-policy question.
++- Both clean and A1CE-NOG ≈ A0-HEAD (no harm, no help) → the harm is
++  interaction-only; report raw, do not tune.
++- B1 fails → driver bisect (git log ef11444..HEAD on src/training.rs,
++  src/walker.rs) before any interpretation.
++
++## 5. Deliverables
++
++- `grafting` flag + arm registrations + train_standalone wiring.
++- Tests: grafting=false yields zero grafts and zero dynamic-edge growth
++  while case_c counts still increment; arm registry flags correct;
++  determinism (same seed → identical report).
++- data/m2p9_arm_*.json, data/m2p9_eval_*.json, M2P9_NOTES.md.
++- Gates: cargo fmt --check, cargo test --lib, no banned patterns.
++  serve.rs untouched. Substrate stays bigram WikiText for comparability
++  with the M2.8 numbers; the BPE switch (781525) applies to the first
++  post-decomposition milestone.
+diff --git a/src/bin/train_standalone.rs b/src/bin/train_standalone.rs
+index 33177d9..9116179 100644
+--- a/src/bin/train_standalone.rs
++++ b/src/bin/train_standalone.rs
+@@ -205,7 +205,7 @@ fn run() -> Result<()> {
+         .find(|a| a.name == args.arm)
+         .with_context(|| {
+             format!(
+-                "unknown arm '{}' (expected A0|A1|A2|A1CE|A1CEP|A1CE-R4|A1CE-V|A1CE-RV|A1CE-SHUFFLE|A1CEPT)",
++                "unknown arm '{}' (expected A0|A1|A2|A1CE|A1CEP|A1CE-R4|A1CE-V|A1CE-RV|A1CE-SHUFFLE|A1CEPT|P-FEAT|A1CE-NOG)",
+                 args.arm
+             )
+         })?;
+@@ -242,6 +242,9 @@ fn run() -> Result<()> {
+     let config = walker_config();
+     let policy = RoutingPolicy {
+         deterministic: true,
++        // M2.9 (M2_9_SPEC.md §2): decomposition arms disable the walker's
++        // step-time grafting as well as the driver case-(c) path.
++        enable_step_grafting: arm.grafting,
+         ..RoutingPolicy::default()
+     };
+ 
+@@ -354,6 +357,7 @@ fn run() -> Result<()> {
+         "v_mix": arm.v_mix,
+         "placebo_shuffle": arm.placebo_shuffle,
+         "typed_v_mix": arm.typed_v_mix,
++        "grafting": arm.grafting,
+         "rank_mixing": outcome.final_effective_rank.map(|r| {
+             serde_json::json!({
+                 "final_effective_rank": r,
+diff --git a/src/training.rs b/src/training.rs
+index 087168e..d9372f2 100644
+--- a/src/training.rs
++++ b/src/training.rs
+@@ -106,6 +106,11 @@ pub struct ArmConfig {
+     /// M2.8-exploration typed-edge conditioning (arm A1CEPT, no gates):
+     /// V-mix β routed by edge provenance (static bigram vs grafted/novel).
+     pub typed_v_mix: bool,
++    /// M2.9 harm decomposition (M2_9_SPEC.md §2): when false, case-(c) events
++    /// are still counted but neither graft_edge nor the N=3 observation
++    /// admission fires; teacher forcing (prefill) is unaffected. All arms
++    /// predating M2.9 set true (previous behavior).
++    pub grafting: bool,
+ }
+ 
+ /// The fixed ablation arms: A0 edge-only, A1 full, A2 lr_b = 0, the M2.6
+@@ -123,6 +128,7 @@ pub fn ablation_arms() -> [ArmConfig; 5] {
+             v_mix: false,
+             placebo_shuffle: false,
+             typed_v_mix: false,
++            grafting: true,
+         },
+         ArmConfig {
+             name: "A1",
+@@ -134,6 +140,7 @@ pub fn ablation_arms() -> [ArmConfig; 5] {
+             v_mix: false,
+             placebo_shuffle: false,
+             typed_v_mix: false,
++            grafting: true,
+         },
+         ArmConfig {
+             name: "A2",
+@@ -145,6 +152,7 @@ pub fn ablation_arms() -> [ArmConfig; 5] {
+             v_mix: false,
+             placebo_shuffle: false,
+             typed_v_mix: false,
++            grafting: true,
+         },
+         ArmConfig {
+             name: "A1CE",
+@@ -156,6 +164,7 @@ pub fn ablation_arms() -> [ArmConfig; 5] {
+             v_mix: false,
+             placebo_shuffle: false,
+             typed_v_mix: false,
++            grafting: true,
+         },
+         ArmConfig {
+             name: "A1CEP",
+@@ -167,6 +176,7 @@ pub fn ablation_arms() -> [ArmConfig; 5] {
+             v_mix: false,
+             placebo_shuffle: false,
+             typed_v_mix: false,
++            grafting: true,
+         },
+     ]
+ }
+@@ -186,6 +196,7 @@ pub fn m2p8_arms() -> [ArmConfig; 4] {
+         v_mix: false,
+         placebo_shuffle: false,
+         typed_v_mix: false,
++        grafting: true,
+     };
+     [
+         ArmConfig {
+@@ -229,14 +240,49 @@ pub fn exploration_arms() -> [ArmConfig; 1] {
+         v_mix: true,
+         placebo_shuffle: false,
+         typed_v_mix: true,
++        grafting: true,
+     }]
+ }
+ 
++/// M2.9 harm-decomposition arms (M2_9_SPEC.md §2, pre-registered): isolate
++/// the feature write-back channel from graft churn. Both run with the
++/// walker's step-time grafting disabled via RoutingPolicy (wired in
++/// train_standalone) and driver case-(c) grafting disabled via this flag.
++/// A0-HEAD is the existing A0 arm re-run — no new config needed.
++pub fn m2p9_arms() -> [ArmConfig; 2] {
++    let base = ArmConfig {
++        name: "",
++        embedding_learning: true,
++        lr_b: 0.0,
++        contrastive: true,
++        projections: false,
++        context_rank: 1,
++        v_mix: false,
++        placebo_shuffle: false,
++        typed_v_mix: false,
++        grafting: true,
++    };
++    [
++        ArmConfig {
++            name: "P-FEAT",
++            placebo_shuffle: true,
++            grafting: false,
++            ..base
++        },
++        ArmConfig {
++            name: "A1CE-NOG",
++            grafting: false,
++            ..base
++        },
++    ]
++}
++
+ /// All arms known to the training driver, committed and exploration.
+ pub fn all_arms() -> Vec<ArmConfig> {
+     let mut arms = ablation_arms().to_vec();
+     arms.extend(m2p8_arms());
+     arms.extend(exploration_arms());
++    arms.extend(m2p9_arms());
+     arms
+ }
+ 
+@@ -953,6 +999,10 @@ pub fn train(
+             walker_policy.context_rank = arm.context_rank;
+             walker_policy.v_mix_beta = arm.v_mix.then_some(V_MIX_BETA);
+             walker_policy.v_mix_grafted_beta = arm.typed_v_mix.then_some(V_MIX_GRAFTED_BETA);
++            // M2.9 (M2_9_SPEC.md §2): decomposition arms also disable the
++            // walker's step-time grafting; enforced here so the guarantee
++            // does not depend on the caller's policy wiring.
++            walker_policy.enable_step_grafting = arm.grafting;
+             let mut walker = match &mut shared_tensors {
+                 Some(shared) => {
+                     // M-PERF P1: patch the canonical cache for any embedding
+@@ -1058,22 +1108,32 @@ pub fn train(
+                     walker.prefill(&working, &node_index, &[actual]);
+                 } else {
+                     case_c += 1;
+-                    if ttl_reachable(
+-                        base_graph,
+-                        &node_index,
+-                        &walker.dynamic_edges,
+-                        current,
+-                        actual,
+-                        config.routing_ttl,
+-                    ) {
+-                        walker.graft_edge(current, actual, config.grafting_initial_weight);
+-                    } else if seen_this_paragraph.insert((current, actual)) {
+-                        let count = observations.entry((current, actual)).or_insert(0);
+-                        *count += 1;
+-                        if *count >= N3_ADMISSION
+-                            && walker.graft_edge(current, actual, config.grafting_initial_weight)
+-                        {
+-                            n3_admissions += 1;
++                    // M2.9 harm decomposition (M2_9_SPEC.md §2): arms with
++                    // grafting=false count case-(c) events but perform no
++                    // grafting and no N=3 observation admission; teacher
++                    // forcing (prefill) still runs.
++                    if arm.grafting {
++                        if ttl_reachable(
++                            base_graph,
++                            &node_index,
++                            &walker.dynamic_edges,
++                            current,
++                            actual,
++                            config.routing_ttl,
++                        ) {
++                            walker.graft_edge(current, actual, config.grafting_initial_weight);
++                        } else if seen_this_paragraph.insert((current, actual)) {
++                            let count = observations.entry((current, actual)).or_insert(0);
++                            *count += 1;
++                            if *count >= N3_ADMISSION
++                                && walker.graft_edge(
++                                    current,
++                                    actual,
++                                    config.grafting_initial_weight,
++                                )
++                            {
++                                n3_admissions += 1;
++                            }
+                         }
+                     }
+                     walker.prefill(&working, &node_index, &[actual]);
+diff --git a/src/walker.rs b/src/walker.rs
+index 7b1ddbf..0ea0349 100644
+--- a/src/walker.rs
++++ b/src/walker.rs
+@@ -136,6 +136,12 @@ pub struct RoutingPolicy {
+     /// `v_mix_beta` for static (base bigram) successors, this value for
+     /// grafted or KNN-novel jumps. Requires `v_mix_beta`; ignored otherwise.
+     pub v_mix_grafted_beta: Option<f32>,
++    /// M2.9 harm decomposition (M2_9_SPEC.md §2): when false, the walker's
++    /// own step-time dynamic grafting (the `!is_static_successor` site) is
++    /// disabled. Edge plasticity (`apply_graft_plasticity`, gated by the
++    /// config's `enable_dynamic_grafting`) is unaffected. Default true —
++    /// production serve.rs behavior is unchanged.
++    pub enable_step_grafting: bool,
+ }
+ 
+ impl Default for RoutingPolicy {
+@@ -149,6 +155,7 @@ impl Default for RoutingPolicy {
+             context_rank: 1,
+             v_mix_beta: None,
+             v_mix_grafted_beta: None,
++            enable_step_grafting: true,
+         }
+     }
+ }
+@@ -1062,7 +1069,10 @@ impl NdWalker {
+             .unwrap_or(0.0);
+ 
+         let is_static_successor = current_node.successors.iter().any(|e| e.dst == next_id);
+-        if !is_static_successor && self.config.enable_dynamic_grafting {
++        if !is_static_successor
++            && self.config.enable_dynamic_grafting
++            && self.policy.enable_step_grafting
++        {
+             if let Some(&candidate_idx) = node_index.get(&next_id) {
+                 let sim = {
+                     let candidate_coords =

@@ -1,0 +1,609 @@
+diff --git a/M0_NOTES.md b/M0_NOTES.md
+index 3a54c44..6283317 100644
+--- a/M0_NOTES.md
++++ b/M0_NOTES.md
+@@ -138,3 +138,27 @@ outside), so they are reported as per-repeat values + mean.
+   `history_depth > 0`.
+ - A walker reset/seek API (or a scoring-only `score_next` that does not
+   mutate state) would give clean teacher forcing without detour carryover.
++
++## Addendum (2026-08-06, post-M0 walker fixes — supersedes arm (a) numbers above)
++
++- **Arm (a) 0.0641 was artifact-inflated.** `softmax_sample` subtracted
++  normalized probabilities from an unnormalized-mass draw, collapsing
++  selection onto `candidates[0]` whenever sum_exp > 1. Fixed in `walker.rs`;
++  honest production sampling number is **0.0504**.
++- Ablation corrected the M0 diagnosis: `ternary_threshold` 0.15 vs 0.0 is
++  noise (the sequential loop iterates raw successors; threshold only shapes
++  `next_pos`). The real levers were sampling→argmax (0.063→0.085) and the
++  recent-window hard exclusion (window 0: 0.085→0.130).
++- Post-fix deterministic best (`--deterministic --recent-window 0`):
++  **walker 0.1787 vs bigram-argmax 0.1854 = 0.96×** (ablation 0.1777).
++  G1 bar 0.2225 remains unmet by design — random features are distance noise;
++  closing 1.2× requires M2 learned embeddings.
++- `history_depth 4` now runs (beam-capped `build_node_tensors`, K=64): 0.087 —
++  tensor channel is noise with random features, as predicted pre-M2.
++- `build_bigram_graph` now cleans its output dir before saving:
++  `save_graph4d` replaces `nodes.dat` but APPENDS to `edges.csr`, so re-saving
++  into an existing dir silently duplicated every edge (found at 4×).
++- The "library changes needed" list above is now DONE: seeded `StdRng`,
++  beam-capped `build_node_tensors` with id→node map, deterministic argmax
++  mode — all in `walker.rs` behind `RoutingPolicy`/setters, production
++  defaults unchanged.
+diff --git a/src/bin/build_bigram_graph.rs b/src/bin/build_bigram_graph.rs
+index 7b048bf..c6eb386 100644
+--- a/src/bin/build_bigram_graph.rs
++++ b/src/bin/build_bigram_graph.rs
+@@ -150,6 +150,12 @@ fn main() -> Result<()> {
+     }
+ 
+     let out_dir = Path::new(&args.out_dir);
++    // save_graph4d replaces nodes.dat but APPENDS to edges.csr; re-saving into
++    // an existing dir silently duplicates every edge. Clean the dir first.
++    if out_dir.exists() {
++        std::fs::remove_dir_all(out_dir)
++            .with_context(|| format!("Failed to clean {}", args.out_dir))?;
++    }
+     std::fs::create_dir_all(out_dir)
+         .with_context(|| format!("Failed to create {}", args.out_dir))?;
+     save_graph4d(&nodes, out_dir).context("save_graph4d failed")?;
+diff --git a/src/bin/eval_standalone.rs b/src/bin/eval_standalone.rs
+index 38338dd..9e9db80 100644
+--- a/src/bin/eval_standalone.rs
++++ b/src/bin/eval_standalone.rs
+@@ -25,7 +25,7 @@
+ 
+ use anyhow::{Context, Result};
+ use clap::Parser;
+-use memoria::{load_graph4d, FastMap, GraphNode4D, NdWalker, NdWalkerConfig};
++use memoria::{load_graph4d, FastMap, GraphNode4D, NdWalker, NdWalkerConfig, RoutingPolicy};
+ use std::collections::BTreeMap;
+ use std::path::Path;
+ 
+@@ -61,6 +61,35 @@ struct Args {
+     #[arg(long, default_value_t = 1.0)]
+     temperature: f32,
+ 
++    /// Ternary weight threshold for the walker arms (production default: 0.15)
++    #[arg(long, default_value_t = 0.15)]
++    ternary_threshold: f32,
++
++    /// Repetition penalty for the walker arms (production default: 0.9)
++    #[arg(long, default_value_t = 0.9)]
++    repetition_penalty: f32,
++
++    /// Recent-token exclusion window for the walker arms (production default: 20)
++    #[arg(long, default_value_t = 20)]
++    recent_window: usize,
++
++    /// Walker history depth (0 = M0 deviation; 4 = production)
++    #[arg(long, default_value_t = 0)]
++    history_depth: usize,
++
++    /// Adaptive ternary threshold (RoutingPolicy::adaptive_ternary_threshold)
++    #[arg(long, default_value_t = false)]
++    adaptive_threshold: bool,
++
++    /// Deterministic argmax stepping instead of softmax sampling
++    /// (RoutingPolicy::deterministic)
++    #[arg(long, default_value_t = false)]
++    deterministic: bool,
++
++    /// Seed the walker RNG (NdWalker::set_seed) for reproducible sampling
++    #[arg(long)]
++    seed: Option<u64>,
++
+     /// Repetitions of the stochastic walker arms
+     #[arg(long, default_value_t = 5)]
+     repeats: usize,
+@@ -138,21 +167,27 @@ fn build_edge_weights(graph: &[GraphNode4D]) -> FastMap<(u32, u32), f32> {
+ 
+ /// Walker configuration mirrored from the serve.rs generation path, with the
+ /// history_depth deviation documented in the module docstring.
+-fn walker_config(temperature: f32) -> NdWalkerConfig {
++fn walker_config(
++    temperature: f32,
++    ternary_threshold: f32,
++    repetition_penalty: f32,
++    recent_window: usize,
++    history_depth: usize,
++) -> NdWalkerConfig {
+     NdWalkerConfig {
+         knn: 20,
+         temperature,
+-        repetition_penalty: 0.9,
+-        recent_window: 20,
++        repetition_penalty,
++        recent_window,
+         max_steps: 200,
+         context_window: 16,
+         context_weight: 0.2,
+-        ternary_threshold: 0.15,
++        ternary_threshold,
+         feature_dim: 32,
+         transition_mode: Default::default(),
+         safe_tube_threshold: 0.3,
+         blending_bandwidth: 1.0,
+-        history_depth: 0,
++        history_depth,
+         max_rank: 8,
+         enable_dynamic_grafting: false,
+         grafting_threshold: 0.70,
+@@ -175,12 +210,17 @@ fn eval_walker(
+     edge_weights: &FastMap<(u32, u32), f32>,
+     seqs: &[Vec<u32>],
+     config: &NdWalkerConfig,
++    policy: RoutingPolicy,
++    seed: Option<u64>,
+ ) -> (usize, usize) {
+     let mut correct = 0usize;
+     let mut total = 0usize;
+     for seq in seqs {
+         let start = &graph[node_index[&seq[0]]];
+-        let mut walker = NdWalker::new(start, *config, graph);
++        let mut walker = NdWalker::new_with_policy(start, *config, graph, policy);
++        if let Some(seed) = seed {
++            walker.set_seed(seed);
++        }
+         for window in seq.windows(2) {
+             let actual = window[1];
+             let predicted = walker.step(graph, node_index, edge_weights, None);
+@@ -243,7 +283,18 @@ fn main() -> Result<()> {
+     let edge_weights = build_edge_weights(&graph);
+     let edge_total: usize = graph.iter().map(|n| n.successors.len()).sum();
+ 
+-    let config = walker_config(args.temperature);
++    let config = walker_config(
++        args.temperature,
++        args.ternary_threshold,
++        args.repetition_penalty,
++        args.recent_window,
++        args.history_depth,
++    );
++    let policy = RoutingPolicy {
++        adaptive_ternary_threshold: args.adaptive_threshold,
++        deterministic: args.deterministic,
++        ..RoutingPolicy::default()
++    };
+ 
+     // Arm (b): deterministic bigram argmax.
+     let (bigram_correct, bigram_total, bigram_no_successor) = eval_bigram_argmax(&graph, &seqs);
+@@ -251,7 +302,15 @@ fn main() -> Result<()> {
+     // Arm (a): walker-default, stochastic -> repeated.
+     let mut walker_repeats = Vec::with_capacity(args.repeats);
+     for _ in 0..args.repeats {
+-        let (c, t) = eval_walker(&graph, &node_index, &edge_weights, &seqs, &config);
++        let (c, t) = eval_walker(
++            &graph,
++            &node_index,
++            &edge_weights,
++            &seqs,
++            &config,
++            policy,
++            args.seed,
++        );
+         walker_repeats.push(c as f64 / t as f64);
+     }
+ 
+@@ -263,7 +322,15 @@ fn main() -> Result<()> {
+     }
+     let mut ablation_repeats = Vec::with_capacity(args.repeats);
+     for _ in 0..args.repeats {
+-        let (c, t) = eval_walker(&ablated, &node_index, &edge_weights, &seqs, &config);
++        let (c, t) = eval_walker(
++            &ablated,
++            &node_index,
++            &edge_weights,
++            &seqs,
++            &config,
++            policy,
++            args.seed,
++        );
+         ablation_repeats.push(c as f64 / t as f64);
+     }
+ 
+@@ -280,8 +347,14 @@ fn main() -> Result<()> {
+         "held_out_predictions": total_predictions,
+         "walker_config": {
+             "temperature": args.temperature,
++            "ternary_threshold": args.ternary_threshold,
++            "repetition_penalty": args.repetition_penalty,
++            "recent_window": args.recent_window,
++            "history_depth": args.history_depth,
++            "adaptive_threshold": args.adaptive_threshold,
++            "deterministic": args.deterministic,
++            "seed": args.seed,
+             "repeats": args.repeats,
+-            "history_depth": 0,
+             "history_depth_deviation": "production uses 4; see module docstring / M0_NOTES.md",
+             "teacher_forcing": true,
+         },
+diff --git a/src/walker.rs b/src/walker.rs
+index 93308f7..0eeebca 100644
+--- a/src/walker.rs
++++ b/src/walker.rs
+@@ -27,6 +27,7 @@ use crate::graph::{
+ use crate::quiescence::{QuiescenceReport, QuiescenceWindow};
+ use crate::tensor_network::{CpTensorNode, FactorVector, PortId};
+ use glam::FloatExt;
++use rand::{rngs::StdRng, RngExt, SeedableRng};
+ use std::collections::{HashMap, VecDeque};
+ use std::sync::Arc;
+ 
+@@ -87,12 +88,30 @@ pub struct RoutingPolicy {
+     /// Overflow evicts the lowest-weight grafted edges first; the harvested
+     /// skeleton is never touched.
+     pub dynamic_edge_budget: usize,
++    /// Adaptive ternary threshold (M1/G1). When true, the per-node effective
++    /// threshold is `ternary_threshold * max|successor weight|` (capped at the
++    /// absolute value), so hub nodes whose entire successor distribution sits
++    /// below the absolute threshold still pass their top successors into the
++    /// ternary accumulation instead of quantizing everything to zero.
++    pub adaptive_ternary_threshold: bool,
++    /// Deterministic stepping (M1/G1): pick the highest-scoring candidate
++    /// (ties broken by lowest node id) instead of softmax sampling. Intended
++    /// for evaluation and replay; production generation keeps sampling.
++    pub deterministic: bool,
++    /// Cap on predecessor paths kept per node in `build_node_tensors`
++    /// (pre-registered design decision: top-K by path-weight product, K=64).
++    /// Uncapped depth-4 enumeration explodes combinatorially on hub graphs
++    /// (a node with ~300 distinct predecessors yields ~10^9 paths).
++    pub tensor_path_cap: usize,
+ }
+ 
+ impl Default for RoutingPolicy {
+     fn default() -> Self {
+         Self {
+             dynamic_edge_budget: 10_000,
++            adaptive_ternary_threshold: false,
++            deterministic: false,
++            tensor_path_cap: 64,
+         }
+     }
+ }
+@@ -136,6 +155,9 @@ pub struct NdWalker {
+     /// Sliding-window quiescence detector over per-step plasticity deltas and
+     /// graft/prune events (spec D3).
+     quiescence: QuiescenceWindow,
++    /// Seeded RNG for softmax sampling (G1/G3 replay determinism). `None`
++    /// keeps the production behavior: nondeterministic `rand::random` draws.
++    rng: Option<StdRng>,
+ }
+ 
+ impl NdWalker {
+@@ -143,6 +165,18 @@ impl NdWalker {
+     ///
+     /// `graph` is required to build the TurboQuant/TurboVec coord cache once at construction.
+     pub fn new(start: &GraphNode4D, config: NdWalkerConfig, graph: &[GraphNode4D]) -> Self {
++        Self::new_with_policy(start, config, graph, RoutingPolicy::default())
++    }
++
++    /// Create a new NdWalker with an explicit routing policy. The policy must
++    /// be known at construction time because `tensor_path_cap` shapes the
++    /// eagerly-built node tensors.
++    pub fn new_with_policy(
++        start: &GraphNode4D,
++        config: NdWalkerConfig,
++        graph: &[GraphNode4D],
++        policy: RoutingPolicy,
++    ) -> Self {
+         let dim = config.feature_dim;
+         // TurboVec: flat row-major matrix [n_nodes × dim]. Single allocation vs n_nodes allocs.
+         let mut coord_cache = Vec::with_capacity(graph.len() * dim);
+@@ -182,17 +216,30 @@ impl NdWalker {
+                 }
+                 CpTensorNode::new("ctx", ports)
+             },
+-            node_tensors: build_node_tensors(graph, config.history_depth, dim),
++            node_tensors: build_node_tensors(
++                graph,
++                config.history_depth,
++                dim,
++                policy.tensor_path_cap,
++            ),
+             dynamic_edges: FastMap::default(),
+             articulation_hubs: articulation_points_4d(graph, &TraversalContext4D::default())
+                 .into_iter()
+                 .collect(),
+             graft_log: None,
+-            policy: RoutingPolicy::default(),
++            policy,
+             quiescence: QuiescenceWindow::default(),
++            rng: None,
+         }
+     }
+ 
++    /// Seed the softmax-sampling RNG. Two walkers stepped with the same seed
++    /// over the same graph produce identical trajectories (G3 replay). When
++    /// never called, sampling stays nondeterministic (production default).
++    pub fn set_seed(&mut self, seed: u64) {
++        self.rng = Some(StdRng::seed_from_u64(seed));
++    }
++
+     /// Attach a durable graft log. Subsequent grafts are appended to its WAL and
+     /// plasticity reinforcement/pruning updates its metrics.
+     pub fn attach_graft_log(&mut self, log: Arc<GraftLog>) {
+@@ -414,6 +461,22 @@ impl NdWalker {
+         recent_set.insert(self.current_node);
+ 
+         // Precompute next_pos for both sequential and KNN evaluation
++        let ternary_threshold = if self.policy.adaptive_ternary_threshold {
++            let max_abs_weight = current_node
++                .successors
++                .iter()
++                .chain(
++                    self.dynamic_edges
++                        .get(&self.current_node)
++                        .into_iter()
++                        .flatten(),
++                )
++                .map(|e| e.weight.abs())
++                .fold(0.0f32, f32::max);
++            effective_ternary_threshold(self.config.ternary_threshold, max_abs_weight)
++        } else {
++            self.config.ternary_threshold
++        };
+         let successors: Vec<(u32, i32)> = current_node
+             .successors
+             .iter()
+@@ -424,7 +487,7 @@ impl NdWalker {
+                     .flatten(),
+             )
+             .filter_map(|edge| {
+-                let ternary = ternary_weight(edge.weight, self.config.ternary_threshold);
++                let ternary = ternary_weight(edge.weight, ternary_threshold);
+                 if ternary != 0 {
+                     Some((edge.dst, ternary))
+                 } else {
+@@ -531,7 +594,7 @@ impl NdWalker {
+                 // Keep only candidates with score > 0.0 to filter out mismatched context paths
+                 sequential_candidates.retain(|&(_, s)| s > 0.0);
+ 
+-                let selected = softmax_sample(&sequential_candidates, self.config.temperature);
++                let selected = self.select_candidate(&sequential_candidates);
+                 self.last_score = sequential_candidates
+                     .iter()
+                     .find(|(id, _)| *id == selected)
+@@ -603,7 +666,7 @@ impl NdWalker {
+             }
+ 
+             if !candidates.is_empty() {
+-                let selected = softmax_sample(&candidates, self.config.temperature);
++                let selected = self.select_candidate(&candidates);
+ 
+                 // D1: routing-flood grafts persist via the graft log exactly like
+                 // the KNN path. The winner passed admission-time loop prevention.
+@@ -669,7 +732,7 @@ impl NdWalker {
+         let next_id = if scored_knn.is_empty() {
+             self.current_node
+         } else {
+-            softmax_sample(&scored_knn, self.config.temperature)
++            self.select_candidate(&scored_knn)
+         };
+ 
+         self.last_score = scored_knn
+@@ -785,6 +848,28 @@ impl NdWalker {
+             .collect()
+     }
+ 
++    /// Pick the next node from a scored candidate list. Deterministic policy
++    /// argmaxes (ties broken by lowest node id); otherwise softmax-samples at
++    /// the configured temperature, drawing from the seeded RNG when set.
++    fn select_candidate(&mut self, candidates: &[(u32, f32)]) -> u32 {
++        if self.policy.deterministic {
++            return candidates
++                .iter()
++                .max_by(|a, b| {
++                    a.1.partial_cmp(&b.1)
++                        .unwrap_or(std::cmp::Ordering::Equal)
++                        .then_with(|| b.0.cmp(&a.0))
++                })
++                .map(|&(id, _)| id)
++                .unwrap_or(0);
++        }
++        let uniform = match self.rng.as_mut() {
++            Some(rng) => rng.random::<f32>(),
++            None => rand::random::<f32>(),
++        };
++        softmax_sample(candidates, self.config.temperature, uniform)
++    }
++
+     /// Score a candidate node for the next step.
+     fn score_candidate(
+         &self,
+@@ -1050,6 +1135,16 @@ fn extract_alpha(node: &GraphNode4D) -> f32 {
+     1.0 / (visits.sqrt() + 1e-6)
+ }
+ 
++/// Effective ternary threshold for a node's successor set in adaptive mode:
++/// scaled by the strongest successor weight (capped at 1.0 so dense
++/// super-threshold graphs keep the absolute threshold). Hub nodes whose whole
++/// distribution sits below the absolute threshold (e.g. every P(next|hub) <
++/// 0.15) still pass their relatively-strongest successors into the ternary
++/// accumulation instead of quantizing the entire set to zero.
++fn effective_ternary_threshold(base: f32, max_abs_weight: f32) -> f32 {
++    base * max_abs_weight.min(1.0)
++}
++
+ /// Convert continuous weight to ternary {-1, 0, +1}.
+ fn ternary_weight(weight: f32, threshold: f32) -> i32 {
+     if weight.abs() < threshold {
+@@ -1122,7 +1217,9 @@ fn nd_distance(a: &[f32], b: &[f32]) -> f32 {
+ ///
+ /// For sequential edges with frequency-based weights, this naturally prefers
+ /// more common continuations while maintaining diversity through temperature.
+-fn softmax_sample(candidates: &[(u32, f32)], temperature: f32) -> u32 {
++/// `uniform` is the [0, 1) sampling draw; callers pass a seeded value for
++/// reproducible trajectories or `rand::random()` for production diversity.
++fn softmax_sample(candidates: &[(u32, f32)], temperature: f32, uniform: f32) -> u32 {
+     if candidates.is_empty() {
+         return 0;
+     }
+@@ -1136,14 +1233,16 @@ fn softmax_sample(candidates: &[(u32, f32)], temperature: f32) -> u32 {
+         .collect();
+ 
+     let sum_exp: f32 = exp_scores.iter().sum();
+-    let probs: Vec<f32> = exp_scores.iter().map(|e| e / sum_exp).collect();
+ 
+-    // Temperature-weighted random sampling
+-    let mut rng_val: f32 = rand::random::<f32>() * sum_exp;
+-    let selected = probs
++    // True categorical draw: subtract the unnormalized masses (which sum to
++    // sum_exp) from a uniform draw scaled by sum_exp. Subtracting normalized
++    // probabilities here instead would collapse the draw onto candidates[0]
++    // whenever sum_exp > 1 (the common case at temperature 1.0).
++    let mut rng_val: f32 = uniform * sum_exp;
++    let selected = exp_scores
+         .iter()
+-        .position(|p| {
+-            rng_val -= p;
++        .position(|e| {
++            rng_val -= e;
+             rng_val <= 0.0
+         })
+         .unwrap_or(0);
+@@ -1152,23 +1251,35 @@ fn softmax_sample(candidates: &[(u32, f32)], temperature: f32) -> u32 {
+ 
+ /// Dynamically builds context-pinned tensor representations for every node in the graph
+ /// by tracing historical predecessor paths up to `history_depth`.
++///
++/// Path enumeration is a beam search: at each depth only the best `path_cap`
++/// partial paths by path-weight product are extended (pre-registered design
++/// decision, K=64 via `RoutingPolicy::tensor_path_cap`). Uncapped enumeration
++/// explodes combinatorially on hub graphs — a node with ~300 distinct
++/// predecessors yields ~300^4 ≈ 10^9 depth-4 paths — so the cap is what makes
++/// `history_depth > 0` runnable on dense graphs. Node lookups go through an
++/// id→node map; the previous `graph.iter().find` per path element was O(N)
++/// per lookup.
+ fn build_node_tensors(
+     graph: &[GraphNode4D],
+     history_depth: usize,
+     feat_dim: usize,
++    path_cap: usize,
+ ) -> HashMap<u32, CpTensorNode> {
+     let mut node_tensors = HashMap::new();
+     if history_depth == 0 {
+         return node_tensors;
+     }
+ 
++    let node_by_id: HashMap<u32, &GraphNode4D> = graph.iter().map(|n| (n.id, n)).collect();
++
+     // Build a map of incoming edges (predecessors) for reverse traversal
+-    let mut predecessors = HashMap::new();
++    let mut predecessors: HashMap<u32, Vec<(u32, f32)>> = HashMap::new();
+     for n in graph {
+         for edge in &n.successors {
+             predecessors
+                 .entry(edge.dst)
+-                .or_insert_with(Vec::new)
++                .or_default()
+                 .push((n.id, edge.weight));
+         }
+     }
+@@ -1182,65 +1293,54 @@ fn build_node_tensors(
+ 
+         let mut tensor_node = CpTensorNode::new(&target_node.id.to_string(), ports);
+ 
+-        // Find all incoming paths of length `history_depth` leading to target_node.id
+-        let mut paths = Vec::new();
+-        let mut current_path = Vec::new();
+-
+-        fn find_paths(
+-            curr_id: u32,
+-            depth: usize,
+-            target_depth: usize,
+-            weight_accum: f32,
+-            predecessors: &HashMap<u32, Vec<(u32, f32)>>,
+-            current_path: &mut Vec<u32>,
+-            paths: &mut Vec<(f32, Vec<u32>)>,
+-        ) {
+-            if depth == target_depth {
+-                paths.push((weight_accum, current_path.clone()));
+-                return;
+-            }
+-
+-            if let Some(preds) = predecessors.get(&curr_id) {
+-                for &(pred_id, weight) in preds {
+-                    current_path.push(pred_id);
+-                    find_paths(
+-                        pred_id,
+-                        depth + 1,
+-                        target_depth,
+-                        weight_accum * weight,
+-                        predecessors,
+-                        current_path,
+-                        paths,
+-                    );
+-                    current_path.pop();
+-                }
+-            } else {
+-                // Pad early termination paths with 0
+-                let mut padded_path = current_path.clone();
+-                while padded_path.len() < target_depth {
+-                    padded_path.push(0);
++        // Beam over partial predecessor paths, extended one depth at a time.
++        // Each entry is (path-weight product, path nodes); path[0] is the
++        // immediate predecessor. Early-terminating paths are padded with
++        // PAD_NODE (u32::MAX); a real node id 0 is still traversed, and its
++        // factor is zeroed below exactly as the original enumeration did.
++        const PAD_NODE: u32 = u32::MAX;
++        let mut frontier: Vec<(f32, Vec<u32>)> = vec![(1.0, Vec::new())];
++        for _ in 0..history_depth {
++            let mut next: Vec<(f32, Vec<u32>)> = Vec::new();
++            for (weight, path) in frontier {
++                let preds = match path.last() {
++                    None => predecessors.get(&target_node.id),
++                    Some(&PAD_NODE) => None,
++                    Some(&curr) => predecessors.get(&curr),
++                };
++                match preds {
++                    Some(preds) => {
++                        for &(pred_id, edge_weight) in preds {
++                            let mut extended = path.clone();
++                            extended.push(pred_id);
++                            next.push((weight * edge_weight, extended));
++                        }
++                    }
++                    None => {
++                        // Pad early-terminating paths with the sentinel.
++                        let mut padded = path;
++                        padded.push(PAD_NODE);
++                        next.push((weight, padded));
++                    }
+                 }
+-                paths.push((weight_accum, padded_path));
+             }
++            if next.len() > path_cap {
++                next.select_nth_unstable_by(path_cap, |a, b| {
++                    b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal)
++                });
++                next.truncate(path_cap);
++            }
++            frontier = next;
+         }
+ 
+-        find_paths(
+-            target_node.id,
+-            0,
+-            history_depth,
+-            1.0,
+-            &predecessors,
+-            &mut current_path,
+-            &mut paths,
+-        );
+-
+-        // Convert each found path into a CP rank component
+-        for (path_weight, path_nodes) in paths {
++        // Convert each kept path into a CP rank component, highest weight first.
++        frontier.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
++        for (path_weight, path_nodes) in frontier {
+             let mut factors = Vec::new();
+             for &node_id in &path_nodes {
+                 let mut f = FactorVector::default();
+-                if node_id != 0 {
+-                    if let Some(node) = graph.iter().find(|n| n.id == node_id) {
++                if node_id != 0 && node_id != PAD_NODE {
++                    if let Some(node) = node_by_id.get(&node_id) {
+                         let features = extract_features_for_node(node, feat_dim);
+                         for (i, &feat) in features.iter().enumerate() {
+                             f.values.insert(i as u32, feat);

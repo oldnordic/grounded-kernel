@@ -1,0 +1,53 @@
+diff --git a/src/compute.rs b/src/compute.rs
+index 4cdf818..1ac81bd 100644
+--- a/src/compute.rs
++++ b/src/compute.rs
+@@ -2832,7 +2832,6 @@ pub fn graph_compute(ctx: &mut GgmlContextState, cgraph: &Cgraph) {
+         }
+     }
+ }
+-
+ // ============================================================================
+ // Helper functions for graph execution
+ // ============================================================================
+diff --git a/src/runner.rs b/src/runner.rs
+index dad4ec6..bbea92e 100644
+--- a/src/runner.rs
++++ b/src/runner.rs
+@@ -3077,7 +3077,11 @@ fn decode_step_pass(
+         // config the tensor keeps its data (refilled in place by the next
+         // pass's writeback) and the sampler borrows it straight from the
+         // DECODE_CTX_CACHE entry stored below — no per-step 608 KiB clone.
+-        let keep_ctx = persistent_ctx_enabled && step_tokens.len() == 1;
++        // P1 fix (t_d4904288): only keep the ctx (and leave the logits mirror
++        // in it) when the graph is n_kv-invariant (flash path); non-flash
++        // graphs must not be cached (see the store site below). Otherwise the
++        // logits mirror is moved out normally.
++        let keep_ctx = persistent_ctx_enabled && step_tokens.len() == 1 && ctx.flash_attn_enabled();
+         let lt = ctx.get_tensor_mut(logits).unwrap();
+         let logits_n_out = lt.ne[1] as usize;
+         let logits_data = if keep_ctx {
+@@ -3095,7 +3099,22 @@ fn decode_step_pass(
+         None
+     };
+ 
+-    if persistent_ctx_enabled && step_tokens.len() == 1 {
++    // P1 CPU-forward-path fix (t_d4904288): persistent decode-ctx reuse
++    // patches only the DIRECT views of cache_k/cache_v (update_cache_view_shapes)
++    // when advancing n_kv. That is sufficient ONLY for the flash-attention
++    // decode path, whose output cone is n_kv-invariant (flash_attn_ext folds
++    // the whole [n_kv,...] reduction into one op). The NON-flash per-head
++    // attention path (CPU-only builds where flash_attn_enabled==false, or
++    // LLAMA_RS_NO_FLASH) builds permute/cont/kq(mul_mat)/soft_max/kqv nodes
++    // whose shapes all depend on n_kv but are TRANSITIVE views (grandchildren)
++    // of the cache reads — update_cache_view_shapes never touches them, so on
++    // reuse they keep the caching step's stale n_kv and every decode step after
++    // the first collapses (dense qwen2.5 + MoE). The GPU-only perf gate never
++    // caught it because GPU decode uses the flash path. Only retain the cache
++    // for reuse when the graph is n_kv-invariant (flash); otherwise fall back
++    // to a fresh rebuild each step (correct, == LLAMA_RS_PERSISTENT_CTX=0).
++    let graph_nkv_invariant = ctx.flash_attn_enabled();
++    if persistent_ctx_enabled && step_tokens.len() == 1 && graph_nkv_invariant {
+         let n_kv_next = n_past + step_tokens.len() as i64;
+         DECODE_CTX_CACHE.with(|c| {
+             *c.borrow_mut() = Some(CachedDecodeCtx {

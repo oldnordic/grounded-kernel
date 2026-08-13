@@ -1,0 +1,86 @@
+diff --git a/src/backend_hip.rs b/src/backend_hip.rs
+index e2bf099..28b0162 100644
+--- a/src/backend_hip.rs
++++ b/src/backend_hip.rs
+@@ -13711,6 +13725,45 @@ mod tests {
+     use crate::ggml_graph::{build_forward_expand, Cgraph, GgmlContextState};
+     use crate::scheduler::Scheduler;
+ 
++    // ====================================================================
++    // graphcache-decouple: device replay stays allowlist-gated in every env
++    // case now that the host-side topology cache is arch-independent.
++
++    /// With the runner's denied verdict published
++    /// (`HIP_GRAPH_ARCH_DEFAULT=false`), graph mode must stay OFF even under
++    /// an explicit `LLAMA_RS_HIP_GRAPH=1` opt-in — before the decouple this
++    /// was enforced indirectly by withholding `GRAPH_CACHE`; now that the
++    /// topology cache is populated for all archs, the verdict itself is the
++    /// single replay gate.  An allowed verdict keeps the B4-S2b env
++    /// semantics byte-for-byte (unset: on, `=1`: on, `=0`: off).
++    #[test]
++    fn hip_graph_mode_denied_verdict_refuses_explicit_opt_in() {
++        // Denied verdict: off in every env configuration.
++        set_hip_graph_arch_default(false);
++        std::env::set_var("LLAMA_RS_HIP_GRAPH", "1");
++        assert!(
++            !hip_graph_mode_active(),
++            "denied verdict must refuse an explicit =1 opt-in"
++        );
++        std::env::remove_var("LLAMA_RS_HIP_GRAPH");
++        assert!(!hip_graph_mode_active());
++        std::env::set_var("LLAMA_RS_HIP_GRAPH", "0");
++        assert!(!hip_graph_mode_active());
++        std::env::remove_var("LLAMA_RS_HIP_GRAPH");
++
++        // Allowed verdict: env semantics unchanged.
++        set_hip_graph_arch_default(true);
++        assert!(
++            hip_graph_mode_active(),
++            "unset env defaults ON when allowed"
++        );
++        std::env::set_var("LLAMA_RS_HIP_GRAPH", "1");
++        assert!(hip_graph_mode_active());
++        std::env::set_var("LLAMA_RS_HIP_GRAPH", "0");
++        assert!(!hip_graph_mode_active(), "=0 remains a full opt-out");
++        std::env::remove_var("LLAMA_RS_HIP_GRAPH");
++    }
++
+     // ====================================================================
+     // GPU-side greedy argmax (t_d26f292c): thread-local result contract +
+     // kernel-vs-host-fold correctness (GPU-gated).
+diff --git a/src/runner.rs b/src/runner.rs
+index 3d7c038..7a6f79b 100644
+--- a/src/runner.rs
++++ b/src/runner.rs
+@@ -3856,6 +3887,31 @@ mod tests {
+         assert!(!super::hip_graph_replay_arch_allowed(LlmArch::Phi3));
+     }
+ 
++    #[cfg(feature = "hip")]
++    #[test]
++    fn graphcache_topology_cached_but_replay_denied_for_qwen35moe() {
++        // graphcache-decouple split semantics (gap #5a,
++        // specs/speed_gap_analysis_2026-07-28.md): the host-side cgraph
++        // TOPOLOGY cache is arch-independent — a hit only skips rebuilding a
++        // bit-identical visit list — while DEVICE replay (hipGraph
++        // capture/launch) stays allowlist-gated.  qwen35moe, the ~2100-node
++        // graph that motivated the decouple, must get topology caching AND
++        // replay denial at the same time.
++        use crate::arch::LlmArch;
++        // Topology-cache eligibility takes no arch input: the steady
++        // decode-step shape (logits needed, single token, weights resident)
++        // is cacheable for every arch, including denied ones.
++        assert!(super::graph_topology_cacheable(true, 1, false));
++        // ... while the same arch is still denied device replay.
++        assert!(!super::hip_graph_replay_arch_allowed(LlmArch::Qwen35moe));
++        // Non-steady step shapes still refuse the cache (prefill,
++        // intermediate micro-batch without logits, weights not yet swapped
++        // in) — the decouple widens the arch dimension only.
++        assert!(!super::graph_topology_cacheable(false, 1, false));
++        assert!(!super::graph_topology_cacheable(true, 2, false));
++        assert!(!super::graph_topology_cacheable(true, 1, true));
++    }
++
+     fn make_test_model(n_layer: i32, n_head: i32, n_embd: i32) -> crate::model::LlamaModel {
+         use crate::arch::LlmArch;
+         use crate::hparams::LlamaHparams;

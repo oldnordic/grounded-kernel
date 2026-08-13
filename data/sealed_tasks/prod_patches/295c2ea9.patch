@@ -1,0 +1,62 @@
+diff --git a/src/ggml_graph.rs b/src/ggml_graph.rs
+index e6ee8d1..7f08d84 100644
+--- a/src/ggml_graph.rs
++++ b/src/ggml_graph.rs
+@@ -419,6 +419,35 @@ impl GgmlContextState {
+         }
+     }
+ 
++    /// Find a tensor by its exact `set_name` name (last match wins, mirrors
++    /// ggml's `ggml_get_tensor` linear scan semantics).
++    pub fn tensor_by_name(&self, name: &str) -> Option<&TensorData> {
++        self.tensors.iter().rev().find(|t| t.name == name)
++    }
++
++    /// Safe f32 view of a computed tensor's data, by name. `None` if the
++    /// tensor doesn't exist or hasn't been materialized (empty `data`) —
++    /// never constructs a slice from an empty/dangling buffer (see the
++    /// `execute_elementwise_binary` UB this same guard pattern fixed in
++    /// `compute.rs`).
++    pub fn tensor_f32_by_name(&self, name: &str) -> Option<&[f32]> {
++        let t = self.tensor_by_name(name)?;
++        if t.data.is_empty() {
++            return None;
++        }
++        let n = t.nelements() as usize;
++        debug_assert_eq!(t.data.len(), n * std::mem::size_of::<f32>());
++        Some(unsafe { std::slice::from_raw_parts(t.data.as_ptr() as *const f32, n) })
++    }
++
++    /// Residual-stream tap for layer `layer_id`, i.e. the tensor named
++    /// `layer_output_{layer_id}` set by the graph builders. `None` if the
++    /// layer index is out of range for this model or the graph wasn't
++    /// computed yet.
++    pub fn layer_output(&self, layer_id: u32) -> Option<&[f32]> {
++        self.tensor_f32_by_name(&format!("layer_output_{layer_id}"))
++    }
++
+     // ========================================================================
+     // Tensor creation
+     // ========================================================================
+diff --git a/src/models/part3.rs b/src/models/part3.rs
+index 0b118e6..bea7221 100644
+--- a/src/models/part3.rs
++++ b/src/models/part3.rs
+@@ -2008,7 +2008,7 @@ pub fn build_gptneox_graph(
+             let ffn_out = build_ffn(ctx, ffn_norm);
+             let cur = ctx.add(ffn_out, current);
+             current = ctx.add(cur, attn_out);
+-        ctx.set_name(current, &format!("layer_output_{}", il));
++            ctx.set_name(current, &format!("layer_output_{}", il));
+         } else {
+             // Sequential residual (gptneox.cpp:173-202): x = x + attn(ln1(x))
+             // first, then x = x + ffn(ln2(x)).
+@@ -2022,7 +2022,7 @@ pub fn build_gptneox_graph(
+             );
+             let ffn_out = build_ffn(ctx, ffn_norm);
+             current = ctx.add(ffn_out, ffn_inp);
+-        ctx.set_name(current, &format!("layer_output_{}", il));
++            ctx.set_name(current, &format!("layer_output_{}", il));
+         }
+     }
+ 

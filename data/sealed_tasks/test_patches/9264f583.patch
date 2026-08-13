@@ -1,0 +1,35 @@
+diff --git a/src/tensor_network.rs b/src/tensor_network.rs
+index 9ad657b..d7131ee 100644
+--- a/src/tensor_network.rs
++++ b/src/tensor_network.rs
+@@ -308,4 +352,30 @@ mod tests {
+         let truncated_val = node.evaluate_at(&[0, 1]);
+         assert!(truncated_val > 0.0 && (truncated_val - 6.0).abs() < 1e-3);
+     }
++
++    #[test]
++    fn test_local_als_update() {
++        let wire_i = PortId(1);
++        let wire_j = PortId(2);
++        let mut node = CpTensorNode::new("T", vec![wire_i, wire_j]);
++
++        let mut f_i = FactorVector::default();
++        f_i.values.insert(0, 1.0);
++        let mut f_j = FactorVector::default();
++        f_j.values.insert(1, 1.0);
++
++        node.add_rank_component(1.0, vec![f_i, f_j]);
++
++        let coords = [0, 1];
++        let initial_val = node.evaluate_at(&coords);
++        assert_eq!(initial_val, 1.0);
++
++        // Update towards 5.0 with learning rate 0.1
++        for _ in 0..20 {
++            node.local_als_update(&coords, 5.0, 0.1);
++        }
++
++        let updated_val = node.evaluate_at(&coords);
++        assert!((updated_val - 5.0).abs() < 0.1, "Expected updated val to be close to 5.0, got {}", updated_val);
++    }
+ }

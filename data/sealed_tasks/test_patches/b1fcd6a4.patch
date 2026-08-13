@@ -1,0 +1,338 @@
+diff --git a/src/prefix_blocks.rs b/src/prefix_blocks.rs
+new file mode 100644
+index 0000000..3a0b9e4
+--- /dev/null
++++ b/src/prefix_blocks.rs
+@@ -0,0 +1,332 @@
++//! Paged-KV S4 (specs/paged-kv-implementation-plan.md §5, G8 — no sharing):
++//! prefix generalization from ONE retained token vector + LCP to per-slot
++//! retained BLOCK CHAINS with full-block reuse granularity.
++//!
++//! vLLM prefix-caching model (design doc, v1 KV cache manager): tokens are
++//! grouped into fixed BLOCK_SIZE(=16) blocks; each block carries a chained
++//! `block_hash` (parent hash + the block's token IDs); **only full blocks are
++//! cached** — a partial tail is never retained for future matching. Reuse for
++//! a new prompt is the longest chain of leading full blocks whose tokens (and
++//! hash chain) match the prompt exactly.
++//!
++//! Correctness argument (same as the landed LCP path, runner.rs
++//! `prefix_reuse_n_past`): the reused KV rows `[0, n_past)` hold the KV of
++//! exactly these tokens at exactly these absolute positions (same weights,
++//! deterministic kernels), so a continuation from the match point is
++//! byte-identical to a cold full recompute. Block granularity only ever
++//! REDUCES `n_past` versus token-granular LCP (rounding down to a block
++//! boundary), which is always safe.
++//!
++//! Cross-tenant sharing (ref_cnt, CoW) is S6 and is explicitly OUT of scope
++//! here; the per-slot API (`slot` argument) is the forward-compatible seam.
++
++use crate::batch::LlamaSeqId;
++use crate::vocab::LlamaToken;
++
++/// Tokens per block. Mirrors `backend_hip::PAGED_BLOCK_SIZE` (= 16, the
++/// vLLM default) — kept as a local const so this module stays
++/// feature-independent (backend_hip is `hip`-gated).
++pub const PREFIX_BLOCK_SIZE: usize = 16;
++
++/// One cached full block: its 16 token IDs plus the vLLM-style chained hash
++/// (parent hash folded with the block's token IDs). The hash is the S6
++/// cross-tenant sharing key; in S4 it also pins chain identity in tests.
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub struct PrefixBlock {
++    pub tokens: [LlamaToken; PREFIX_BLOCK_SIZE],
++    pub hash: u64,
++}
++
++/// Chained block hash: FNV-1a over the parent hash then the token IDs.
++/// (vLLM uses sha256 by default since v0.11 for cross-process safety; a
++/// single-process chain only needs a stable, collision-resistant-enough
++/// fold — matching is ALWAYS confirmed by token equality, the hash is
++/// never trusted alone, so any hash works without correctness risk.)
++pub fn chain_block_hash(parent: u64, tokens: &[LlamaToken]) -> u64 {
++    const FNV_OFFSET: u64 = 0xcbf29ce484222325;
++    const FNV_PRIME: u64 = 0x100000001b3;
++    let mut h = FNV_OFFSET;
++    for byte in parent.to_le_bytes() {
++        h = (h ^ byte as u64).wrapping_mul(FNV_PRIME);
++    }
++    for t in tokens {
++        for byte in t.to_le_bytes() {
++            h = (h ^ byte as u64).wrapping_mul(FNV_PRIME);
++        }
++    }
++    h
++}
++
++/// Per-slot retained block chains. Slot 0 is the single CLI slot today; the
++/// map is the multi-tenant seam (multi_tenant_serving_design.md §3.3).
++#[derive(Debug, Default)]
++pub struct PrefixBlockStore {
++    chains: std::collections::BTreeMap<LlamaSeqId, Vec<PrefixBlock>>,
++}
++
++/// Reuse decision for one prompt against one slot's retained chain.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub struct PrefixBlockReuse {
++    /// Rows `[0, n_past)` are reused; `prompt[n_past..]` is evaluated.
++    pub n_past: i64,
++    /// Leading full blocks of the prompt that matched the retained chain
++    /// (the Gate-S4 "matched full blocks" denominator).
++    pub matched_full_blocks: usize,
++}
++
++impl PrefixBlockStore {
++    pub fn new() -> Self {
++        Self::default()
++    }
++
++    /// Retain a slot's full token history (prompt + generated) as a block
++    /// chain. Only FULL blocks are cached (vLLM "only full blocks cached");
++    /// the partial tail is dropped. REPLACES the slot's previous chain
++    /// (single-slot eviction, same policy as the retained-token-vector path
++    /// it subsumes). KV rows themselves are not touched — rows past a
++    /// future match point are overwritten before they are ever attended.
++    pub fn retain(&mut self, slot: LlamaSeqId, history: &[LlamaToken]) {
++        let mut chain = Vec::with_capacity(history.len() / PREFIX_BLOCK_SIZE);
++        let mut parent = 0u64;
++        for chunk in history.chunks_exact(PREFIX_BLOCK_SIZE) {
++            let hash = chain_block_hash(parent, chunk);
++            let mut tokens = [0 as LlamaToken; PREFIX_BLOCK_SIZE];
++            tokens.copy_from_slice(chunk);
++            chain.push(PrefixBlock { tokens, hash });
++            parent = hash;
++        }
++        self.chains.insert(slot, chain);
++    }
++
++    /// Number of cached full blocks for a slot.
++    pub fn chain_len(&self, slot: LlamaSeqId) -> usize {
++        self.chains.get(&slot).map_or(0, |c| c.len())
++    }
++
++    /// Leading full blocks of `prompt` that match the slot's retained chain
++    /// (token equality per block; the hash chain is asserted in debug as a
++    /// consistency check, never trusted alone).
++    pub fn matched_full_blocks(&self, slot: LlamaSeqId, prompt: &[LlamaToken]) -> usize {
++        let chain = match self.chains.get(&slot) {
++            Some(c) => c,
++            None => return 0,
++        };
++        let mut parent = 0u64;
++        let mut matched = 0usize;
++        for (block, chunk) in chain.iter().zip(prompt.chunks_exact(PREFIX_BLOCK_SIZE)) {
++            if block.tokens != *chunk {
++                break;
++            }
++            debug_assert_eq!(
++                block.hash,
++                chain_block_hash(parent, chunk),
++                "retained chain hash must re-derive from its own tokens"
++            );
++            parent = block.hash;
++            matched += 1;
++        }
++        matched
++    }
++
++    /// Decide `n_past` for `prompt` against the slot's retained chain —
++    /// the block-granular successor of `runner::prefix_reuse_n_past`, with
++    /// the same policy arms:
++    /// - disabled / recurrent state / nothing retained → 0 (full recompute);
++    /// - whole prompt inside the matched region → back off one token so the
++    ///   pass still evaluates the final prompt token and produces logits
++    ///   (llama.cpp server-context.cpp:3421-3425);
++    /// - `n_past >= n_ctx` → 0 (reuse must leave room for one new token).
++    ///
++    /// Test-only negative control: `LLAMA_RS_PREFIX_BLOCKS_BOGUS=1` inflates
++    /// the reuse by one block PAST the true match point (capped to cached
++    /// rows and to `prompt.len()-1`). Those rows hold the KV of the OLD
++    /// history's tokens, so the continuation MUST diverge from a cold run —
++    /// a byte-identity harness that cannot detect over-reuse would make the
++    /// Gate-S4 identity PASS vacuous.
++    pub fn reuse_plan(
++        &self,
++        enabled: bool,
++        slot: LlamaSeqId,
++        has_recurrent_state: bool,
++        prompt: &[LlamaToken],
++        n_ctx: i64,
++    ) -> PrefixBlockReuse {
++        let none = PrefixBlockReuse {
++            n_past: 0,
++            matched_full_blocks: 0,
++        };
++        if !enabled || has_recurrent_state || self.chain_len(slot) == 0 {
++            return none;
++        }
++        let matched = self.matched_full_blocks(slot, prompt);
++        let mut m = matched * PREFIX_BLOCK_SIZE;
++        if bogus_reuse_active() {
++            // Claim one block beyond the true match (negative control).
++            m = (m + PREFIX_BLOCK_SIZE)
++                .min(self.chain_len(slot) * PREFIX_BLOCK_SIZE)
++                .min(prompt.len().saturating_sub(1));
++        }
++        if m >= prompt.len() && m > 0 {
++            // Whole prompt already cached: back off so the pass still
++            // evaluates the last prompt token for its logits.
++            m = prompt.len() - 1;
++        }
++        if m as i64 >= n_ctx {
++            return none;
++        }
++        PrefixBlockReuse {
++            n_past: m as i64,
++            matched_full_blocks: matched,
++        }
++    }
++}
++
++fn bogus_reuse_active() -> bool {
++    matches!(
++        std::env::var("LLAMA_RS_PREFIX_BLOCKS_BOGUS").as_deref(),
++        Ok(v) if v != "0"
++    )
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    const BS: usize = PREFIX_BLOCK_SIZE;
++
++    fn toks(n: usize) -> Vec<LlamaToken> {
++        (0..n as LlamaToken).collect()
++    }
++
++    #[test]
++    fn only_full_blocks_are_cached() {
++        let mut s = PrefixBlockStore::new();
++        s.retain(0, &toks(BS * 3 + 5)); // 3 full blocks + 5-token tail
++        assert_eq!(s.chain_len(0), 3, "tail must not be cached");
++        s.retain(0, &toks(BS - 1));
++        assert_eq!(s.chain_len(0), 0, "sub-block history caches nothing");
++    }
++
++    #[test]
++    fn retain_replaces_previous_chain() {
++        let mut s = PrefixBlockStore::new();
++        s.retain(0, &toks(BS * 4));
++        assert_eq!(s.chain_len(0), 4);
++        s.retain(0, &toks(BS)); // shorter new history evicts the old chain
++        assert_eq!(s.chain_len(0), 1);
++    }
++
++    #[test]
++    fn matching_is_block_granular_and_exact() {
++        let mut s = PrefixBlockStore::new();
++        let hist = toks(BS * 3);
++        s.retain(0, &hist);
++        // Full match on all 3 blocks.
++        assert_eq!(s.matched_full_blocks(0, &hist), 3);
++        // Divergence inside block 1 stops the chain after block 0.
++        let mut p = hist.clone();
++        p[BS + 3] = 9999;
++        assert_eq!(s.matched_full_blocks(0, &p), 1);
++        // A prompt shorter than one block can never match a full block.
++        assert_eq!(s.matched_full_blocks(0, &hist[..BS - 1]), 0);
++        // First-token mismatch → 0.
++        let mut q = hist.clone();
++        q[0] = 9999;
++        assert_eq!(s.matched_full_blocks(0, &q), 0);
++        // Unknown slot → 0.
++        assert_eq!(s.matched_full_blocks(1, &hist), 0);
++    }
++
++    #[test]
++    fn hash_chain_depends_on_parent() {
++        // Same token block under different parents must hash differently —
++        // the property that makes the hash a CHAIN key (vLLM parent_hash +
++        // tokens), not a bag-of-blocks key.
++        let block: Vec<LlamaToken> = toks(BS);
++        let h_root = chain_block_hash(0, &block);
++        let h_child = chain_block_hash(h_root, &block);
++        assert_ne!(h_root, h_child);
++        // And it must be deterministic.
++        assert_eq!(h_root, chain_block_hash(0, &block));
++    }
++
++    #[test]
++    fn reuse_plan_policy_arms() {
++        let mut s = PrefixBlockStore::new();
++        let hist = toks(BS * 3 + 4); // 3 full blocks cached
++        s.retain(0, &hist);
++
++        // Plain hit: prompt shares 3 full blocks then diverges → n_past 48.
++        let mut p = toks(BS * 3 + 8);
++        p[BS * 3] = 7777;
++        let r = s.reuse_plan(true, 0, false, &p, 4096);
++        assert_eq!(r.n_past, (BS * 3) as i64);
++        assert_eq!(r.matched_full_blocks, 3);
++
++        // Disabled / recurrent / empty slot → full recompute.
++        assert_eq!(s.reuse_plan(false, 0, false, &p, 4096).n_past, 0);
++        assert_eq!(s.reuse_plan(true, 0, true, &p, 4096).n_past, 0);
++        assert_eq!(s.reuse_plan(true, 1, false, &p, 4096).n_past, 0);
++
++        // Whole prompt inside the matched region → back off one token so
++        // the final prompt token is still evaluated.
++        let p_exact = toks(BS * 2);
++        let r = s.reuse_plan(true, 0, false, &p_exact, 4096);
++        assert_eq!(r.n_past, (BS * 2 - 1) as i64);
++        // Prompt longer than one block but shorter than two: only 1 full
++        // block can match → block-granular reuse of 16 rows, and the 3-token
++        // suffix is evaluated (no back-off needed, suffix non-empty).
++        let p_short = toks(BS + 3);
++        let r = s.reuse_plan(true, 0, false, &p_short, 4096);
++        assert_eq!(r.n_past, BS as i64);
++
++        // n_ctx boundary: n_past == n_ctx leaves no room → 0.
++        let p_long = toks(BS * 3 + 8);
++        let r = s.reuse_plan(true, 0, false, &p_long, (BS * 3) as i64);
++        assert_eq!(r.n_past, 0, "reuse filling n_ctx must fall back");
++        // One extra row of headroom is enough.
++        let r = s.reuse_plan(true, 0, false, &p_long, (BS * 3 + 1) as i64);
++        assert_eq!(r.n_past, (BS * 3) as i64);
++    }
++
++    #[test]
++    fn block_reuse_never_exceeds_token_lcp() {
++        // Subsumption property: block-granular n_past ≤ token-granular LCP
++        // for any divergence point (rounding down to a block boundary).
++        let mut s = PrefixBlockStore::new();
++        let hist = toks(BS * 4);
++        s.retain(0, &hist);
++        for div in 0..hist.len() {
++            let mut p = toks(BS * 4 + 4);
++            p[div] = 9999;
++            let lcp = div; // tokens 0..div match by construction
++            let r = s.reuse_plan(true, 0, false, &p, 4096);
++            assert!(
++                r.n_past as usize <= lcp,
++                "div={div}: block reuse {} exceeds LCP {lcp}",
++                r.n_past
++            );
++            assert_eq!(r.n_past as usize, (lcp / BS) * BS, "div={div}");
++        }
++    }
++
++    #[test]
++    fn bogus_knob_inflates_past_true_match() {
++        // Serialized via the env-mutating test convention (--test-threads=1
++        // in the gate script); assert the knob's arithmetic here.
++        let mut s = PrefixBlockStore::new();
++        s.retain(0, &toks(BS * 3));
++        let mut p = toks(BS * 3 + 8);
++        p[BS * 2] = 7777; // true match = 2 blocks
++        std::env::set_var("LLAMA_RS_PREFIX_BLOCKS_BOGUS", "1");
++        let r = s.reuse_plan(true, 0, false, &p, 4096);
++        std::env::remove_var("LLAMA_RS_PREFIX_BLOCKS_BOGUS");
++        assert_eq!(
++            r.n_past,
++            (BS * 3) as i64,
++            "bogus mode must claim one block past the true 2-block match"
++        );
++        let honest = s.reuse_plan(true, 0, false, &p, 4096);
++        assert_eq!(honest.n_past, (BS * 2) as i64);
++    }
++}

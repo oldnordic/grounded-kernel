@@ -1,0 +1,61 @@
+diff --git a/src/pathseeker_gate.rs b/src/pathseeker_gate.rs
+index 5b7e430..26b370c 100644
+--- a/src/pathseeker_gate.rs
++++ b/src/pathseeker_gate.rs
+@@ -1107,11 +1103,7 @@ mod tests {
+     // Simulate the recall replay loop over a TrustGraph (first trajectory,
+     // entry-mode semantics): identity guard + tail replay + empty-walk
+     // fall-through, without a GPU/model.
+-    fn simulate_replay(
+-        graph: &TrustGraph,
+-        real_tokens: &[u64],
+-        n_gen: usize,
+-    ) -> Vec<u64> {
++    fn simulate_replay(graph: &TrustGraph, real_tokens: &[u64], n_gen: usize) -> Vec<u64> {
+         let mut generated: Vec<u64> = Vec::new();
+         let mut step = 0usize;
+         while generated.len() < n_gen {
+diff --git a/src/runner.rs b/src/runner.rs
+index 785a856..fd507f2 100644
+--- a/src/runner.rs
++++ b/src/runner.rs
+@@ -4357,6 +4424,7 @@ mod tests {
+                     None,
+                     true,
+                     false,
++                    false,
+                 );
+                 let output = output.expect("every pass here needs logits");
+                 assert_eq!(output.logits_n_out, 1, "single output row per pass");
+@@ -4470,6 +4538,7 @@ mod tests {
+                 None,
+                 true,
+                 false,
++                false,
+             );
+             let output = output.expect("every pass here needs logits");
+             assert_eq!(output.logits_n_out, 1, "single output row per pass");
+@@ -4618,6 +4687,7 @@ mod tests {
+                     None,
+                     true,
+                     false,
++                    false,
+                 );
+                 let output = output.expect("every pass here needs logits");
+                 assert_eq!(output.logits_n_out, 1, "single output row per pass");
+@@ -4934,6 +5004,7 @@ mod tests {
+                     None,
+                     true,
+                     false,
++                    false,
+                 );
+                 let output = output.expect("every pass here needs logits");
+                 assert_eq!(output.logits_n_out, 1, "single output row per pass");
+@@ -5074,6 +5145,7 @@ mod tests {
+                 None,
+                 true,
+                 false,
++                false,
+             );
+             let output = output.expect("every pass here needs logits");
+             assert_eq!(output.logits_n_out, 1, "single output row per pass");

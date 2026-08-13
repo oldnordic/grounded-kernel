@@ -1,0 +1,212 @@
+diff --git a/build.rs b/build.rs
+index 02eedf4..fa2949a 100644
+--- a/build.rs
++++ b/build.rs
+@@ -16,7 +16,8 @@ fn main() {
+     let hipcc = env::var("HIPCC").unwrap_or_else(|_| "hipcc".to_string());
+     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR not set"));
+     let lib = out_dir.join("libhip_kernels.a");
+-    let manifest = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR not set"));
++    let manifest =
++        PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR not set"));
+     let srcs = [
+         manifest.join("src").join("hip_kernels").join("ops.cpp"),
+         manifest.join("src").join("hip_kernels").join("mmq.cpp"),
+@@ -38,10 +39,7 @@ fn main() {
+         env::var("LLAMA_RS_HIP_OFFLOAD_ARCH").unwrap_or_else(|_| "gfx1100".to_string());
+     let mut objs = Vec::with_capacity(srcs.len());
+     for src in &srcs {
+-        let obj = out_dir.join(format!(
+-            "{}.o",
+-            src.file_stem().unwrap().to_str().unwrap()
+-        ));
++        let obj = out_dir.join(format!("{}.o", src.file_stem().unwrap().to_str().unwrap()));
+         let status = Command::new(&hipcc)
+             .args([
+                 &format!("--offload-arch={offload_arch}"),
+diff --git a/src/backend_hip.rs b/src/backend_hip.rs
+index f68df2c..8ed2f1b 100644
+--- a/src/backend_hip.rs
++++ b/src/backend_hip.rs
+@@ -274,6 +274,25 @@ fn uniform_q8_1_mmvq_active() -> bool {
+     UNIFORM_Q8_1_MMVQ_ARCH.with(|f| f.get())
+ }
+ 
++/// MMQ Phase 2 (specs/prefill_quant_gemm_plan.md): dispatch predicate for
++/// routing DENSE Q4_K prefill mul_mat through the WMMA pipeline
++/// (`llama_rs_hip_mmq_quantize_q8_1` + `llama_rs_hip_mmq_mul_mat_q4_k_wmma`).
++/// Mirrors llama.cpp's ggml_cuda_should_use_mmq (mmq.cu:267-305: on RDNA3,
++/// Q4_K always uses MMQ above the MMVQ max batch of 8) and the Turbo-KV
++/// guard of models/mod.rs:flash_attn_decode_ok (Turbo block-quant KV caches
++/// keep their existing numerics). m <= 8 stays on the existing path, so
++/// decode (m == 1) is byte-untouched. DEFAULT-ON;
++/// `LLAMA_RS_HIP_MMQ=0` is the safety opt-out (restores the in-register
++/// dequant f32 GEMM prefill). Q6_K is Phase 3 — not routed here.
++fn mmq_wmma_prefill_ok(a_type: GgmlType, m: usize, ty_k: GgmlType, ty_v: GgmlType) -> bool {
++    if let Some(v) = std::env::var_os("LLAMA_RS_HIP_MMQ") {
++        if v == "0" {
++            return false;
++        }
++    }
++    a_type == GgmlType::Q4K && m > 8 && !ty_k.is_turbo() && !ty_v.is_turbo()
++}
++
+ /// SPEED-4 (t_7b9d3331): gate for the large-n Q6_K mmvq kernel
+ /// (`kernel_mmvq_q6_k_large_n` — shared-memory staged activation + staged
+ /// weights, bit-identical lane map and reduction to `kernel_mmvq_q6_k_moe`).
+@@ -3407,6 +3426,12 @@ pub struct HipBackend {
+     /// slab per expert across the whole model (the >19.3 GiB layer-0 wall on
+     /// ornith-35B).
+     expert_deq_arena: Mutex<Option<Arc<dyn BackendBuffer>>>,
++    /// MMQ Phase 2: reused grow-only scratch for the Q8_1 activation buffer
++    /// (chunk-major layout, (k/128) * m_pad * 44 ints) consumed by the Q4_K
++    /// WMMA prefill GEMM. Same stream-ordered reuse argument as
++    /// `expert_deq_arena`: quantize (producer) and WMMA GEMM (consumer) are
++    /// enqueued on `self.stream`, and mul_mat calls are sequential.
++    mmq_y_arena: Mutex<Option<Arc<dyn BackendBuffer>>>,
+     /// B13: persistent grow-only device buffers holding the fused-MoE launch
+     /// pointer tables (src0/src1/dst), reused across every `compute_mul_mat_id`
+     /// call. All table copies + fused launches are issued on `self.stream`;
+@@ -3512,6 +3537,7 @@ impl HipBackend {
+             paged_block_tables: Mutex::new(HashMap::new()),
+             graph_buffer_cache: Mutex::new(None),
+             expert_deq_arena: Mutex::new(None),
++            mmq_y_arena: Mutex::new(None),
+             fused_moe_ptr_tabs: Mutex::new(None),
+             router_ids_memo: Mutex::new((0, -1, Arc::new(Vec::new()))),
+             moe_zerocopy_ptrtabs: Mutex::new(HashMap::new()),
+@@ -8855,46 +8881,95 @@ impl HipBackend {
+                         }
+                     }
+                 } else if m > 1 && matches!(a_type, GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K) {
+-                    // t_24c8bd67 bisect-fix: DENSE (non-qwen35moe) m>1 Q4_K/
+-                    // Q6_K prefill — restored pre-2855aa6 in-register dequant
+-                    // GEMM (kernel dequantizes weights, dots in pure f32 vs raw
+-                    // f32 activations). This keeps dense prefill numerics
+-                    // byte-identical to the branch point f2dd8c5 (perf-gate
+-                    // green). Q5_K always uses this path (no fused q8_k_act
+-                    // kernel exists for Q5_K).
+-                    let mm_quant: unsafe extern "C" fn(
+-                        *const c_void,
+-                        *const f32,
+-                        *mut f32,
+-                        i32,
+-                        i32,
+-                        i32,
+-                        hip_runtime_sys::hipStream_t,
+-                    ) = match a_type {
+-                        GgmlType::Q4K => llama_rs_hip_mul_mat_q4_k,
+-                        GgmlType::Q5K => llama_rs_hip_mul_mat_q5_k,
+-                        GgmlType::Q6K => llama_rs_hip_mul_mat_q6_k,
+-                        _ => unreachable!(),
+-                    };
+-                    for i3 in 0..b3 {
+-                        for i2 in 0..b2 {
+-                            let s0_batch = (i3 / r3) * a2 + (i2 / r2);
+-                            let s0_off = s0_batch * asz;
+-                            let s1_off = (i3 * b2 + i2) * bsz;
+-                            let d_off = (i3 * b2 + i2) * n * m * std::mem::size_of::<f32>();
++                    if mmq_wmma_prefill_ok(a_type, m, ctx.kv_cache_type_k(), ctx.kv_cache_type_v())
++                    {
++                        // MMQ Phase 2 (specs/prefill_quant_gemm_plan.md):
++                        // Q4_K prefill with m > 8 routes through the WMMA
++                        // pipeline — one Q8_1 activation quantize pass into
++                        // the reused chunk-major scratch, then the integer
++                        // WMMA tile GEMM (llama.cpp mmq.cu RDNA3 dispatch:
++                        // batch > 8 => MMQ). m_pad rounds the token count up
++                        // to the 64-token tile; the quantize kernel zero-
++                        // fills padding tokens and the GEMM masks them at
++                        // write-back. m <= 8 never reaches this branch
++                        // (predicate), so decode numerics are byte-untouched.
++                        const MMQ_TILE_Y_STRIDE_INTS: usize = 44;
++                        let m_pad = (m + 63) & !63;
++                        let y_bytes = (k / 128) * m_pad * MMQ_TILE_Y_STRIDE_INTS * 4;
++                        let y_buf = self.expert_arena(&self.mmq_y_arena, y_bytes);
++                        for i3 in 0..b3 {
++                            for i2 in 0..b2 {
++                                let s0_batch = (i3 / r3) * a2 + (i2 / r2);
++                                let s0_off = s0_batch * asz;
++                                let s1_off = (i3 * b2 + i2) * bsz;
++                                let d_off = (i3 * b2 + i2) * n * m * std::mem::size_of::<f32>();
+ 
+-                            unsafe {
+-                                mm_quant(
+-                                    (s0_q_base as *const u8).add(s0_off) as *const c_void,
+-                                    (s1_buf.base() as *const f32)
+-                                        .add(s1_off / std::mem::size_of::<f32>()),
+-                                    (dst_buf.base() as *mut f32)
+-                                        .add(d_off / std::mem::size_of::<f32>()),
+-                                    n as i32,
+-                                    m as i32,
+-                                    k as i32,
+-                                    self.stream,
+-                                );
++                                unsafe {
++                                    llama_rs_hip_mmq_quantize_q8_1(
++                                        (s1_buf.base() as *const f32)
++                                            .add(s1_off / std::mem::size_of::<f32>()),
++                                        y_buf.base() as *mut c_void,
++                                        m as i32,
++                                        m_pad as i32,
++                                        k as i32,
++                                        self.stream,
++                                    );
++                                    llama_rs_hip_mmq_mul_mat_q4_k_wmma(
++                                        (s0_q_base as *const u8).add(s0_off) as *const c_void,
++                                        y_buf.base() as *const c_void,
++                                        (dst_buf.base() as *mut f32)
++                                            .add(d_off / std::mem::size_of::<f32>()),
++                                        n as i32,
++                                        m as i32,
++                                        m_pad as i32,
++                                        k as i32,
++                                        self.stream,
++                                    );
++                                }
++                            }
++                        }
++                    } else {
++                        // t_24c8bd67 bisect-fix: DENSE (non-qwen35moe) m>1 Q4_K/
++                        // Q6_K prefill — restored pre-2855aa6 in-register dequant
++                        // GEMM (kernel dequantizes weights, dots in pure f32 vs raw
++                        // f32 activations). This keeps dense prefill numerics
++                        // byte-identical to the branch point f2dd8c5 (perf-gate
++                        // green). Q5_K always uses this path (no fused q8_k_act
++                        // kernel exists for Q5_K).
++                        let mm_quant: unsafe extern "C" fn(
++                            *const c_void,
++                            *const f32,
++                            *mut f32,
++                            i32,
++                            i32,
++                            i32,
++                            hip_runtime_sys::hipStream_t,
++                        ) = match a_type {
++                            GgmlType::Q4K => llama_rs_hip_mul_mat_q4_k,
++                            GgmlType::Q5K => llama_rs_hip_mul_mat_q5_k,
++                            GgmlType::Q6K => llama_rs_hip_mul_mat_q6_k,
++                            _ => unreachable!(),
++                        };
++                        for i3 in 0..b3 {
++                            for i2 in 0..b2 {
++                                let s0_batch = (i3 / r3) * a2 + (i2 / r2);
++                                let s0_off = s0_batch * asz;
++                                let s1_off = (i3 * b2 + i2) * bsz;
++                                let d_off = (i3 * b2 + i2) * n * m * std::mem::size_of::<f32>();
++
++                                unsafe {
++                                    mm_quant(
++                                        (s0_q_base as *const u8).add(s0_off) as *const c_void,
++                                        (s1_buf.base() as *const f32)
++                                            .add(s1_off / std::mem::size_of::<f32>()),
++                                        (dst_buf.base() as *mut f32)
++                                            .add(d_off / std::mem::size_of::<f32>()),
++                                        n as i32,
++                                        m as i32,
++                                        k as i32,
++                                        self.stream,
++                                    );
++                                }
+                             }
+                         }
+                     }

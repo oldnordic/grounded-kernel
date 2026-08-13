@@ -1,0 +1,423 @@
+diff --git a/PORT_STATUS.md b/PORT_STATUS.md
+index 3613314..a7a53ee 100644
+--- a/PORT_STATUS.md
++++ b/PORT_STATUS.md
+@@ -7970,3 +7970,74 @@ loader :12-41, graph :47-151).
+ - E2E parity: BLOCKED — no maincoder GGUF locally. The runner arm is
+   wired; end-to-end logits comparison against llama.cpp needs the model
+   file.
++
++## Slice 48: LLaDA faithful port (2026-07-12)
++
++Source: `llama.cpp/src/models/llada.cpp` (diffusion LM — LLaMA-shaped dense
++topology, NON-CAUSAL attention, NO KV cache).
++
++**hparams** (`model.rs`, llada block after the rnd1 block):
++- `f_norm_rms_eps` read generically (llada.cpp:4 — same key).
++- `causal_attn = false` unconditionally (llada.cpp:15) — second arch after
++  rnd1 to record it. At graph-builder level the shared zero-init `kq_mask`
++  input is all-allowed = bidirectional, so the topology matches upstream's
++  `build_attn_inp_no_cache` (llada.cpp:80).
++- `type = LLM_TYPE_8B` for n_layer == 32 (llada.cpp:7-11) set in
++  `load_llada_weights` as `model.model_type = LlmType::T8B` (first loader to
++  set model_type outside tests).
++
++**Weight loader** (`load_llada_weights`, model.rs) — llada.cpp:14-62:
++- Globals: tok_embd + output_norm required (:16-18); output.weight
++  NOT_REQUIRED -> tie to tok_embd (:20-25).
++- Per layer: attn_norm (:30); SEPARATE wq/wk/wv required (:32-35 — no
++  create_tensor_qkv, no fused attn_qkv variant, no qkv biases:
++  include_bias=false / include_qkv_bias=false); wo (:37) + wo_b
++  NOT_REQUIRED (:38); ffn_norm (:40); rope_freqs NOT_REQUIRED +
++  TENSOR_DUPLICATED for i > 0 (:42-43 — port maps RopeFreqs to one global
++  `rope_freqs.weight`, same convention as step35); gated dense FFN trio
++  (:45-47) + ffn_gate_b/ffn_down_b/ffn_up_b NOT_REQUIRED (:50-56).
++- Faithful caveat: wo_b and ffn_*_b are LOADED when present but the graph
++  passes NULL biases (llada.cpp:107,121-127) — matching upstream, whose
++  LLaDA GGUFs ship without them.
++- Wired: from_loader arm + both "implemented:" strings + from_gguf arm +
++  doc comment.
++
++**Graph** (`build_llada_graph`, part4.rs — replaces the
++`standard_rms_transformer` delegate) — llada.cpp:66-151:
++- Asserts n_embd_head_k == n_embd_head_v == n_rot (:72-74).
++- Per layer: pre-attn RMS norm (:87-90) -> separate Q/K/V matmuls (no
++  biases) -> RoPE DIRECTLY on Q/K (:96-102 — NO per-head Q/K norms, unlike
++  rnd1/maincoder) -> attention with kq_scale = 1/sqrt(n_embd_head)
++  unconditional (:108), no KV cache, non-causal zero mask -> residual
++  (:116) -> pre-FFN RMS norm (:118-119) -> SiLU gated dense FFN, no biases
++  (:121-127, LLM_FFN_SILU + LLM_FFN_PAR) -> residual (:129).
++- Final RMS norm (:139-142) + lm_head via bind_lm_head default IfMissing
++  arm (output.weight else tok_embd, :20-25,145).
++- rope_type: Llada lands in the `_ => NeoX` dispatch (same as
++  rnd1/maincoder) — no rope-type arm change needed.
++- NO main.rs runner arm by design: non-causal + no KV cache means there is
++  no incremental decode loop to drive (same as rnd1).
++
++**Tests (+4, suite 1004 -> 1008):**
++- `test_from_loader_llada_populates_fields` — arch, n_layers, eps read,
++  causal_attn=false, direct output.weight, all per-layer slots incl.
++  optional biases + global rope_freqs; asserts no wqkv / no qkv biases.
++- `test_from_loader_llada_tied_output_fallback` — output absent -> tok_embd
++  tie (:20-25).
++- `test_from_loader_llada_optional_tensors_absent` — wo_b/ffn_*_b/
++  rope_freqs None when not shipped (real LLaDA GGUF shape).
++- `test_llada_graph_executes_dense_diffusion_path` — pins: no cache leaves,
++  no attn_q_norm/attn_k_norm leaves on the live path, Rope fed straight
++  from Reshape <- MulMat(attn_q/k.weight) per layer, silu(gate)*up ->
++  ffn_down MulMat chain per layer, full execute with finite non-zero
++  logits (2 layers, n_embd=512, head dim 64 == n_rot, NeoX, freq_scale 1.0).
++  Fixture gotcha recorded: make_test_model leaves rope_freq_scale_train at
++  its 0.0 default -> NaN logits; fixtures must set it to 1.0 explicitly.
++
++**Verified:** `cargo test --release --lib -j 4 -- --test-threads=1` =
++1008/1008; `cargo fmt --all -- --check` clean (suite re-run after fmt:
++1008/1008); `cargo build --release -j 4 --bins --examples` = 0 warnings;
++banned-pattern scan on `git diff` = 0; `#[allow(` without reason= = 0.
++
++**E2E:** blocked — no local LLaDA GGUF (and no runner arm by design, see
++above). Loader + graph fidelity verified via fixtures only.
+diff --git a/src/model.rs b/src/model.rs
+index a132d29..7dbae70 100644
+--- a/src/model.rs
++++ b/src/model.rs
+@@ -1181,6 +1181,19 @@ impl LlamaModel {
+             hparams.causal_attn = false;
+         }
+ 
++        // LLaDA arch-specific hparams (llama.cpp/src/models/llada.cpp:3-16):
++        // - f_norm_rms_eps is read generically above (same key as :4).
++        // - causal_attn = false UNCONDITIONALLY (:15) — non-causal
++        //   attention for diffusion. At this port's graph-builder level the
++        //   shared mask input is zero-initialized (all-allowed =
++        //   bidirectional), so the topology matches; the field records the
++        //   upstream setting faithfully.
++        // - type = LLM_TYPE_8B for n_layer == 32 (:7-11) is set on the
++        //   model in load_llada_weights, where n_layer is read.
++        if loader.arch == crate::arch::LlmArch::Llada {
++            hparams.causal_attn = false;
++        }
++
+         // LFM2-MoE arch-specific hparams (llama.cpp/src/models/lfm2moe.cpp:
+         // 6-15):
+         // - n_shortconv_l_cache REQUIRED (:6 — upstream get_key with no
+@@ -1655,11 +1668,12 @@ impl LlamaModel {
+             crate::arch::LlmArch::SeedOss => Self::load_seed_oss_weights(loader)?,
+             crate::arch::LlmArch::Rnd1 => Self::load_rnd1_weights(loader)?,
+             crate::arch::LlmArch::Maincoder => Self::load_maincoder_weights(loader)?,
++            crate::arch::LlmArch::Llada => Self::load_llada_weights(loader)?,
+             _ => {
+                 return Err(std::io::Error::new(
+                     std::io::ErrorKind::InvalidData,
+                     format!(
+-                        "from_loader: architecture '{}' not yet supported (implemented: LLAMA, Qwen, Qwen2, Gptneox, Gpt2, Falcon, Bloom, Mpt, Phi2, Stablelm, Gemma2, Cohere2, Qwen3, Qwen3moe, Lfm2moe, Qwen35, Qwen35moe, Step35, Ernie45, Ernie45moe, Olmo2, Glm4, Exaone, Gemma3, Gemma4, Phi3, Gemma, Smollm3, Arcee, Openelm, Granite, SeedOss, Rnd1, Maincoder)",
++                        "from_loader: architecture '{}' not yet supported (implemented: LLAMA, Qwen, Qwen2, Gptneox, Gpt2, Falcon, Bloom, Mpt, Phi2, Stablelm, Gemma2, Cohere2, Qwen3, Qwen3moe, Lfm2moe, Qwen35, Qwen35moe, Step35, Ernie45, Ernie45moe, Olmo2, Glm4, Exaone, Gemma3, Gemma4, Phi3, Gemma, Smollm3, Arcee, Openelm, Granite, SeedOss, Rnd1, Maincoder, Llada)",
+                         loader.arch_name
+                     ),
+                 ));
+@@ -2984,6 +2998,110 @@ impl LlamaModel {
+         Ok(model)
+     }
+ 
++    // LLaDA weight loader — translated from
++    // llama.cpp/src/models/llada.cpp:14-62 (`load_arch_tensors`).
++    // Globals: tok_embd + output_norm required (:16-18); output.weight
++    // NOT_REQUIRED (:20) — absent -> tie to tok_embd (TENSOR_DUPLICATED,
++    // :22-24). Per layer: attn_norm (:30), SEPARATE wq/wk/wv required
++    // (:32-35 — no create_tensor_qkv, no fused attn_qkv variant, and no
++    // qkv biases: include_bias=false / include_qkv_bias=false), wo (:37)
++    // + wo_b NOT_REQUIRED (:38), ffn_norm (:40), rope_freqs NOT_REQUIRED
++    // + TENSOR_DUPLICATED for i > 0 (:42-43 — the port maps RopeFreqs to
++    // one global `rope_freqs.weight`, same convention as step35, so the
++    // clone-into-every-layer is a no-op share), gated dense FFN trio
++    // (:45-47) + ffn_gate_b/ffn_down_b/ffn_up_b NOT_REQUIRED (:50-56).
++    // NOTE: wo_b and the ffn biases are LOADED when present but the graph
++    // passes NULL biases (llada.cpp:107-108,118-123) — matching upstream,
++    // which ships LLaDA GGUFs without them.
++    // type = LLM_TYPE_8B for n_layer == 32 (llada.cpp:7-11) — set here,
++    // where n_layer is read; f_norm_rms_eps is read generically (:4) and
++    // causal_attn=false (:15) in from_loader's llada hparams block.
++    // n_layer from `llada.block_count`.
++    fn load_llada_weights(loader: &crate::model_loader::ModelLoader) -> std::io::Result<Self> {
++        use crate::arch::LlmTensor;
++
++        let get =
++            |role: LlmTensor, suffix: &str, bid: i32| -> std::io::Result<Option<WeightTensor>> {
++                match loader.resolve_weight(role, suffix, bid, -1) {
++                    None => Ok(None),
++                    Some(tw) => {
++                        let data = loader.read_tensor_bytes(tw)?;
++                        Ok(Some(WeightTensor {
++                            name: tw.name.clone(),
++                            ne: tw.ne.clone(),
++                            ggml_type: tw.ggml_type,
++                            data,
++                        }))
++                    }
++                }
++            };
++
++        let need = |role: LlmTensor, suffix: &str, bid: i32| -> std::io::Result<WeightTensor> {
++            get(role, suffix, bid)?.ok_or_else(|| {
++                let name = crate::arch::LlmTn::new(loader.arch).build(role, Some(suffix), bid, -1);
++                std::io::Error::new(
++                    std::io::ErrorKind::InvalidData,
++                    format!("missing required tensor '{}'", name),
++                )
++            })
++        };
++
++        let mut model = LlamaModel::default();
++        model.arch = loader.arch;
++        model.name = loader.arch_name.clone();
++
++        model.tok_embd = Some(need(LlmTensor::TokenEmbd, "weight", -1)?);
++        model.output_norm = Some(need(LlmTensor::OutputNorm, "weight", -1)?);
++        // output.weight optional; absent -> tie to tok_embd (llada.cpp:20-25).
++        model.output = match get(LlmTensor::Output, "weight", -1)? {
++            Some(w) => Some(w),
++            None => Some(need(LlmTensor::TokenEmbd, "weight", -1)?),
++        };
++
++        let block_count_key = format!("{}.block_count", loader.arch_name);
++        let n_layer = loader.get_key_u32(&block_count_key).unwrap_or(0) as usize;
++        // type = LLM_TYPE_8B for 32 layers, UNKNOWN otherwise (llada.cpp:7-11).
++        model.model_type = if n_layer == 32 {
++            crate::model::LlmType::T8B
++        } else {
++            crate::model::LlmType::Unknown
++        };
++
++        // rope_freqs: NOT_REQUIRED, TENSOR_DUPLICATED for i > 0
++        // (llada.cpp:42-43) — one global `rope_freqs.weight` shared by
++        // every layer (port mapping, same as step35).
++        let rope_freqs_layer0 = get(LlmTensor::RopeFreqs, "weight", 0)?;
++
++        let mut layers = Vec::with_capacity(n_layer);
++        for i in 0..n_layer {
++            let bid = i as i32;
++            let mut layer = Layer::default();
++            layer.attn_norm = Some(need(LlmTensor::AttnNorm, "weight", bid)?);
++            // Separate Q/K/V, all required (llada.cpp:32-35) — no fused
++            // attn_qkv variant and no qkv biases on this arch.
++            layer.wq = Some(need(LlmTensor::AttnQ, "weight", bid)?);
++            layer.wk = Some(need(LlmTensor::AttnK, "weight", bid)?);
++            layer.wv = Some(need(LlmTensor::AttnV, "weight", bid)?);
++            layer.wo = Some(need(LlmTensor::AttnOut, "weight", bid)?);
++            // wo_b NOT_REQUIRED (llada.cpp:38).
++            layer.wo_b = get(LlmTensor::AttnOut, "bias", bid)?;
++            layer.ffn_norm = Some(need(LlmTensor::FfnNorm, "weight", bid)?);
++            layer.rope_freqs = rope_freqs_layer0.clone();
++            // Gated dense FFN, weights required (llada.cpp:45-47), biases
++            // NOT_REQUIRED (:50-56).
++            layer.ffn_gate = Some(need(LlmTensor::FfnGate, "weight", bid)?);
++            layer.ffn_down = Some(need(LlmTensor::FfnDown, "weight", bid)?);
++            layer.ffn_up = Some(need(LlmTensor::FfnUp, "weight", bid)?);
++            layer.ffn_gate_b = get(LlmTensor::FfnGate, "bias", bid)?;
++            layer.ffn_down_b = get(LlmTensor::FfnDown, "bias", bid)?;
++            layer.ffn_up_b = get(LlmTensor::FfnUp, "bias", bid)?;
++            layers.push(layer);
++        }
++        model.layers = layers;
++
++        Ok(model)
++    }
++
+     // LFM2-MoE weight loader — translated from
+     // llama.cpp/src/models/lfm2moe.cpp:23-76 (`load_arch_tensors`).
+     // Globals: tok_embd required; output_norm loads from
+@@ -4999,7 +5117,7 @@ impl LlamaModel {
+     /// Stablelm, Gemma2, Cohere2, Qwen3, Qwen3moe, Olmo2, Glm4, Exaone,
+     /// Gemma3, Gemma4,
+     /// Phi3, Gemma, Smollm3, Arcee, Openelm, Granite, SeedOss, Rnd1 and
+-    /// Maincoder to `from_loader`;
++    /// Maincoder, Llada to `from_loader`;
+     /// other architectures are rejected here with a clear error rather than a
+     /// confusing "missing required tensor" from a role that arch names
+     /// differently. Extend `from_loader`'s dispatch (and this guard) together
+@@ -5040,12 +5158,13 @@ impl LlamaModel {
+             | crate::arch::LlmArch::Ernie45Moe
+             | crate::arch::LlmArch::SeedOss
+             | crate::arch::LlmArch::Rnd1
+-            | crate::arch::LlmArch::Maincoder => {}
++            | crate::arch::LlmArch::Maincoder
++            | crate::arch::LlmArch::Llada => {}
+             _ => {
+                 return Err(std::io::Error::new(
+                     std::io::ErrorKind::InvalidData,
+                     format!(
+-                        "from_gguf: unsupported architecture '{}' (implemented: LLAMA, Qwen, Qwen2, Gptneox, Gpt2, Falcon, Bloom, Mpt, Phi2, Stablelm, Gemma2, Cohere2, Qwen3, Qwen3moe, Lfm2moe, Qwen35, Qwen35moe, Step35, Ernie45, Ernie45moe, Olmo2, Glm4, Exaone, Gemma3, Gemma4, Phi3, Gemma, Smollm3, Arcee, Openelm, Granite, SeedOss, Rnd1, Maincoder; extend from_loader per-arch first)",
++                        "from_gguf: unsupported architecture '{}' (implemented: LLAMA, Qwen, Qwen2, Gptneox, Gpt2, Falcon, Bloom, Mpt, Phi2, Stablelm, Gemma2, Cohere2, Qwen3, Qwen3moe, Lfm2moe, Qwen35, Qwen35moe, Step35, Ernie45, Ernie45moe, Olmo2, Glm4, Exaone, Gemma3, Gemma4, Phi3, Gemma, Smollm3, Arcee, Openelm, Granite, SeedOss, Rnd1, Maincoder, Llada; extend from_loader per-arch first)",
+                         loader.arch_name
+                     ),
+                 ));
+diff --git a/src/models/part4.rs b/src/models/part4.rs
+index f724883..1223a82 100644
+--- a/src/models/part4.rs
++++ b/src/models/part4.rs
+@@ -1792,7 +1792,19 @@ pub fn build_glm4_moe_graph(
+     super::build_out_ids_gather(ctx, logits, n_tokens, n_outputs)
+ }
+ 
+-// Llada: src/models/llada.cpp - RMS
++// Llada: src/models/llada.cpp:66-151 — LLaMA-shaped dense AR topology but a
++// DIFFUSION model: non-causal attention with NO KV cache
++// (build_attn_inp_no_cache, :80). Pre-attn RMS norm (:87-90), separate
++// Q/K/V projections with NO biases (:93-94 — loader flags), RoPE on Q/K
++// (:96-102 — no per-head Q/K norms, unlike rnd1/maincoder), attention with
++// kq_scale = 1/sqrt(n_embd_head) unconditional (:108), wo with NO bias
++// (:107 — the loader's optional wo_b is never passed to build_attn),
++// residual + pre-FFN RMS norm (:111-119), SiLU gated dense FFN with NO
++// biases (:121-127 — the loader's optional ffn_*_b are never passed to
++// build_ffn), residual (:129). Final RMS norm (:139-142) + lm_head (:145).
++// The old standard_rms_transformer delegate happened to match this topology
++// except it carried no per-arch asserts and could not express the
++// no-bias / no-cache contract explicitly.
+ pub fn build_llada_graph(
+     ctx: &mut GgmlContextState,
+     model: &LlamaModel,
+@@ -1800,7 +1812,143 @@ pub fn build_llada_graph(
+     n_outputs: i64,
+     n_vocab: i64,
+ ) -> i64 {
+-    let logits = standard_rms_transformer(ctx, model, n_tokens, n_vocab);
++    let hp = &model.hparams;
++    let a = extract_hp(hp);
++
++    // llada.cpp:72-74 (asserted once at graph construction, layer-0 dims).
++    let n_embd_head_k = hp.n_embd_head_k(0) as i64;
++    assert_eq!(
++        a.n_embd_head, n_embd_head_k,
++        "llada: n_embd_head_k != n_embd_head_v (llada.cpp:73)"
++    );
++    assert_eq!(
++        a.n_embd_head, a.n_rot,
++        "llada: n_embd_head != n_rot (llada.cpp:74) — partial rotary is not \
++         supported by this arch"
++    );
++
++    let inp_l = ctx.new_tensor_2d(GgmlType::F32, a.n_embd, n_tokens);
++    let inp_pos = ctx.new_tensor_1d(GgmlType::I32, n_tokens);
++    let mut current = inp_l;
++
++    for il in 0..a.n_layer as usize {
++        // Pre-attention norm — llada.cpp:87-90
++        let cur_norm = ctx.rms_norm(current, a.norm_eps);
++        let cur_norm = super::bind_norm(
++            ctx,
++            model.layers.get(il).and_then(|l| l.attn_norm.as_ref()),
++            cur_norm,
++        );
++
++        // Separate Q/K/V via build_qkv (llada.cpp:93-94); no QKV biases
++        // (llada.cpp:32-35, include_qkv_bias=false).
++        let q_w = super::bind_weight(
++            ctx,
++            model.layers[il].wq.as_ref(),
++            a.n_embd,
++            a.n_embd_head * a.n_head,
++        );
++        let k_w = super::bind_weight(
++            ctx,
++            model.layers[il].wk.as_ref(),
++            a.n_embd,
++            a.n_embd_head * a.n_head_kv,
++        );
++        let v_w = super::bind_weight(
++            ctx,
++            model.layers[il].wv.as_ref(),
++            a.n_embd,
++            a.n_embd_head * a.n_head_kv,
++        );
++
++        let q = ctx.mul_mat(q_w, cur_norm);
++        let k = ctx.mul_mat(k_w, cur_norm);
++        let v = ctx.mul_mat(v_w, cur_norm);
++
++        let q_r = ctx.reshape_3d(q, a.n_embd_head, a.n_head, n_tokens);
++        let k_r = ctx.reshape_3d(k, a.n_embd_head, a.n_head_kv, n_tokens);
++
++        // RoPE directly on Q/K (llada.cpp:96-102) — NO per-head Q/K norms
++        // on this arch (unlike rnd1.cpp:99,108 / maincoder.cpp:92-96).
++        let q_rope = ctx.rope(
++            q_r,
++            inp_pos,
++            a.n_rot as i32,
++            a.rope_type,
++            a.n_ctx_orig,
++            a.freq_base,
++            a.freq_scale,
++            a.ext_factor,
++            a.attn_factor,
++            a.beta_fast,
++            a.beta_slow,
++        );
++        let k_rope = ctx.rope(
++            k_r,
++            inp_pos,
++            a.n_rot as i32,
++            a.rope_type,
++            a.n_ctx_orig,
++            a.freq_base,
++            a.freq_scale,
++            a.ext_factor,
++            a.attn_factor,
++            a.beta_fast,
++            a.beta_slow,
++        );
++
++        // llada.cpp:107-108: kq_scale = 1/sqrt(n_embd_head), unconditional;
++        // wo bias NULL. Non-causal: the shared zero-init "kq_mask" input
++        // allows every position (build_attn_inp_no_cache, :80); NO KV cache.
++        let kq_scale = 1.0 / (a.n_embd_head as f32).sqrt();
++        let attn_out = super::build_attention_core(
++            ctx,
++            q_rope,
++            k_rope,
++            v,
++            kq_scale,
++            a.n_embd_head,
++            a.n_head,
++            a.n_head_kv,
++            n_tokens,
++            model,
++            il,
++        );
++
++        // llada.cpp:116: ffn_inp = cur + inpSA
++        let ffn_inp = ctx.add(attn_out, current);
++
++        // Pre-FFN norm — llada.cpp:118-119
++        let ffn_norm = ctx.rms_norm(ffn_inp, a.norm_eps);
++        let ffn_norm = super::bind_norm(
++            ctx,
++            model.layers.get(il).and_then(|l| l.ffn_norm.as_ref()),
++            ffn_norm,
++        );
++
++        // SiLU gated dense FFN, NO biases (build_ffn with all bias args
++        // NULL, llada.cpp:121-127; LLM_FFN_SILU + LLM_FFN_PAR).
++        let n_ff = hp.n_ff(il as u32) as i64;
++        let gate_w = super::bind_weight(ctx, model.layers[il].ffn_gate.as_ref(), a.n_embd, n_ff);
++        let up_w = super::bind_weight(ctx, model.layers[il].ffn_up.as_ref(), a.n_embd, n_ff);
++        let down_w = super::bind_weight(ctx, model.layers[il].ffn_down.as_ref(), n_ff, a.n_embd);
++        let g = ctx.mul_mat(gate_w, ffn_norm);
++        let u = ctx.mul_mat(up_w, ffn_norm);
++        let g = ctx.silu(g);
++        let f = ctx.mul(g, u);
++        let ffn = ctx.mul_mat(down_w, f);
++
++        // llada.cpp:129: cur = ffn_out + ffn_inp
++        current = ctx.add(ffn, ffn_inp);
++    }
++
++    // llada.cpp:139-148
++    let output_norm = ctx.rms_norm(current, a.norm_eps);
++    let output_norm = super::bind_norm(ctx, model.output_norm.as_ref(), output_norm);
++    // lm_head via bind_lm_head (mod.rs): Llada takes the default IfMissing
++    // arm — output.weight when loaded, else tok_embd (llada.cpp:20-25,145).
++    let output_w = super::bind_lm_head(ctx, model, a.n_embd, n_vocab);
++    let logits = ctx.mul_mat(output_w, output_norm);
+     super::build_out_ids_gather(ctx, logits, n_tokens, n_outputs)
+ }
+ 

@@ -1,0 +1,18 @@
+diff --git a/src/training.rs b/src/training.rs
+index bdd91a4..11f2427 100644
+--- a/src/training.rs
++++ b/src/training.rs
+@@ -1316,7 +1316,12 @@ pub fn train(
+         // deltas; with grafting disabled the signal is vacuous (always zero),
+         // so it must not early-stop the arm — the epoch cap alone governs
+         // dose, keeping it comparable with grafting arms.
+-        if report.quiescent && arm.grafting {
++        // M2.10 amendment (2026-08-13, first GDEDUP run stopped after 1
++        // epoch — discarded unread): graft_dedup arms suppress grafts by
++        // construction on this substrate (every case-(c) pair already exists
++        // as a static bigram edge — zero graftable pairs), so the quiescence
++        // signal is vacuous for them exactly as for grafting=false.
++        if report.quiescent && arm.grafting && !arm.graft_dedup {
+             break;
+         }
+     }

@@ -1,0 +1,110 @@
+diff --git a/src/backend_hip.rs b/src/backend_hip.rs
+index c0efe6f..514c99b 100644
+--- a/src/backend_hip.rs
++++ b/src/backend_hip.rs
+@@ -9234,4 +9346,105 @@ mod tests {
+             );
+         }
+     }
++
++    // =========================================================================
++    // Phase 2 — GPU GetRows regression test (2026-07-17).
++    //
++    // GetRows is the sole per-token CPU fallback for all 4 target models
++    // (the output-logits gather at models/mod.rs:285).  The GPU F32 kernel
++    // must match the CPU oracle bit-for-bit — gather is exact, no float math,
++    // so tolerance is 0.0 (assert eq).  Exercises: multi-row src0, ordered
++    // ids (not a flat sort), duplicate ids, and out-of-order selection.
++    // =========================================================================
++    #[test]
++    fn test_hip_backend_get_rows_f32_matches_cpu_oracle() {
++        let nc = 8usize; // row width (small but > warp-reduction noise floor)
++        let nrows = 5usize; // src0 rows available for gathering
++        let n_ids = 4usize; // gather 4 rows (incl. duplicates + out-of-order)
++
++        let make_graph = || {
++            let mut ctx = GgmlContextState::new(0, false);
++            // src0: nrows x nc F32 with distinct per-row values so a wrong
++            // gather index is immediately visible.
++            let src0 = ctx.new_tensor_2d(GgmlType::F32, nc as i64, nrows as i64);
++            {
++                let s0_t = ctx.get_tensor_mut(src0).unwrap();
++                let bytes = nrows * nc * std::mem::size_of::<f32>();
++                s0_t.data.resize(bytes, 0);
++                let f32s: &mut [f32] = unsafe {
++                    std::slice::from_raw_parts_mut(s0_t.data.as_mut_ptr() as *mut f32, nrows * nc)
++                };
++                for r in 0..nrows {
++                    for c in 0..nc {
++                        // row r has base value r*100, column c adds c.
++                        f32s[r * nc + c] = (r * 100 + c) as f32;
++                    }
++                }
++            }
++            // ids: select rows [3, 0, 3, 2] — out-of-order + duplicate.
++            let ids = ctx.new_tensor_1d(GgmlType::I32, n_ids as i64);
++            {
++                let ids_t = ctx.get_tensor_mut(ids).unwrap();
++                let i32s: &mut [i32] = unsafe {
++                    std::slice::from_raw_parts_mut(ids_t.data.as_mut_ptr() as *mut i32, n_ids)
++                };
++                i32s.copy_from_slice(&[3, 0, 3, 2]);
++            }
++            let out = ctx.get_rows(src0, ids);
++            let out_bytes = n_ids * nc * std::mem::size_of::<f32>();
++            ctx.get_tensor_mut(out).unwrap().data.resize(out_bytes, 0);
++            (ctx, out)
++        };
++
++        // GPU run via the real scheduler (HipBackend + CpuBackend fallback).
++        let (mut gpu_ctx, gpu_out) = make_graph();
++        let hip = Box::new(HipBackend::new(0));
++        let cpu = Box::new(CpuBackend::new());
++        let mut gpu_sched = Scheduler::new(vec![hip, cpu]);
++        let mut gpu_graph = Cgraph::default_new();
++        build_forward_expand(&gpu_ctx, &mut gpu_graph, gpu_out);
++        gpu_sched.graph_compute(&mut gpu_ctx, &gpu_graph);
++        let gpu_slice: &[f32] = unsafe {
++            std::slice::from_raw_parts(
++                gpu_ctx.get_tensor(gpu_out).unwrap().data.as_ptr() as *const f32,
++                n_ids * nc,
++            )
++        };
++
++        // CPU oracle run via the CPU-only scheduler.
++        let (mut cpu_ctx, cpu_out) = make_graph();
++        let cpu_be = Box::new(CpuBackend::new());
++        let mut cpu_sched = Scheduler::new(vec![cpu_be]);
++        let mut cpu_graph = Cgraph::default_new();
++        build_forward_expand(&cpu_ctx, &mut cpu_graph, cpu_out);
++        cpu_sched.graph_compute(&mut cpu_ctx, &cpu_graph);
++        let cpu_slice: &[f32] = unsafe {
++            std::slice::from_raw_parts(
++                cpu_ctx.get_tensor(cpu_out).unwrap().data.as_ptr() as *const f32,
++                n_ids * nc,
++            )
++        };
++
++        // Gather is exact: assert bit-equality.
++        for (i, (&g, &c)) in gpu_slice.iter().zip(cpu_slice.iter()).enumerate() {
++            assert!(
++                g == c,
++                "GetRows F32 mismatch at {i}: gpu={g}, cpu={c} (gather must be exact)"
++            );
++        }
++        // Sanity: confirm the gather actually picked the expected rows so a
++        // degenerate always-zero kernel can't pass by coincidence.
++        let expected_row = |sel: usize, col: usize| (sel * 100 + col) as f32;
++        for (sel_i, &sel) in [3usize, 0, 3, 2].iter().enumerate() {
++            for col in 0..nc {
++                let got = gpu_slice[sel_i * nc + col];
++                let want = expected_row(sel, col);
++                assert!(
++                    got == want,
++                    "GetRows wrong value at id-slot {sel_i} col {col}: got {got}, want {want}"
++                );
++            }
++        }
++    }
+ }
++

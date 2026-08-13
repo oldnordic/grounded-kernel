@@ -144,6 +144,7 @@ def audit_pair(
     task_statement: str,
     claims: list[dict] | None = None,
     budget: int = 1200,
+    reviewer=None,
 ) -> Response:
     root = Path(path).expanduser().resolve()
     if not root.is_dir():
@@ -226,6 +227,22 @@ def audit_pair(
     }
 
     _store_record(kernel, _audit_key(content_hash), payload, receipts)
+
+    if reviewer:
+        downgrade_verdict, reasoning = reviewer(pair_verdict, receipts, task_statement)
+        if downgrade_verdict:
+            review_resp = record_review(kernel, content_hash, "LLM_Auditor", downgrade_verdict, reasoning, budget=budget)
+            receipts.extend(review_resp.provenance.commands)
+            if "error" in review_resp.payload:
+                # The reviewer spoke but the review could not be recorded
+                # (e.g. atheneum unavailable). Surface that honestly instead
+                # of silently keeping the floor verdict.
+                payload["reviewer_applied"] = False
+                payload["reviewer_error"] = review_resp.payload["error"]
+            else:
+                payload["reviewer_applied"] = True
+                payload["verdict"] = review_resp.payload.get("effective_verdict", pair_verdict)
+                payload["stated_reasoning"] = review_resp.payload.get("stated_reasoning")
 
     return make_response(
         "audit_pair",

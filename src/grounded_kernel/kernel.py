@@ -677,10 +677,11 @@ class Kernel:
         task_statement: str,
         claims: list[dict] | None = None,
         budget: int = 1200,
+        reviewer=None,
     ) -> Response:
         """Run the adversarial LLM auditor pair with a cheat signature scan."""
         from .auditor_pair import audit_pair as _audit
-        return _audit(self, path, task_statement, claims=claims, budget=budget)
+        return _audit(self, path, task_statement, claims=claims, budget=budget, reviewer=reviewer)
 
     def record_review(
         self,

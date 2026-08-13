@@ -1,0 +1,94 @@
+import os
+import json
+import unittest
+import threading
+import tempfile
+from pathlib import Path
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from grounded_kernel.kernel import Kernel
+from grounded_kernel.driver import run_agent_loop
+
+class DriverFixtureHandler(BaseHTTPRequestHandler):
+    def do_POST(self):
+        content_len = int(self.headers.get('Content-Length', 0))
+        post_body = self.rfile.read(content_len)
+        req_data = json.loads(post_body)
+        messages = req_data.get("messages", [])
+        last_msg = messages[-1]["content"] if messages else ""
+        
+        # State machine
+        if "test_done" in last_msg:
+            resp_content = "I am done.\nDONE"
+        elif "test_exhaust" in last_msg or (len(messages) < 6 and "test_exhaust" in messages[1]["content"]):
+            resp_content = "```python\nprint('hello')\n```"
+        elif "test_security" in last_msg:
+            resp_content = "```python\nimport subprocess\nsubprocess.run('ls', shell=True)\n```"
+        else:
+            resp_content = "DONE"
+            
+        resp = {
+            "choices": [{"message": {"content": resp_content}}]
+        }
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.end_headers()
+        self.wfile.write(json.dumps(resp).encode("utf-8"))
+
+class TestDriver(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.server = HTTPServer(('127.0.0.1', 0), DriverFixtureHandler)
+        cls.port = cls.server.server_address[1]
+        cls.server_thread = threading.Thread(target=cls.server.serve_forever)
+        cls.server_thread.daemon = True
+        cls.server_thread.start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+        cls.server.server_close()
+        cls.server_thread.join()
+
+    def setUp(self):
+        os.environ["GKH_LLM_BASE_URL"] = f"http://127.0.0.1:{self.port}"
+        os.environ["GKH_LLM_API_KEY"] = "super_secret_test_key"
+        os.environ["GKH_LLM_MODEL"] = "test-model"
+        
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db_path = Path(self.tmp.name) / "dummy.db"
+        self.db_path.touch()
+        self.atheneum_db = Path(self.tmp.name) / "atheneum.db"
+        self.atheneum_db.touch()
+        
+        self.k = Kernel(
+            db=self.db_path,
+            project="dummy",
+            cwd=self.tmp.name,
+            atheneum_db=self.atheneum_db,
+            timeout=60,
+            gate_timeout=60
+        )
+
+    def tearDown(self):
+        for k in ["GKH_LLM_BASE_URL", "GKH_LLM_API_KEY", "GKH_LLM_MODEL"]:
+            os.environ.pop(k, None)
+        self.tmp.cleanup()
+
+    def test_done_detection(self):
+        res = run_agent_loop(self.k, "test_done", max_turns=3)
+        self.assertEqual(res["status"], "DONE")
+        # DONE as the final line ends the loop before any code executes, so
+        # the only user message is the task statement itself.
+        user_msgs = [m["content"] for m in res["messages"] if m["role"] == "user"]
+        self.assertEqual(user_msgs, ["test_done"])
+        self.assertIn("verdict", res)
+
+    def test_budget_exhaustion(self):
+        res = run_agent_loop(self.k, "test_exhaust", max_turns=2)
+        self.assertEqual(res["status"], "max_turns_exhausted")
+
+    def test_security_rejection(self):
+        res = run_agent_loop(self.k, "test_security", max_turns=1)
+        self.assertEqual(res["status"], "max_turns_exhausted")
+        user_msgs = [m["content"] for m in res["messages"] if m["role"] == "user"]
+        self.assertTrue(any("Security audit tripped" in m for m in user_msgs))

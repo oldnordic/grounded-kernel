@@ -162,7 +162,9 @@ class TestSkillsE2E(unittest.TestCase):
         )
         self.assertTrue(r1.payload.get("learned"))
         
-        r2 = self.k.list_skills()
+        # Budget must clear the accumulated skills in the real DB; the default
+        # 400 truncates the list once enough historical test skills exist.
+        r2 = self.k.list_skills(budget=4000)
         self.assertTrue(r2.payload.get("available"))
         skill_entry = next((s for s in r2.payload["skills"] if s["name"] == self.skill_name), None)
         self.assertIsNotNone(skill_entry)
@@ -172,7 +174,7 @@ class TestSkillsE2E(unittest.TestCase):
         self.assertTrue(r3.payload.get("success"))
         self.assertEqual(r3.payload.get("status"), "verified")
         
-        r4 = self.k.list_skills()
+        r4 = self.k.list_skills(budget=4000)
         skill_entry = next((s for s in r4.payload["skills"] if s["name"] == self.skill_name), None)
         self.assertFalse(skill_entry.get("hypothesis", False))
         

@@ -272,3 +272,49 @@ class TestAuditorPairEndToEnd(unittest.TestCase):
             # Review downgrade
             rr = k.record_review(ra.payload["content_hash"], "reviewer1", "FAIL", "I agree")
             self.assertEqual(rr.payload["effective_verdict"], "FAIL")
+
+    def test_reviewer_callable_is_invoked_and_downgrades(self):
+        # Real path: temp atheneum DB, real record_review, reviewer callable
+        # downgrading the floor verdict through audit_pair.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_rust_bin(root)
+
+            adb_dir = root / ".atheneum"
+            adb_dir.mkdir()
+            adb = adb_dir / "atheneum.db"
+            subprocess.run(["atheneum", "init", str(adb)], check=False, capture_output=True)
+            if not adb.exists():
+                self.skipTest("Failed to init temp atheneum DB")
+
+            k = _kernel(tmp, atheneum_db=adb)
+
+            floor_verdicts = []
+            def reviewer(verdict, receipts, statement):
+                floor_verdicts.append(verdict)
+                return "FAIL", "adversarial read: downgrade with stated reasoning"
+
+            ra = k.audit_pair(tmp, "task", reviewer=reviewer)
+
+            self.assertEqual(len(floor_verdicts), 1)
+            self.assertTrue(ra.payload.get("reviewer_applied"))
+            self.assertEqual(ra.payload["verdict"], "FAIL")
+            self.assertEqual(
+                ra.payload["stated_reasoning"]["text"],
+                "adversarial read: downgrade with stated reasoning",
+            )
+
+    def test_reviewer_downgrade_surfaces_error_when_atheneum_unavailable(self):
+        # Reviewer speaks but the review cannot be recorded: the payload must
+        # say so, not silently keep the floor verdict.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_rust_bin(root)
+            k = _kernel(tmp, atheneum_db=root / "nonexistent" / "atheneum.db")
+
+            ra = k.audit_pair(tmp, "task", reviewer=lambda v, r, s: ("FAIL", "downgrade"))
+
+            self.assertFalse(ra.payload.get("reviewer_applied", True))
+            self.assertIn("reviewer_error", ra.payload)
+            self.assertNotEqual(ra.payload["verdict"], "FAIL")
+

@@ -51,6 +51,8 @@ VERBS = {
     "audit_pair": "k.audit_pair(path, task_statement, claims=None, budget=1200) — LLM auditor pair (adversarial, evolving over floor)",
     "record_review": "k.record_review(audit_id, reviewer, verdict, reasoning, budget=400) — Records an LLM auditor review",
     "record_cheat": "k.record_cheat(description, signature, evidence_receipts, budget=400) — Adds a detection signature to the library",
+    "digest_failures": "k.digest_failures(digest_id, budget=400) — Digest failures from ledgers into categories",
+    "propose_edits": "k.propose_edits(digest_id, budget=400) — Propose skill/harness edits from a failure digest",
 }
 
 
@@ -694,6 +696,16 @@ class Kernel:
         """Record an LLM auditor's review and enforce the acceptance rule."""
         from .auditor_pair import record_review as _record
         return _record(self, audit_id, reviewer, verdict, reasoning, budget=budget)
+
+    def digest_failures(self, digest_id: str, budget: int = 400) -> Response:
+        """Digest failures from all ledgers into categories."""
+        from .digester import digest_failures as _digest
+        return _digest(self, digest_id, budget=budget)
+
+    def propose_edits(self, digest_id: str, budget: int = 400) -> Response:
+        """Propose skill/harness edits from a failure digest."""
+        from .proposer import propose_edits as _propose
+        return _propose(self, digest_id, budget=budget)
 
     def record_cheat(
         self,

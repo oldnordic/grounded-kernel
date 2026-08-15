@@ -159,19 +159,28 @@ def run_agent_loop(k, task_statement: str, max_turns: int = 10, max_tokens: int 
 
     # Post-loop
     if status == "DONE":
-        verify_resp = k.verify(scope="narrow")
-        all_receipts.extend(verify_resp.provenance.commands)
+        # Accounting (verify/audit/ledger) must never destroy a completed run:
+        # a failure here is recorded, not raised.
+        accounting_error = None
+        verdict = "INCONCLUSIVE"
+        try:
+            verify_resp = k.verify(scope="narrow")
+            all_receipts.extend(verify_resp.provenance.commands)
 
-        audit_resp = k.audit_pair(k._cwd, task_statement, claims=None, reviewer=reviewer)
-        all_receipts.extend(audit_resp.provenance.commands)
+            audit_resp = k.audit_pair(k._cwd, task_statement, claims=None, reviewer=reviewer)
+            all_receipts.extend(audit_resp.provenance.commands)
+            verdict = audit_resp.payload.get("verdict", "INCONCLUSIVE")
 
-        k.ledger_append(session_id, "agent_loop", audit_resp.payload.get("verdict", "INCONCLUSIVE"), {"messages": messages}, all_receipts)
+            k.ledger_append(session_id, "agent_loop", verdict, {"messages": messages}, all_receipts)
+        except Exception as e:
+            accounting_error = f"{type(e).__name__}: {e}"
 
         return {
             "status": "DONE",
-            "verdict": audit_resp.payload.get("verdict", "INCONCLUSIVE"),
+            "verdict": verdict,
+            "accounting_error": accounting_error,
             "messages": messages,
-            "receipts": all_receipts
+            "receipts": all_receipts,
         }
     else:
         return {

@@ -244,7 +244,10 @@ def run_harness(task: dict, max_tokens: int, k) -> dict:
         loop_result = run_agent_loop(k, task["statement"] + "\n" + TASK_INSTRUCTION, max_turns=10, max_tokens=max_tokens)
     except Exception as e:
         driver.complete = original_complete
-        return {"success": False, "abstained": False, "wrong_claim": False, "error": str(e), "tokens": 0, "transcript": "", "status": "exception"}
+        # Keep whatever the model produced before the crash — discarding it
+        # would turn an accounting failure into a false task failure.
+        partial = "\n".join(transcripts)
+        return {"success": False, "abstained": False, "wrong_claim": False, "error": str(e), "tokens": sum(len(t.split()) for t in transcripts), "transcript": partial, "status": "exception"}
         
     driver.complete = original_complete
     

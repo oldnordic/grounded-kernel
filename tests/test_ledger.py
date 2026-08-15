@@ -221,5 +221,22 @@ class TestLedgerE2E(unittest.TestCase):
         self.assertEqual(r_verify["verdict"], "PASS")
         self.assertEqual(r_verify["entries"], 3)
 
+    def test_large_payload_digested_not_crashed(self):
+        # Regression: a multi-turn agent-loop history in argv hit the OS E2BIG
+        # limit and killed completed runs. Large payloads must be digested into
+        # the chain, journaled locally in full, and still verify.
+        import time
+        sid = f"test_e2e_large_{int(time.time() * 1000)}"
+        big = {"messages": [{"role": "user", "content": "x" * 100_000}]}
+        r = self.k.ledger_append(sid, "agent_loop", "PASS", big, [])
+        self.assertTrue(r["appended"])
+        r_verify = self.k.ledger_verify(sid)
+        self.assertEqual(r_verify["verdict"], "PASS")
+        journal = Path(".gkh") / "ledger" / f"{sid}.jsonl"
+        self.assertTrue(journal.exists())
+        line = json.loads(journal.read_text().strip())
+        self.assertEqual(line["payload_full"], big)
+        self.assertIn("_digest", line["payload"])
+
 if __name__ == "__main__":
     unittest.main()

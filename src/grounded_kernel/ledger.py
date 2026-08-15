@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import hashlib
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 from .receipts import CommandReceipt, parse_tool_json
@@ -115,9 +116,32 @@ def ledger_append(
         "receipt_hashes": receipt_hashes,
         "prev_hash": prev_hash,
     }
+
+    # argv has a hard OS limit (E2BIG): a long agent-loop history made
+    # json.dumps(chain) too large to pass to the atheneum CLI and crashed
+    # completed runs. Full payloads live in a local JSONL journal; the
+    # atheneum-stored chain carries a digest reference instead. entry_hash is
+    # computed over the stored (digested) form, and the digest commits to the
+    # full payload bytes — integrity is two-hop and verifiable.
+    journal_dir = Path(kernel._cwd) / ".gkh" / "ledger"
+    journal_dir.mkdir(parents=True, exist_ok=True)
+    journal_path = journal_dir / f"{session_id}.jsonl"
+
+    full_payload = entry["payload"]
+    payload_str = json.dumps(full_payload)
+    if len(payload_str) > 16_000:
+        entry["payload"] = {
+            "_digest": hashlib.sha256(payload_str.encode()).hexdigest(),
+            "_bytes": len(payload_str),
+            "_journal": str(journal_path),
+        }
+
     entry["entry_hash"] = _compute_entry_hash(entry)
 
     chain.append(entry)
+
+    with journal_path.open("a", encoding="utf-8") as jf:
+        jf.write(json.dumps({**entry, "payload_full": full_payload}) + "\n")
 
     if kernel._atheneum_db.exists():
         store_receipt = kernel._run(

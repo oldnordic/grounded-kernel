@@ -19,6 +19,10 @@ class DriverFixtureHandler(BaseHTTPRequestHandler):
         # State machine
         if "test_done" in last_msg:
             resp_content = "I am done.\nDONE"
+        elif "test_unknown" in last_msg:
+            resp_content = "I cannot determine this.\nUNKNOWN"
+        elif "test_autoprint" in last_msg:
+            resp_content = "```python\nk.investigate(\"anything\")\n```"
         elif "test_exhaust" in last_msg or (len(messages) < 6 and "test_exhaust" in messages[1]["content"]):
             resp_content = "```python\nprint('hello')\n```"
         elif "test_security" in last_msg:
@@ -82,6 +86,23 @@ class TestDriver(unittest.TestCase):
         user_msgs = [m["content"] for m in res["messages"] if m["role"] == "user"]
         self.assertEqual(user_msgs, ["test_done"])
         self.assertIn("verdict", res)
+
+    def test_unknown_detection(self):
+        res = run_agent_loop(self.k, "test_unknown", max_turns=3)
+        self.assertEqual(res["status"], "UNKNOWN")
+        # UNKNOWN is terminal abstention: the loop ends immediately, no code
+        # is executed, so the only user message is the task statement.
+        user_msgs = [m["content"] for m in res["messages"] if m["role"] == "user"]
+        self.assertEqual(user_msgs, ["test_unknown"])
+
+    def test_auto_observe_bare_verb_call(self):
+        # The model calls a verb as a bare expression and never prints it.
+        # The driver must surface the payload anyway, or the model is blind.
+        res = run_agent_loop(self.k, "test_autoprint", max_turns=3)
+        self.assertEqual(res["status"], "DONE")
+        user_msgs = [m["content"] for m in res["messages"] if m["role"] == "user"]
+        self.assertTrue(any('"found"' in m for m in user_msgs),
+                        f"payload was not auto-observed: {user_msgs}")
 
     def test_budget_exhaustion(self):
         res = run_agent_loop(self.k, "test_exhaust", max_turns=2)

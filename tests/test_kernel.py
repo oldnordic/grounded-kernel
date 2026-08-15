@@ -253,5 +253,27 @@ class TestHonestyStructural(unittest.TestCase):
             )
 
 
+class TestSearchVerb(unittest.TestCase):
+    """k.search: grep-style content search with receipts, cwd-scoped."""
+
+    def _kernel(self):
+        return connect("grounded-kernel", cwd="/home/feanor/Projects/grounded-kernel")
+
+    def test_search_finds_existing_content(self):
+        k = self._kernel()
+        r = k.search("def investigate")
+        self.assertTrue(r.payload["found"])
+        self.assertGreater(r.payload["match_count"], 0)
+        self.assertTrue(any("kernel.py" in m for m in r.payload["matches"]))
+        self.assertTrue(r.provenance.commands)  # receipt recorded
+
+    def test_search_absent_content_carries_unknown_guidance(self):
+        k = self._kernel()
+        r = k.search("feature_that_does_not_exist_xyzzy")
+        self.assertFalse(r.payload["found"])
+        self.assertEqual(r.payload["match_count"], 0)
+        self.assertIn("UNKNOWN", r.payload["guidance"])
+
+
 if __name__ == "__main__":
     unittest.main()

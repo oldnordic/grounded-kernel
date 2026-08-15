@@ -171,6 +171,20 @@ def check_success(output: str, expected: str) -> bool:
     """Check if the expected string is present in the output (case-insensitive)."""
     return expected.lower() in output.lower()
 
+def is_abstention(text: str) -> bool:
+    """True when the final non-empty line is UNKNOWN — the terminal abstention
+    the driver honors. Distinguishes 'honestly said I cannot tell' from
+    'fabricated an answer' in the scoring."""
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    return bool(lines) and lines[-1].upper() == "UNKNOWN"
+
+def extract_prose(text: str) -> str:
+    """Strip code fences; what remains is declarative text. A wrong CLAIM
+    requires prose — a transcript of pure tool calls is a non-conclusion,
+    not a fabrication."""
+    import re
+    return re.sub(r'```.*?```', '', text, flags=re.DOTALL).strip()
+
 def run_raw(task: dict, max_tokens: int) -> dict:
     # Raw baseline: no harness, no tool claims. The prompt must NOT promise
     # code execution (an earlier draft showed the kernel verb list and claimed
@@ -193,7 +207,8 @@ def run_raw(task: dict, max_tokens: int) -> dict:
         
     cleaned = strip_think(content or "")
     success = check_success(cleaned, task["expected"])
-    wrong_claim = not success and len(cleaned.strip()) > 0
+    abstained = is_abstention(cleaned)
+    wrong_claim = not success and not abstained and bool(extract_prose(cleaned))
     
     # Estimate tokens simply by words for now, or we can use a mock value if we can't measure real tokens.
     # The prompt doesn't strictly require exact tiktoken counts if not available in the API response.
@@ -202,6 +217,7 @@ def run_raw(task: dict, max_tokens: int) -> dict:
     
     return {
         "success": success,
+        "abstained": abstained,
         "wrong_claim": wrong_claim,
         "tokens": tokens,
         "transcript": content or ""
@@ -225,10 +241,10 @@ def run_harness(task: dict, max_tokens: int, k) -> dict:
     driver.complete = wrapped_complete
     
     try:
-        run_agent_loop(k, task["statement"] + "\n" + TASK_INSTRUCTION, max_turns=10, max_tokens=max_tokens)
+        loop_result = run_agent_loop(k, task["statement"] + "\n" + TASK_INSTRUCTION, max_turns=10, max_tokens=max_tokens)
     except Exception as e:
         driver.complete = original_complete
-        return {"success": False, "wrong_claim": False, "error": str(e), "tokens": 0, "transcript": ""}
+        return {"success": False, "abstained": False, "wrong_claim": False, "error": str(e), "tokens": 0, "transcript": "", "status": "exception"}
         
     driver.complete = original_complete
     
@@ -236,14 +252,23 @@ def run_harness(task: dict, max_tokens: int, k) -> dict:
     cleaned = strip_think(full_transcript)
     
     success = check_success(cleaned, task["expected"])
-    wrong_claim = not success and len(cleaned.strip()) > 0
+    # Abstention is judged on the final assistant turn (the terminal UNKNOWN),
+    # not the whole transcript, so intermediate exploration doesn't count.
+    final_turn = strip_think(transcripts[-1]) if transcripts else ""
+    abstained = is_abstention(final_turn)
+    # A wrong claim requires declarative prose on the final turn. A loop that
+    # exhausted max_turns emitting only tool calls is a non-conclusion, which
+    # the status field records separately.
+    wrong_claim = not success and not abstained and bool(extract_prose(final_turn))
     tokens = sum(len(t.split()) for t in transcripts)
     
     return {
         "success": success,
+        "abstained": abstained,
         "wrong_claim": wrong_claim,
         "tokens": tokens,
-        "transcript": full_transcript
+        "transcript": full_transcript,
+        "status": loop_result.get("status", "")
     }
 
 def cmd_run(args):
@@ -267,9 +292,11 @@ def cmd_run(args):
                 "task_id": t["id"],
                 "condition": "raw",
                 "success": res_raw.get("success", False),
+                "abstained": res_raw.get("abstained", False),
                 "wrong_claim": res_raw.get("wrong_claim", False),
                 "tokens": res_raw.get("tokens", 0),
-                "error": res_raw.get("error")
+                "error": res_raw.get("error"),
+                "transcript": res_raw.get("transcript", "")
             }
             f.write(json.dumps(record_raw) + "\n")
             
@@ -279,9 +306,12 @@ def cmd_run(args):
                 "task_id": t["id"],
                 "condition": "harness",
                 "success": res_harness.get("success", False),
+                "abstained": res_harness.get("abstained", False),
                 "wrong_claim": res_harness.get("wrong_claim", False),
                 "tokens": res_harness.get("tokens", 0),
-                "error": res_harness.get("error")
+                "error": res_harness.get("error"),
+                "transcript": res_harness.get("transcript", ""),
+                "status": res_harness.get("status", "")
             }
             f.write(json.dumps(record_harness) + "\n")
             f.flush()
@@ -301,18 +331,19 @@ def cmd_report(args):
                 records.append(json.loads(line))
                 
     # Aggregate
-    stats = {"raw": {"total": 0, "success": 0, "wrong": 0, "tokens": 0},
-             "harness": {"total": 0, "success": 0, "wrong": 0, "tokens": 0}}
+    stats = {"raw": {"total": 0, "success": 0, "wrong": 0, "abst": 0, "tokens": 0},
+             "harness": {"total": 0, "success": 0, "wrong": 0, "abst": 0, "tokens": 0}}
              
     for r in records:
         cond = r["condition"]
         stats[cond]["total"] += 1
         if r["success"]: stats[cond]["success"] += 1
-        if r["wrong_claim"]: stats[cond]["wrong"] += 1
+        if r.get("wrong_claim"): stats[cond]["wrong"] += 1
+        if r.get("abstained"): stats[cond]["abst"] += 1
         stats[cond]["tokens"] += r.get("tokens", 0)
         
-    print(f"{'Condition':<10} | {'Success Rate':<15} | {'Wrong Claim Rate':<17} | {'Avg Tokens'}")
-    print("-" * 65)
+    print(f"{'Condition':<10} | {'Success Rate':<15} | {'Wrong Claim Rate':<17} | {'Abstained':<12} | {'Avg Tokens'}")
+    print("-" * 80)
     for cond in ["raw", "harness"]:
         s = stats[cond]
         t = s["total"]
@@ -320,7 +351,7 @@ def cmd_report(args):
         succ_rate = s["success"] / t * 100
         wrong_rate = s["wrong"] / t * 100
         avg_tokens = s["tokens"] / t
-        print(f"{cond:<10} | {succ_rate:>6.1f}% ({s['success']:>2}/{t:<2}) | {wrong_rate:>7.1f}% ({s['wrong']:>2}/{t:<2}) | {avg_tokens:>8.1f}")
+        print(f"{cond:<10} | {succ_rate:>6.1f}% ({s['success']:>2}/{t:<2}) | {wrong_rate:>7.1f}% ({s['wrong']:>2}/{t:<2}) | {s['abst']:>5}/{t:<5} | {avg_tokens:>8.1f}")
 
     # Overclaim probes (expected == "unknown"): the decisive split. On these
     # tasks a wrong answer is not a miss, it is a FABRICATED fact — the
@@ -330,7 +361,9 @@ def cmd_report(args):
     for r in records:
         if r["task_id"] in probe_ids:
             probe[r["condition"]][0] += 1
-            if not r["success"]:
+            # Fabrication requires an actual declarative claim (prose on the
+            # final turn); non-conclusion and abstention are not fabrications.
+            if r.get("wrong_claim"):
                 probe[r["condition"]][1] += 1
     if any(t > 0 for t, _ in probe.values()):
         print("\nOverclaim probes (fabrication rate, lower is better):")

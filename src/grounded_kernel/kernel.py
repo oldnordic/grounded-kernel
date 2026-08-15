@@ -35,6 +35,7 @@ VOLATILE_JSON_KEYS = frozenset({"execution_id", "timestamp"})
 
 VERBS = {
     "investigate": "k.investigate(symbol, budget=400) — definition + callers + callees in one packet",
+    "search": "k.search(pattern, budget=400) — grep-style content search over the repo; use for features/flags/strings, NOT symbol names (use investigate for those). Zero matches means the thing is absent — answer UNKNOWN.",
     "impact": "k.impact(symbol, depth=3, budget=400) — blast radius: impact + affected records",
     "review_changes": "k.review_changes(repo=None, depth=2) — git diff -> changed symbols -> blast radius -> minimal read set",
     "verify": "k.verify(scope='narrow', repo=None) — run the repo's gate (cargo fmt/check/test); raw outputs in receipts",
@@ -248,7 +249,8 @@ class Kernel:
                 "symbol": symbol,
                 "found": False,
                 "guidance": "no symbol with this name in the index. Try a "
-                "different spelling, or k.recall(topic) for prior knowledge.",
+                "different spelling, k.search(text) for a content search, or "
+                "k.recall(topic) for prior knowledge.",
             }
         elif len(matches) > 1 and not path:
             payload = {
@@ -308,6 +310,39 @@ class Kernel:
             }
         return make_response(
             "investigate", payload, receipts, self._dbs(), self._git_head, budget
+        )
+
+    def search(self, pattern: str, budget: int = 400) -> Response:
+        """Grep-style content search over the repo, with a provenance receipt.
+        The primitive for feature/flag/string questions that symbol lookup
+        cannot answer. (The magellan FTS index is not assumed present; grep is
+        the portable floor and is recorded like any other command.)"""
+        receipts: list = []
+        # House convention: source lives in src/ (AGENTS.md). Scoping the grep
+        # there also keeps the test suite from matching its own fixtures.
+        root = "src" if (Path(self._cwd) / "src").is_dir() else "."
+        receipt = self._run(
+            [
+                "grep", "-rnI", "-E",
+                "--include=*.py", "--include=*.rs", "--include=*.toml",
+                "--include=*.md", "-m", "50", "--", pattern, root,
+            ],
+            receipts,
+        )
+        lines = [ln for ln in receipt.stdout.splitlines() if ln.strip()][:50]
+        payload = {
+            "pattern": pattern,
+            "found": bool(lines),
+            "match_count": len(lines),
+            "matches": lines,
+        }
+        if not lines:
+            payload["guidance"] = (
+                "no matches in the repo. If the question asks about this "
+                "feature, the honest answer is UNKNOWN."
+            )
+        return make_response(
+            "search", payload, receipts, self._dbs(), self._git_head, budget
         )
 
     def impact(self, symbol: str, depth: int = 3, budget: int = 400) -> Response:

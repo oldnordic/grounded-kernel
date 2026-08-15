@@ -72,12 +72,26 @@ def connect(
     """
     raw = str(project_or_db)
     candidate = Path(raw).expanduser()
+    def _validate_db(path: Path) -> None:
+        if not path.exists():
+            return  # handled by existing existence checks/messages
+        if path.stat().st_size == 0:
+            raise KernelError(f"invalid database at {path}: file is empty (0 bytes)")
+        try:
+            with open(path, "rb") as f:
+                header = f.read(16)
+        except OSError as err:
+            raise KernelError(f"invalid database at {path}: cannot read file ({err})") from err
+        if header != b"SQLite format 3\x00":
+            raise KernelError(f"invalid database at {path}: missing SQLite header")
+
     if candidate.suffix == ".db" or os.sep in raw or candidate.is_absolute():
         if not candidate.exists():
             raise KernelError(
                 f"no database at {candidate}. Build one: "
                 f"magellan watch --root ./src --db {candidate} --scan-initial"
             )
+        _validate_db(candidate)
         db, project = candidate, candidate.stem
     else:
         db = UNIFIED_DB_ROOT / raw / f"{raw}.db"
@@ -90,6 +104,7 @@ def connect(
                 f"Available projects: {', '.join(available) or '(none)'}\n"
                 f"Build one: magellan watch --root ./src --db {db} --scan-initial"
             )
+        _validate_db(db)
         project = raw
     adb = Path(atheneum_db).expanduser() if atheneum_db else DEFAULT_ATHENEUM_DB
     return Kernel(
@@ -100,6 +115,7 @@ def connect(
         timeout=timeout,
         gate_timeout=gate_timeout,
     )
+
 
 
 _HUNK = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")

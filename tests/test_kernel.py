@@ -55,8 +55,31 @@ class TestConnect(unittest.TestCase):
         self.assertIn("magellan", msg)  # available projects are listed
 
     def test_missing_explicit_path_errors(self):
-        with self.assertRaises(KernelError):
+        with self.assertRaises(KernelError) as ctx:
             connect("/nonexistent/path/to.db")
+        msg = str(ctx.exception)
+        self.assertIn("no database at", msg)
+
+    def test_zero_byte_db_file_raises_kernel_error(self):
+        with tempfile.NamedTemporaryFile(suffix=".db") as tmp:
+            with self.assertRaises(KernelError) as ctx:
+                connect(tmp.name)
+            msg = str(ctx.exception)
+            self.assertIn("invalid", msg.lower())
+            self.assertIn("empty", msg.lower())
+
+    def test_text_file_db_extension_raises_kernel_error(self):
+        with tempfile.NamedTemporaryFile(suffix=".db", mode="w", delete=False) as tmp:
+            tmp.write("This is not a sqlite database header\n")
+            tmp.close()
+            try:
+                with self.assertRaises(KernelError) as ctx:
+                    connect(tmp.name)
+                msg = str(ctx.exception)
+                self.assertIn("invalid", msg.lower())
+            finally:
+                os.unlink(tmp.name)
+
 
 
 @needs_magellan_db

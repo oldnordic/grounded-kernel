@@ -42,6 +42,10 @@ _PLUGIN_REGISTRY = {
         "module": "grounded_kernel.plugins.envoy",
         "purpose": "envoy coordination bus: messages, heartbeat, agent presence",
     },
+    "context_manage": {
+        "module": "grounded_kernel.plugins.context_manage",
+        "purpose": "model-callable context management: inspect and manage context segment policy & state",
+    },
 }
 
 

@@ -338,6 +338,99 @@ class TestNavigateVerb(unittest.TestCase):
             self.assertIn("guidance", r.payload)
 
 
+class TestServeVerb(unittest.TestCase):
+    """k.serve: query configured LLM endpoint."""
+
+    def test_serve_unconfigured_env(self):
+        env_backup = {k: os.environ.get(k) for k in ("GKH_LLM_BASE_URL", "GKH_LLM_API_KEY", "GKH_LLM_MODEL")}
+        try:
+            for k in ("GKH_LLM_BASE_URL", "GKH_LLM_API_KEY", "GKH_LLM_MODEL"):
+                os.environ.pop(k, None)
+            k = connect("magellan", cwd=MAGELLAN_REPO)
+            r = k.serve("hello")
+            self.assertFalse(r["ok"])
+            self.assertIn("error", r.payload)
+            self.assertIn("GKH_LLM_BASE_URL", str(r.payload))
+        finally:
+            for k, v in env_backup.items():
+                if v is not None:
+                    os.environ[k] = v
+                else:
+                    os.environ.pop(k, None)
+
+
+    def test_serve_unreachable_endpoint(self):
+        env_backup = {k: os.environ.get(k) for k in ("GKH_LLM_BASE_URL", "GKH_LLM_API_KEY", "GKH_LLM_MODEL")}
+        try:
+            os.environ["GKH_LLM_BASE_URL"] = "http://127.0.0.1:59999/v1"
+            os.environ["GKH_LLM_API_KEY"] = "dummy"
+            os.environ["GKH_LLM_MODEL"] = "dummy"
+            k = connect("magellan", cwd=MAGELLAN_REPO)
+            r = k.serve("hello")
+            self.assertFalse(r["ok"])
+            self.assertIn("error", r.payload)
+            self.assertIn("Unreachable LLM endpoint", str(r.payload))
+        finally:
+            for k, v in env_backup.items():
+                if v is not None:
+                    os.environ[k] = v
+                else:
+                    os.environ.pop(k, None)
+
+    def test_serve_success_with_stub_server(self):
+        import json
+        import threading
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+
+        class StubHandler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                if self.path == "/v1/chat/completions":
+                    body = json.dumps({
+                        "choices": [
+                            {"message": {"content": "GKH-SERVE-OK"}}
+                        ]
+                    }).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+            def log_message(self, format, *args):
+                pass
+
+        server = HTTPServer(("127.0.0.1", 0), StubHandler)
+        port = server.server_port
+        thread = threading.Thread(target=server.serve_forever)
+        thread.daemon = True
+        thread.start()
+
+        env_backup = {k: os.environ.get(k) for k in ("GKH_LLM_BASE_URL", "GKH_LLM_API_KEY", "GKH_LLM_MODEL")}
+        try:
+            os.environ["GKH_LLM_BASE_URL"] = f"http://127.0.0.1:{port}/v1"
+            os.environ["GKH_LLM_API_KEY"] = "test-key"
+            os.environ["GKH_LLM_MODEL"] = "test-model"
+            k = connect("magellan", cwd=MAGELLAN_REPO)
+            r = k.serve("Reply with exactly: GKH-SERVE-OK", system="You are helpful")
+            self.assertTrue(r["ok"])
+            self.assertEqual(r["content"], "GKH-SERVE-OK")
+            self.assertEqual(r["max_tokens"], 1024)
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join()
+            for k, v in env_backup.items():
+                if v is not None:
+                    os.environ[k] = v
+                else:
+                    os.environ.pop(k, None)
+
+
 if __name__ == "__main__":
     unittest.main()
+
+
 

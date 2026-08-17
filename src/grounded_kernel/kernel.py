@@ -21,6 +21,7 @@ import os
 import re
 from pathlib import Path
 
+from . import llm
 from .errors import KernelError, UnknownVerbError
 from .plugins import PluginManager
 from .receipts import CommandReceipt, parse_tool_json, run_command
@@ -38,6 +39,7 @@ VERBS = {
     "search": "k.search(pattern, budget=400) — grep-style content search over the repo; use for features/flags/strings, NOT symbol names (use investigate for those). Zero matches means the thing is absent — answer UNKNOWN.",
     "impact": "k.impact(symbol, depth=3, budget=400) — blast radius: impact + affected records",
     "navigate": "k.navigate(question, budget=400) — NL query over the call graph",
+    "serve": "k.serve(prompt, system=None, max_tokens=1024, budget=400) — query the configured LLM endpoint (GKH_LLM_BASE_URL/GKH_LLM_API_KEY/GKH_LLM_MODEL env vars); honest error payload when unconfigured or unreachable",
     "review_changes": "k.review_changes(repo=None, depth=2) — git diff -> changed symbols -> blast radius -> minimal read set",
     "verify": "k.verify(scope='narrow', repo=None) — run the repo's gate (cargo fmt/check/test); raw outputs in receipts",
     "recall": "k.recall(topic, budget=300) — atheneum search + decision-thread walk, with provenance",
@@ -447,6 +449,37 @@ class Kernel:
         return make_response(
             "navigate", payload, receipts, self._dbs(), self._git_head, budget
         )
+
+    def serve(self, prompt: str, system: str | None = None, max_tokens: int = 1024, budget: int = 400) -> Response:
+        """Query configured LLM endpoint via llm.complete."""
+        messages = []
+        if system is not None:
+            messages.append({"role": "system", "content": system})
+        messages.append({"role": "user", "content": prompt})
+
+        content, err = llm.complete(messages, max_tokens=max_tokens)
+        if err is not None:
+            payload = {
+                "ok": False,
+                "prompt": prompt[:120],
+                "error": err,
+            }
+            if "Missing required LLM environment variables" in str(err):
+                payload["guidance"] = (
+                    "LLM unconfigured or environment variables missing. "
+                    "Set GKH_LLM_BASE_URL, GKH_LLM_API_KEY, and GKH_LLM_MODEL."
+                )
+        else:
+            payload = {
+                "ok": True,
+                "content": content,
+                "max_tokens": max_tokens,
+            }
+
+        return make_response(
+            "serve", payload, [], self._dbs(), self._git_head, budget
+        )
+
 
     def map_hunks(self, hunks: dict, repo: str | None = None, depth: int = 2, budget: int = 600) -> Response:
         """Changed-line ranges -> changed symbols -> blast radius -> read set.

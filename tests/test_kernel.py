@@ -298,5 +298,46 @@ class TestSearchVerb(unittest.TestCase):
         self.assertIn("UNKNOWN", r.payload["guidance"])
 
 
+class TestNavigateVerb(unittest.TestCase):
+    """k.navigate: NL query over the call graph with provenance, budgets, errors teach."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.k = connect("magellan", cwd=MAGELLAN_REPO)
+
+    def test_navigate_real_query_returns_packet_with_provenance(self):
+        r = self.k.navigate("who calls main", budget=400)
+        self.assertEqual(r.verb, "navigate")
+        self.assertTrue(r["found"])
+        self.assertIn("question", r.payload)
+        self.assertEqual(r["question"], "who calls main")
+        self.assertIn("output", r.payload)
+        self.assertIn("main", r["output"])
+        self.assertEqual(len(r.provenance.commands), 1)
+        self.assertEqual(r.provenance.commands[0].argv[0], "magellan")
+        self.assertIn("navigate", r.provenance.commands[0].argv)
+        self.assertEqual(r.provenance.dbs["magellan"], str(MAGELLAN_DB))
+
+    def test_navigate_budget_truncation_fires_with_marker(self):
+        full = self.k.navigate("who calls main", budget=1000)
+        tiny = self.k.navigate("who calls main", budget=15)
+        self.assertFalse(full.truncated)
+        self.assertTrue(tiny.truncated)
+        self.assertTrue(tiny.payload["truncated"])
+        self.assertIn("truncation_note", tiny.payload)
+
+    def test_navigate_missing_db_errors_teach(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            missing_db = Path(tmp) / "nonexistent.db"
+            k = connect(str(MAGELLAN_DB), cwd=MAGELLAN_REPO)
+            k._db = missing_db
+            r = k.navigate("who calls main")
+            self.assertFalse(r["found"])
+            self.assertIn("error", r.payload)
+            self.assertIn("no database", r["error"].lower())
+            self.assertIn("guidance", r.payload)
+
+
 if __name__ == "__main__":
     unittest.main()
+

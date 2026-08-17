@@ -37,6 +37,7 @@ VERBS = {
     "investigate": "k.investigate(symbol, budget=400) — definition + callers + callees in one packet",
     "search": "k.search(pattern, budget=400) — grep-style content search over the repo; use for features/flags/strings, NOT symbol names (use investigate for those). Zero matches means the thing is absent — answer UNKNOWN.",
     "impact": "k.impact(symbol, depth=3, budget=400) — blast radius: impact + affected records",
+    "navigate": "k.navigate(question, budget=400) — NL query over the call graph",
     "review_changes": "k.review_changes(repo=None, depth=2) — git diff -> changed symbols -> blast radius -> minimal read set",
     "verify": "k.verify(scope='narrow', repo=None) — run the repo's gate (cargo fmt/check/test); raw outputs in receipts",
     "recall": "k.recall(topic, budget=300) — atheneum search + decision-thread walk, with provenance",
@@ -398,6 +399,53 @@ class Kernel:
             payload["impact_error"] = sections["impact_error"]
         return make_response(
             "impact", payload, receipts, self._dbs(), self._git_head, budget
+        )
+
+    def navigate(self, question: str, budget: int = 400) -> Response:
+        """NL packet over the call graph via magellan navigate."""
+        receipts: list = []
+        if not self._db.exists():
+            payload = {
+                "question": question,
+                "found": False,
+                "error": f"no database at {self._db}",
+                "guidance": f"no database found at {self._db}. Build one first using magellan watch.",
+            }
+            return make_response(
+                "navigate", payload, receipts, self._dbs(), self._git_head, budget
+            )
+
+        receipt = self._run(
+            ["magellan", "navigate", question, "--db", str(self._db)],
+            receipts,
+        )
+
+        if receipt.returncode != 0:
+            payload = {
+                "question": question,
+                "found": False,
+                "error": "magellan navigate command failed",
+                "stderr_tail": _tail(receipt.stderr, 400)[0],
+                "guidance": "magellan navigate failed. Check query format or database integrity.",
+            }
+        else:
+            out = receipt.stdout.strip()
+            if not out or "No results found" in out:
+                payload = {
+                    "question": question,
+                    "found": False,
+                    "output": out,
+                    "guidance": "no graph navigation results found for this question. Try rephrasing or k.investigate(symbol).",
+                }
+            else:
+                payload = {
+                    "question": question,
+                    "found": True,
+                    "output": out,
+                }
+
+        return make_response(
+            "navigate", payload, receipts, self._dbs(), self._git_head, budget
         )
 
     def map_hunks(self, hunks: dict, repo: str | None = None, depth: int = 2, budget: int = 600) -> Response:

@@ -138,7 +138,7 @@ def _shrink(payload: dict, budget: int) -> bool:
             continue
         best_str: list = [None]
         _longest_string_ref(payload, best_str)
-        if best_str[0] is not None and len(best_str[0][1]) > 80:
+        if best_str[0] is not None and len(best_str[0][0][best_str[0][1]]) > 80:
             container, key = best_str[0]
             container[key] = container[key][: len(container[key]) // 2]
             truncated = True

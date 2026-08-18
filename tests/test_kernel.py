@@ -431,15 +431,7 @@ class TestServeVerb(unittest.TestCase):
 
 class TestAdversarialReviewVerb(unittest.TestCase):
     """k.adversarial_review: diff-only assume-wrong reviewer."""
-    
-    def test_adversarial_review_unknown_before_implementation(self):
-        """Test that the verb is unknown before implementation."""
-        k = connect("magellan", cwd=MAGELLAN_REPO)
-        # This should raise an UnknownVerbError since the verb doesn't exist yet in the implementation
-        with self.assertRaises(UnknownVerbError) as ctx:
-            k.adversarial_review("fake diff", "fake task")
-        self.assertIn("adversarial_review", str(ctx.exception))
-    
+
     def test_adversarial_review_unconfigured_env(self):
         """Test adversarial_review with unconfigured LLM."""
         env_backup = {k: os.environ.get(k) for k in ("GKH_LLM_BASE_URL", "GKH_LLM_API_KEY", "GKH_LLM_MODEL")}

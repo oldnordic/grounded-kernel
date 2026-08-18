@@ -76,3 +76,28 @@ KILL: no reduction, or interventions corrupt good work. Frozen before runs.
 - Testbed endpoint: local llama.cpp HIP + MoE offload serving
   Qwen3.6-35B-A3B (64–128k ctx) per Luiz 2026-08-18 — the guided channel
   needs the long context for rule graph + working context.
+
+## 5. The capture side — CoT as an owned artifact (added 2026-08-18, Luiz)
+
+Anthropic/OpenAI encrypt the reasoning trace and serve a summary; our local
+stack streams the REAL `<think>` blocks. That asymmetry is an asset:
+
+1. **Trace capture**: every worker run's reasoning stream (the `<think>`
+   channel on thinking models; the action trace on tool models) is captured
+   per-task into atheneum as a first-class artifact, keyed to the task and
+   its outcome. The traces are the corpus the rule graph learns from.
+2. **ToT branching at interventions**: a GCOT intervention is a branch point.
+   The rejected segment's continuation and the corrected continuation can
+   BOTH be evaluated (tree-of-thought with the harness as the brancher) —
+   outcome data tells us which corrections actually change results, feeding
+   utility weights on the rule graph (the memoria organ pattern: utility
+   accrues to rules that verifiably change outcomes).
+3. **Later steering**: the rule graph + captured traces + intervention
+   outcomes are the steering substrate — steering is retrieval over what
+   previously went wrong, weighted by whether the correction worked.
+
+Model-capability note (measured 2026-08-18): the A3B Opus-distill emits rich
+`<think>` traces but cannot drive tool calls (emits pseudo-XML as text);
+Qwen3-Coder-30B tool-calls cleanly. Trace-study runs use a thinking model;
+work dispatches use a tool-capable one — the capture layer must handle both
+channels.

@@ -863,21 +863,41 @@ class Kernel:
         else:
             # Attempt to parse findings from the response
             findings = []
+            findings_raw = None
             try:
-                # Try to parse JSON findings
+                # Try to parse JSON findings first
                 if content.strip():
                     findings = json.loads(content)
                     if not isinstance(findings, list):
                         findings = []
             except json.JSONDecodeError:
-                # If response isn't valid JSON, treat as empty findings list
-                findings = []
+                # If response isn't valid JSON, try to extract findings from markdown
+                # Look for numbered items (1. ...) or bullet items (- ...)
+                if content.strip():
+                    findings_raw = content
+                    # Extract markdown list items
+                    import re
+                    # Match numbered lists (1. ..., 2. ..., etc.) and bullet lists (- ...)
+                    numbered_items = re.findall(r'^\s*\d+\.\s+(.+)$', content, re.MULTILINE)
+                    bullet_items = re.findall(r'^\s*-\s+(.+)$', content, re.MULTILINE)
+                    # Combine both types of items
+                    findings = [item.strip() for item in numbered_items + bullet_items if item.strip()]
+            
+            # If we have content but no findings, and findings_raw is not set, 
+            # we should still record the raw content
+            if content.strip() and not findings and findings_raw is None:
+                findings_raw = content
             
             payload = {
                 "ok": True,
                 "findings": findings,
                 "findings_count": len(findings)
             }
+            
+            # If we have raw content that wasn't parsed but wasn't empty, 
+            # include it in the payload
+            if findings_raw is not None:
+                payload["findings_raw"] = findings_raw
 
         return make_response(
             "adversarial_review", payload, [], self._dbs(), self._git_head, budget

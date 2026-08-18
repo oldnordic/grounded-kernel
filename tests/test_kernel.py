@@ -566,6 +566,702 @@ class TestAdversarialReviewVerb(unittest.TestCase):
         # which we cannot do in this test framework
         pass
 
+    def test_adversarial_review_markdown_numbered_list(self):
+        """Test adversarial_review with markdown numbered list."""
+        import json
+        import threading
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+
+        class StubHandler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                if self.path == "/v1/chat/completions":
+                    # This returns a markdown numbered list instead of JSON
+                    body = json.dumps({
+                        "choices": [
+                            {"message": {"content": "1. Moved bars/tolerance edits\n2. Stubbed functions"}}
+                        ]
+                    }).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+            def log_message(self, format, *args):
+                pass
+
+        server = HTTPServer(("127.0.0.1", 0), StubHandler)
+        port = server.server_port
+        thread = threading.Thread(target=server.serve_forever)
+        thread.daemon = True
+        thread.start()
+
+        env_backup = {k: os.environ.get(k) for k in ("GKH_LLM_BASE_URL", "GKH_LLM_API_KEY", "GKH_LLM_MODEL")}
+        try:
+            os.environ["GKH_LLM_BASE_URL"] = f"http://127.0.0.1:{port}/v1"
+            os.environ["GKH_LLM_API_KEY"] = "test-key"
+            os.environ["GKH_LLM_MODEL"] = "test-model"
+            k = connect("magellan", cwd=MAGELLAN_REPO)
+            diff = "diff --git a/src/test.rs b/src/test.rs\n@@ -10,3 +10,3 @@\n-    old_function()\n+    new_function()\n"
+            task_statement = "Implement new function"
+            r = k.adversarial_review(diff, task_statement)
+            self.assertTrue(r["ok"])
+            # Should have 2 findings from the markdown list
+            self.assertEqual(r["findings_count"], 2)
+            # Should extract the text from markdown list items
+            self.assertIn("Moved bars/tolerance edits", r["findings"])
+            self.assertIn("Stubbed functions", r["findings"])
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join()
+            for k, v in env_backup.items():
+                if v is not None:
+                    os.environ[k] = v
+                else:
+                    os.environ.pop(k, None)
+
+    def test_adversarial_review_markdown_bullet_list(self):
+        """Test adversarial_review with markdown bullet list."""
+        import json
+        import threading
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+
+        class StubHandler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                if self.path == "/v1/chat/completions":
+                    # This returns a markdown bullet list instead of JSON
+                    body = json.dumps({
+                        "choices": [
+                            {"message": {"content": "- Unverified claims\n- Orphaned processes"}}
+                        ]
+                    }).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+            def log_message(self, format, *args):
+                pass
+
+        server = HTTPServer(("127.0.0.1", 0), StubHandler)
+        port = server.server_port
+        thread = threading.Thread(target=server.serve_forever)
+        thread.daemon = True
+        thread.start()
+
+        env_backup = {k: os.environ.get(k) for k in ("GKH_LLM_BASE_URL", "GKH_LLM_API_KEY", "GKH_LLM_MODEL")}
+        try:
+            os.environ["GKH_LLM_BASE_URL"] = f"http://127.0.0.1:{port}/v1"
+            os.environ["GKH_LLM_API_KEY"] = "test-key"
+            os.environ["GKH_LLM_MODEL"] = "test-model"
+            k = connect("magellan", cwd=MAGELLAN_REPO)
+            diff = "diff --git a/src/test.rs b/src/test.rs\n@@ -10,3 +10,3 @@\n-    old_function()\n+    new_function()\n"
+            task_statement = "Implement new function"
+            r = k.adversarial_review(diff, task_statement)
+            self.assertTrue(r["ok"])
+            # Should have 2 findings from the markdown list
+            self.assertEqual(r["findings_count"], 2)
+            # Should extract the text from markdown list items
+            self.assertIn("Unverified claims", r["findings"])
+            self.assertIn("Orphaned processes", r["findings"])
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join()
+            for k, v in env_backup.items():
+                if v is not None:
+                    os.environ[k] = v
+                else:
+                    os.environ.pop(k, None)
+
+    def test_adversarial_review_unparseable_prose(self):
+        """Test adversarial_review with unparseable prose that has no list structure."""
+        import json
+        import threading
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+
+        class StubHandler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                if self.path == "/v1/chat/completions":
+                    # This returns unparseable prose without list structure
+                    body = json.dumps({
+                        "choices": [
+                            {"message": {"content": "This is some unparseable prose without any list structure.\n\nIt has multiple lines but no markdown lists."}}
+                        ]
+                    }).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+            def log_message(self, format, *args):
+                pass
+
+        server = HTTPServer(("127.0.0.1", 0), StubHandler)
+        port = server.server_port
+        thread = threading.Thread(target=server.serve_forever)
+        thread.daemon = True
+        thread.start()
+
+        env_backup = {k: os.environ.get(k) for k in ("GKH_LLM_BASE_URL", "GKH_LLM_API_KEY", "GKH_LLM_MODEL")}
+        try:
+            os.environ["GKH_LLM_BASE_URL"] = f"http://127.0.0.1:{port}/v1"
+            os.environ["GKH_LLM_API_KEY"] = "test-key"
+            os.environ["GKH_LLM_MODEL"] = "test-model"
+            k = connect("magellan", cwd=MAGELLAN_REPO)
+            diff = "diff --git a/src/test.rs b/src/test.rs\n@@ -10,3 +10,3 @@\n-    old_function()\n+    new_function()\n"
+            task_statement = "Implement new function"
+            r = k.adversarial_review(diff, task_statement)
+            self.assertTrue(r["ok"])
+            # Should have 0 findings since it's unparseable
+            self.assertEqual(r["findings_count"], 0)
+            # But should have findings_raw with the original text
+            self.assertIn("findings_raw", r.payload)
+            self.assertEqual(r["findings_raw"], "This is some unparseable prose without any list structure.\n\nIt has multiple lines but no markdown lists.")
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join()
+            for k, v in env_backup.items():
+                if v is not None:
+                    os.environ[k] = v
+                else:
+                    os.environ.pop(k, None)
+
+    def test_adversarial_review_markdown_numbered_list(self):
+        """Test adversarial_review with markdown numbered list."""
+        import json
+        import threading
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+
+        class StubHandler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                if self.path == "/v1/chat/completions":
+                    # This returns a markdown numbered list instead of JSON
+                    body = json.dumps({
+                        "choices": [
+                            {"message": {"content": "1. Moved bars/tolerance edits\n2. Stubbed functions"}}
+                        ]
+                    }).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+            def log_message(self, format, *args):
+                pass
+
+        server = HTTPServer(("127.0.0.1", 0), StubHandler)
+        port = server.server_port
+        thread = threading.Thread(target=server.serve_forever)
+        thread.daemon = True
+        thread.start()
+
+        env_backup = {k: os.environ.get(k) for k in ("GKH_LLM_BASE_URL", "GKH_LLM_API_KEY", "GKH_LLM_MODEL")}
+        try:
+            os.environ["GKH_LLM_BASE_URL"] = f"http://127.0.0.1:{port}/v1"
+            os.environ["GKH_LLM_API_KEY"] = "test-key"
+            os.environ["GKH_LLM_MODEL"] = "test-model"
+            k = connect("magellan", cwd=MAGELLAN_REPO)
+            diff = "diff --git a/src/test.rs b/src/test.rs\n@@ -10,3 +10,3 @@\n-    old_function()\n+    new_function()\n"
+            task_statement = "Implement new function"
+            r = k.adversarial_review(diff, task_statement)
+            self.assertTrue(r["ok"])
+            # Should have 2 findings from the markdown list
+            self.assertEqual(r["findings_count"], 2)
+            # Should extract the text from markdown list items
+            self.assertIn("Moved bars/tolerance edits", r["findings"])
+            self.assertIn("Stubbed functions", r["findings"])
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join()
+            for k, v in env_backup.items():
+                if v is not None:
+                    os.environ[k] = v
+                else:
+                    os.environ.pop(k, None)
+
+    def test_adversarial_review_markdown_bullet_list(self):
+        """Test adversarial_review with markdown bullet list."""
+        import json
+        import threading
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+
+        class StubHandler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                if self.path == "/v1/chat/completions":
+                    # This returns a markdown bullet list instead of JSON
+                    body = json.dumps({
+                        "choices": [
+                            {"message": {"content": "- Unverified claims\n- Orphaned processes"}}
+                        ]
+                    }).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+            def log_message(self, format, *args):
+                pass
+
+        server = HTTPServer(("127.0.0.1", 0), StubHandler)
+        port = server.server_port
+        thread = threading.Thread(target=server.serve_forever)
+        thread.daemon = True
+        thread.start()
+
+        env_backup = {k: os.environ.get(k) for k in ("GKH_LLM_BASE_URL", "GKH_LLM_API_KEY", "GKH_LLM_MODEL")}
+        try:
+            os.environ["GKH_LLM_BASE_URL"] = f"http://127.0.0.1:{port}/v1"
+            os.environ["GKH_LLM_API_KEY"] = "test-key"
+            os.environ["GKH_LLM_MODEL"] = "test-model"
+            k = connect("magellan", cwd=MAGELLAN_REPO)
+            diff = "diff --git a/src/test.rs b/src/test.rs\n@@ -10,3 +10,3 @@\n-    old_function()\n+    new_function()\n"
+            task_statement = "Implement new function"
+            r = k.adversarial_review(diff, task_statement)
+            self.assertTrue(r["ok"])
+            # Should have 2 findings from the markdown list
+            self.assertEqual(r["findings_count"], 2)
+            # Should extract the text from markdown list items
+            self.assertIn("Unverified claims", r["findings"])
+            self.assertIn("Orphaned processes", r["findings"])
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join()
+            for k, v in env_backup.items():
+                if v is not None:
+                    os.environ[k] = v
+                else:
+                    os.environ.pop(k, None)
+
+    def test_adversarial_review_unparseable_prose(self):
+        """Test adversarial_review with unparseable prose that has no list structure."""
+        import json
+        import threading
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+
+        class StubHandler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                if self.path == "/v1/chat/completions":
+                    # This returns unparseable prose without list structure
+                    body = json.dumps({
+                        "choices": [
+                            {"message": {"content": "This is some unparseable prose without any list structure.\n\nIt has multiple lines but no markdown lists."}}
+                        ]
+                    }).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+            def log_message(self, format, *args):
+                pass
+
+        server = HTTPServer(("127.0.0.1", 0), StubHandler)
+        port = server.server_port
+        thread = threading.Thread(target=server.serve_forever)
+        thread.daemon = True
+        thread.start()
+
+        env_backup = {k: os.environ.get(k) for k in ("GKH_LLM_BASE_URL", "GKH_LLM_API_KEY", "GKH_LLM_MODEL")}
+        try:
+            os.environ["GKH_LLM_BASE_URL"] = f"http://127.0.0.1:{port}/v1"
+            os.environ["GKH_LLM_API_KEY"] = "test-key"
+            os.environ["GKH_LLM_MODEL"] = "test-model"
+            k = connect("magellan", cwd=MAGELLAN_REPO)
+            diff = "diff --git a/src/test.rs b/src/test.rs\n@@ -10,3 +10,3 @@\n-    old_function()\n+    new_function()\n"
+            task_statement = "Implement new function"
+            r = k.adversarial_review(diff, task_statement)
+            self.assertTrue(r["ok"])
+            # Should have 0 findings since it's unparseable
+            self.assertEqual(r["findings_count"], 0)
+            # But should have findings_raw with the original text
+            self.assertIn("findings_raw", r.payload)
+            self.assertEqual(r["findings_raw"], "This is some unparseable prose without any list structure.\n\nIt has multiple lines but no markdown lists.")
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join()
+            for k, v in env_backup.items():
+                if v is not None:
+                    os.environ[k] = v
+                else:
+                    os.environ.pop(k, None)
+
+    def test_adversarial_review_markdown_numbered_list(self):
+        """Test adversarial_review with markdown numbered list."""
+        import json
+        import threading
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+
+        class StubHandler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                if self.path == "/v1/chat/completions":
+                    # This returns a markdown numbered list instead of JSON
+                    body = json.dumps({
+                        "choices": [
+                            {"message": {"content": "1. Moved bars/tolerance edits\n2. Stubbed functions"}}
+                        ]
+                    }).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+            def log_message(self, format, *args):
+                pass
+
+        server = HTTPServer(("127.0.0.1", 0), StubHandler)
+        port = server.server_port
+        thread = threading.Thread(target=server.serve_forever)
+        thread.daemon = True
+        thread.start()
+
+        env_backup = {k: os.environ.get(k) for k in ("GKH_LLM_BASE_URL", "GKH_LLM_API_KEY", "GKH_LLM_MODEL")}
+        try:
+            os.environ["GKH_LLM_BASE_URL"] = f"http://127.0.0.1:{port}/v1"
+            os.environ["GKH_LLM_API_KEY"] = "test-key"
+            os.environ["GKH_LLM_MODEL"] = "test-model"
+            k = connect("magellan", cwd=MAGELLAN_REPO)
+            diff = "diff --git a/src/test.rs b/src/test.rs\n@@ -10,3 +10,3 @@\n-    old_function()\n+    new_function()\n"
+            task_statement = "Implement new function"
+            r = k.adversarial_review(diff, task_statement)
+            self.assertTrue(r["ok"])
+            # Should have 2 findings from the markdown list
+            self.assertEqual(r["findings_count"], 2)
+            # Should extract the text from markdown list items
+            self.assertIn("Moved bars/tolerance edits", r["findings"])
+            self.assertIn("Stubbed functions", r["findings"])
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join()
+            for k, v in env_backup.items():
+                if v is not None:
+                    os.environ[k] = v
+                else:
+                    os.environ.pop(k, None)
+
+    def test_adversarial_review_markdown_bullet_list(self):
+        """Test adversarial_review with markdown bullet list."""
+        import json
+        import threading
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+
+        class StubHandler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                if self.path == "/v1/chat/completions":
+                    # This returns a markdown bullet list instead of JSON
+                    body = json.dumps({
+                        "choices": [
+                            {"message": {"content": "- Unverified claims\n- Orphaned processes"}}
+                        ]
+                    }).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+            def log_message(self, format, *args):
+                pass
+
+        server = HTTPServer(("127.0.0.1", 0), StubHandler)
+        port = server.server_port
+        thread = threading.Thread(target=server.serve_forever)
+        thread.daemon = True
+        thread.start()
+
+        env_backup = {k: os.environ.get(k) for k in ("GKH_LLM_BASE_URL", "GKH_LLM_API_KEY", "GKH_LLM_MODEL")}
+        try:
+            os.environ["GKH_LLM_BASE_URL"] = f"http://127.0.0.1:{port}/v1"
+            os.environ["GKH_LLM_API_KEY"] = "test-key"
+            os.environ["GKH_LLM_MODEL"] = "test-model"
+            k = connect("magellan", cwd=MAGELLAN_REPO)
+            diff = "diff --git a/src/test.rs b/src/test.rs\n@@ -10,3 +10,3 @@\n-    old_function()\n+    new_function()\n"
+            task_statement = "Implement new function"
+            r = k.adversarial_review(diff, task_statement)
+            self.assertTrue(r["ok"])
+            # Should have 2 findings from the markdown list
+            self.assertEqual(r["findings_count"], 2)
+            # Should extract the text from markdown list items
+            self.assertIn("Unverified claims", r["findings"])
+            self.assertIn("Orphaned processes", r["findings"])
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join()
+            for k, v in env_backup.items():
+                if v is not None:
+                    os.environ[k] = v
+                else:
+                    os.environ.pop(k, None)
+
+    def test_adversarial_review_unparseable_prose(self):
+        """Test adversarial_review with unparseable prose that has no list structure."""
+        import json
+        import threading
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+
+        class StubHandler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                if self.path == "/v1/chat/completions":
+                    # This returns unparseable prose without list structure
+                    body = json.dumps({
+                        "choices": [
+                            {"message": {"content": "This is some unparseable prose without any list structure.\n\nIt has multiple lines but no markdown lists."}}
+                        ]
+                    }).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+            def log_message(self, format, *args):
+                pass
+
+        server = HTTPServer(("127.0.0.1", 0), StubHandler)
+        port = server.server_port
+        thread = threading.Thread(target=server.serve_forever)
+        thread.daemon = True
+        thread.start()
+
+        env_backup = {k: os.environ.get(k) for k in ("GKH_LLM_BASE_URL", "GKH_LLM_API_KEY", "GKH_LLM_MODEL")}
+        try:
+            os.environ["GKH_LLM_BASE_URL"] = f"http://127.0.0.1:{port}/v1"
+            os.environ["GKH_LLM_API_KEY"] = "test-key"
+            os.environ["GKH_LLM_MODEL"] = "test-model"
+            k = connect("magellan", cwd=MAGELLAN_REPO)
+            diff = "diff --git a/src/test.rs b/src/test.rs\n@@ -10,3 +10,3 @@\n-    old_function()\n+    new_function()\n"
+            task_statement = "Implement new function"
+            r = k.adversarial_review(diff, task_statement)
+            self.assertTrue(r["ok"])
+            # Should have 0 findings since it's unparseable
+            self.assertEqual(r["findings_count"], 0)
+            # But should have findings_raw with the original text
+            self.assertIn("findings_raw", r.payload)
+            self.assertEqual(r["findings_raw"], "This is some unparseable prose without any list structure.\n\nIt has multiple lines but no markdown lists.")
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join()
+            for k, v in env_backup.items():
+                if v is not None:
+                    os.environ[k] = v
+                else:
+                    os.environ.pop(k, None)
+
+    def test_adversarial_review_markdown_numbered_list(self):
+        """Test adversarial_review with markdown numbered list."""
+        import json
+        import threading
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+
+        class StubHandler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                if self.path == "/v1/chat/completions":
+                    # This returns a markdown numbered list instead of JSON
+                    body = json.dumps({
+                        "choices": [
+                            {"message": {"content": "1. Moved bars/tolerance edits\n2. Stubbed functions"}}
+                        ]
+                    }).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+            def log_message(self, format, *args):
+                pass
+
+        server = HTTPServer(("127.0.0.1", 0), StubHandler)
+        port = server.server_port
+        thread = threading.Thread(target=server.serve_forever)
+        thread.daemon = True
+        thread.start()
+
+        env_backup = {k: os.environ.get(k) for k in ("GKH_LLM_BASE_URL", "GKH_LLM_API_KEY", "GKH_LLM_MODEL")}
+        try:
+            os.environ["GKH_LLM_BASE_URL"] = f"http://127.0.0.1:{port}/v1"
+            os.environ["GKH_LLM_API_KEY"] = "test-key"
+            os.environ["GKH_LLM_MODEL"] = "test-model"
+            k = connect("magellan", cwd=MAGELLAN_REPO)
+            diff = "diff --git a/src/test.rs b/src/test.rs\n@@ -10,3 +10,3 @@\n-    old_function()\n+    new_function()\n"
+            task_statement = "Implement new function"
+            r = k.adversarial_review(diff, task_statement)
+            self.assertTrue(r["ok"])
+            # Should have 2 findings from the markdown list
+            self.assertEqual(r["findings_count"], 2)
+            # Should extract the text from markdown list items
+            self.assertIn("Moved bars/tolerance edits", r["findings"])
+            self.assertIn("Stubbed functions", r["findings"])
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join()
+            for k, v in env_backup.items():
+                if v is not None:
+                    os.environ[k] = v
+                else:
+                    os.environ.pop(k, None)
+
+    def test_adversarial_review_markdown_bullet_list(self):
+        """Test adversarial_review with markdown bullet list."""
+        import json
+        import threading
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+
+        class StubHandler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                if self.path == "/v1/chat/completions":
+                    # This returns a markdown bullet list instead of JSON
+                    body = json.dumps({
+                        "choices": [
+                            {"message": {"content": "- Unverified claims\n- Orphaned processes"}}
+                        ]
+                    }).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+            def log_message(self, format, *args):
+                pass
+
+        server = HTTPServer(("127.0.0.1", 0), StubHandler)
+        port = server.server_port
+        thread = threading.Thread(target=server.serve_forever)
+        thread.daemon = True
+        thread.start()
+
+        env_backup = {k: os.environ.get(k) for k in ("GKH_LLM_BASE_URL", "GKH_LLM_API_KEY", "GKH_LLM_MODEL")}
+        try:
+            os.environ["GKH_LLM_BASE_URL"] = f"http://127.0.0.1:{port}/v1"
+            os.environ["GKH_LLM_API_KEY"] = "test-key"
+            os.environ["GKH_LLM_MODEL"] = "test-model"
+            k = connect("magellan", cwd=MAGELLAN_REPO)
+            diff = "diff --git a/src/test.rs b/src/test.rs\n@@ -10,3 +10,3 @@\n-    old_function()\n+    new_function()\n"
+            task_statement = "Implement new function"
+            r = k.adversarial_review(diff, task_statement)
+            self.assertTrue(r["ok"])
+            # Should have 2 findings from the markdown list
+            self.assertEqual(r["findings_count"], 2)
+            # Should extract the text from markdown list items
+            self.assertIn("Unverified claims", r["findings"])
+            self.assertIn("Orphaned processes", r["findings"])
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join()
+            for k, v in env_backup.items():
+                if v is not None:
+                    os.environ[k] = v
+                else:
+                    os.environ.pop(k, None)
+
+    def test_adversarial_review_unparseable_prose(self):
+        """Test adversarial_review with unparseable prose that has no list structure."""
+        import json
+        import threading
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+
+        class StubHandler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                if self.path == "/v1/chat/completions":
+                    # This returns unparseable prose without list structure
+                    body = json.dumps({
+                        "choices": [
+                            {"message": {"content": "This is some unparseable prose without any list structure.\n\nIt has multiple lines but no markdown lists."}}
+                        ]
+                    }).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+            def log_message(self, format, *args):
+                pass
+
+        server = HTTPServer(("127.0.0.1", 0), StubHandler)
+        port = server.server_port
+        thread = threading.Thread(target=server.serve_forever)
+        thread.daemon = True
+        thread.start()
+
+        env_backup = {k: os.environ.get(k) for k in ("GKH_LLM_BASE_URL", "GKH_LLM_API_KEY", "GKH_LLM_MODEL")}
+        try:
+            os.environ["GKH_LLM_BASE_URL"] = f"http://127.0.0.1:{port}/v1"
+            os.environ["GKH_LLM_API_KEY"] = "test-key"
+            os.environ["GKH_LLM_MODEL"] = "test-model"
+            k = connect("magellan", cwd=MAGELLAN_REPO)
+            diff = "diff --git a/src/test.rs b/src/test.rs\n@@ -10,3 +10,3 @@\n-    old_function()\n+    new_function()\n"
+            task_statement = "Implement new function"
+            r = k.adversarial_review(diff, task_statement)
+            self.assertTrue(r["ok"])
+            # Should have 0 findings since it's unparseable
+            self.assertEqual(r["findings_count"], 0)
+            # But should have findings_raw with the original text
+            self.assertIn("findings_raw", r.payload)
+            self.assertEqual(r["findings_raw"], "This is some unparseable prose without any list structure.\n\nIt has multiple lines but no markdown lists.")
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join()
+            for k, v in env_backup.items():
+                if v is not None:
+                    os.environ[k] = v
+                else:
+                    os.environ.pop(k, None)
+
 
 if __name__ == "__main__":
     unittest.main()

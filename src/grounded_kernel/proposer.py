@@ -80,7 +80,7 @@ def propose_edits(kernel: Kernel, digest_id: str, budget: int = 400) -> Response
         {"role": "user", "content": user_prompt}
     ]
     
-    content, err = complete(messages, max_tokens=500)
+    content, err, _ = complete(messages, max_tokens=500)
     
     proposal = None
     degraded = False

@@ -63,7 +63,7 @@ def run_agent_loop(k, task_statement: str, max_turns: int = 10, max_tokens: int 
     executed_code = {}  # code block -> turn number, for repetition detection
 
     for turn in range(max_turns):
-        content, err = complete(messages, max_tokens=max_tokens)
+        content, err, _ = complete(messages, max_tokens=max_tokens)
         if err:
             status = "llm_error"
             llm_error = err

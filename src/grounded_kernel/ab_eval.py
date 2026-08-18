@@ -201,7 +201,7 @@ def run_raw(task: dict, max_tokens: int) -> dict:
         {"role": "user", "content": task["statement"] + "\n" + TASK_INSTRUCTION}
     ]
     
-    content, err = complete(messages, max_tokens=max_tokens)
+    content, err, usage = complete(messages, max_tokens=max_tokens)
     if err:
         return {"success": False, "wrong_claim": False, "error": str(err), "tokens": 0, "transcript": ""}
         
@@ -233,10 +233,10 @@ def run_harness(task: dict, max_tokens: int, k) -> dict:
     transcripts = []
     
     def wrapped_complete(*args, **kwargs):
-        content, err = original_complete(*args, **kwargs)
+        content, err, usage = original_complete(*args, **kwargs)
         if content:
             transcripts.append(content)
-        return content, err
+        return content, err, usage
         
     driver.complete = wrapped_complete
     

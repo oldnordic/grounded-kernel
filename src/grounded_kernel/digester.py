@@ -94,7 +94,7 @@ def digest_failures(kernel: Kernel, digest_id: str, budget: int = 400) -> Respon
         
         messages_prompt.append({"role": "user", "content": f"Cluster key: {cluster_key}\nSample tail: {sample_text}"})
         
-        label, err = complete(messages_prompt, max_tokens=20)
+        label, err, _ = complete(messages_prompt, max_tokens=20)
         if err or not label:
             label = cluster_key
         else:

@@ -16,13 +16,16 @@ hash-chaining.
 from __future__ import annotations
 
 import difflib
+import hashlib
 import json
 import os
 import re
+from datetime import datetime, timezone
 from pathlib import Path
 
 from . import llm
 from .errors import KernelError, UnknownVerbError
+from .ledger import ledger_append
 from .plugins import PluginManager
 from .receipts import CommandReceipt, parse_tool_json, run_command
 from .responses import Response, make_response
@@ -451,6 +454,58 @@ class Kernel:
             "navigate", payload, receipts, self._dbs(), self._git_head, budget
         )
 
+    def _capture_llm_trace(
+        self,
+        messages: list[dict],
+        content: str,
+        usage: dict | None,
+        task_label: str = "serve",
+        session_id: str = "default_session",
+    ) -> None:
+        """Best-effort capture of LLM call traces to content-addressed files and ledger."""
+        try:
+            trace_payload = {
+                "messages": messages,
+                "content": content,
+            }
+            if usage is not None:
+                trace_payload["usage"] = usage
+
+            trace_json = json.dumps(trace_payload, indent=2, sort_keys=True)
+            content_sha256 = hashlib.sha256(trace_json.encode("utf-8")).hexdigest()
+
+            trace_dir = Path(self._cwd) / "data" / "traces"
+            trace_dir.mkdir(parents=True, exist_ok=True)
+            trace_file = trace_dir / f"{content_sha256}.json"
+            with trace_file.open("w", encoding="utf-8") as f:
+                f.write(trace_json)
+
+            entry_payload = {
+                "ts": datetime.now(timezone.utc).isoformat(),
+                "model": os.environ.get("GKH_LLM_MODEL", "unknown"),
+                "task_label": task_label,
+                "content_sha256": content_sha256,
+                "n_messages": len(messages),
+            }
+            if usage:
+                if "prompt_tokens" in usage:
+                    entry_payload["prompt_tokens"] = usage["prompt_tokens"]
+                if "completion_tokens" in usage:
+                    entry_payload["completion_tokens"] = usage["completion_tokens"]
+
+            ledger_append(
+                self,
+                session_id=session_id,
+                kind="llm_trace",
+                verdict=None,
+                payload=entry_payload,
+                receipts=[],
+                budget=0,
+            )
+        except Exception:
+            # Never fail the calling verb if tracing/ledger capture fails
+            pass
+
     def serve(self, prompt: str, system: str | None = None, max_tokens: int = 1024, budget: int = 400) -> Response:
         """Query configured LLM endpoint via llm.complete."""
         messages = []
@@ -458,7 +513,7 @@ class Kernel:
             messages.append({"role": "system", "content": system})
         messages.append({"role": "user", "content": prompt})
 
-        content, err = llm.complete(messages, max_tokens=max_tokens)
+        content, err, usage = llm.complete(messages, max_tokens=max_tokens)
         if err is not None:
             payload = {
                 "ok": False,
@@ -476,6 +531,7 @@ class Kernel:
                 "content": content,
                 "max_tokens": max_tokens,
             }
+            self._capture_llm_trace(messages, content, usage, task_label="serve")
 
         return make_response(
             "serve", payload, [], self._dbs(), self._git_head, budget
@@ -849,7 +905,7 @@ class Kernel:
             {"role": "user", "content": prompt}
         ]
         
-        content, err = llm.complete(messages, max_tokens=1024)
+        content, err, usage = llm.complete(messages, max_tokens=1024)
         if err is not None:
             payload = {
                 "ok": False,
@@ -861,6 +917,7 @@ class Kernel:
                     "Set GKH_LLM_BASE_URL, GKH_LLM_API_KEY, and GKH_LLM_MODEL."
                 )
         else:
+            self._capture_llm_trace(messages, content, usage, task_label="adversarial_review")
             # Attempt to parse findings from the response
             findings = []
             findings_raw = None

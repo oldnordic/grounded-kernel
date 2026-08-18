@@ -42,7 +42,12 @@ class FixtureHandler(BaseHTTPRequestHandler):
                             "content": "Hello from fixture"
                         }
                     }
-                ]
+                ],
+                "usage": {
+                    "prompt_tokens": 8,
+                    "completion_tokens": 3,
+                    "total_tokens": 11,
+                }
             }
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
@@ -77,13 +82,15 @@ class TestLLM(unittest.TestCase):
             os.environ.pop(k, None)
 
     def test_happy_path(self):
-        content, err = complete([{"role": "user", "content": "hi"}])
+        content, err, usage = complete([{"role": "user", "content": "hi"}])
         self.assertIsNone(err)
         self.assertEqual(content, "Hello from fixture")
+        self.assertEqual(usage, {"prompt_tokens": 8, "completion_tokens": 3, "total_tokens": 11})
 
     def test_malformed_json(self):
-        content, err = complete([{"role": "user", "content": "malformed"}])
+        content, err, usage = complete([{"role": "user", "content": "malformed"}])
         self.assertIsNone(content)
+        self.assertIsNone(usage)
         self.assertIsNotNone(err)
         self.assertIn("Malformed JSON", err["error"])
         # API key non-leakage
@@ -91,8 +98,9 @@ class TestLLM(unittest.TestCase):
         self.assertNotIn("super_secret_test_key_123", err_str)
 
     def test_http_error(self):
-        content, err = complete([{"role": "user", "content": "error500"}])
+        content, err, usage = complete([{"role": "user", "content": "error500"}])
         self.assertIsNone(content)
+        self.assertIsNone(usage)
         self.assertIsNotNone(err)
         self.assertEqual(err["code"], 500)
         # API key non-leakage
@@ -101,8 +109,9 @@ class TestLLM(unittest.TestCase):
 
     def test_unreachable(self):
         os.environ["GKH_LLM_BASE_URL"] = "http://127.0.0.1:9" # likely closed port
-        content, err = complete([{"role": "user", "content": "hi"}])
+        content, err, usage = complete([{"role": "user", "content": "hi"}])
         self.assertIsNone(content)
+        self.assertIsNone(usage)
         self.assertIsNotNone(err)
         self.assertIn("Unreachable", err["error"])
         err_str = json.dumps(err)

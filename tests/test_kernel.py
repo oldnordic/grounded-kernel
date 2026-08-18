@@ -428,6 +428,259 @@ class TestServeVerb(unittest.TestCase):
                 else:
                     os.environ.pop(k, None)
 
+    def test_serve_trace_capture_slim_and_file(self):
+        import json
+        import threading
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+
+        class StubHandler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                if self.path == "/v1/chat/completions":
+                    body = json.dumps({
+                        "choices": [{"message": {"content": "SERVE-TRACE-RESPONSE"}}],
+                        "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+                    }).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+            def log_message(self, format, *args):
+                pass
+
+        server = HTTPServer(("127.0.0.1", 0), StubHandler)
+        port = server.server_port
+        thread = threading.Thread(target=server.serve_forever)
+        thread.daemon = True
+        thread.start()
+
+        env_backup = {k: os.environ.get(k) for k in ("GKH_LLM_BASE_URL", "GKH_LLM_API_KEY", "GKH_LLM_MODEL")}
+        try:
+            os.environ["GKH_LLM_BASE_URL"] = f"http://127.0.0.1:{port}/v1"
+            os.environ["GKH_LLM_API_KEY"] = "test-key"
+            os.environ["GKH_LLM_MODEL"] = "test-model"
+            with tempfile.TemporaryDirectory() as tmpdir:
+                k = connect("magellan", cwd=tmpdir)
+                r = k.serve("Hello world prompt", system="System prompt")
+                self.assertTrue(r["ok"])
+                self.assertEqual(r["content"], "SERVE-TRACE-RESPONSE")
+
+                journal_path = Path(tmpdir) / ".gkh" / "ledger" / "default_session.jsonl"
+                self.assertTrue(journal_path.exists())
+                with journal_path.open() as f:
+                    lines = [json.loads(line) for line in f if line.strip()]
+                trace_entries = [e for e in lines if e.get("kind") == "llm_trace"]
+                self.assertGreaterEqual(len(trace_entries), 1)
+                last_trace = trace_entries[-1]
+                payload = last_trace["payload"]
+
+                self.assertIn("content_sha256", payload)
+                self.assertNotIn("messages", payload)
+                self.assertNotIn("content", payload)
+                self.assertEqual(payload.get("task_label"), "serve")
+                self.assertEqual(payload.get("model"), "test-model")
+                self.assertEqual(payload.get("n_messages"), 2)
+
+                sha = payload["content_sha256"]
+                trace_file = Path(tmpdir) / "data" / "traces" / f"{sha}.json"
+                self.assertTrue(trace_file.exists())
+                with trace_file.open() as tf:
+                    trace_data = json.load(tf)
+                self.assertEqual(trace_data["content"], "SERVE-TRACE-RESPONSE")
+                self.assertEqual(len(trace_data["messages"]), 2)
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join()
+            for k, v in env_backup.items():
+                if v is not None:
+                    os.environ[k] = v
+                else:
+                    os.environ.pop(k, None)
+
+    def test_serve_trace_capture_200kb_regression(self):
+        import json
+        import threading
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+
+        big_content = "X" * 200_000
+
+        class StubHandler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", 0))
+                if length > 0:
+                    self.rfile.read(length)
+                if self.path == "/v1/chat/completions":
+                    body = json.dumps({
+                        "choices": [{"message": {"content": big_content}}],
+                        "usage": {"prompt_tokens": 100, "completion_tokens": 50000, "total_tokens": 50100},
+                    }).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+            def log_message(self, format, *args):
+                pass
+
+        server = HTTPServer(("127.0.0.1", 0), StubHandler)
+        port = server.server_port
+        thread = threading.Thread(target=server.serve_forever)
+        thread.daemon = True
+        thread.start()
+
+        env_backup = {k: os.environ.get(k) for k in ("GKH_LLM_BASE_URL", "GKH_LLM_API_KEY", "GKH_LLM_MODEL")}
+        try:
+            os.environ["GKH_LLM_BASE_URL"] = f"http://127.0.0.1:{port}/v1"
+            os.environ["GKH_LLM_API_KEY"] = "test-key"
+            os.environ["GKH_LLM_MODEL"] = "test-model"
+            with tempfile.TemporaryDirectory() as tmpdir:
+                k = connect("magellan", cwd=tmpdir)
+                r = k.serve("Big response prompt")
+                self.assertTrue(r["ok"])
+
+                journal_path = Path(tmpdir) / ".gkh" / "ledger" / "default_session.jsonl"
+                self.assertTrue(journal_path.exists())
+                with journal_path.open() as f:
+                    lines = [json.loads(line) for line in f if line.strip()]
+                trace_entries = [e for e in lines if e.get("kind") == "llm_trace"]
+                self.assertGreaterEqual(len(trace_entries), 1)
+                last_trace = trace_entries[-1]
+                sha = last_trace["payload"]["content_sha256"]
+                trace_file = Path(tmpdir) / "data" / "traces" / f"{sha}.json"
+                self.assertTrue(trace_file.exists())
+                with trace_file.open() as tf:
+                    trace_data = json.load(tf)
+                self.assertEqual(trace_data["content"], big_content)
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join()
+            for k, v in env_backup.items():
+                if v is not None:
+                    os.environ[k] = v
+                else:
+                    os.environ.pop(k, None)
+
+    def test_serve_trace_capture_unwritable_ledger_dir_still_ok(self):
+        import json
+        import threading
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+
+        class StubHandler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                if self.path == "/v1/chat/completions":
+                    body = json.dumps({
+                        "choices": [{"message": {"content": "OK-DESPITE-CAPTURE-FAILURE"}}]
+                    }).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+            def log_message(self, format, *args):
+                pass
+
+        server = HTTPServer(("127.0.0.1", 0), StubHandler)
+        port = server.server_port
+        thread = threading.Thread(target=server.serve_forever)
+        thread.daemon = True
+        thread.start()
+
+        env_backup = {k: os.environ.get(k) for k in ("GKH_LLM_BASE_URL", "GKH_LLM_API_KEY", "GKH_LLM_MODEL")}
+        try:
+            os.environ["GKH_LLM_BASE_URL"] = f"http://127.0.0.1:{port}/v1"
+            os.environ["GKH_LLM_API_KEY"] = "test-key"
+            os.environ["GKH_LLM_MODEL"] = "test-model"
+            with tempfile.TemporaryDirectory() as tmpdir:
+                traces_path = Path(tmpdir) / "data" / "traces"
+                traces_path.parent.mkdir(parents=True, exist_ok=True)
+                traces_path.write_text("not a directory")
+                k = connect("magellan", cwd=tmpdir)
+                r = k.serve("Hello prompt")
+                self.assertTrue(r["ok"])
+                self.assertEqual(r["content"], "OK-DESPITE-CAPTURE-FAILURE")
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join()
+            for k, v in env_backup.items():
+                if v is not None:
+                    os.environ[k] = v
+                else:
+                    os.environ.pop(k, None)
+
+    def test_serve_trace_capture_with_usage(self):
+        import json
+        import threading
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+
+        class StubHandler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                if self.path == "/v1/chat/completions":
+                    body = json.dumps({
+                        "choices": [{"message": {"content": "USAGE-RESPONSE"}}],
+                        "usage": {"prompt_tokens": 42, "completion_tokens": 17, "total_tokens": 59},
+                    }).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+            def log_message(self, format, *args):
+                pass
+
+        server = HTTPServer(("127.0.0.1", 0), StubHandler)
+        port = server.server_port
+        thread = threading.Thread(target=server.serve_forever)
+        thread.daemon = True
+        thread.start()
+
+        env_backup = {k: os.environ.get(k) for k in ("GKH_LLM_BASE_URL", "GKH_LLM_API_KEY", "GKH_LLM_MODEL")}
+        try:
+            os.environ["GKH_LLM_BASE_URL"] = f"http://127.0.0.1:{port}/v1"
+            os.environ["GKH_LLM_API_KEY"] = "test-key"
+            os.environ["GKH_LLM_MODEL"] = "test-model"
+            with tempfile.TemporaryDirectory() as tmpdir:
+                k = connect("magellan", cwd=tmpdir)
+                r = k.serve("Usage prompt")
+                self.assertTrue(r["ok"])
+
+                journal_path = Path(tmpdir) / ".gkh" / "ledger" / "default_session.jsonl"
+                with journal_path.open() as f:
+                    lines = [json.loads(line) for line in f if line.strip()]
+                trace_entries = [e for e in lines if e.get("kind") == "llm_trace"]
+                self.assertGreaterEqual(len(trace_entries), 1)
+                last_trace = trace_entries[-1]
+                payload = last_trace["payload"]
+                self.assertEqual(payload.get("prompt_tokens"), 42)
+                self.assertEqual(payload.get("completion_tokens"), 17)
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join()
+            for k, v in env_backup.items():
+                if v is not None:
+                    os.environ[k] = v
+                else:
+                    os.environ.pop(k, None)
+
 
 class TestAdversarialReviewVerb(unittest.TestCase):
     """k.adversarial_review: diff-only assume-wrong reviewer."""

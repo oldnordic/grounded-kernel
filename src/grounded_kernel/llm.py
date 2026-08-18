@@ -19,7 +19,7 @@ def complete(messages, max_tokens=1024, temperature=0.0):
     timeout = int(os.environ.get("GKH_LLM_TIMEOUT", "120"))
     
     if not base_url or not api_key or not model:
-        return None, {"error": "Missing required LLM environment variables (GKH_LLM_BASE_URL, GKH_LLM_API_KEY, GKH_LLM_MODEL)"}
+        return None, {"error": "Missing required LLM environment variables (GKH_LLM_BASE_URL, GKH_LLM_API_KEY, GKH_LLM_MODEL)"}, None
 
     req_url = f"{base_url.rstrip('/')}/chat/completions"
     headers = {
@@ -40,13 +40,15 @@ def complete(messages, max_tokens=1024, temperature=0.0):
             body = response.read().decode("utf-8")
             try:
                 resp_data = json.loads(body)
-                return resp_data["choices"][0]["message"]["content"], None
+                content = resp_data["choices"][0]["message"]["content"]
+                usage = resp_data.get("usage")
+                return content, None, usage
             except (json.JSONDecodeError, KeyError, IndexError) as e:
-                return None, {"error": "Malformed JSON response from LLM endpoint", "details": str(e), "body_snippet": body[:200]}
+                return None, {"error": "Malformed JSON response from LLM endpoint", "details": str(e), "body_snippet": body[:200]}, None
     except urllib.error.HTTPError as e:
         # DO NOT leak API key. We just include code and reason.
-        return None, {"error": "HTTP error from LLM endpoint", "code": e.code, "reason": e.reason}
+        return None, {"error": "HTTP error from LLM endpoint", "code": e.code, "reason": e.reason}, None
     except urllib.error.URLError as e:
-        return None, {"error": "Unreachable LLM endpoint", "reason": str(e.reason)}
+        return None, {"error": "Unreachable LLM endpoint", "reason": str(e.reason)}, None
     except Exception as e:
-        return None, {"error": "Unexpected error communicating with LLM", "type": type(e).__name__}
+        return None, {"error": "Unexpected error communicating with LLM", "type": type(e).__name__}, None

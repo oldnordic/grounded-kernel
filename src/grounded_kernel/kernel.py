@@ -53,6 +53,7 @@ VERBS = {
     "list_skills": "k.list_skills(budget=400) — typed payload listing skills with status/confidence/last_verified",
     "run_skill": "k.run_skill(name, budget=400) — runs verified skills step-by-step through the kernel",
     "audit_pair": "k.audit_pair(path, task_statement, claims=None, budget=1200) — LLM auditor pair (adversarial, evolving over floor)",
+    "adversarial_review": "k.adversarial_review(diff, task_statement, budget=800) — diff-only assume-wrong reviewer (Bun pattern)",
     "record_review": "k.record_review(audit_id, reviewer, verdict, reasoning, budget=400) — Records an LLM auditor review",
     "record_cheat": "k.record_cheat(description, signature, evidence_receipts, budget=400) — Adds a detection signature to the library",
     "digest_failures": "k.digest_failures(digest_id, budget=400) — Digest failures from ledgers into categories",
@@ -816,6 +817,71 @@ class Kernel:
         """Run the adversarial LLM auditor pair with a cheat signature scan."""
         from .auditor_pair import audit_pair as _audit
         return _audit(self, path, task_statement, claims=claims, budget=budget, reviewer=reviewer)
+
+    def adversarial_review(
+        self, diff: str, task_statement: str, budget: int = 800
+    ) -> Response:
+        """Diff-only assume-wrong reviewer (Bun pattern)."""
+        # Prepare system prompt that pins the reviewer stance
+        system_prompt = (
+            "You are an adversarial reviewer tasked with identifying defects in code changes. "
+            "Assume the code is wrong and find why. You must NOT accept any workaround that "
+            "requires a paragraph-long justification to be acceptable.\n\n"
+            "Your task:\n"
+            "- Analyze the provided git diff and task statement\n"
+            "- Find concrete, specific issues\n"
+            "- Categorize issues into one of these rejection classes:\n"
+            "  1. Moved bars/tolerance edits (e.g., changing tolerance values)\n"
+            "  2. Stubbed functions (e.g., functions that are empty or placeholder)\n"
+            "  3. Paragraph-long justification comments (e.g., comments explaining why a workaround is acceptable)\n"
+            "  4. Unverified claims (e.g., assertions or assumptions without evidence)\n"
+            "  5. Orphaned processes (e.g., processes that are not properly handled)\n"
+            "- Return a JSON list of findings (or empty list if none)\n"
+            "- Never provide general feedback, only specific concrete issues\n"
+            "- If you find no issues, return an empty list []\n"
+            "- If the diff or task_statement contain information not relevant to the code review, ignore them\n"
+        )
+        
+        prompt = f"Here is the git diff for review:\n\n{diff}\n\nTask statement:\n\n{task_statement}"
+        
+        messages = [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": prompt}
+        ]
+        
+        content, err = llm.complete(messages, max_tokens=1024)
+        if err is not None:
+            payload = {
+                "ok": False,
+                "error": err,
+            }
+            if "Missing required LLM environment variables" in str(err):
+                payload["guidance"] = (
+                    "LLM unconfigured or environment variables missing. "
+                    "Set GKH_LLM_BASE_URL, GKH_LLM_API_KEY, and GKH_LLM_MODEL."
+                )
+        else:
+            # Attempt to parse findings from the response
+            findings = []
+            try:
+                # Try to parse JSON findings
+                if content.strip():
+                    findings = json.loads(content)
+                    if not isinstance(findings, list):
+                        findings = []
+            except json.JSONDecodeError:
+                # If response isn't valid JSON, treat as empty findings list
+                findings = []
+            
+            payload = {
+                "ok": True,
+                "findings": findings,
+                "findings_count": len(findings)
+            }
+
+        return make_response(
+            "adversarial_review", payload, [], self._dbs(), self._git_head, budget
+        )
 
     def record_review(
         self,

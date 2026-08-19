@@ -191,6 +191,8 @@ def list_skills(kernel: Kernel, budget: int = 400):
             str(kernel._atheneum_db),
             "--scope",
             "session",
+            "--limit",
+            "10000",
         ],
         receipts,
     )

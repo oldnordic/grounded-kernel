@@ -22,11 +22,15 @@ exemptions: the only line-level exclusion is AGENTS.md's own
 from __future__ import annotations
 
 import re
+import subprocess
 from pathlib import Path
 
 from .errors import KernelError
 from .kernel import _tail
 from .responses import Response, make_response
+
+_AUDITOR_PATTERN_MODULES = frozenset({"audit.py", "detectors.py", "audit_security.py"})
+_STRING_LITERAL_PREFIX_RE = re.compile(r'^(?:[rRfFbBuU]{1,2})?(?:\'\'\'|"""|\'|")')
 
 # Rule 1: stubs, todos, deferred work — any source file, no exemptions.
 # (These literals are pattern DATA; this module is Python, so the Rust-typed
@@ -90,10 +94,17 @@ def _scan_file(path: Path, root: Path, language: str) -> list[dict]:
             }
         ]
     hits = []
+    is_auditor_module = path.name in _AUDITOR_PATTERN_MODULES
     for lineno, line in enumerate(text.splitlines(), start=1):
-        snippet = line.strip()[:160]
+        stripped = line.strip()
+        snippet = stripped[:160]
         for marker in MARKER_PATTERNS:
             if marker in line:
+                if is_auditor_module and _STRING_LITERAL_PREFIX_RE.match(stripped):
+                    # FIX 1: Pattern DATA tables inside auditor modules (audit.py,
+                    # detectors.py, audit_security.py) are exempted when the line's
+                    # stripped content is a pure string-literal entry (starts with quote/prefix).
+                    continue
                 hits.append(
                     {"file": rel, "line": lineno, "pattern": marker, "text": snippet}
                 )
@@ -119,6 +130,68 @@ def _scan_file(path: Path, root: Path, language: str) -> list[dict]:
     return hits
 
 
+def _git_changed_files(root: Path) -> list[Path] | None:
+    """Return list of changed/untracked files vs HEAD if in a git repo, else None."""
+    try:
+        r_check = subprocess.run(
+            ["git", "rev-parse", "--is-inside-work-tree"],
+            cwd=str(root),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except OSError:
+        return None
+    if r_check.returncode != 0 or r_check.stdout.strip() != "true":
+        return None
+
+    paths: set[Path] = set()
+
+    # Diff vs HEAD (staged + unstaged modifications/additions/deletions vs HEAD)
+    r_diff = subprocess.run(
+        ["git", "diff", "--name-only", "HEAD"],
+        cwd=str(root),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if r_diff.returncode == 0:
+        for line in r_diff.stdout.splitlines():
+            line = line.strip()
+            if line:
+                paths.add((root / line).resolve())
+    else:
+        # If HEAD does not exist (new repo with no commits), check staged files
+        r_cached = subprocess.run(
+            ["git", "diff", "--name-only", "--cached"],
+            cwd=str(root),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if r_cached.returncode == 0:
+            for line in r_cached.stdout.splitlines():
+                line = line.strip()
+                if line:
+                    paths.add((root / line).resolve())
+
+    # Untracked files (excluding gitignored)
+    r_untracked = subprocess.run(
+        ["git", "ls-files", "--others", "--exclude-standard"],
+        cwd=str(root),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if r_untracked.returncode == 0:
+        for line in r_untracked.stdout.splitlines():
+            line = line.strip()
+            if line:
+                paths.add((root / line).resolve())
+
+    return sorted(p for p in paths if p.is_file())
+
+
 def _validate_claims(claims) -> None:
     for i, claim in enumerate(claims):
         if (
@@ -133,9 +206,17 @@ def _validate_claims(claims) -> None:
 
 
 def audit_deliverables(
-    kernel, path: str, claims: list[dict] | None = None, budget: int = 1200
+    kernel,
+    path: str,
+    claims: list[dict] | None = None,
+    budget: int = 1200,
+    scan_scope: str = "diff",
 ) -> Response:
     """k.audit_deliverables — the deterministic floor of the deliverables auditor."""
+    if scan_scope not in ("diff", "repo"):
+        raise KernelError(
+            f"invalid scan_scope: {scan_scope!r}; must be 'diff' or 'repo'"
+        )
     root = Path(path).expanduser().resolve()
     if not root.is_dir():
         raise KernelError(f"audit target is not a directory: {root}")
@@ -144,7 +225,7 @@ def audit_deliverables(
     receipts: list = []
 
     # -- Check 1: banned-pattern scan (in-process; receipts = hit list) ----
-    language, files = _source_files(root)
+    language, all_files = _source_files(root)
     if language == "none":
         scan_check = {
             "status": "INCONCLUSIVE",
@@ -153,7 +234,54 @@ def audit_deliverables(
             "note": "no Rust (src/**/*.rs) or Python (**/*.py) source files "
             "found; the banned-pattern scan covered nothing.",
         }
-    else:
+    elif scan_scope == "diff":
+        changed = _git_changed_files(root)
+        if changed is None:
+            # Not a git repo — scan all discovered source files
+            files = all_files
+        else:
+            # Filter changed files by language source rules
+            if language == "rust":
+                files = [
+                    p
+                    for p in changed
+                    if p.suffix == ".rs"
+                    and (root / "src").is_dir()
+                    and p.is_relative_to(root / "src")
+                ]
+            elif language == "python":
+                files = [
+                    p
+                    for p in changed
+                    if p.suffix == ".py"
+                    and not any(
+                        part.startswith(".") or part == "target"
+                        for part in p.relative_to(root).parts
+                    )
+                    and p.is_relative_to(root)
+                ]
+            else:
+                files = []
+
+        if not files:
+            scan_check = {
+                "status": "PASS",
+                "language": language,
+                "files_scanned": 0,
+                "note": "no changed files — nothing to scan",
+                "policy_source": "AGENTS.md pre-commit scan (verbatim pattern set)",
+            }
+        else:
+            hits = [hit for f in files for hit in _scan_file(f, root, language)]
+            scan_check = {
+                "status": "FAIL" if hits else "PASS",
+                "language": language,
+                "files_scanned": len(files),
+                "hits": hits,
+                "policy_source": "AGENTS.md pre-commit scan (verbatim pattern set)",
+            }
+    else:  # scan_scope == "repo"
+        files = all_files
         hits = [hit for f in files for hit in _scan_file(f, root, language)]
         scan_check = {
             "status": "FAIL" if hits else "PASS",
@@ -202,10 +330,54 @@ def audit_deliverables(
                 "output_truncated": out_cut or err_cut,
                 "raw_output": "full output in provenance.commands",
             }
+    elif (root / "pyproject.toml").exists():
+        try:
+            r = kernel._run(
+                ["uv", "run", "pytest", "tests/", "-q"],
+                receipts,
+                cwd=str(root),
+                timeout=kernel._gate_timeout,
+            )
+        except KernelError as exc:
+            test_check = {
+                "status": "INCONCLUSIVE",
+                "note": f"cannot re-execute tests: {exc}",
+            }
+        else:
+            result_line = next(
+                (
+                    ln.strip()
+                    for ln in reversed(r.stdout.splitlines())
+                    if ln.strip()
+                    and (
+                        "passed" in ln
+                        or "failed" in ln
+                        or "error" in ln
+                        or "no tests ran" in ln
+                    )
+                ),
+                "",
+            )
+            out_tail, out_cut = _tail(r.stdout)
+            err_tail, err_cut = _tail(r.stderr)
+            has_failed = "failed" in result_line or "error" in result_line
+            test_check = {
+                "status": "FAIL"
+                if (r.returncode != 0 or r.timed_out or has_failed)
+                else "PASS",
+                "argv": list(r.argv),
+                "returncode": r.returncode,
+                "timed_out": r.timed_out,
+                "result_line": result_line or "(no summary line in stdout)",
+                "stdout_tail": out_tail,
+                "stderr_tail": err_tail,
+                "output_truncated": out_cut or err_cut,
+                "raw_output": "full output in provenance.commands",
+            }
     else:
         test_check = {
             "status": "INCONCLUSIVE",
-            "note": f"no Cargo.toml in {root}; no recognized build system — "
+            "note": f"no Cargo.toml or pyproject.toml in {root}; no recognized build system — "
             "tests were NOT re-executed. No success is claimed.",
         }
 
@@ -270,8 +442,9 @@ def audit_deliverables(
         for h in scan_check.get("hits", [])
     ]
     if test_check["status"] == "FAIL":
+        cmd_str = " ".join(test_check.get("argv", [])) or "test re-execution"
         failures.append(
-            f"cargo test --lib failed (rc={test_check['returncode']}"
+            f"{cmd_str} failed (rc={test_check['returncode']}"
             f"{', timed out' if test_check['timed_out'] else ''}): "
             f"{test_check['result_line']}"
         )

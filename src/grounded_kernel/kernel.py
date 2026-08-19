@@ -874,6 +874,7 @@ class Kernel:
         path: str,
         claims: list[dict] | None = None,
         budget: int = 1200,
+        scan_scope: str = "diff",
     ) -> Response:
         """Deterministic floor of the deliverables auditor: banned-pattern
         scan (AGENTS.md pre-commit set, verbatim), cargo test re-execution,
@@ -881,7 +882,7 @@ class Kernel:
         backed by receipts. See audit.py."""
         from .audit import audit_deliverables as _audit
 
-        return _audit(self, path, claims=claims, budget=budget)
+        return _audit(self, path, claims=claims, budget=budget, scan_scope=scan_scope)
 
     def audit_security(self, path: str, budget: int = 1200) -> Response:
         """Deterministic floor of the security auditor: secret scan

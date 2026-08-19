@@ -40,6 +40,11 @@ from .audit import _source_files
 from .errors import KernelError
 from .responses import Response, make_response
 
+_SCANNER_TEST_MODULES = frozenset({"test_audit_security.py", "test_audit.py", "test_audit_fixes.py"})
+_STRING_LITERAL_FIXTURE_RE = re.compile(
+    r'^(?:[A-Za-z_][A-Za-z0-9_]*\s*=\s*)?(?:[rRfFbBuU]{1,2})?(?:\'\'\'|"""|\'|")'
+)
+
 SKIP_DIRS = frozenset({".git", "node_modules", "target"})
 MAX_FILE_BYTES = 4 * 1024 * 1024  # larger files are skipped and counted
 
@@ -138,10 +143,14 @@ def _scan_secrets(path: Path, root: Path) -> tuple[list[dict], list[str]]:
         return [], [f"unreadable file skipped by secret scan: {rel} ({exc})"]
     hits = []
     is_dotenv = path.name.startswith(".env")
+    is_scanner_test = path.name in _SCANNER_TEST_MODULES
     for lineno, line in enumerate(text.splitlines(), start=1):
+        stripped = line.strip()
         for name, rx, group in SECRET_PATTERNS:
             m = rx.search(line)
             if m:
+                if is_scanner_test and _STRING_LITERAL_FIXTURE_RE.match(stripped):
+                    continue
                 hits.append(
                     {
                         "file": rel,

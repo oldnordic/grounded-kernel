@@ -114,7 +114,7 @@ class TestPyprojectTestReexecution(unittest.TestCase):
             k = _kernel(tmp)
             orig_run = k._run
 
-            def fake_run(argv, receipts, cwd=None, timeout=None):
+            def fake_run(argv, receipts, cwd=None, timeout=None, env=None):
                 if "pytest" in argv:
                     from grounded_kernel.receipts import CommandReceipt
                     r = CommandReceipt(
@@ -128,7 +128,7 @@ class TestPyprojectTestReexecution(unittest.TestCase):
                     )
                     receipts.append(r)
                     return r
-                return orig_run(argv, receipts, cwd=cwd, timeout=timeout)
+                return orig_run(argv, receipts, cwd=cwd, timeout=timeout, env=env)
 
             k._run = fake_run
             r = k.audit_deliverables(str(root))
@@ -218,5 +218,134 @@ class TestDiffScopedBannedScan(unittest.TestCase):
             self.assertEqual(todo_hits[0]["file"], "src/debt.py")
 
 
+class TestAuditKeyDiscrimination(unittest.TestCase):
+    def test_different_tasks_do_not_share_key(self):
+        """FIX A: Two audits with different task statements on the same tree must produce different content_hashes/keys."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "src").mkdir()
+            (root / "src" / "main.py").write_text("def run():\n    pass\n")
+            (root / "pyproject.toml").write_text('[project]\nname = "test"\nversion = "0.1.0"\n')
+
+            k = _kernel(tmp)
+            r1 = k.audit_pair(tmp, "Use k.investigate to examine the symbol 'rerun'")
+            r2 = k.audit_pair(tmp, "What built-in python module provides the parser")
+
+            self.assertNotEqual(
+                r1.payload["content_hash"],
+                r2.payload["content_hash"],
+                "Audits with different task statements must not share a content_hash/key",
+            )
+
+
+class TestSecretScanFixtureExemption(unittest.TestCase):
+    def test_real_repo_test_audit_security_not_flagged(self):
+        """FIX B: Scanning the real repo must not flag tests/test_audit_security.py."""
+        from grounded_kernel.audit_security import _scan_secrets
+        test_file = REPO_ROOT / "tests" / "test_audit_security.py"
+        self.assertTrue(test_file.exists())
+        hits, _ = _scan_secrets(test_file, REPO_ROOT)
+        self.assertEqual(
+            hits,
+            [],
+            f"Expected 0 hits in test_audit_security.py, got: {hits}",
+        )
+
+    def test_fixture_secret_in_non_test_file_is_flagged(self):
+        """FIX B: A fixture secret in a non-test file must still be flagged."""
+        from grounded_kernel.audit_security import _scan_secrets
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake_src = root / "src" / "leaked_fixture.py"
+            fake_src.parent.mkdir(parents=True)
+            fake_src.write_text('FAKE_AWS_KEY = "AKIAIOSFODNN7EXAMPLE"\n')
+            hits, _ = _scan_secrets(fake_src, root)
+            self.assertEqual(len(hits), 1)
+            self.assertEqual(hits[0]["pattern"], "AWS access key ID")
+
+
+class TestTimeoutInconclusiveSemantics(unittest.TestCase):
+    def test_timeout_yields_inconclusive_verdict_and_note(self):
+        """FIX C: A test re-execution timeout must yield INCONCLUSIVE with the standard note."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "pyproject.toml").write_text('[project]\nname = "test"\nversion = "0.1.0"\n')
+            (root / "tests").mkdir()
+            (root / "tests" / "test_hang.py").write_text("def test_ok(): pass\n")
+
+            k = _kernel(tmp)
+            orig_run = k._run
+
+            def fake_run(argv, receipts, cwd=None, timeout=None, env=None):
+                if "pytest" in argv:
+                    from grounded_kernel.receipts import CommandReceipt
+                    r = CommandReceipt(
+                        argv=tuple(argv),
+                        cwd=str(cwd or root),
+                        returncode=-1,
+                        stdout="",
+                        stderr="[grounded-kernel] TIMEOUT after 60s; output above is partial.",
+                        started_at="2026-08-19T12:00:00Z",
+                        duration_ms=60000,
+                        timed_out=True,
+                    )
+                    receipts.append(r)
+                    return r
+                return orig_run(argv, receipts, cwd=cwd, timeout=timeout, env=env)
+
+            k._run = fake_run
+            r = k.audit_deliverables(str(root))
+
+            self.assertEqual(r["verdict"], "INCONCLUSIVE")
+            test_check = r["checks"]["test_reexecution"]
+            self.assertEqual(test_check["status"], "INCONCLUSIVE")
+            self.assertTrue(test_check["timed_out"])
+            self.assertEqual(
+                test_check.get("note"),
+                f"test suite exceeded {k._gate_timeout}s gate timeout — not re-executed to completion",
+            )
+
+
+class TestTestReexecutionEnvHygiene(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("uv"), "uv unavailable")
+    def test_gkh_llm_env_scrubbed_when_spawning_suite(self):
+        """FIX D: GKH_LLM_* env vars must be scrubbed when spawning test re-execution."""
+        import os
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "pyproject.toml").write_text(
+                '[project]\nname = "test-pkg"\nversion = "0.1.0"\n[dependency-groups]\ndev = ["pytest>=8"]\n'
+            )
+            (root / "tests").mkdir()
+            (root / "tests" / "test_env_echo.py").write_text(
+                "import os\n"
+                "def test_env_clean():\n"
+                "    for k in os.environ:\n"
+                "        assert not k.startswith('GKH_LLM_'), f'found leaked env var: {k}'\n"
+            )
+
+            # Set dummy GKH_LLM_* variables in current process
+            old_env = {}
+            for key in ("GKH_LLM_BASE_URL", "GKH_LLM_API_KEY", "GKH_LLM_MODEL"):
+                old_env[key] = os.environ.get(key)
+                os.environ[key] = f"dummy_{key}"
+
+            try:
+                r = _kernel(tmp).audit_deliverables(str(root))
+            finally:
+                for key, val in old_env.items():
+                    if val is None:
+                        os.environ.pop(key, None)
+                    else:
+                        os.environ[key] = val
+
+            self.assertEqual(r["verdict"], "PASS")
+            test_check = r["checks"]["test_reexecution"]
+            self.assertEqual(test_check["status"], "PASS")
+            self.assertTrue(test_check.get("env_scrubbed"))
+            self.assertTrue(r.payload.get("env_scrubbed"))
+
+
 if __name__ == "__main__":
     unittest.main()
+

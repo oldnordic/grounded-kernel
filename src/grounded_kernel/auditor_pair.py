@@ -32,7 +32,12 @@ def _hash_receipt(receipt: CommandReceipt | dict) -> str:
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
-def _compute_content_hash(root: Path, claims: list[dict] | None) -> str:
+def _compute_content_hash(
+    root: Path,
+    task_statement: str = "",
+    claims: list[dict] | None = None,
+    session_id: str = "",
+) -> str:
     h = hashlib.sha256()
     language, files = _source_files(root)
     # Sort files for deterministic hash
@@ -45,6 +50,10 @@ def _compute_content_hash(root: Path, claims: list[dict] | None) -> str:
     if claims:
         canonical_claims = json.dumps(claims, separators=(",", ":"), sort_keys=True)
         h.update(canonical_claims.encode("utf-8"))
+    if task_statement:
+        h.update(task_statement.encode("utf-8"))
+    if session_id:
+        h.update(session_id.encode("utf-8"))
     return h.hexdigest()
 
 
@@ -145,13 +154,16 @@ def audit_pair(
     claims: list[dict] | None = None,
     budget: int = 1200,
     reviewer=None,
+    session_id: str | None = None,
 ) -> Response:
     root = Path(path).expanduser().resolve()
     if not root.is_dir():
         raise KernelError(f"audit target is not a directory: {root}")
     
     receipts: list = []
-    content_hash = _compute_content_hash(root, claims)
+    if session_id is None:
+        session_id = getattr(kernel, "_session_id", "default_session")
+    content_hash = _compute_content_hash(root, task_statement, claims, session_id=session_id)
     
     cached = _fetch_record(kernel, _audit_key(content_hash), receipts)
     if cached:

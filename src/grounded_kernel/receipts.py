@@ -51,7 +51,9 @@ def _as_text(value) -> str:
     return value
 
 
-def run_command(argv: list[str], cwd: str, timeout: int) -> CommandReceipt:
+def run_command(
+    argv: list[str], cwd: str, timeout: int, env: dict | None = None
+) -> CommandReceipt:
     """Run argv with a hard timeout. Never raises for a non-zero exit.
 
     Raises KernelError only when the executable itself is missing, because
@@ -62,7 +64,7 @@ def run_command(argv: list[str], cwd: str, timeout: int) -> CommandReceipt:
     t0 = time.monotonic()
     try:
         proc = subprocess.run(
-            argv, cwd=cwd, capture_output=True, text=True, timeout=timeout
+            argv, cwd=cwd, env=env, capture_output=True, text=True, timeout=timeout
         )
         return CommandReceipt(
             argv=tuple(argv),

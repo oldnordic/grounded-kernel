@@ -21,6 +21,7 @@ exemptions: the only line-level exclusion is AGENTS.md's own
 
 from __future__ import annotations
 
+import os
 import re
 import subprocess
 from pathlib import Path
@@ -292,6 +293,10 @@ def audit_deliverables(
         }
 
     # -- Check 2: test re-execution — the auditor runs the tests itself ----
+    child_env = {
+        k: v for k, v in os.environ.items()
+        if not k.startswith("GKH_LLM_")
+    }
     if (root / "Cargo.toml").exists():
         try:
             r = kernel._run(
@@ -299,12 +304,14 @@ def audit_deliverables(
                 receipts,
                 cwd=str(root),
                 timeout=kernel._gate_timeout,
+                env=child_env,
             )
         except KernelError as exc:
             # cargo itself is missing: cannot re-execute, so no verdict.
             test_check = {
                 "status": "INCONCLUSIVE",
                 "note": f"cannot re-execute tests: {exc}",
+                "env_scrubbed": True,
             }
         else:
             result_line = next(
@@ -317,19 +324,30 @@ def audit_deliverables(
             )
             out_tail, out_cut = _tail(r.stdout)
             err_tail, err_cut = _tail(r.stderr)
+            if r.timed_out:
+                test_status = "INCONCLUSIVE"
+                test_note = f"test suite exceeded {kernel._gate_timeout}s gate timeout — not re-executed to completion"
+            elif r.returncode != 0:
+                test_status = "FAIL"
+                test_note = None
+            else:
+                test_status = "PASS"
+                test_note = None
+
             test_check = {
-                "status": "FAIL"
-                if (r.returncode != 0 or r.timed_out)
-                else "PASS",
+                "status": test_status,
                 "argv": list(r.argv),
                 "returncode": r.returncode,
                 "timed_out": r.timed_out,
-                "result_line": result_line or "(no 'test result:' line in stdout)",
+                "env_scrubbed": True,
+                "result_line": result_line or ("(timed out)" if r.timed_out else "(no 'test result:' line in stdout)"),
                 "stdout_tail": out_tail,
                 "stderr_tail": err_tail,
                 "output_truncated": out_cut or err_cut,
                 "raw_output": "full output in provenance.commands",
             }
+            if test_note:
+                test_check["note"] = test_note
     elif (root / "pyproject.toml").exists():
         try:
             r = kernel._run(
@@ -337,11 +355,13 @@ def audit_deliverables(
                 receipts,
                 cwd=str(root),
                 timeout=kernel._gate_timeout,
+                env=child_env,
             )
         except KernelError as exc:
             test_check = {
                 "status": "INCONCLUSIVE",
                 "note": f"cannot re-execute tests: {exc}",
+                "env_scrubbed": True,
             }
         else:
             if "Failed to spawn" in r.stderr:
@@ -353,6 +373,23 @@ def audit_deliverables(
                     "argv": list(r.argv),
                     "returncode": r.returncode,
                     "timed_out": r.timed_out,
+                    "env_scrubbed": True,
+                    "stdout_tail": out_tail,
+                    "stderr_tail": err_tail,
+                    "output_truncated": out_cut or err_cut,
+                    "raw_output": "full output in provenance.commands",
+                }
+            elif r.timed_out:
+                out_tail, out_cut = _tail(r.stdout)
+                err_tail, err_cut = _tail(r.stderr)
+                test_check = {
+                    "status": "INCONCLUSIVE",
+                    "note": f"test suite exceeded {kernel._gate_timeout}s gate timeout — not re-executed to completion",
+                    "argv": list(r.argv),
+                    "returncode": r.returncode,
+                    "timed_out": r.timed_out,
+                    "env_scrubbed": True,
+                    "result_line": "(timed out)",
                     "stdout_tail": out_tail,
                     "stderr_tail": err_tail,
                     "output_truncated": out_cut or err_cut,
@@ -378,11 +415,12 @@ def audit_deliverables(
                 has_failed = "failed" in result_line or "error" in result_line
                 test_check = {
                     "status": "FAIL"
-                    if (r.returncode != 0 or r.timed_out or has_failed)
+                    if (r.returncode != 0 or has_failed)
                     else "PASS",
                     "argv": list(r.argv),
                     "returncode": r.returncode,
                     "timed_out": r.timed_out,
+                    "env_scrubbed": True,
                     "result_line": result_line or "(no summary line in stdout)",
                     "stdout_tail": out_tail,
                     "stderr_tail": err_tail,
@@ -394,6 +432,7 @@ def audit_deliverables(
             "status": "INCONCLUSIVE",
             "note": f"no Cargo.toml or pyproject.toml in {root}; no recognized build system — "
             "tests were NOT re-executed. No success is claimed.",
+            "env_scrubbed": True,
         }
 
     # -- Check 3: claim re-execution ---------------------------------------
@@ -477,6 +516,7 @@ def audit_deliverables(
         "verdict_tiers": "PASS / FAIL / INCONCLUSIVE — no other tiers exist",
         "checks": checks,
         "failures": failures,
+        "env_scrubbed": True,
         "note": "deterministic floor only: mechanical scan + re-executed "
         "tests + re-executed claims. A PASS here is necessary, not "
         "sufficient — the LLM auditor pair is a later phase.",

@@ -251,8 +251,8 @@ class Kernel:
     def _dbs(self) -> dict:
         return {"magellan": str(self._db), "atheneum": str(self._atheneum_db)}
 
-    def _run(self, argv: list[str], receipts: list, cwd=None, timeout=None) -> CommandReceipt:
-        receipt = run_command(argv, cwd or self._cwd, timeout or self._timeout)
+    def _run(self, argv: list[str], receipts: list, cwd=None, timeout=None, env=None) -> CommandReceipt:
+        receipt = run_command(argv, cwd or self._cwd, timeout or self._timeout, env=env)
         receipts.append(receipt)
         return receipt
 
@@ -945,10 +945,11 @@ class Kernel:
         claims: list[dict] | None = None,
         budget: int = 1200,
         reviewer=None,
+        session_id: str | None = None,
     ) -> Response:
         """Run the adversarial LLM auditor pair with a cheat signature scan."""
         from .auditor_pair import audit_pair as _audit
-        return _audit(self, path, task_statement, claims=claims, budget=budget, reviewer=reviewer)
+        return _audit(self, path, task_statement, claims=claims, budget=budget, reviewer=reviewer, session_id=session_id)
 
     def adversarial_review(
         self, diff: str, task_statement: str, budget: int = 800

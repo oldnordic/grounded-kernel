@@ -60,7 +60,7 @@ class TestPyprojectTestReexecution(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / "pyproject.toml").write_text(
-                '[project]\nname = "test-pkg"\nversion = "0.1.0"\n'
+                '[project]\nname = "test-pkg"\nversion = "0.1.0"\n[dependency-groups]\ndev = ["pytest>=8"]\n'
             )
             (root / "tests").mkdir()
             (root / "tests" / "test_ok.py").write_text(
@@ -86,7 +86,7 @@ class TestPyprojectTestReexecution(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / "pyproject.toml").write_text(
-                '[project]\nname = "test-pkg"\nversion = "0.1.0"\n'
+                '[project]\nname = "test-pkg"\nversion = "0.1.0"\n[dependency-groups]\ndev = ["pytest>=8"]\n'
             )
             (root / "tests").mkdir()
             (root / "tests" / "test_fail.py").write_text(
@@ -98,6 +98,50 @@ class TestPyprojectTestReexecution(unittest.TestCase):
         test_check = r["checks"]["test_reexecution"]
         self.assertEqual(test_check["status"], "FAIL")
         self.assertNotEqual(test_check["returncode"], 0)
+
+    @unittest.skipUnless(shutil.which("uv"), "uv unavailable")
+    def test_pytest_spawn_failure_returns_inconclusive(self):
+        """If pytest fails to spawn (e.g. not installed in venv), test_reexecution is INCONCLUSIVE."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "pyproject.toml").write_text(
+                '[project]\nname = "test-pkg"\nversion = "0.1.0"\n'
+            )
+            (root / "tests").mkdir()
+            (root / "tests" / "test_ok.py").write_text(
+                "def test_passing():\n    assert 1 + 1 == 2\n"
+            )
+            k = _kernel(tmp)
+            orig_run = k._run
+
+            def fake_run(argv, receipts, cwd=None, timeout=None):
+                if "pytest" in argv:
+                    from grounded_kernel.receipts import CommandReceipt
+                    r = CommandReceipt(
+                        argv=tuple(argv),
+                        cwd=str(cwd or root),
+                        returncode=2,
+                        stdout="",
+                        stderr="error: Failed to spawn: `pytest`\n  Caused by: No such file or directory (os error 2)\n",
+                        started_at="2026-08-19T12:00:00Z",
+                        duration_ms=10,
+                    )
+                    receipts.append(r)
+                    return r
+                return orig_run(argv, receipts, cwd=cwd, timeout=timeout)
+
+            k._run = fake_run
+            r = k.audit_deliverables(str(root))
+
+        self.assertEqual(r["verdict"], "INCONCLUSIVE")
+        test_check = r["checks"]["test_reexecution"]
+        self.assertEqual(test_check["status"], "INCONCLUSIVE")
+        self.assertEqual(
+            test_check["note"],
+            "pytest not installed in project environment — tests were NOT re-executed",
+        )
+
+
 
 
 class TestDiffScopedBannedScan(unittest.TestCase):

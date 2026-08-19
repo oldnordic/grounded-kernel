@@ -344,36 +344,51 @@ def audit_deliverables(
                 "note": f"cannot re-execute tests: {exc}",
             }
         else:
-            result_line = next(
-                (
-                    ln.strip()
-                    for ln in reversed(r.stdout.splitlines())
-                    if ln.strip()
-                    and (
-                        "passed" in ln
-                        or "failed" in ln
-                        or "error" in ln
-                        or "no tests ran" in ln
-                    )
-                ),
-                "",
-            )
-            out_tail, out_cut = _tail(r.stdout)
-            err_tail, err_cut = _tail(r.stderr)
-            has_failed = "failed" in result_line or "error" in result_line
-            test_check = {
-                "status": "FAIL"
-                if (r.returncode != 0 or r.timed_out or has_failed)
-                else "PASS",
-                "argv": list(r.argv),
-                "returncode": r.returncode,
-                "timed_out": r.timed_out,
-                "result_line": result_line or "(no summary line in stdout)",
-                "stdout_tail": out_tail,
-                "stderr_tail": err_tail,
-                "output_truncated": out_cut or err_cut,
-                "raw_output": "full output in provenance.commands",
-            }
+            if "Failed to spawn" in r.stderr:
+                out_tail, out_cut = _tail(r.stdout)
+                err_tail, err_cut = _tail(r.stderr)
+                test_check = {
+                    "status": "INCONCLUSIVE",
+                    "note": "pytest not installed in project environment — tests were NOT re-executed",
+                    "argv": list(r.argv),
+                    "returncode": r.returncode,
+                    "timed_out": r.timed_out,
+                    "stdout_tail": out_tail,
+                    "stderr_tail": err_tail,
+                    "output_truncated": out_cut or err_cut,
+                    "raw_output": "full output in provenance.commands",
+                }
+            else:
+                result_line = next(
+                    (
+                        ln.strip()
+                        for ln in reversed(r.stdout.splitlines())
+                        if ln.strip()
+                        and (
+                            "passed" in ln
+                            or "failed" in ln
+                            or "error" in ln
+                            or "no tests ran" in ln
+                        )
+                    ),
+                    "",
+                )
+                out_tail, out_cut = _tail(r.stdout)
+                err_tail, err_cut = _tail(r.stderr)
+                has_failed = "failed" in result_line or "error" in result_line
+                test_check = {
+                    "status": "FAIL"
+                    if (r.returncode != 0 or r.timed_out or has_failed)
+                    else "PASS",
+                    "argv": list(r.argv),
+                    "returncode": r.returncode,
+                    "timed_out": r.timed_out,
+                    "result_line": result_line or "(no summary line in stdout)",
+                    "stdout_tail": out_tail,
+                    "stderr_tail": err_tail,
+                    "output_truncated": out_cut or err_cut,
+                    "raw_output": "full output in provenance.commands",
+                }
     else:
         test_check = {
             "status": "INCONCLUSIVE",

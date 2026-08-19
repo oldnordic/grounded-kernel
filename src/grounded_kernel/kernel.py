@@ -59,6 +59,7 @@ VERBS = {
     "learn_skill": "k.learn_skill(name, recipe, receipts, budget=400) — capture a novel command sequence as a new callable skill",
     "verify_skill": "k.verify_skill(name, budget=400) — runs the skill's recipe end-to-end against the real kernel",
     "list_skills": "k.list_skills(budget=400) — typed payload listing skills with status/confidence/last_verified",
+    "get_skill": "k.get_skill(name, budget=400) — exact-name skill lookup; unaffected by list-budget truncation",
     "run_skill": "k.run_skill(name, budget=400) — runs verified skills step-by-step through the kernel",
     "audit_pair": "k.audit_pair(path, task_statement, claims=None, budget=1200) — LLM auditor pair (adversarial, evolving over floor)",
     "adversarial_review": "k.adversarial_review(diff, task_statement, budget=800) — diff-only assume-wrong reviewer (Bun pattern)",
@@ -926,6 +927,11 @@ class Kernel:
         """List learned skills."""
         from .skills import list_skills as _list
         return _list(self, budget=budget)
+
+    def get_skill(self, name: str, budget: int = 400) -> Response:
+        """Look up one skill by exact name (no full-list scan/budget truncation risk)."""
+        from .skills import get_skill as _get
+        return _get(self, name, budget=budget)
 
     def run_skill(self, name: str, budget: int = 400) -> Response:
         """Run a verified skill step-by-step."""

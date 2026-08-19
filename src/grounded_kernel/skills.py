@@ -179,6 +179,28 @@ def verify_skill(kernel: Kernel, name: str, budget: int = 400):
     )
 
 
+def get_skill(kernel: Kernel, name: str, budget: int = 400):
+    skill, receipt = _fetch_skill(kernel, name)
+    if receipt is None:
+        return make_response("get_skill", {"available": False, "error": "atheneum unavailable"}, [], kernel._dbs(), kernel._git_head, budget)
+
+    out_receipts = [receipt]
+    if not skill:
+        return make_response("get_skill", {"available": True, "found": False, "name": name}, out_receipts, kernel._dbs(), kernel._git_head, budget)
+
+    payload = {
+        "available": True,
+        "found": True,
+        "name": skill.get("name"),
+        "status": skill.get("status"),
+        "confidence": skill.get("confidence"),
+        "last_verified": skill.get("last_verified"),
+    }
+    if skill.get("status") != "verified":
+        payload["hypothesis"] = True
+    return make_response("get_skill", payload, out_receipts, kernel._dbs(), kernel._git_head, budget)
+
+
 def list_skills(kernel: Kernel, budget: int = 400):
     if not kernel._atheneum_db.exists():
         return make_response("list_skills", {"available": False, "error": "atheneum unavailable"}, [], kernel._dbs(), kernel._git_head, budget)

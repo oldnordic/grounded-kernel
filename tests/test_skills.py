@@ -135,6 +135,30 @@ class TestSkills(unittest.TestCase):
         self.assertFalse(verified_skill.get("hypothesis", False))
         self.assertTrue(unverified_skill.get("hypothesis"))
 
+    @patch("grounded_kernel.kernel.Kernel._run")
+    def test_get_skill_exact_match(self, mock_run):
+        mock_run.return_value = CommandReceipt(
+            argv=("atheneum", "memory-get"), cwd="/tmp", returncode=0,
+            stdout=json.dumps({"items": [{"data": {"content": json.dumps({"name": "target", "status": "verified", "confidence": 0.8})}}]}),
+            stderr="", started_at="", duration_ms=10
+        )
+
+        r = self.k.get_skill("target")
+        self.assertTrue(r.payload.get("found"))
+        self.assertEqual(r.payload.get("name"), "target")
+        self.assertFalse(r.payload.get("hypothesis", False))
+
+    @patch("grounded_kernel.kernel.Kernel._run")
+    def test_get_skill_not_found(self, mock_run):
+        mock_run.return_value = CommandReceipt(
+            argv=("atheneum", "memory-get"), cwd="/tmp", returncode=0,
+            stdout=json.dumps({"items": []}), stderr="", started_at="", duration_ms=10
+        )
+
+        r = self.k.get_skill("missing")
+        self.assertTrue(r.payload.get("available"))
+        self.assertFalse(r.payload.get("found"))
+
     def test_atheneum_unavailable_no_crash(self):
         old_db = self.k._atheneum_db
         try:
@@ -161,25 +185,47 @@ class TestSkillsE2E(unittest.TestCase):
             []
         )
         self.assertTrue(r1.payload.get("learned"))
-        
-        # Budget must clear the accumulated skills in the real DB; the default
-        # 400 truncates the list once enough historical test skills exist.
-        r2 = self.k.list_skills(budget=4000)
+
+        # Exact-name lookup, not a budgeted full-list scan: unaffected by how
+        # many historical test_e2e_skill_* entries already live in the shared DB.
+        r2 = self.k.get_skill(self.skill_name)
         self.assertTrue(r2.payload.get("available"))
-        skill_entry = next((s for s in r2.payload["skills"] if s["name"] == self.skill_name), None)
-        self.assertIsNotNone(skill_entry)
-        self.assertTrue(skill_entry.get("hypothesis"))
-        
+        self.assertTrue(r2.payload.get("found"))
+        self.assertEqual(r2.payload.get("name"), self.skill_name)
+        self.assertTrue(r2.payload.get("hypothesis"))
+
         r3 = self.k.verify_skill(self.skill_name)
         self.assertTrue(r3.payload.get("success"))
         self.assertEqual(r3.payload.get("status"), "verified")
-        
-        r4 = self.k.list_skills(budget=4000)
-        skill_entry = next((s for s in r4.payload["skills"] if s["name"] == self.skill_name), None)
-        self.assertFalse(skill_entry.get("hypothesis", False))
-        
+
+        r4 = self.k.get_skill(self.skill_name)
+        self.assertEqual(r4.payload.get("status"), "verified")
+        self.assertFalse(r4.payload.get("hypothesis", False))
+
         r5 = self.k.run_skill(self.skill_name)
         self.assertTrue(r5.payload.get("success"))
+
+    def test_get_skill_found_despite_tiny_budget_and_many_distractors(self):
+        for i in range(5):
+            r = self.k.learn_skill(
+                f"{self.skill_name}_distractor_{i}",
+                [{"verb": "review_changes", "args": {}}],
+                []
+            )
+            self.assertTrue(r.payload.get("learned"))
+
+        r = self.k.learn_skill(
+            f"{self.skill_name}_target",
+            [{"verb": "review_changes", "args": {}}],
+            []
+        )
+        self.assertTrue(r.payload.get("learned"))
+
+        # tiny budget: a list-scan would truncate before reaching the target
+        # among the distractors + the ~86 preexisting historical entries.
+        found = self.k.get_skill(f"{self.skill_name}_target", budget=50)
+        self.assertTrue(found.payload.get("found"))
+        self.assertEqual(found.payload.get("name"), f"{self.skill_name}_target")
 
 if __name__ == "__main__":
     unittest.main()

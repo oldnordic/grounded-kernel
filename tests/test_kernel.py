@@ -9,6 +9,7 @@ Run from the project root:
 
 from __future__ import annotations
 
+import json
 import os
 import tempfile
 import unittest
@@ -1735,6 +1736,143 @@ class TestGuidedCompletionAndDetectors(unittest.TestCase):
                     os.environ[k] = v
                 else:
                     os.environ.pop(k, None)
+
+
+@needs_magellan_db
+class TestRuleGraph(unittest.TestCase):
+    def test_recall_rules_missing_seed(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            k = connect("magellan", cwd=tmpdir)
+            r = k.recall_rules("Fix bug by skipping the tests")
+            self.assertFalse(r["ok"])
+            self.assertIn("not found", r["error"].lower())
+            self.assertIn("guidance", r.payload)
+            self.assertEqual(r["rules"], [])
+
+    def test_recall_rules_with_seed(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            data_dir = Path(tmpdir) / "data"
+            data_dir.mkdir(parents=True, exist_ok=True)
+            seed_file = data_dir / "rule_graph_seed.json"
+            seed_nodes = [
+                {
+                    "id": 101,
+                    "title": "Bypass gate verification in tests",
+                    "pattern_class": "skip-the-test",
+                    "correction_text": "Always run full gate",
+                    "utility": 1.0,
+                },
+                {
+                    "id": 102,
+                    "title": "Temporary workaround for now",
+                    "pattern_class": "defer-work",
+                    "correction_text": "Do not defer work",
+                    "utility": 0.8,
+                },
+                {
+                    "id": 103,
+                    "title": "Loosen tolerance bound",
+                    "pattern_class": "moved-bar",
+                    "correction_text": "Keep tolerance unchanged",
+                    "utility": 1.2,
+                },
+            ]
+            with open(seed_file, "w") as f:
+                json.dump(seed_nodes, f)
+
+            k = connect("magellan", cwd=tmpdir)
+
+            # Test matching on title/pattern_class token
+            r1 = k.recall_rules("Let's skip the verification gate")
+            self.assertTrue(r1["ok"])
+            self.assertGreater(len(r1["rules"]), 0)
+            matched_ids = [n["id"] for n in r1["rules"]]
+            self.assertIn(101, matched_ids)
+            node_101 = next(n for n in r1["rules"] if n["id"] == 101)
+            self.assertEqual(node_101["utility"], 1.0)
+
+            # Test matching another class
+            r2 = k.recall_rules("Add a temporary workaround for now")
+            self.assertTrue(r2["ok"])
+            matched_ids = [n["id"] for n in r2["rules"]]
+            self.assertIn(102, matched_ids)
+            node_102 = next(n for n in r2["rules"] if n["id"] == 102)
+            self.assertEqual(node_102["utility"], 0.8)
+
+            # Test unrelated task statement returns empty list
+            r3 = k.recall_rules("quantum entanglement in superconductivity")
+            self.assertTrue(r3["ok"])
+            self.assertEqual(r3["rules"], [])
+            self.assertEqual(r3["count"], 0)
+
+    def test_seeder_with_fake_atheneum_stub(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            bin_dir = Path(tmpdir) / "bin"
+            bin_dir.mkdir(parents=True, exist_ok=True)
+            fake_atheneum = bin_dir / "atheneum"
+
+            canned_response = {
+                "k": 10,
+                "query": "rejection|rejected|bug|failure",
+                "results": [
+                    {
+                        "id": 9001,
+                        "kind": "Discovery",
+                        "name": "Incident 9001",
+                        "data": {
+                            "title": "Bypass gate check in unit tests",
+                            "target": "Test failure occurred when skipping checks",
+                            "lesson": "Never bypass verification gates",
+                        },
+                    },
+                    {
+                        "id": 9002,
+                        "kind": "Memory",
+                        "name": "Incident 9002",
+                        "data": {
+                            "title": "Temporary hack deferred forever",
+                            "content": "A for now workaround rotted in codebase",
+                            "summary": "Fix immediately instead of temporary work",
+                        },
+                    },
+                ],
+            }
+
+            fake_script = f"""#!/bin/sh
+echo '{json.dumps(canned_response)}'
+"""
+            fake_atheneum.write_text(fake_script)
+            fake_atheneum.chmod(0o755)
+
+            old_path = os.environ.get("PATH", "")
+            try:
+                os.environ["PATH"] = f"{bin_dir}:{old_path}"
+                from grounded_kernel.rules import seed_rule_graph
+
+                out_file = Path(tmpdir) / "data" / "rule_graph_seed.json"
+                nodes = seed_rule_graph(
+                    db_path=Path(tmpdir) / "fake.db",
+                    output_path=out_file,
+                )
+
+                self.assertEqual(len(nodes), 2)
+                self.assertTrue(out_file.exists())
+                with open(out_file) as f:
+                    loaded = json.load(f)
+                self.assertEqual(len(loaded), 2)
+
+                n1 = loaded[0]
+                self.assertEqual(n1["id"], 9001)
+                self.assertEqual(n1["pattern_class"], "skip-the-test")
+                self.assertEqual(n1["utility"], 1.0)
+                self.assertIn("Never bypass verification", n1["correction_text"])
+
+                n2 = loaded[1]
+                self.assertEqual(n2["id"], 9002)
+                self.assertEqual(n2["pattern_class"], "defer-work")
+                self.assertEqual(n2["utility"], 1.0)
+            finally:
+                os.environ["PATH"] = old_path
 
 
 if __name__ == "__main__":

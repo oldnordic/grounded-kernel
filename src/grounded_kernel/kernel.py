@@ -62,6 +62,7 @@ VERBS = {
     "record_cheat": "k.record_cheat(description, signature, evidence_receipts, budget=400) — Adds a detection signature to the library",
     "digest_failures": "k.digest_failures(digest_id, budget=400) — Digest failures from ledgers into categories",
     "propose_edits": "k.propose_edits(digest_id, budget=400) — Propose skill/harness edits from a failure digest",
+    "recall_rules": "k.recall_rules(task_statement, budget=400) — retrieve relevant rule-graph nodes matching task statement from seed rules (pattern_class/title overlap) with current utility",
 }
 
 
@@ -1037,3 +1038,12 @@ class Kernel:
         """Add a detection signature to the evolving cheat library."""
         from .auditor_pair import record_cheat as _record
         return _record(self, description, signature, evidence_receipts, budget=budget)
+
+    def recall_rules(
+        self,
+        task_statement: str,
+        budget: int = 400,
+    ) -> Response:
+        """Retrieve relevant rule-graph nodes matching task statement from seed rules with current utility."""
+        from .rules import recall_rules as _recall_rules
+        return _recall_rules(self, task_statement, budget=budget)

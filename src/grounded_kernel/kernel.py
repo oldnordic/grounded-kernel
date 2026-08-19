@@ -20,12 +20,16 @@ import hashlib
 import json
 import os
 import re
+import subprocess
+import sys
+import tempfile
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
 from . import llm
 from .errors import KernelError, UnknownVerbError
-from .ledger import ledger_append
+from .ledger import ledger_append, load_session_receipt
 from .plugins import PluginManager
 from .receipts import CommandReceipt, parse_tool_json, run_command
 from .responses import Response, make_response
@@ -65,6 +69,7 @@ VERBS = {
     "recall_rules": "k.recall_rules(task_statement, top_k=5, budget=400) — retrieve relevant rule-graph nodes matching task statement ordered by utility desc with top_k cutoff",
     "rule_outcome": "k.rule_outcome(rule_id, helped, budget=400) — update utility of a rule node based on outcome and atomically persist to seed",
     "settle_interventions": "k.settle_interventions(task_id, verdict, budget=400) — read gcot_intervention entries tagged with task_id and call rule_outcome to update rule utility",
+    "spawn": "k.spawn(task, budget=2000, max_turns=10, timeout_s=300) — fork a budgeted subagent; result accepted only after parent k.rerun re-executes every claimed receipt",
 }
 
 
@@ -75,6 +80,7 @@ def connect(
     atheneum_db: str | None = None,
     timeout: int = 60,
     gate_timeout: int = 900,
+    spawn_worker_cmd: list[str] | None = None,
 ) -> "Kernel":
     """Resolve a project name or explicit DB path into a Kernel.
 
@@ -125,6 +131,7 @@ def connect(
         atheneum_db=adb,
         timeout=timeout,
         gate_timeout=gate_timeout,
+        spawn_worker_cmd=spawn_worker_cmd,
     )
 
 
@@ -186,6 +193,7 @@ class Kernel:
         atheneum_db: Path,
         timeout: int,
         gate_timeout: int,
+        spawn_worker_cmd: list[str] | None = None,
     ):
         self._db = Path(db)
         self._project = project
@@ -193,6 +201,8 @@ class Kernel:
         self._atheneum_db = Path(atheneum_db)
         self._timeout = timeout
         self._gate_timeout = gate_timeout
+        self._spawn_worker_cmd = list(spawn_worker_cmd) if spawn_worker_cmd is not None else None
+        self._session_id = os.environ.get("GKH_SESSION_ID") or f"{project}-session"
         head = run_command(["git", "rev-parse", "HEAD"], self._cwd, 10)
         self._git_head = (
             head.stdout.strip() if head.returncode == 0 else None
@@ -1149,3 +1159,135 @@ class Kernel:
         return make_response(
             "settle_interventions", payload, out_receipts, self._dbs(), self._git_head, budget
         )
+
+    def _load_receipt_from_session(self, session_id: str, receipt_id: str) -> dict | None:
+        """Load a receipt from the child's session ledger."""
+        return load_session_receipt(self, session_id, receipt_id)
+
+    def spawn(
+        self,
+        task: str,
+        budget: int = 2000,
+        max_turns: int = 10,
+        timeout_s: int = 300,
+    ) -> Response:
+        """Fork a budgeted subagent; result accepted only after parent k.rerun re-executes every claimed receipt."""
+        child_session_id = f"{self.project}-spawn-{uuid.uuid4().hex[:8]}"
+        fd, raw_manifest_path = tempfile.mkstemp(suffix=".json", prefix="gkh-spawn-")
+        os.close(fd)
+        manifest_path = Path(raw_manifest_path)
+
+        if self._spawn_worker_cmd is not None:
+            cmd = list(self._spawn_worker_cmd)
+        else:
+            cmd = [sys.executable, "-m", "grounded_kernel.spawn_worker"]
+        full_cmd = cmd + [task, str(manifest_path), child_session_id, str(max_turns)]
+
+        receipts: list = []
+        accepted = False
+        reason = None
+        rerun_count = 0
+        env = os.environ.copy()
+        env["GKH_PROJECT"] = self.project
+        env["GKH_SESSION_ID"] = child_session_id
+
+        try:
+            proc = subprocess.run(
+                full_cmd,
+                cwd=self._cwd,
+                timeout=timeout_s,
+                capture_output=True,
+                text=True,
+                env=env,
+            )
+        except subprocess.TimeoutExpired:
+            accepted = False
+            reason = "budget-exhausted: timeout"
+        else:
+            if not manifest_path.exists():
+                accepted = False
+                reason = f"worker failed to produce manifest (exit code {proc.returncode})"
+            else:
+                try:
+                    manifest_content = manifest_path.read_text(encoding="utf-8")
+                    manifest = json.loads(manifest_content)
+                except Exception as exc:
+                    accepted = False
+                    reason = f"manifest must parse as JSON: {exc}"
+                    manifest = None
+
+                if manifest is not None:
+                    if not isinstance(manifest, dict):
+                        accepted = False
+                        reason = "manifest must parse as JSON object"
+                    else:
+                        claims = manifest.get("claims")
+                        receipt_ids = manifest.get("receipt_ids")
+
+                        if not isinstance(claims, list) or len(claims) == 0:
+                            accepted = False
+                            reason = "stub manifest: claims must be non-empty"
+                        elif not isinstance(receipt_ids, list) or len(receipt_ids) == 0:
+                            accepted = False
+                            reason = "stub manifest: receipt_ids must be non-empty"
+                        elif len(receipt_ids) < len(claims):
+                            accepted = False
+                            reason = "stub manifest: every claim must map to at least one receipt_id"
+                        else:
+                            all_reruns_passed = True
+                            for r_id in receipt_ids:
+                                r = self._load_receipt_from_session(child_session_id, r_id)
+                                if r is None:
+                                    all_reruns_passed = False
+                                    reason = f"failed to load receipt from ledger: {r_id}"
+                                    break
+                                rerun_res = self.rerun(r, budget=budget)
+                                receipts.extend(rerun_res.provenance.commands)
+                                if not rerun_res.payload.get("identical", False):
+                                    all_reruns_passed = False
+                                    reason = f"receipt rerun failed for {r_id}"
+                                    break
+
+                            if all_reruns_passed:
+                                accepted = True
+                                rerun_count = len(receipt_ids)
+        finally:
+            if manifest_path.exists():
+                try:
+                    manifest_path.unlink()
+                except OSError:
+                    pass
+
+        verdict_str = "accepted" if accepted else "rejected"
+        spawn_payload = {
+            "task": task,
+            "budget": budget,
+            "child_session_id": child_session_id,
+            "verdict": verdict_str,
+            "accepted": accepted,
+            "receipts_reexecuted": rerun_count,
+        }
+        if reason is not None:
+            spawn_payload["reason"] = reason
+
+        self.ledger_append(
+            self._session_id,
+            kind="spawn",
+            verdict=verdict_str,
+            payload=spawn_payload,
+            receipts=receipts,
+            budget=budget,
+        )
+
+        res_payload = {
+            "accepted": accepted,
+            "session_id": child_session_id,
+            "receipts_reexecuted": rerun_count,
+        }
+        if not accepted and reason is not None:
+            res_payload["reason"] = reason
+
+        return make_response(
+            "spawn", res_payload, receipts, self._dbs(), self._git_head, budget
+        )
+

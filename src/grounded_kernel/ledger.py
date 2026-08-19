@@ -29,7 +29,7 @@ def _hash_receipt(receipt: CommandReceipt | dict) -> str:
 
 def _compute_entry_hash(entry_dict: dict) -> str:
     """Compute the entry_hash over all fields except entry_hash itself."""
-    d = {k: v for k, v in entry_dict.items() if k not in ("entry_hash", "payload_full")}
+    d = {k: v for k, v in entry_dict.items() if k not in ("entry_hash", "payload_full", "receipts")}
     canonical = json.dumps(d, separators=(",", ":"), sort_keys=True)
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
@@ -118,7 +118,11 @@ def ledger_append(
         seq = last["sequence"] + 1
         prev_hash = last["entry_hash"]
 
-    receipt_hashes = [_hash_receipt(r) for r in receipts]
+    receipt_dicts = [
+        r.to_dict() if isinstance(r, CommandReceipt) else r
+        for r in receipts
+    ]
+    receipt_hashes = [_hash_receipt(r) for r in receipt_dicts]
 
     entry = {
         "session_id": session_id,
@@ -141,6 +145,13 @@ def ledger_append(
     journal_dir.mkdir(parents=True, exist_ok=True)
     journal_path = journal_dir / f"{session_id}.jsonl"
 
+    receipts_dir = journal_dir / "receipts"
+    receipts_dir.mkdir(parents=True, exist_ok=True)
+    for r_dict, r_hash in zip(receipt_dicts, receipt_hashes):
+        r_file = receipts_dir / f"{r_hash}.json"
+        if not r_file.exists():
+            r_file.write_text(json.dumps(r_dict), encoding="utf-8")
+
     full_payload = entry["payload"]
     payload_str = json.dumps(full_payload)
     if len(payload_str) > 16_000:
@@ -155,7 +166,7 @@ def ledger_append(
     chain.append(entry)
 
     with journal_path.open("a", encoding="utf-8") as jf:
-        jf.write(json.dumps({**entry, "payload_full": full_payload}) + "\n")
+        jf.write(json.dumps({**entry, "payload_full": full_payload, "receipts": receipt_dicts}) + "\n")
 
     if kernel._atheneum_db.exists():
         store_receipt = kernel._run(
@@ -316,3 +327,64 @@ def ledger_verify(kernel: Kernel, session_id: str, budget: int = 400):
     return make_response(
         "ledger_verify", pass_payload, out_receipts, kernel._dbs(), kernel._git_head, budget
     )
+
+
+def load_session_receipt(kernel: Kernel, session_id: str, receipt_id: str) -> dict | None:
+    """Find a receipt by its hash ID from the session journal, receipts store, or atheneum."""
+    # 1. Direct receipt store file
+    r_file = Path(kernel._cwd) / ".gkh" / "ledger" / "receipts" / f"{receipt_id}.json"
+    if r_file.exists():
+        try:
+            return json.loads(r_file.read_text(encoding="utf-8"))
+        except Exception:
+            pass
+
+    # 2. Session journal file
+    journal_path = Path(kernel._cwd) / ".gkh" / "ledger" / f"{session_id}.jsonl"
+    if journal_path.exists():
+        try:
+            with journal_path.open("r", encoding="utf-8") as jf:
+                for line in jf:
+                    if not line.strip():
+                        continue
+                    item = json.loads(line)
+                    for r in item.get("receipts", []):
+                        if _hash_receipt(r) == receipt_id:
+                            return r
+                    for field in ("payload_full", "payload"):
+                        p = item.get(field)
+                        if isinstance(p, dict):
+                            for r in p.get("receipts", []):
+                                if _hash_receipt(r) == receipt_id:
+                                    return r
+        except Exception:
+            pass
+
+    # 3. Atheneum memory-get fallback
+    if kernel._atheneum_db.exists():
+        receipts_out: list = []
+        r_rec = kernel._run(
+            [
+                "atheneum",
+                "memory-get",
+                str(kernel._atheneum_db),
+                f"receipt_{receipt_id}",
+                "--scope",
+                "session",
+            ],
+            receipts_out,
+        )
+        if r_rec.returncode == 0:
+            parsed = parse_tool_json(r_rec.stdout)
+            if parsed:
+                items = parsed.get("items", [])
+                if items:
+                    content_str = items[0].get("data", {}).get("content")
+                    if content_str:
+                        try:
+                            return json.loads(content_str)
+                        except Exception:
+                            pass
+
+    return None
+

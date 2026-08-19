@@ -64,6 +64,7 @@ VERBS = {
     "propose_edits": "k.propose_edits(digest_id, budget=400) — Propose skill/harness edits from a failure digest",
     "recall_rules": "k.recall_rules(task_statement, top_k=5, budget=400) — retrieve relevant rule-graph nodes matching task statement ordered by utility desc with top_k cutoff",
     "rule_outcome": "k.rule_outcome(rule_id, helped, budget=400) — update utility of a rule node based on outcome and atomically persist to seed",
+    "settle_interventions": "k.settle_interventions(task_id, verdict, budget=400) — read gcot_intervention entries tagged with task_id and call rule_outcome to update rule utility",
 }
 
 
@@ -547,6 +548,7 @@ class Kernel:
         max_segments: int = 8,
         budget: int = 400,
         session_id: str = "default_session",
+        task_id: str | None = None,
     ) -> Response:
         """Query configured LLM endpoint using guided completion (GCOT)."""
         messages = []
@@ -560,6 +562,7 @@ class Kernel:
             max_segments=max_segments,
             kernel=self,
             session_id=session_id,
+            task_id=task_id,
         )
         if err is not None:
             payload = {
@@ -1059,3 +1062,81 @@ class Kernel:
         """Update utility of a rule node based on outcome and atomically persist to seed."""
         from .rules import rule_outcome as _rule_outcome
         return _rule_outcome(self, rule_id, helped, budget=budget)
+
+    def settle_interventions(
+        self,
+        task_id: str,
+        verdict: str,
+        session_id: str = "default_session",
+        budget: int = 400,
+    ) -> Response:
+        """Read gcot_intervention entries tagged with task_id and call rule_outcome to update rule utility."""
+        from .ledger import _fetch_chain
+        from .rules import rule_outcome as _rule_outcome
+        from .responses import make_response
+
+        # Fetch the ledger chain for this session
+        chain, fetch_receipt = _fetch_chain(self, session_id)
+        out_receipts = [fetch_receipt] if fetch_receipt else []
+
+        # Find interventions with matching task_id
+        interventions = []
+        for entry in chain:
+            if entry.get("kind") == "gcot_intervention":
+                # Check if this intervention has a task_id that matches the requested task_id
+                # If it doesn't have a task_id, skip it (per requirements)
+                payload = entry.get("payload", {})
+                if payload.get("task_id") == task_id:
+                    interventions.append(entry)
+
+        # Process interventions based on verdict
+        settled = 0
+        per_rule = []
+        if verdict == "pass":
+            # For each intervention, call rule_outcome with helped=True
+            for intervention in interventions:
+                payload = intervention.get("payload", {})
+                rule_id = payload.get("rule_id")
+                if rule_id is not None:
+                    result = _rule_outcome(self, rule_id, True, budget=0)
+                    if result["ok"]:
+                        settled += 1
+                        per_rule.append({
+                            "rule_id": rule_id,
+                            "delta_utility": result.payload.get("delta_utility", 0.1),
+                            "utility": result.payload.get("utility"),
+                        })
+        elif verdict in ("fail", "rejected"):
+            # For each intervention, call rule_outcome with helped=False
+            for intervention in interventions:
+                payload = intervention.get("payload", {})
+                rule_id = payload.get("rule_id")
+                if rule_id is not None:
+                    result = _rule_outcome(self, rule_id, False, budget=0)
+                    if result["ok"]:
+                        settled += 1
+                        per_rule.append({
+                            "rule_id": rule_id,
+                            "delta_utility": result.payload.get("delta_utility", -0.1),
+                            "utility": result.payload.get("utility"),
+                        })
+        else:
+            # Invalid verdict
+            payload = {
+                "ok": False,
+                "error": f"Invalid verdict '{verdict}': expected 'pass', 'fail', or 'rejected'",
+                "guidance": "Verdict must be 'pass', 'fail', or 'rejected'.",
+            }
+            return make_response(
+                "settle_interventions", payload, out_receipts, self._dbs(), self._git_head, budget
+            )
+
+        # Return response
+        payload = {
+            "ok": True,
+            "settled": settled,
+            "per_rule": per_rule,
+        }
+        return make_response(
+            "settle_interventions", payload, out_receipts, self._dbs(), self._git_head, budget
+        )

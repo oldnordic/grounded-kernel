@@ -525,6 +525,11 @@ def rule_outcome(
         if str(node.get("id")) == str(rule_id):
             target_node = node
             break
+    if target_node is None:
+        for node in nodes:
+            if str(node.get("pattern_class")) == str(rule_id):
+                target_node = node
+                break
 
     if target_node is None:
         payload = {
@@ -567,6 +572,7 @@ def rule_outcome(
         "rule_id": target_node.get("id"),
         "helped": helped,
         "utility": new_utility,
+        "delta_utility": round(new_utility - current_utility, 4),
         "title": target_node.get("title", ""),
         "pattern_class": target_node.get("pattern_class", ""),
     }

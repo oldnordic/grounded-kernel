@@ -62,6 +62,7 @@ def guided_complete(
     temperature=0.0,
     kernel=None,
     session_id="default_session",
+    task_id=None,
 ):
     """Rule-guided chain-of-thought completion channel (GCOT).
 
@@ -110,15 +111,18 @@ def guided_complete(
             # Interventions get their own ledger entries
             if kernel is not None and hasattr(kernel, "ledger_append"):
                 try:
+                    payload = {
+                        "rule_id": rule_id,
+                        "matched_text": matched_text,
+                        "segment_index": segment_idx,
+                    }
+                    if task_id is not None:
+                        payload["task_id"] = task_id
                     kernel.ledger_append(
                         session_id=session_id,
                         kind="gcot_intervention",
                         verdict=None,
-                        payload={
-                            "rule_id": rule_id,
-                            "matched_text": matched_text,
-                            "segment_index": segment_idx,
-                        },
+                        payload=payload,
                         receipts=[],
                         budget=0,
                     )

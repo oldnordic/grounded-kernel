@@ -29,7 +29,7 @@ def _hash_receipt(receipt: CommandReceipt | dict) -> str:
 
 def _compute_entry_hash(entry_dict: dict) -> str:
     """Compute the entry_hash over all fields except entry_hash itself."""
-    d = {k: v for k, v in entry_dict.items() if k != "entry_hash"}
+    d = {k: v for k, v in entry_dict.items() if k not in ("entry_hash", "payload_full")}
     canonical = json.dumps(d, separators=(",", ":"), sort_keys=True)
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
@@ -42,6 +42,20 @@ def _fetch_chain(
     kernel: Kernel, session_id: str
 ) -> tuple[list[dict], CommandReceipt | None]:
     """Fetch the ledger chain for a session. Returns (chain, receipt)."""
+    journal_path = Path(kernel._cwd) / ".gkh" / "ledger" / f"{session_id}.jsonl"
+    if journal_path.exists():
+        try:
+            with journal_path.open("r", encoding="utf-8") as jf:
+                chain = []
+                for line in jf:
+                    if line.strip():
+                        item = json.loads(line)
+                        item.pop("payload_full", None)
+                        chain.append(item)
+            return chain, None
+        except Exception:
+            pass
+
     if not kernel._atheneum_db.exists():
         return [], None
 

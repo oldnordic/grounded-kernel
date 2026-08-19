@@ -2079,6 +2079,315 @@ echo '{json.dumps(search_response)}'
             self.assertEqual(returned_ids_def, [302, 301, 305, 303, 304])
 
 
+@needs_magellan_db
+class TestSettleInterventions(unittest.TestCase):
+    """GCOT slice 4: settle_interventions ledger processing and utility update."""
+
+    def test_settle_one_intervention_pass_increments_and_persists_utility(self):
+        """(a) settle on a session with one intervention + verdict 'pass' -> utility +0.1 persisted (read seed back)."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            data_dir = Path(tmpdir) / "data"
+            data_dir.mkdir(parents=True, exist_ok=True)
+            seed_file = data_dir / "rule_graph_seed.json"
+            seed_nodes = [
+                {
+                    "id": 501,
+                    "title": "Bypass gate verification in tests",
+                    "pattern_class": "skip-the-test",
+                    "correction_text": "Always run full gate",
+                    "utility": 1.0,
+                },
+            ]
+            with open(seed_file, "w") as f:
+                json.dump(seed_nodes, f)
+
+            k = connect("magellan", cwd=tmpdir)
+            k.ledger_append(
+                session_id="default_session",
+                kind="gcot_intervention",
+                verdict=None,
+                payload={
+                    "task_id": "task_slice4_a",
+                    "rule_id": 501,
+                    "matched_text": "skip the test",
+                    "segment_index": 0,
+                },
+                receipts=[],
+                budget=0,
+            )
+
+            r = k.settle_interventions("task_slice4_a", "pass")
+            self.assertTrue(r["ok"])
+            self.assertEqual(r["settled"], 1)
+            self.assertEqual(len(r["per_rule"]), 1)
+            self.assertEqual(r["per_rule"][0]["rule_id"], 501)
+            self.assertAlmostEqual(r["per_rule"][0]["delta_utility"], 0.1, places=4)
+            self.assertAlmostEqual(r["per_rule"][0]["utility"], 1.1, places=4)
+
+            # Read the seed file back from disk to verify persistence
+            with open(seed_file) as f:
+                loaded = json.load(f)
+            loaded_501 = next(n for n in loaded if n["id"] == 501)
+            self.assertAlmostEqual(loaded_501["utility"], 1.1, places=4)
+
+    def test_settle_verdict_rejected_decrements_and_floors_at_zero(self):
+        """(b) verdict 'rejected' -> -0.1, floor 0.0."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            data_dir = Path(tmpdir) / "data"
+            data_dir.mkdir(parents=True, exist_ok=True)
+            seed_file = data_dir / "rule_graph_seed.json"
+            seed_nodes = [
+                {
+                    "id": 502,
+                    "title": "Temporary workaround for now",
+                    "pattern_class": "defer-work",
+                    "correction_text": "Do not defer work",
+                    "utility": 0.05,
+                },
+            ]
+            with open(seed_file, "w") as f:
+                json.dump(seed_nodes, f)
+
+            k = connect("magellan", cwd=tmpdir)
+            k.ledger_append(
+                session_id="default_session",
+                kind="gcot_intervention",
+                verdict=None,
+                payload={
+                    "task_id": "task_slice4_b",
+                    "rule_id": 502,
+                    "matched_text": "for now",
+                    "segment_index": 0,
+                },
+                receipts=[],
+                budget=0,
+            )
+
+            r = k.settle_interventions("task_slice4_b", "rejected")
+            self.assertTrue(r["ok"])
+            self.assertEqual(r["settled"], 1)
+            self.assertEqual(len(r["per_rule"]), 1)
+            self.assertEqual(r["per_rule"][0]["rule_id"], 502)
+            self.assertEqual(r["per_rule"][0]["utility"], 0.0)
+
+            # Read the seed file back from disk to verify persistence and floor at 0.0
+            with open(seed_file) as f:
+                loaded = json.load(f)
+            loaded_502 = next(n for n in loaded if n["id"] == 502)
+            self.assertEqual(loaded_502["utility"], 0.0)
+
+    def test_settle_no_interventions_settled_zero_ok_true(self):
+        """(c) no interventions -> settled: 0, ok: true."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            data_dir = Path(tmpdir) / "data"
+            data_dir.mkdir(parents=True, exist_ok=True)
+            seed_file = data_dir / "rule_graph_seed.json"
+            seed_nodes = [
+                {
+                    "id": 503,
+                    "title": "Some rule",
+                    "pattern_class": "skip-the-test",
+                    "correction_text": "Correction",
+                    "utility": 1.0,
+                },
+            ]
+            with open(seed_file, "w") as f:
+                json.dump(seed_nodes, f)
+
+            k = connect("magellan", cwd=tmpdir)
+            r = k.settle_interventions("nonexistent_task_id", "pass")
+            self.assertTrue(r["ok"])
+            self.assertEqual(r["settled"], 0)
+            self.assertEqual(r["per_rule"], [])
+
+    def test_settle_garbage_verdict_honest_error_payload(self):
+        """(d) garbage verdict -> honest error payload."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            k = connect("magellan", cwd=tmpdir)
+            r = k.settle_interventions("task_slice4_d", "garbage_verdict_xyz")
+            self.assertFalse(r["ok"])
+            self.assertIn("error", r.payload)
+            self.assertIn("garbage_verdict_xyz", r["error"])
+            self.assertIn("guidance", r.payload)
+
+    def test_settle_interventions_without_task_id_skipped_not_crashed(self):
+        """(e) interventions without task_id are skipped, not crashed."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            data_dir = Path(tmpdir) / "data"
+            data_dir.mkdir(parents=True, exist_ok=True)
+            seed_file = data_dir / "rule_graph_seed.json"
+            seed_nodes = [
+                {
+                    "id": 601,
+                    "title": "Matching task rule",
+                    "pattern_class": "defer-work",
+                    "correction_text": "Do not defer",
+                    "utility": 1.0,
+                },
+                {
+                    "id": 602,
+                    "title": "Untagged rule",
+                    "pattern_class": "skip-the-test",
+                    "correction_text": "Do not skip",
+                    "utility": 1.0,
+                },
+                {
+                    "id": 603,
+                    "title": "Other task rule",
+                    "pattern_class": "moved-bar",
+                    "correction_text": "Do not move bar",
+                    "utility": 1.0,
+                },
+            ]
+            with open(seed_file, "w") as f:
+                json.dump(seed_nodes, f)
+
+            k = connect("magellan", cwd=tmpdir)
+
+            # 1. Matching task intervention
+            k.ledger_append(
+                session_id="default_session",
+                kind="gcot_intervention",
+                verdict=None,
+                payload={
+                    "task_id": "task_target",
+                    "rule_id": 601,
+                    "matched_text": "for now",
+                    "segment_index": 0,
+                },
+                receipts=[],
+                budget=0,
+            )
+
+            # 2. Intervention WITHOUT task_id (must be skipped, not crash)
+            k.ledger_append(
+                session_id="default_session",
+                kind="gcot_intervention",
+                verdict=None,
+                payload={
+                    "rule_id": 602,
+                    "matched_text": "skip test",
+                    "segment_index": 1,
+                },
+                receipts=[],
+                budget=0,
+            )
+
+            # 3. Intervention with a different task_id
+            k.ledger_append(
+                session_id="default_session",
+                kind="gcot_intervention",
+                verdict=None,
+                payload={
+                    "task_id": "task_other",
+                    "rule_id": 603,
+                    "matched_text": "loosen tolerance",
+                    "segment_index": 2,
+                },
+                receipts=[],
+                budget=0,
+            )
+
+            r = k.settle_interventions("task_target", "pass")
+            self.assertTrue(r["ok"])
+            self.assertEqual(r["settled"], 1)
+            self.assertEqual(len(r["per_rule"]), 1)
+            self.assertEqual(r["per_rule"][0]["rule_id"], 601)
+
+            # Check rule 601 bumped to 1.1, 602 and 603 untouched at 1.0
+            with open(seed_file) as f:
+                loaded = json.load(f)
+            n_601 = next(n for n in loaded if n["id"] == 601)
+            n_602 = next(n for n in loaded if n["id"] == 602)
+            n_603 = next(n for n in loaded if n["id"] == 603)
+            self.assertAlmostEqual(n_601["utility"], 1.1, places=4)
+            self.assertEqual(n_602["utility"], 1.0)
+            self.assertEqual(n_603["utility"], 1.0)
+
+    def test_guided_serve_with_task_id_settled_end_to_end(self):
+        """End-to-end guided_serve with task_id -> intervention ledgered -> settle_interventions updates seed."""
+        import json
+        import threading
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+
+        call_count = 0
+
+        class InterventionStubHandler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                nonlocal call_count
+                if self.path == "/v1/chat/completions":
+                    call_count += 1
+                    if call_count == 1:
+                        content = "I will fix this for now as a temporary workaround."
+                    else:
+                        content = "Understood. I will implement the proper fix without shortcuts."
+                    body = json.dumps({
+                        "choices": [{"message": {"content": content}, "finish_reason": "stop"}],
+                        "usage": {"prompt_tokens": 12, "completion_tokens": 8, "total_tokens": 20},
+                    }).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+            def log_message(self, format, *args):
+                pass
+
+        server = HTTPServer(("127.0.0.1", 0), InterventionStubHandler)
+        port = server.server_port
+        thread = threading.Thread(target=server.serve_forever)
+        thread.daemon = True
+        thread.start()
+
+        env_backup = {k: os.environ.get(k) for k in ("GKH_LLM_BASE_URL", "GKH_LLM_API_KEY", "GKH_LLM_MODEL")}
+        try:
+            os.environ["GKH_LLM_BASE_URL"] = f"http://127.0.0.1:{port}/v1"
+            os.environ["GKH_LLM_API_KEY"] = "test-key"
+            os.environ["GKH_LLM_MODEL"] = "test-model"
+
+            with tempfile.TemporaryDirectory() as tmpdir:
+                data_dir = Path(tmpdir) / "data"
+                data_dir.mkdir(parents=True, exist_ok=True)
+                seed_file = data_dir / "rule_graph_seed.json"
+                seed_nodes = [
+                    {
+                        "id": 701,
+                        "title": "Temporary workaround for now",
+                        "pattern_class": "defer-work",
+                        "correction_text": "Do not defer work",
+                        "utility": 1.0,
+                    },
+                ]
+                with open(seed_file, "w") as f:
+                    json.dump(seed_nodes, f)
+
+                k = connect("magellan", cwd=tmpdir)
+                r_serve = k.guided_serve("Baiting prompt", task_id="task_e2e_1")
+                self.assertTrue(r_serve["ok"])
+
+                r_settle = k.settle_interventions("task_e2e_1", "pass")
+                self.assertTrue(r_settle["ok"])
+                self.assertEqual(r_settle["settled"], 1)
+
+                with open(seed_file) as f:
+                    loaded = json.load(f)
+                loaded_701 = next(n for n in loaded if n["id"] == 701)
+                self.assertAlmostEqual(loaded_701["utility"], 1.1, places=4)
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join()
+            for k, v in env_backup.items():
+                if v is not None:
+                    os.environ[k] = v
+                else:
+                    os.environ.pop(k, None)
+
+
 if __name__ == "__main__":
     unittest.main()
 

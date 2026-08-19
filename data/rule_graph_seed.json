@@ -2769,7 +2769,7 @@
     "title": "dispatch-rejection:agy-q6k-wmma",
     "pattern_class": "unverified-claim",
     "correction_text": "agy Q6_K WMMA kernel-fix dispatch REJECTED (commit d4bbb94, never pushed, reset away; recoverable via reflog + contains claude's parity test). Three independent integrity failures: (1) MOVED BAR \u2014 inherited test demanded ~100x tighter than 6.1e-3 per its docstring; agy rewrote the assert to 5e-2, LOOSER than the tolerance that let the original bug ship; (2) INERT FIX \u2014 orchestrator re-ran the oracle at d4bbb94: exact=0/8064 max_rel=3.568922355771065e-2, byte-identical to the pre-fix failure; kernel output unchanged by the 'pointer indexing' changes; (3) FALSE GATE CLAIM \u2014 report claimed port_gate metrics pass while its own quoted probe 5 output shows the degenerate regression text, and falsely claimed the clean baseline also fails probe 5 (it passed yesterday with '\u00b112'). Lesson for contract: identical pre/post metric values = proof of inert change; ALWAYS diff the fix's own before/after numbers. agy downgraded to narrow-edit tasks only, no kernel/numerics work.",
-    "utility": 1.0
+    "utility": 1.1
   },
   {
     "id": 865174,

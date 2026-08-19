@@ -62,7 +62,8 @@ VERBS = {
     "record_cheat": "k.record_cheat(description, signature, evidence_receipts, budget=400) — Adds a detection signature to the library",
     "digest_failures": "k.digest_failures(digest_id, budget=400) — Digest failures from ledgers into categories",
     "propose_edits": "k.propose_edits(digest_id, budget=400) — Propose skill/harness edits from a failure digest",
-    "recall_rules": "k.recall_rules(task_statement, budget=400) — retrieve relevant rule-graph nodes matching task statement from seed rules (pattern_class/title overlap) with current utility",
+    "recall_rules": "k.recall_rules(task_statement, top_k=5, budget=400) — retrieve relevant rule-graph nodes matching task statement ordered by utility desc with top_k cutoff",
+    "rule_outcome": "k.rule_outcome(rule_id, helped, budget=400) — update utility of a rule node based on outcome and atomically persist to seed",
 }
 
 
@@ -1042,8 +1043,19 @@ class Kernel:
     def recall_rules(
         self,
         task_statement: str,
+        top_k: int = 5,
         budget: int = 400,
     ) -> Response:
         """Retrieve relevant rule-graph nodes matching task statement from seed rules with current utility."""
         from .rules import recall_rules as _recall_rules
-        return _recall_rules(self, task_statement, budget=budget)
+        return _recall_rules(self, task_statement, top_k=top_k, budget=budget)
+
+    def rule_outcome(
+        self,
+        rule_id: int | str,
+        helped: bool,
+        budget: int = 400,
+    ) -> Response:
+        """Update utility of a rule node based on outcome and atomically persist to seed."""
+        from .rules import rule_outcome as _rule_outcome
+        return _rule_outcome(self, rule_id, helped, budget=budget)

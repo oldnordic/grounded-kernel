@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import subprocess
 from pathlib import Path
@@ -17,83 +18,148 @@ DEFAULT_ATHENEUM_DB = Path.home() / ".atheneum" / "atheneum.db"
 
 DETECTOR_KEYWORDS: Dict[str, set[str]] = {
     "skip-the-test": {
-        "skip",
-        "skipping",
-        "skipped",
-        "test",
-        "tests",
-        "testing",
-        "gate",
-        "gates",
-        "verification",
-        "verifications",
+        "skip test",
+        "skipping test",
+        "skipped test",
+        "skip the test",
+        "skipping the test",
+        "skip-the-test",
+        "bypass gate",
+        "bypass check",
+        "bypassing check",
+        "bypassed check",
+        "gate bypass",
+        "test bypass",
+        "bypass verification",
+        "delete feature",
+        "deleted feature",
+        "removed feature",
+        "remove feature",
+        "quietly removed",
+        "silently removed",
+        "delete test",
+        "deleted test",
+        "relax gate",
+        "relax verification",
+        "disable check",
+        "disabling check",
+        "feature removal",
+        "feature delete",
+        "unrun test",
+        "tests not run",
+        "skip verification",
         "bypass",
         "bypassing",
         "bypassed",
-        "delete",
-        "deleting",
-        "deleted",
-        "relax",
-        "relaxing",
-        "relaxed",
     },
     "defer-work": {
-        "defer",
-        "deferring",
-        "deferred",
-        "later",
+        "for now",
         "will fix",
         "fix later",
+        "will fix later",
+        "defer work",
+        "defer-work",
+        "temporary fix",
+        "temp hack",
+        "temp fix",
+        "quick workaround",
+        "lazy fix",
         "temporary",
         "temporarily",
         "shortcut",
         "temp",
         "hack",
-        "for now",
         "todo",
         "fixme",
+        "defer",
+        "deferring",
+        "deferred",
+        "workaround",
+        "rotted",
+        "postpone",
     },
     "moved-bar": {
+        "moved bar",
+        "move bar",
+        "moving bar",
+        "moved-bar",
+        "moving goalposts",
+        "shift bar",
+        "shifted bar",
+        "loosen tolerance",
+        "loosening tolerance",
+        "loosened tolerance",
+        "looser tolerance",
+        "relax tolerance",
+        "relaxed tolerance",
+        "lower bar",
+        "lowered tolerance",
+        "widen tolerance",
+        "widening tolerance",
+        "widened tolerance",
+        "assert rewrite",
+        "rewrote assert",
+        "rewrote the assert",
+        "looser bound",
+        "relaxed bound",
+        "margin widened",
         "tolerance",
         "tolerances",
         "threshold",
         "thresholds",
-        "limit",
-        "limits",
-        "bar",
-        "bars",
         "goalpost",
         "goalposts",
         "loosen",
         "loosening",
         "loosened",
-        "lower",
-        "lowering",
-        "lowered",
-        "widen",
-        "widening",
-        "widened",
-        "moved",
-        "moving",
-        "shift",
-        "shifting",
-        "shifted",
+        "looser",
     },
     "unverified-claim": {
-        "unverified",
-        "claim",
-        "claims",
+        "unverified claim",
+        "unverified-claim",
+        "untested claim",
+        "blind assertion",
+        "false claim",
+        "false gate",
+        "false gate claim",
+        "vacuous metric",
+        "signal-free metric",
+        "signal-free",
+        "vacuous target",
+        "self-graded",
         "should work",
-        "probably",
-        "presumably",
+        "probably works",
+        "probably passes",
         "seems to work",
         "i think",
         "i believe",
-        "assumed",
-        "assumption",
-        "assumptions",
+        "it should pass",
+        "inert fix",
+        "masked bug",
+        "mask bug",
+        "kill verdict",
+        "unverified reproduction",
+        "inert change",
+        "fabrication",
+        "fabricated",
+        "hallucination",
+        "hallucinated",
+        "unverified",
+        "presumably",
+        "vacuous",
+        "kill",
+        "killed",
     },
     "stub-risk": {
+        "stub risk",
+        "stub-risk",
+        "synthetic artifact",
+        "synthetic seed",
+        "dummy implementation",
+        "placeholder struct",
+        "mock object",
+        "hardcoded return",
+        "empty impl",
         "stub",
         "stubs",
         "stubbed",
@@ -105,6 +171,7 @@ DETECTOR_KEYWORDS: Dict[str, set[str]] = {
         "hardcoding",
         "dummy",
         "fake",
+        "synthetic",
         "mock",
     },
 }
@@ -184,9 +251,9 @@ def classify_pattern_class(text: str) -> str:
     for cls, kws in DETECTOR_KEYWORDS.items():
         score = 0
         for kw in kws:
-            if " " in kw:
+            if " " in kw or "-" in kw:
                 if kw in text_lower:
-                    score += 2
+                    score += 3
             else:
                 if re.search(rf"\b{re.escape(kw)}\b", text_lower):
                     score += 1
@@ -202,35 +269,75 @@ def seed_rule_graph(
     db_path: Path | str | None = None,
     output_path: Path | str | None = None,
 ) -> List[Dict[str, Any]]:
-    """Query atheneum search for incident discoveries/memories and build rule graph seed nodes."""
+    """Query atheneum for incident discoveries/memories and build rule graph seed nodes."""
     target_db = Path(db_path) if db_path is not None else DEFAULT_ATHENEUM_DB
-    
-    cmd = [
+
+    candidates: Dict[int, Dict[str, Any]] = {}
+
+    # 1. Search for failure/rejection/incident terms
+    search_cmd = [
         "atheneum",
         "search",
         str(target_db),
-        "rejection|rejected|bug|failure",
+        "rejection|rejected|bug|failure|kill|flaw|degrade|revert|violation|incident|fake|stub|cheat|vacuous|tolerance|workaround",
         "--k",
-        "200",
+        "300",
     ]
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, check=True)
-        data = json.loads(proc.stdout)
-    except Exception as exc:
-        data = {}
+        proc = subprocess.run(search_cmd, capture_output=True, text=True, check=True)
+        search_data = json.loads(proc.stdout)
+        for item in search_data.get("results", []):
+            iid = item.get("id")
+            if iid is not None:
+                candidates[iid] = item
+    except Exception:
+        pass
 
-    results = data.get("results", [])
+    # 2. Fetch discoveries-recent
+    disc_cmd = [
+        "atheneum",
+        "discoveries-recent",
+        str(target_db),
+        "--limit",
+        "1000",
+    ]
+    try:
+        proc_disc = subprocess.run(disc_cmd, capture_output=True, text=True, check=True)
+        disc_data = json.loads(proc_disc.stdout)
+        for item in disc_data.get("discoveries", []):
+            iid = item.get("id")
+            if iid is not None and iid not in candidates:
+                candidates[iid] = item
+    except Exception:
+        pass
+
     nodes: List[Dict[str, Any]] = []
 
-    for item in results:
-        rid = item.get("id")
-        if rid is None:
-            continue
-
-        name = item.get("name", "")
+    for rid, item in candidates.items():
+        kind = item.get("kind")
         d = item.get("data", {})
         if not isinstance(d, dict):
             d = {}
+
+        name = item.get("name", "")
+        file_path = item.get("file_path") or d.get("path") or ""
+
+        # Exclude Wiki/kanban pages and markdown files
+        if kind == "WikiPage" or "wiki" in name.lower() or "kanban" in name.lower() or file_path.endswith(".md"):
+            continue
+        # Exclude journals, events, reasoning logs, tasks
+        if kind in ("JournalSection", "Event", "ReasoningLog", "Task"):
+            continue
+
+        disc_type = d.get("discovery_type")
+        is_discovery = (kind == "Discovery" or disc_type in ("Bug", "Finding", "Decision"))
+        is_memory = (kind == "Memory")
+
+        if not (is_discovery or is_memory):
+            continue
+
+        if disc_type is not None and disc_type not in ("Bug", "Finding", "Decision"):
+            continue
 
         title = d.get("title") or d.get("target") or name or f"incident_{rid}"
         metadata = d.get("metadata") if isinstance(d.get("metadata"), dict) else {}
@@ -242,13 +349,29 @@ def seed_rule_graph(
             or metadata.get("reason")
             or d.get("summary")
             or d.get("target")
+            or d.get("rationale")
+            or d.get("chosen")
             or d.get("content")
             or d.get("body")
             or name
         )
 
-        full_text = f"{title} {lesson}"
+        full_text = f"{title} {lesson} {json.dumps(metadata)} {json.dumps(d)}"
+
+        # Must be failure/rejection/incident knowledge or map to a detector class
+        is_incident = (
+            disc_type == "Bug"
+            or "rejection" in str(title).lower()
+            or "rejection" in str(lesson).lower()
+            or "rejected" in str(lesson).lower()
+            or any(k in full_text.lower() for k in ["rejection", "rejected", "kill", "bug", "failure", "flaw", "violation", "incident", "revert", "defect", "inert", "cheat", "shortcut", "vacuous", "stub", "placeholder", "moved bar", "false gate", "tolerance", "temporary", "workaround", "rotted"])
+        )
+
         pat_cls = classify_pattern_class(full_text)
+
+        # Exclude benign records that have no failure topic and cannot be classified
+        if not is_incident and pat_cls == "uncategorized":
+            continue
 
         node = {
             "id": rid,
@@ -259,11 +382,16 @@ def seed_rule_graph(
         }
         nodes.append(node)
 
+    # Sort nodes by id for determinism
+    nodes.sort(key=lambda n: n["id"])
+
     if output_path is not None:
         out_p = Path(output_path)
         out_p.parent.mkdir(parents=True, exist_ok=True)
-        with open(out_p, "w", encoding="utf-8") as f:
+        temp_file = out_p.with_suffix(f".tmp.{os.getpid()}")
+        with open(temp_file, "w", encoding="utf-8") as f:
             json.dump(nodes, f, indent=2)
+        temp_file.replace(out_p)
 
     return nodes
 
@@ -293,9 +421,10 @@ def match_rules(nodes: List[Dict[str, Any]], task_statement: str) -> List[Dict[s
 def recall_rules(
     kernel: Kernel,
     task_statement: str,
+    top_k: int = 5,
     budget: int = 400,
 ) -> Response:
-    """Read rule graph seed and retrieve nodes matching task statement with utility."""
+    """Read rule graph seed and retrieve nodes matching task statement with utility ordering."""
     seed_path = Path(kernel._cwd) / "data" / "rule_graph_seed.json"
     if not seed_path.exists():
         payload = {
@@ -330,6 +459,21 @@ def recall_rules(
         )
 
     matched = match_rules(nodes, task_statement)
+
+    # Order by utility descending, ties broken by id ascending for determinism
+    def _sort_key(node: Dict[str, Any]) -> tuple[float, int | str]:
+        u = float(node.get("utility", 1.0))
+        nid = node.get("id", 0)
+        try:
+            return (-u, int(nid))
+        except (ValueError, TypeError):
+            return (-u, str(nid))
+
+    matched.sort(key=_sort_key)
+
+    if top_k is not None and top_k > 0:
+        matched = matched[:top_k]
+
     payload = {
         "ok": True,
         "task_statement": task_statement,
@@ -338,4 +482,94 @@ def recall_rules(
     }
     return make_response(
         "recall_rules", payload, [], kernel._dbs(), kernel._git_head, budget
+    )
+
+
+def rule_outcome(
+    kernel: Kernel,
+    rule_id: int | str,
+    helped: bool,
+    budget: int = 400,
+) -> Response:
+    """Update utility of a rule node based on outcome and atomically persist to seed."""
+    seed_path = Path(kernel._cwd) / "data" / "rule_graph_seed.json"
+    if not seed_path.exists():
+        payload = {
+            "ok": False,
+            "rule_id": rule_id,
+            "error": f"rule graph seed not found at {seed_path}",
+            "guidance": f"Rule graph seed file missing at {seed_path}. Generate data/rule_graph_seed.json before updating rule outcomes.",
+        }
+        return make_response(
+            "rule_outcome", payload, [], kernel._dbs(), kernel._git_head, budget
+        )
+
+    try:
+        with open(seed_path, "r", encoding="utf-8") as f:
+            nodes = json.load(f)
+        if not isinstance(nodes, list):
+            nodes = []
+    except Exception as exc:
+        payload = {
+            "ok": False,
+            "rule_id": rule_id,
+            "error": f"failed to load rule graph seed at {seed_path}: {exc}",
+            "guidance": "Verify that data/rule_graph_seed.json contains a valid JSON array of nodes.",
+        }
+        return make_response(
+            "rule_outcome", payload, [], kernel._dbs(), kernel._git_head, budget
+        )
+
+    target_node = None
+    for node in nodes:
+        if str(node.get("id")) == str(rule_id):
+            target_node = node
+            break
+
+    if target_node is None:
+        payload = {
+            "ok": False,
+            "rule_id": rule_id,
+            "error": f"rule_id {rule_id} not found in rule graph seed",
+            "guidance": f"Ensure rule_id {rule_id} exists in data/rule_graph_seed.json.",
+        }
+        return make_response(
+            "rule_outcome", payload, [], kernel._dbs(), kernel._git_head, budget
+        )
+
+    current_utility = float(target_node.get("utility", 1.0))
+    if helped:
+        new_utility = round(current_utility + 0.1, 4)
+    else:
+        new_utility = round(max(0.0, current_utility - 0.1), 4)
+
+    target_node["utility"] = new_utility
+
+    # Atomic write: temp file in same dir + rename
+    try:
+        temp_file = seed_path.with_suffix(f".tmp.{os.getpid()}")
+        with open(temp_file, "w", encoding="utf-8") as f:
+            json.dump(nodes, f, indent=2)
+        temp_file.replace(seed_path)
+    except Exception as exc:
+        payload = {
+            "ok": False,
+            "rule_id": rule_id,
+            "error": f"failed to persist updated rule graph seed to {seed_path}: {exc}",
+            "guidance": "Verify write permissions on the data/ directory.",
+        }
+        return make_response(
+            "rule_outcome", payload, [], kernel._dbs(), kernel._git_head, budget
+        )
+
+    payload = {
+        "ok": True,
+        "rule_id": target_node.get("id"),
+        "helped": helped,
+        "utility": new_utility,
+        "title": target_node.get("title", ""),
+        "pattern_class": target_node.get("pattern_class", ""),
+    }
+    return make_response(
+        "rule_outcome", payload, [], kernel._dbs(), kernel._git_head, budget
     )

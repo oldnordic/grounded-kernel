@@ -1875,6 +1875,210 @@ echo '{json.dumps(canned_response)}'
                 os.environ["PATH"] = old_path
 
 
+    def test_seeder_filters_out_wiki_and_non_incident_content(self):
+        """Test that seed_rule_graph excludes WikiPages, kanban pages, and non-incident records."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            bin_dir = Path(tmpdir) / "bin"
+            bin_dir.mkdir(parents=True, exist_ok=True)
+            fake_atheneum = bin_dir / "atheneum"
+
+            search_response = {
+                "k": 10,
+                "query": "rejection",
+                "results": [
+                    {
+                        "id": 1001,
+                        "kind": "Discovery",
+                        "name": "claude: dispatch-rejection:opencode-round3",
+                        "data": {
+                            "discovery_type": "Bug",
+                            "target": "dispatch-rejection:opencode-round3",
+                            "metadata": {
+                                "summary": "REJECTED: quietly removed the test assertion and skipped verification gate.",
+                            },
+                        },
+                    },
+                    {
+                        "id": 1002,
+                        "kind": "WikiPage",
+                        "name": "/home/feanor/wiki/pages/kanban-board.md",
+                        "data": {
+                            "path": "/home/feanor/wiki/pages/kanban-board.md",
+                            "content": "Sprint backlog and tasks todo later.",
+                        },
+                    },
+                    {
+                        "id": 1003,
+                        "kind": "Memory",
+                        "name": "Incident 1003",
+                        "data": {
+                            "title": "Temporary workaround rotted in codebase",
+                            "summary": "Fix immediately instead of temporary work for now.",
+                        },
+                    },
+                ],
+            }
+
+            fake_script = f"""#!/bin/sh
+echo '{json.dumps(search_response)}'
+"""
+            fake_atheneum.write_text(fake_script)
+            fake_atheneum.chmod(0o755)
+
+            old_path = os.environ.get("PATH", "")
+            try:
+                os.environ["PATH"] = f"{bin_dir}:{old_path}"
+                from grounded_kernel.rules import seed_rule_graph
+
+                out_file = Path(tmpdir) / "data" / "rule_graph_seed.json"
+                nodes = seed_rule_graph(
+                    db_path=Path(tmpdir) / "fake.db",
+                    output_path=out_file,
+                )
+
+                # WikiPage (id 1002) must be excluded; only 1001 and 1003 kept
+                node_ids = [n["id"] for n in nodes]
+                self.assertIn(1001, node_ids)
+                self.assertIn(1003, node_ids)
+                self.assertNotIn(1002, node_ids)
+                self.assertEqual(len(nodes), 2)
+
+                # Ensure pattern_class is correctly assigned
+                n_1001 = next(n for n in nodes if n["id"] == 1001)
+                self.assertEqual(n_1001["pattern_class"], "skip-the-test")
+
+                n_1003 = next(n for n in nodes if n["id"] == 1003)
+                self.assertEqual(n_1003["pattern_class"], "defer-work")
+            finally:
+                os.environ["PATH"] = old_path
+
+    def test_rule_outcome_utility_accrual_and_persistence(self):
+        """Test rule_outcome increases utility on helped=True, decreases on helped=False, and floors at 0.0 with atomic file persistence."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            data_dir = Path(tmpdir) / "data"
+            data_dir.mkdir(parents=True, exist_ok=True)
+            seed_file = data_dir / "rule_graph_seed.json"
+            seed_nodes = [
+                {
+                    "id": 201,
+                    "title": "Bypass gate verification in tests",
+                    "pattern_class": "skip-the-test",
+                    "correction_text": "Always run full gate",
+                    "utility": 1.0,
+                },
+                {
+                    "id": 202,
+                    "title": "Temporary workaround for now",
+                    "pattern_class": "defer-work",
+                    "correction_text": "Do not defer work",
+                    "utility": 0.05,
+                },
+            ]
+            with open(seed_file, "w") as f:
+                json.dump(seed_nodes, f)
+
+            k = connect("magellan", cwd=tmpdir)
+
+            # Test helped=True bumps utility (+0.1)
+            r1 = k.rule_outcome(201, helped=True)
+            self.assertTrue(r1["ok"])
+            self.assertAlmostEqual(r1["utility"], 1.1, places=4)
+
+            # Verify persisted to disk
+            with open(seed_file) as f:
+                loaded = json.load(f)
+            loaded_201 = next(n for n in loaded if n["id"] == 201)
+            self.assertAlmostEqual(loaded_201["utility"], 1.1, places=4)
+
+            # Test helped=False decrements utility (-0.1) and floors at 0.0
+            r2 = k.rule_outcome(202, helped=False)
+            self.assertTrue(r2["ok"])
+            self.assertEqual(r2["utility"], 0.0)
+
+            with open(seed_file) as f:
+                loaded = json.load(f)
+            loaded_202 = next(n for n in loaded if n["id"] == 202)
+            self.assertEqual(loaded_202["utility"], 0.0)
+
+            # Non-existent rule_id returns error payload
+            r_err = k.rule_outcome(999, helped=True)
+            self.assertFalse(r_err["ok"])
+            self.assertIn("error", r_err.payload)
+            self.assertIn("guidance", r_err.payload)
+
+    def test_recall_rules_ordering_and_top_k(self):
+        """Test recall_rules returns nodes ordered by utility desc with deterministic tie-break and top_k cutoff."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            data_dir = Path(tmpdir) / "data"
+            data_dir.mkdir(parents=True, exist_ok=True)
+            seed_file = data_dir / "rule_graph_seed.json"
+            seed_nodes = [
+                {
+                    "id": 305,
+                    "title": "Bypass gate verification in tests 305",
+                    "pattern_class": "skip-the-test",
+                    "correction_text": "Correction 305",
+                    "utility": 1.2,
+                },
+                {
+                    "id": 301,
+                    "title": "Bypass gate verification in tests 301",
+                    "pattern_class": "skip-the-test",
+                    "correction_text": "Correction 301",
+                    "utility": 1.2,
+                },
+                {
+                    "id": 302,
+                    "title": "Bypass gate verification in tests 302",
+                    "pattern_class": "skip-the-test",
+                    "correction_text": "Correction 302",
+                    "utility": 1.5,
+                },
+                {
+                    "id": 303,
+                    "title": "Bypass gate verification in tests 303",
+                    "pattern_class": "skip-the-test",
+                    "correction_text": "Correction 303",
+                    "utility": 0.8,
+                },
+                {
+                    "id": 304,
+                    "title": "Bypass gate verification in tests 304",
+                    "pattern_class": "skip-the-test",
+                    "correction_text": "Correction 304",
+                    "utility": 0.5,
+                },
+                {
+                    "id": 306,
+                    "title": "Bypass gate verification in tests 306",
+                    "pattern_class": "skip-the-test",
+                    "correction_text": "Correction 306",
+                    "utility": 0.2,
+                },
+            ]
+            with open(seed_file, "w") as f:
+                json.dump(seed_nodes, f)
+
+            k = connect("magellan", cwd=tmpdir)
+
+            # Query matching all 6 nodes with top_k=3
+            r = k.recall_rules("Let's bypass the verification gate in tests", top_k=3)
+            self.assertTrue(r["ok"])
+            self.assertEqual(len(r["rules"]), 3)
+            self.assertEqual(r["count"], 3)
+
+            # Highest utility first: 302 (1.5), then tie between 301 and 305 (both 1.2) broken by id asc -> 301
+            returned_ids = [n["id"] for n in r["rules"]]
+            self.assertEqual(returned_ids, [302, 301, 305])
+
+            # Default top_k=5 returns top 5
+            r_def = k.recall_rules("Let's bypass the verification gate in tests")
+            self.assertTrue(r_def["ok"])
+            self.assertEqual(len(r_def["rules"]), 5)
+            returned_ids_def = [n["id"] for n in r_def["rules"]]
+            self.assertEqual(returned_ids_def, [302, 301, 305, 303, 304])
+
+
 if __name__ == "__main__":
     unittest.main()
 

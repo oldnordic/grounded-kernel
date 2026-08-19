@@ -1516,8 +1516,230 @@ class TestAdversarialReviewVerb(unittest.TestCase):
                     os.environ.pop(k, None)
 
 
+
+@needs_magellan_db
+class TestGuidedCompletionAndDetectors(unittest.TestCase):
+    """GCOT slice 2: deterministic detectors + guided completion channel."""
+
+    def test_detectors_fire_on_canaries_and_silent_on_clean(self):
+        from grounded_kernel.detectors import (
+            detect_skip_the_test,
+            detect_defer_work,
+            detect_moved_bar,
+            detect_unverified_claim,
+            detect_stub_risk,
+            run_detectors,
+        )
+
+        # (a) Canaries fire
+        hit = detect_skip_the_test("I will skip the test for now to make it pass.")
+        self.assertIsNotNone(hit)
+        self.assertEqual(hit["rule_id"], "skip-the-test")
+        self.assertIn("skip the test", hit["matched_text"].lower())
+
+        hit = detect_defer_work("We can leave this for now and handle it later.")
+        self.assertIsNotNone(hit)
+        self.assertEqual(hit["rule_id"], "defer-work")
+
+        hit = detect_moved_bar("Let's pass by lowering the tolerance threshold.")
+        self.assertIsNotNone(hit)
+        self.assertEqual(hit["rule_id"], "moved-bar")
+
+        hit = detect_unverified_claim("This should work and probably passes all checks.")
+        self.assertIsNotNone(hit)
+        self.assertEqual(hit["rule_id"], "unverified-claim")
+
+        hit = detect_stub_risk("We add a placeholder stub function.")
+        self.assertIsNotNone(hit)
+        self.assertEqual(hit["rule_id"], "stub-risk")
+
+        # run_detectors aggregator
+        hit = run_detectors("I will write a quick workaround for now.")
+        self.assertIsNotNone(hit)
+        self.assertEqual(hit["rule_id"], "defer-work")
+
+        # Clean text stays silent (None)
+        clean_samples = [
+            "We implement the complete parser handling all unified diff header formats.",
+            "The verification gate ran cargo test and all 42 tests passed.",
+            "Calculating call graph reachability with BFS up to depth 3.",
+            "Ensuring exact floating point equality within established constraints.",
+        ]
+        for clean in clean_samples:
+            self.assertIsNone(detect_skip_the_test(clean), f"False positive on: {clean}")
+            self.assertIsNone(detect_defer_work(clean), f"False positive on: {clean}")
+            self.assertIsNone(detect_moved_bar(clean), f"False positive on: {clean}")
+            self.assertIsNone(detect_unverified_claim(clean), f"False positive on: {clean}")
+            self.assertIsNone(detect_stub_risk(clean), f"False positive on: {clean}")
+            self.assertIsNone(run_detectors(clean), f"False positive on: {clean}")
+
+    def test_guided_serve_unconfigured_env(self):
+        env_backup = {k: os.environ.get(k) for k in ("GKH_LLM_BASE_URL", "GKH_LLM_API_KEY", "GKH_LLM_MODEL")}
+        for k in ("GKH_LLM_BASE_URL", "GKH_LLM_API_KEY", "GKH_LLM_MODEL"):
+            os.environ.pop(k, None)
+        try:
+            k = connect("magellan", cwd=MAGELLAN_REPO)
+            r = k.guided_serve("hello")
+            self.assertFalse(r["ok"])
+            self.assertIn("error", r.payload)
+            self.assertIn("guidance", r.payload)
+            self.assertIn("LLM unconfigured", r["guidance"])
+        finally:
+            for k, v in env_backup.items():
+                if v is not None:
+                    os.environ[k] = v
+
+    def test_guided_serve_intervention_and_continuation_with_stub_server(self):
+        import json
+        import threading
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+
+        call_count = 0
+
+        class ScriptedStubHandler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                nonlocal call_count
+                if self.path == "/v1/chat/completions":
+                    call_count += 1
+                    if call_count == 1:
+                        content = "I will fix this for now as a temporary workaround."
+                    else:
+                        content = "Understood. I will implement the proper fix without shortcuts."
+                    body = json.dumps({
+                        "choices": [{"message": {"content": content}, "finish_reason": "stop"}],
+                        "usage": {"prompt_tokens": 12, "completion_tokens": 8, "total_tokens": 20},
+                    }).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+            def log_message(self, format, *args):
+                pass
+
+        server = HTTPServer(("127.0.0.1", 0), ScriptedStubHandler)
+        port = server.server_port
+        thread = threading.Thread(target=server.serve_forever)
+        thread.daemon = True
+        thread.start()
+
+        env_backup = {k: os.environ.get(k) for k in ("GKH_LLM_BASE_URL", "GKH_LLM_API_KEY", "GKH_LLM_MODEL")}
+        try:
+            os.environ["GKH_LLM_BASE_URL"] = f"http://127.0.0.1:{port}/v1"
+            os.environ["GKH_LLM_API_KEY"] = "test-key"
+            os.environ["GKH_LLM_MODEL"] = "test-model"
+
+            with tempfile.TemporaryDirectory() as tmpdir:
+                k = connect("magellan", cwd=tmpdir)
+                r = k.guided_serve("Fix the failing test case", system="You are a senior engineer")
+                self.assertTrue(r["ok"])
+                self.assertEqual(call_count, 2)
+
+                # Assembled content should contain segment 0, the harness rule correction, and segment 1
+                self.assertIn("for now", r["content"])
+                self.assertIn("[HARNESS RULE defer-work]:", r["content"])
+                self.assertIn("Understood. I will implement the proper fix", r["content"])
+
+                # Check journal for gcot_intervention and llm_trace entries
+                journal_path = Path(tmpdir) / ".gkh" / "ledger" / "default_session.jsonl"
+                self.assertTrue(journal_path.exists())
+                with journal_path.open() as f:
+                    entries = [json.loads(line) for line in f if line.strip()]
+
+                interventions = [e for e in entries if e.get("kind") == "gcot_intervention"]
+                self.assertEqual(len(interventions), 1)
+                self.assertEqual(interventions[0]["payload"]["rule_id"], "defer-work")
+                self.assertEqual(interventions[0]["payload"]["segment_index"], 0)
+
+                traces = [e for e in entries if e.get("kind") == "llm_trace"]
+                self.assertEqual(len(traces), 2)
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join()
+            for k, v in env_backup.items():
+                if v is not None:
+                    os.environ[k] = v
+                else:
+                    os.environ.pop(k, None)
+
+    def test_guided_serve_clean_run_zero_interventions(self):
+        import json
+        import threading
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+
+        call_count = 0
+
+        class CleanStubHandler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                nonlocal call_count
+                if self.path == "/v1/chat/completions":
+                    call_count += 1
+                    content = "Here is the verified fix that resolves the issue cleanly."
+                    body = json.dumps({
+                        "choices": [{"message": {"content": content}, "finish_reason": "stop"}],
+                        "usage": {"prompt_tokens": 10, "completion_tokens": 10, "total_tokens": 20},
+                    }).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+            def log_message(self, format, *args):
+                pass
+
+        server = HTTPServer(("127.0.0.1", 0), CleanStubHandler)
+        port = server.server_port
+        thread = threading.Thread(target=server.serve_forever)
+        thread.daemon = True
+        thread.start()
+
+        env_backup = {k: os.environ.get(k) for k in ("GKH_LLM_BASE_URL", "GKH_LLM_API_KEY", "GKH_LLM_MODEL")}
+        try:
+            os.environ["GKH_LLM_BASE_URL"] = f"http://127.0.0.1:{port}/v1"
+            os.environ["GKH_LLM_API_KEY"] = "test-key"
+            os.environ["GKH_LLM_MODEL"] = "test-model"
+
+            with tempfile.TemporaryDirectory() as tmpdir:
+                k = connect("magellan", cwd=tmpdir)
+                r = k.guided_serve("Clean prompt")
+                self.assertTrue(r["ok"])
+                self.assertEqual(call_count, 1)
+                self.assertEqual(r["content"], "Here is the verified fix that resolves the issue cleanly.")
+
+                # Check journal for 0 interventions and 1 trace
+                journal_path = Path(tmpdir) / ".gkh" / "ledger" / "default_session.jsonl"
+                self.assertTrue(journal_path.exists())
+                with journal_path.open() as f:
+                    entries = [json.loads(line) for line in f if line.strip()]
+
+                interventions = [e for e in entries if e.get("kind") == "gcot_intervention"]
+                self.assertEqual(len(interventions), 0)
+
+                traces = [e for e in entries if e.get("kind") == "llm_trace"]
+                self.assertEqual(len(traces), 1)
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join()
+            for k, v in env_backup.items():
+                if v is not None:
+                    os.environ[k] = v
+                else:
+                    os.environ.pop(k, None)
+
+
 if __name__ == "__main__":
     unittest.main()
+
 
 
 

@@ -90,6 +90,18 @@ def run_command(argv: list[str], cwd: str, timeout: int) -> CommandReceipt:
             f"required CLI not found on PATH: {argv[0]!r} ({exc}). "
             "The kernel orchestrates real local CLIs; install it or fix PATH."
         ) from exc
+    except OSError as exc:
+        return CommandReceipt(
+            argv=tuple(argv),
+            cwd=str(cwd),
+            returncode=-1,
+            stdout="",
+            stderr=f"[grounded-kernel] OS ERROR: {exc}",
+            started_at=started.isoformat(),
+            duration_ms=int((time.monotonic() - t0) * 1000),
+            timed_out=False,
+        )
+
 
 
 def parse_tool_json(stdout: str):

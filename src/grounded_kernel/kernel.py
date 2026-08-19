@@ -43,6 +43,7 @@ VERBS = {
     "impact": "k.impact(symbol, depth=3, budget=400) — blast radius: impact + affected records",
     "navigate": "k.navigate(question, budget=400) — NL query over the call graph",
     "serve": "k.serve(prompt, system=None, max_tokens=1024, budget=400) — query the configured LLM endpoint (GKH_LLM_BASE_URL/GKH_LLM_API_KEY/GKH_LLM_MODEL env vars); honest error payload when unconfigured or unreachable",
+    "guided_serve": "k.guided_serve(prompt, system=None, max_segments=8, budget=400) — query LLM with rule-guided completion (GCOT); intercepts banned reasoning patterns and steers back to compliance",
     "review_changes": "k.review_changes(repo=None, depth=2) — git diff -> changed symbols -> blast radius -> minimal read set",
     "verify": "k.verify(scope='narrow', repo=None) — run the repo's gate (cargo fmt/check/test); raw outputs in receipts",
     "recall": "k.recall(topic, budget=300) — atheneum search + decision-thread walk, with provenance",
@@ -536,6 +537,50 @@ class Kernel:
         return make_response(
             "serve", payload, [], self._dbs(), self._git_head, budget
         )
+
+    def guided_serve(
+        self,
+        prompt: str,
+        system: str | None = None,
+        max_segments: int = 8,
+        budget: int = 400,
+        session_id: str = "default_session",
+    ) -> Response:
+        """Query configured LLM endpoint using guided completion (GCOT)."""
+        messages = []
+        if system is not None:
+            messages.append({"role": "system", "content": system})
+        messages.append({"role": "user", "content": prompt})
+
+        content, err, usage = llm.guided_complete(
+            messages,
+            task="guided_serve",
+            max_segments=max_segments,
+            kernel=self,
+            session_id=session_id,
+        )
+        if err is not None:
+            payload = {
+                "ok": False,
+                "prompt": prompt[:120],
+                "error": err,
+            }
+            if "Missing required LLM environment variables" in str(err):
+                payload["guidance"] = (
+                    "LLM unconfigured or environment variables missing. "
+                    "Set GKH_LLM_BASE_URL, GKH_LLM_API_KEY, and GKH_LLM_MODEL."
+                )
+        else:
+            payload = {
+                "ok": True,
+                "content": content,
+                "max_segments": max_segments,
+            }
+
+        return make_response(
+            "guided_serve", payload, [], self._dbs(), self._git_head, budget
+        )
+
 
 
     def map_hunks(self, hunks: dict, repo: str | None = None, depth: int = 2, budget: int = 600) -> Response:

@@ -52,3 +52,97 @@ def complete(messages, max_tokens=1024, temperature=0.0):
         return None, {"error": "Unreachable LLM endpoint", "reason": str(e.reason)}, None
     except Exception as e:
         return None, {"error": "Unexpected error communicating with LLM", "type": type(e).__name__}, None
+
+
+def guided_complete(
+    messages,
+    task=None,
+    max_segments=8,
+    segment_tokens=256,
+    temperature=0.0,
+    kernel=None,
+    session_id="default_session",
+):
+    """Rule-guided chain-of-thought completion channel (GCOT).
+
+    Segments generation into chunks of ~256 tokens, running deterministic
+    pattern detectors at segment boundaries. When banned reasoning is detected,
+    an intervention notice is injected and generation continues with the
+    correction visible. All segment calls are traced, and interventions are
+    ledgered.
+    """
+    from .detectors import run_detectors
+
+    current_messages = [dict(m) for m in messages]
+    assembled_segments = []
+    last_usage = None
+
+    for segment_idx in range(max_segments):
+        content, err, usage = complete(
+            current_messages, max_tokens=segment_tokens, temperature=temperature
+        )
+        if err is not None:
+            if not assembled_segments:
+                return None, err, None
+            break
+
+        if content is None:
+            break
+
+        last_usage = usage
+
+        # Trace capture per segment
+        if kernel is not None and hasattr(kernel, "_capture_llm_trace"):
+            kernel._capture_llm_trace(
+                current_messages,
+                content,
+                usage,
+                task_label=task or "guided_complete",
+                session_id=session_id,
+            )
+
+        finding = run_detectors(content)
+        if finding is not None:
+            rule_id = finding["rule_id"]
+            matched_text = finding["matched_text"]
+            intervention_msg = f"[HARNESS RULE {rule_id}]: {matched_text} — correct course and continue."
+
+            # Interventions get their own ledger entries
+            if kernel is not None and hasattr(kernel, "ledger_append"):
+                try:
+                    kernel.ledger_append(
+                        session_id=session_id,
+                        kind="gcot_intervention",
+                        verdict=None,
+                        payload={
+                            "rule_id": rule_id,
+                            "matched_text": matched_text,
+                            "segment_index": segment_idx,
+                        },
+                        receipts=[],
+                        budget=0,
+                    )
+                except Exception:
+                    pass
+
+
+            assembled_segments.append(content)
+            assembled_segments.append(intervention_msg)
+
+            # Continue generation with the correction visible
+            current_messages.append({"role": "assistant", "content": content})
+            current_messages.append({"role": "user", "content": intervention_msg})
+        else:
+            assembled_segments.append(content)
+            # Clean segment: completion finished
+            break
+
+    if len(assembled_segments) > 1:
+        full_content = "\n\n".join(assembled_segments)
+    elif assembled_segments:
+        full_content = assembled_segments[0]
+    else:
+        full_content = ""
+
+    return full_content, None, last_usage
+

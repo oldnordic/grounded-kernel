@@ -76,6 +76,8 @@ def guided_complete(
 
     current_messages = [dict(m) for m in messages]
     assembled_segments = []
+    segments = []
+    interventions = []
     last_usage = None
 
     for segment_idx in range(max_segments):
@@ -84,13 +86,19 @@ def guided_complete(
         )
         if err is not None:
             if not assembled_segments:
-                return None, err, None
+                details = {
+                    "segments": [],
+                    "interventions": [],
+                    "stats": {"segments": 0, "interventions": 0},
+                }
+                return None, err, None, details
             break
 
         if content is None:
             break
 
         last_usage = usage
+        segments.append(content)
 
         # Trace capture per segment
         if kernel is not None and hasattr(kernel, "_capture_llm_trace"):
@@ -108,14 +116,17 @@ def guided_complete(
             matched_text = finding["matched_text"]
             intervention_msg = f"[HARNESS RULE {rule_id}]: {matched_text} — correct course and continue."
 
+            intervention_entry = {
+                "rule_id": rule_id,
+                "matched_text": matched_text,
+                "segment_index": segment_idx,
+            }
+            interventions.append(intervention_entry)
+
             # Interventions get their own ledger entries
             if kernel is not None and hasattr(kernel, "ledger_append"):
                 try:
-                    payload = {
-                        "rule_id": rule_id,
-                        "matched_text": matched_text,
-                        "segment_index": segment_idx,
-                    }
+                    payload = dict(intervention_entry)
                     if task_id is not None:
                         payload["task_id"] = task_id
                     kernel.ledger_append(
@@ -128,7 +139,6 @@ def guided_complete(
                     )
                 except Exception:
                     pass
-
 
             assembled_segments.append(content)
             assembled_segments.append(intervention_msg)
@@ -148,5 +158,14 @@ def guided_complete(
     else:
         full_content = ""
 
-    return full_content, None, last_usage
+    details = {
+        "segments": segments,
+        "interventions": interventions,
+        "stats": {
+            "segments": len(segments),
+            "interventions": len(interventions),
+        },
+    }
+
+    return full_content, None, last_usage, details
 

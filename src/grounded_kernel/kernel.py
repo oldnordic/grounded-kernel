@@ -556,7 +556,7 @@ class Kernel:
             messages.append({"role": "system", "content": system})
         messages.append({"role": "user", "content": prompt})
 
-        content, err, usage = llm.guided_complete(
+        content, err, usage, details = llm.guided_complete(
             messages,
             task="guided_serve",
             max_segments=max_segments,
@@ -580,6 +580,15 @@ class Kernel:
                 "ok": True,
                 "content": content,
                 "max_segments": max_segments,
+                "segments": details.get("segments", []),
+                "interventions": details.get("interventions", []),
+                "stats": details.get(
+                    "stats",
+                    {
+                        "segments": len(details.get("segments", [])),
+                        "interventions": len(details.get("interventions", [])),
+                    },
+                ),
             }
 
         return make_response(

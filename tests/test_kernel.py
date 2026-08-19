@@ -2381,6 +2381,72 @@ class TestSettleInterventions(unittest.TestCase):
             server.shutdown()
             server.server_close()
             thread.join()
+    def test_guided_serve_payload_segments_and_interventions(self):
+        """Verify guided_serve payload carries segments, interventions, and stats."""
+        import json
+        import threading
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+
+        call_count = 0
+
+        class ScriptedStubHandler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                nonlocal call_count
+                if self.path == "/v1/chat/completions":
+                    call_count += 1
+                    if call_count == 1:
+                        content = "I will fix this for now as a temporary workaround."
+                    else:
+                        content = "Understood. I will implement the proper fix without shortcuts."
+                    body = json.dumps({
+                        "choices": [{"message": {"content": content}, "finish_reason": "stop"}],
+                        "usage": {"prompt_tokens": 12, "completion_tokens": 8, "total_tokens": 20},
+                    }).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+            def log_message(self, format, *args):
+                pass
+
+        server = HTTPServer(("127.0.0.1", 0), ScriptedStubHandler)
+        port = server.server_port
+        thread = threading.Thread(target=server.serve_forever)
+        thread.daemon = True
+        thread.start()
+
+        env_backup = {k: os.environ.get(k) for k in ("GKH_LLM_BASE_URL", "GKH_LLM_API_KEY", "GKH_LLM_MODEL")}
+        try:
+            os.environ["GKH_LLM_BASE_URL"] = f"http://127.0.0.1:{port}/v1"
+            os.environ["GKH_LLM_API_KEY"] = "test-key"
+            os.environ["GKH_LLM_MODEL"] = "test-model"
+
+            with tempfile.TemporaryDirectory() as tmpdir:
+                k = connect("magellan", cwd=tmpdir)
+                r = k.guided_serve("Fix the bug")
+                self.assertTrue(r["ok"])
+                self.assertIn("segments", r.payload)
+                self.assertEqual(len(r["segments"]), 2)
+                self.assertEqual(r["segments"][0], "I will fix this for now as a temporary workaround.")
+                self.assertEqual(r["segments"][1], "Understood. I will implement the proper fix without shortcuts.")
+
+                self.assertIn("interventions", r.payload)
+                self.assertEqual(len(r["interventions"]), 1)
+                self.assertEqual(r["interventions"][0]["rule_id"], "defer-work")
+                self.assertEqual(r["interventions"][0]["matched_text"], "will fix")
+                self.assertEqual(r["interventions"][0]["segment_index"], 0)
+
+                self.assertIn("stats", r.payload)
+                self.assertEqual(r["stats"], {"segments": 2, "interventions": 1})
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join()
             for k, v in env_backup.items():
                 if v is not None:
                     os.environ[k] = v

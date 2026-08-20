@@ -84,7 +84,9 @@ VERBS = {
     "evolve_skill": "k.evolve_skill(name, eval_tasks=None, budget=400) — reflectively mutate and evolve a skill recipe against anti-cheat gates",
     "evolve_plugin": "k.evolve_plugin(name, eval_tasks=None, budget=400) — reflectively mutate and evolve a Python plugin against anti-cheat gates",
     "compose_plugin": "k.compose_plugin(name, workflow_spec, code=None, eval_tasks=None, budget=400) — synthesize, gate, and mount a multi-tool composite plugin",
+    "dream": "k.dream(min_utility=0.20, dry_run=False, budget=400) — consolidate SQLite thread memory, prune rotted rules, and distill new invariants",
 }
+
 
 
 
@@ -1628,6 +1630,26 @@ class Kernel:
             "reasons": verdict.reasons,
         }
         return make_response("compose_plugin", payload, receipts, self._dbs(), self._git_head, budget)
+
+    def dream(
+        self,
+        min_utility: float = 0.20,
+        dry_run: bool = False,
+        archive_db_path: str | Path | None = None,
+        budget: int = 400,
+    ) -> Response:
+        """Run continuous memory dream consolidation over SQLite thread archive and rule seed."""
+        from .evolution import MemoryDreamer
+
+        report = MemoryDreamer.run_dream_pass(
+            self,
+            min_utility=min_utility,
+            dry_run=dry_run,
+            archive_db_path=archive_db_path,
+        )
+
+        return make_response("dream", report.to_dict(), [], self._dbs(), self._git_head, budget)
+
 
 
 

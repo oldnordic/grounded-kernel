@@ -4,6 +4,19 @@ All notable changes to the Grounded Kernel Harness are documented in this file.
 
 ---
 
+## [0.4.7] - 2026-08-20
+
+### Added
+- **Continuous Memory Dream Consolidation (`k.dream`)** (`src/grounded_kernel/evolution/dream.py`, `kernel.py`):
+  - `MemoryDreamer.consolidate_threads`: Scans closed threads in SQLite archive (`threads_archive`), merges overlapping session summaries, and distills verified invariant rules.
+  - `MemoryDreamer.prune_rotted_rules`: Discards low-utility rules (< 0.20) from `data/rule_graph_seed.json`.
+  - `k.dream(min_utility=0.20, dry_run=False)`: Coordinates complete memory consolidation pass, rewrites clean rules/threads, and runs SQLite `VACUUM` to reclaim disk storage.
+  - Locally saved design spec: `docs/design/2026-08-20-continuous-memory-dream-consolidation.md`.
+- **Test Suite Expansion**:
+  - **215 passed unit/integration tests** (`pytest tests/`, exit code 0).
+
+---
+
 ## [0.4.6] - 2026-08-20
 
 ### Added

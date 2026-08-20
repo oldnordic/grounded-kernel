@@ -86,8 +86,11 @@ k = connect(
   Reflectively mutates and evolves a skill recipe using trajectory trace mining and state invariant verification.
 - **`k.evolve_plugin(name: str, code: str | None = None, eval_tasks: list[dict] | None = None, budget: int = 400) -> Response`**
   Reflectively mutates and evolves a Python plugin module against zero-tolerance anti-cheat gates.
+- **`k.dream(min_utility: float = 0.20, dry_run: bool = False, budget: int = 400) -> Response`**
+  Consolidates closed SQLite threads, prunes rotted rules, and distills new verified invariants.
 - **`k.plugin(name: str, **config) -> PluginHandle`**
   Returns the lazy plugin handle to invoke plugin verbs (e.g. `k.plugin("atheneum").thread(...)`).
+
 
 ---
 

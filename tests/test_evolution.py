@@ -298,3 +298,96 @@ def helper(ctx, budget=400):
         assert resp.payload["verdict"] in ("ACCEPTED", "REJECTED")
         assert "code" in resp.payload
 
+
+class TestMemoryDreamer:
+    """Test offline continuous memory dreaming consolidation."""
+
+    def test_consolidate_threads_deduplication(self) -> None:
+        from grounded_kernel.evolution.dream import MemoryDreamer
+
+        raw_threads = [
+            {
+                "thread_id": "th-1",
+                "title": "Fix Auth Token Bug",
+                "summary": "Investigated header decoding issue",
+                "invariants": json.dumps(["Invar1"]),
+            },
+            {
+                "thread_id": "th-2",
+                "title": "fix auth token bug",
+                "summary": "Patched jwt header parser error",
+                "invariants": json.dumps(["Invar2"]),
+            },
+            {
+                "thread_id": "th-3",
+                "title": "Unrelated Database Optimization",
+                "summary": "Added index to user queries",
+                "invariants": json.dumps([]),
+            },
+        ]
+
+        deduped, distilled = MemoryDreamer.consolidate_threads(raw_threads)
+        assert len(deduped) == 2
+        assert any("Fix Auth Token Bug" in t["title"] for t in deduped)
+        # Check summary merged
+        auth_th = next(t for t in deduped if "Fix Auth" in t["title"])
+        assert "Investigated header decoding issue" in auth_th["summary"]
+        assert "Patched jwt header parser error" in auth_th["summary"]
+
+    def test_prune_rotted_rules(self) -> None:
+        from grounded_kernel.evolution.dream import MemoryDreamer
+
+        rules = [
+            {"id": 1, "title": "Good rule", "utility": 1.8},
+            {"id": 2, "title": "Rotted deprecated rule", "utility": 0.05},
+            {"id": 3, "title": "Borderline rule", "utility": 0.45},
+        ]
+
+        active, pruned = MemoryDreamer.prune_rotted_rules(rules, min_utility=0.20)
+        assert len(active) == 2
+        assert len(pruned) == 1
+        assert pruned[0]["id"] == 2
+
+    def test_kernel_dream_verb_end_to_end(self, tmp_path: Path) -> None:
+        # Create rule seed file
+        data_dir = tmp_path / "data"
+        data_dir.mkdir(parents=True, exist_ok=True)
+        seed_file = data_dir / "rule_graph_seed.json"
+        seed_rules = [
+            {"id": 10, "title": "Active Rule", "utility": 1.5},
+            {"id": 20, "title": "Dead Rotted Rule", "utility": 0.08},
+        ]
+        seed_file.write_text(json.dumps(seed_rules), encoding="utf-8")
+
+        # Create SQLite threads archive
+        archive_db = tmp_path / "threads.db"
+        kernel = Kernel(
+            db=tmp_path / "mock.db",
+            project="mock",
+            cwd=str(tmp_path),
+            atheneum_db=archive_db,
+            timeout=30,
+            gate_timeout=60,
+        )
+
+        # Populate SQLite archive table
+        kernel.open_thread("t1", "Fix Conv1D Bug")
+        kernel.close_thread("t1", "Fixed conv1d cache stride error", archive_db_path=str(archive_db))
+        kernel.open_thread("t2", "fix conv1d bug")
+        kernel.close_thread("t2", "Fixed memory alignment violation", archive_db_path=str(archive_db))
+
+        # Run dream pass (not dry_run)
+        resp = kernel.dream(min_utility=0.20, dry_run=False, archive_db_path=str(archive_db))
+        assert resp.verb == "dream"
+        assert resp.payload["threads_scanned"] == 2
+        assert resp.payload["threads_deduplicated"] == 1
+        assert resp.payload["rules_scanned"] == 2
+        assert len(resp.payload["rules_pruned"]) == 1
+        assert resp.payload["active_rules_remaining"] == 1
+
+        # Verify disk persistence
+        updated_seed = json.loads(seed_file.read_text(encoding="utf-8"))
+        assert len(updated_seed) == 1
+        assert updated_seed[0]["id"] == 10
+
+

@@ -9,6 +9,7 @@ from .invariants import StateInvariant, StateInvariantPredictor, InvariantCheckR
 from .mutator import ReflectiveMutator, MutationCandidate
 from .fitness import MultiObjectiveFitness, FitnessScore
 from .gate import EvolutionGate, GateVerdict
+from .dream import DreamReport, MemoryDreamer
 
 __all__ = [
     "TrajectoryMiner",
@@ -23,4 +24,7 @@ __all__ = [
     "FitnessScore",
     "EvolutionGate",
     "GateVerdict",
+    "DreamReport",
+    "MemoryDreamer",
 ]
+

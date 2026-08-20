@@ -251,6 +251,29 @@ class TestSecretScanFixtureExemption(unittest.TestCase):
             f"Expected 0 hits in test_audit_security.py, got: {hits}",
         )
 
+    def test_real_repo_test_audit_fixes_not_flagged(self):
+        """FIX B: Scanning the real repo must not flag tests/test_audit_fixes.py."""
+        from grounded_kernel.audit_security import _scan_secrets
+        test_file = REPO_ROOT / "tests" / "test_audit_fixes.py"
+        self.assertTrue(test_file.exists())
+        hits, _ = _scan_secrets(test_file, REPO_ROOT)
+        self.assertEqual(
+            hits,
+            [],
+            f"Expected 0 hits in test_audit_fixes.py, got: {hits}",
+        )
+
+    def test_real_repo_secret_scan_clean_under_tests(self):
+        """FIX B: Full secret scan on real repo must produce 0 hits in tests/."""
+        from grounded_kernel.audit_security import _secret_scan_check
+        scan = _secret_scan_check(REPO_ROOT)
+        test_hits = [h for h in scan.get("hits", []) if h["file"].startswith("tests/")]
+        self.assertEqual(
+            test_hits,
+            [],
+            f"Expected 0 hits in tests/ during full secret scan, got: {test_hits}",
+        )
+
     def test_fixture_secret_in_non_test_file_is_flagged(self):
         """FIX B: A fixture secret in a non-test file must still be flagged."""
         from grounded_kernel.audit_security import _scan_secrets

@@ -6,4 +6,11 @@ dist/
 target/
 .gkh/
 data/traces/
+evals/data/
+*.jsonl
+*.backup
+staging/
+run_test_prop.py
+
+
 

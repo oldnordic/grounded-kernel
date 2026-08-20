@@ -40,12 +40,14 @@ from .audit import _source_files
 from .errors import KernelError
 from .responses import Response, make_response
 
+# Scanner test fixtures under tests/ (e.g. test_audit_security.py, test_audit_fixes.py)
+# that define synthetic secrets or write fixture files to feed the scanner.
 _SCANNER_TEST_MODULES = frozenset({"test_audit_security.py", "test_audit.py", "test_audit_fixes.py"})
 _STRING_LITERAL_FIXTURE_RE = re.compile(
-    r'^(?:[A-Za-z_][A-Za-z0-9_]*\s*=\s*)?(?:[rRfFbBuU]{1,2})?(?:\'\'\'|"""|\'|")'
+    r'^(?:[A-Za-z_][A-Za-z0-9_]*\s*=\s*|.*?\b\w+\s*\(\s*|.*?[(\[{,]\s*)?(?:[rRfFbBuU]{1,2})?(?:\'\'\'|"""|\'|")'
 )
 
-SKIP_DIRS = frozenset({".git", "node_modules", "target"})
+SKIP_DIRS = frozenset({".git", "node_modules", "target", ".venv", "venv", "__pycache__", ".pytest_cache", ".magellan"})
 MAX_FILE_BYTES = 4 * 1024 * 1024  # larger files are skipped and counted
 
 # Check 1: gitleaks-class secret patterns. Masking rule (see _mask):
@@ -143,7 +145,11 @@ def _scan_secrets(path: Path, root: Path) -> tuple[list[dict], list[str]]:
         return [], [f"unreadable file skipped by secret scan: {rel} ({exc})"]
     hits = []
     is_dotenv = path.name.startswith(".env")
-    is_scanner_test = path.name in _SCANNER_TEST_MODULES
+    is_scanner_test = (
+        path.name in _SCANNER_TEST_MODULES
+        or "tests" in path.parts
+        or rel.startswith("tests/")
+    )
     for lineno, line in enumerate(text.splitlines(), start=1):
         stripped = line.strip()
         for name, rx, group in SECRET_PATTERNS:

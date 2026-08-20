@@ -49,10 +49,13 @@ class FixtureHandler(BaseHTTPRequestHandler):
                     "total_tokens": 11,
                 }
             }
+            body = json.dumps(resp).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Connection", "close")
             self.end_headers()
-            self.wfile.write(json.dumps(resp).encode("utf-8"))
+            self.wfile.write(body)
         else:
             self.send_response(404)
             self.end_headers()

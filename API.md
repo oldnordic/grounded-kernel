@@ -1,0 +1,158 @@
+# Grounded Kernel Harness (GKH) API Reference
+
+**Authoritative Verb & Data Contract Specification**
+*Last updated: 2026-08-20*
+
+---
+
+## 1. Connection & Initialization
+
+```python
+from grounded_kernel import connect
+
+k = connect(
+    project_or_db="magellan",       # Project name or explicit Path to .db
+    cwd="/home/feanor/Projects/magellan",  # Optional working directory
+    atheneum_db=None,               # Optional explicit atheneum DB path
+    timeout=60,                     # Command timeout in seconds
+    gate_timeout=900,               # Full test gate timeout
+)
+```
+
+---
+
+## 2. Core Verbs & Categories
+
+### A. Context & Memory Management
+- **`k.open_thread(thread_id: str, title: str, invariants: list[str] | None = None, budget: int = 400) -> Response`**
+  Opens a named investigation/action thread in the topological context graph.
+- **`k.close_thread(thread_id: str, summary: str, archive_db_path: str | None = None, budget: int = 400) -> Response`**
+  Closes and durably archives a thread to SQLite, collapsing it in active context to a 1-line summary edge.
+- **`k.recall_thread(thread_id: str, archive_db_path: str | None = None, budget: int = 400) -> Response`**
+  Recalls an archived thread and restores its nodes from SQLite disk store without vector search.
+- **`k.compile_context(max_tokens: int = 4096, budget: int = 400) -> Response`**
+  Compiles the 4-tiered token-budgeted prompt (Tier 0 Invariants, Tier 1 Active Mind-Map, Tier 2 Paged Working Set, Tier 3 Output Headroom).
+
+### B. Code Navigation & Discovery
+- **`k.investigate(symbol: str, budget: int = 400) -> Response`**
+  Returns definition + callers + callees in ONE structured packet.
+- **`k.search(pattern: str, budget: int = 400) -> Response`**
+  Grep-style regex/string search over the repository; zero matches returns `found: False`.
+- **`k.impact(symbol: str, depth: int = 3, budget: int = 400) -> Response`**
+  Computes blast radius: forward impact and affected records up to specified depth.
+- **`k.navigate(question: str, budget: int = 400) -> Response`**
+  Natural language graph traversal over the codebase index.
+- **`k.recall(topic: str, budget: int = 300) -> Response`**
+  Searches Atheneum memory and walks decision threads with provenance.
+
+### C. Review & Execution
+- **`k.review_changes(repo: str | None = None, depth: int = 2) -> Response`**
+  `git diff` $	o$ changed symbols $	o$ blast radius $	o$ minimal read set.
+- **`k.verify(scope: str = "narrow", repo: str | None = None) -> Response`**
+  Executes the repository gate (`cargo fmt/check/test` or `pytest`) with raw receipts.
+- **`k.rerun(receipt: CommandReceipt | dict, budget: int = 400) -> Response`**
+  Re-executes a recorded command and diffs the output (subagent verification protocol).
+
+### D. Deliverable & Security Audits
+- **`k.audit_deliverables(path: str, claims: list[dict] | None = None, budget: int = 1200) -> Response`**
+  Deterministic floor: AST/regex banned-pattern scan + test re-execution + claim re-execution.
+- **`k.audit_security(path: str, budget: int = 1200) -> Response`**
+  Scans git diff for secret leaks (masked), dangerous system calls, and dependency manifest deltas.
+- **`k.audit_pair(path: str, task_statement: str, claims: list[dict] | None = None, budget: int = 1200) -> Response`**
+  Adversarial LLM auditor pair evaluating solution against task requirements.
+
+### E. LLM Inference & Steering
+- **`k.serve(prompt: str, system: str | None = None, max_tokens: int = 1024, budget: int = 400) -> Response`**
+  Queries the configured LLM endpoint (`GKH_LLM_BASE_URL`, `GKH_LLM_MODEL`).
+- **`k.guided_serve(prompt: str, system: str | None = None, max_segments: int = 8, budget: int = 400) -> Response`**
+  Queries LLM with real-time Guided Chain-of-Thought (GCOT) rule interception.
+- **`k.recall_rules(task_statement: str, top_k: int = 5, budget: int = 400) -> Response`**
+  Retrieves relevant rule-graph nodes matching task statement ordered by utility.
+- **`k.rule_outcome(rule_id: str, helped: bool, budget: int = 400) -> Response`**
+  Updates rule utility based on task outcome and persists to disk.
+
+### F. Subagents, Skills & Plugins
+- **`k.spawn(task: str, budget: int = 2000, max_turns: int = 10, timeout_s: int = 300) -> Response`**
+  Forks an isolated subagent session; accepted only after parent `k.rerun` verifies all claimed receipts.
+- **`k.learn_skill(name: str, recipe: list[str], receipts: list[dict], budget: int = 400) -> Response`**
+  Captures a verified command sequence as a reusable skill.
+- **`k.run_skill(name: str, budget: int = 400) -> Response`**
+  Executes a verified skill step-by-step through the kernel.
+- **`k.list_plugins(budget: int = 400) -> Response`**
+  Lists all registered plugins with their manifest purpose or quarantine status.
+- **`k.register_plugin(name: str, module: str, purpose: str, budget: int = 400) -> Response`**
+  Dynamically registers a new Python plugin module into the harness.
+- **`k.evolve_skill(name: str, eval_tasks: list[dict] | None = None, budget: int = 400) -> Response`**
+  Reflectively mutates and evolves a skill recipe using trajectory trace mining and state invariant verification.
+- **`k.evolve_plugin(name: str, code: str | None = None, eval_tasks: list[dict] | None = None, budget: int = 400) -> Response`**
+  Reflectively mutates and evolves a Python plugin module against zero-tolerance anti-cheat gates.
+- **`k.plugin(name: str, **config) -> PluginHandle`**
+  Returns the lazy plugin handle to invoke plugin verbs (e.g. `k.plugin("atheneum").thread(...)`).
+
+---
+
+## 3. Response Envelope Data Contract
+
+Every verb returns a `Response` object containing:
+
+```python
+class Response:
+    verb: str                    # Name of the verb (e.g. "open_thread", "investigate")
+    payload: dict                # Typed result data
+    provenance: Provenance       # List of CommandReceipt objects, timestamps, DB paths, git HEAD
+    truncated: bool              # True if payload was truncated to fit budget
+    token_estimate: int          # len(json) // 4 heuristic estimate
+```
+
+---
+
+## 4. Driver & Context Pager API
+
+```python
+from grounded_kernel.driver import run_agent_loop, ContextPager
+
+# ContextPager microcompacts conversation history and elides oversized observations
+pager = ContextPager(k, max_prompt_tokens=4096)
+paged_messages = pager.page_messages(messages, current_turn=3)
+
+# Agent loop executing Python code blocks against kernel k
+status, all_receipts, messages = run_agent_loop(
+    k,
+    task_statement="Find the definition of complete in src/grounded_kernel/llm.py",
+    max_turns=10,
+    max_tokens=2048,
+    session_id="eval_session",
+    audit_on_done=True,
+)
+# status: "DONE" | "UNKNOWN" | "max_turns_exhausted" | "llm_error"
+```
+
+---
+
+### G. Live Plugin Synthesis & Persistence
+- `k.register_plugin(name, module, purpose, budget=400) -> Response`: Register an installed module path.
+- `k.register_plugin_code(name, code, purpose=None, budget=400) -> Response`: Validate AST syntax, persist to `~/.grounded_kernel/plugins/{name}.py` and Atheneum memory (`gkh_plugin_{name}`), and register live on `k.plugins.{name}`.
+- `k.load_persisted_plugins(budget=400) -> Response`: Scan disk and Atheneum memory to discover and register all saved plugins.
+- `k.list_plugins(budget=400) -> Response`: List registered plugins with manifest or quarantine status.
+
+---
+
+## 5. A/B Evaluation & Evolution Benchmark API (`ab_eval.py`)
+
+Run automated comparative evaluation testing raw LLM vs Grounded Kernel Harness, and reflectively evolve capabilities from failure traces:
+
+```bash
+# 1. Run benchmark against local llama.cpp endpoint
+python -m grounded_kernel.ab_eval run \
+    --limit 5 \
+    --output eval_results.jsonl \
+    --seed 42 \
+    --max-tokens 2048
+
+# 2. Generate comparative summary report table
+python -m grounded_kernel.ab_eval report --input eval_results.jsonl
+
+# 3. Mine failure traces and reflectively evolve skills/plugins
+python -m grounded_kernel.ab_eval evolve --input eval_results.jsonl --limit 3
+```
+

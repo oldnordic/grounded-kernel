@@ -29,6 +29,9 @@ def main():
 
     k = connect(project, cwd=os.getcwd())
 
+    # Open scoped subthread in ContextGraph
+    k.open_thread(child_session_id, f"Subtask: {task}")
+
     res = run_agent_loop(
         k,
         task_statement=task,
@@ -39,14 +42,34 @@ def main():
     receipts = res.get("receipts", [])
     receipt_ids = []
     claims = []
-    for r in receipts:
+    for idx, r in enumerate(receipts):
         r_id = _hash_receipt(r)
         receipt_ids.append(r_id)
-        argv = r.argv if hasattr(r, "argv") else r.get("argv", [])
+        argv = getattr(r, "argv", [])
+        if isinstance(r, dict):
+            argv = r.get("argv", [])
+            ret_code = r.get("returncode", r.get("exit_code", 0))
+        else:
+            ret_code = getattr(r, "returncode", getattr(r, "exit_code", 0))
         cmd_str = " ".join(argv) if argv else "verification"
         claims.append(f"verification receipt: {cmd_str}")
+        # Record into context graph subthread
+        node_id = f"node_{child_session_id}_{idx}"
+        try:
+            k.context_graph.add_node(
+                node_id,
+                kind="receipt",
+                label=cmd_str,
+                payload={"exit_code": ret_code, "argv": list(argv), "receipt_id": r_id},
+                thread_id=child_session_id,
+            )
+        except Exception:
+            pass
+
 
     verdict = res.get("verdict", "INCONCLUSIVE")
+    k.context_graph.close_thread(child_session_id, f"Subtask result: {verdict}")
+    subthread_data = k.context_graph.export_subthread(child_session_id)
 
     manifest = {
         "task": task,
@@ -54,6 +77,7 @@ def main():
         "claims": claims,
         "receipt_ids": receipt_ids,
         "verdict": verdict,
+        "context_subthread": subthread_data,
     }
 
     manifest_path.parent.mkdir(parents=True, exist_ok=True)
@@ -62,3 +86,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+

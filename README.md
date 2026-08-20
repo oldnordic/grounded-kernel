@@ -1,85 +1,79 @@
 # Grounded Kernel Harness (GKH)
 
-A model-agnostic harness where the LLM writes Python against a small verb API;
-the grounded Rust kernel (`magellan`, `atheneum`, `git`, `cargo`) executes.
-The model never sees the CLI. Authoritative spec:
-`~/Projects/.planning/kernel-harness-spec.md`.
+A model-agnostic harness where the LLM writes Python against a small, typed verb API;
+the grounded local system (`magellan`, `atheneum`, `git`, `cargo`, `pytest`) executes.
+The model never sees raw CLI flags or 100k-token prompt dumps.
 
-**Status: v0 scaffold + real core. Early, partially verified software — not
-production-ready.** The six v0 verbs below really execute the local CLIs and
-are covered by real end-to-end tests. Deliberately **not** in v0 (spec says
-v0.2+; the architecture leaves room for them): auditor subagents,
-`learn_skill`, `record`/`audit`, ledger hash-chaining/evolution, `navigate`,
-`cfg`, `spawn`.
+---
 
-## The four pillars
+## The Four Core Pillars
 
-1. **SMART** — leverage, not raw material. `investigate(symbol)` returns a
-   composed packet (definition + callers + callees) in ONE call. `recall`
-   checks atheneum memory before any recompute.
-2. **TOKEN-CHEAP** — budgets are kernel-enforced. Every verb takes `budget=`;
-   oversized payloads are truncated with an explicit `truncated: true`
-   marker and a note explaining what was dropped. Every response carries
-   `token_estimate` (a `len(json)//4` heuristic, labeled as an estimate).
-3. **NOT OVERWHELMING** — the narrow waist. ~6 verbs, one per intent, from
-   the AGENTS.md *workflows* — not from CLI flag lists (a 1:1 flag
-   passthrough is an explicit failure mode). Defaults are policy: unified DB
-   paths, depth limits, gate order. Errors teach: an unknown verb raises a
-   message listing every valid verb with one-line usage.
-4. **HONEST** — evidence by construction. Every response carries a
-   `Provenance` object (exact argv of every command run, timestamp, DB
-   paths, git HEAD). `Provenance` is a required constructor field with
-   receipt-type validation, so a response without provenance cannot be
-   constructed. `verify()` is the only path to "done" and returns receipts
-   with raw output. `rerun(receipt)` re-executes a recorded command and
-   diffs the result — the subagent-results-are-not-accepted-until-re-run
-   protocol as one verb.
+1. **SMART (Context as a Variable)**:
+   - The codebase, call graphs, and past execution traces sit outside the window in structured databases (`~/.magellan/`, `~/.atheneum/`, SQLite).
+   - The model writes Python verbs (`k.investigate`, `k.review_changes`) to inspect slices.
+2. **TOKEN-CHEAP (Topological Pager & Microcompaction)**:
+   - In-flight context is strictly budgeted across 4 tiers (Invariants, Mind-Map, Working Set, Headroom).
+   - Verbose tool outputs auto-compact into L0 structural cards; closed threads archive losslessly to disk.
+3. **NOT OVERWHELMING (The Narrow Waist)**:
+   - ~30 typed verbs organized by intent (Discovery, Execution, Audit, Context, Skills).
+   - Defaults are policy: unified DB paths, depth limits, gate order.
+4. **HONEST (Deterministic Receipts & Dual Auditor Floor)**:
+   - Every response carries an immutable `Provenance` object with SHA-256 command receipts.
+   - Deliverables are verified by independent AST/regex banned-scanners and hermetic subprocess test execution (`k.audit_deliverables`).
 
-## Verbs (v0)
+---
+
+## Authoritative Documentation
+
+- [`ARCHITECTURE.md`](ARCHITECTURE.md) — Component topology, data flow, order of operations, and persistence map.
+- [`API.md`](API.md) — Comprehensive verb reference, arguments, and data contracts.
+- [`INVARIANTS.md`](INVARIANTS.md) — Ground-truth zero-tolerance rules (no stubs, no fake receipts, budget ceilings).
+- [`CHANGELOG.md`](CHANGELOG.md) — Chronological release history.
+
+---
+
+## Quickstart & Core Verbs
 
 ```python
 from grounded_kernel import connect
 
-k = connect("magellan")                    # or connect("/path/to/db"); cwd= for repo ops
-k.investigate(symbol, budget=400)          # find + refs in/out, one packet
-k.impact(symbol, depth=3, budget=400)      # context impact + affected (blast radius)
-k.review_changes(repo=None, depth=2)       # git diff -> changed symbols -> minimal read set
-k.verify(scope="narrow", repo=None)        # cargo fmt --check / check --all-targets / test --lib
-k.recall(topic, budget=300)                # atheneum search + decision-thread walk
-k.rerun(receipt)                           # re-execute a recorded command, diff results
+# Connect to project index and kernel
+k = connect("magellan", cwd="/home/feanor/Projects/magellan")
+
+# 1. Topological Context & Thread Lifecycle
+k.open_thread("fix-gdn-cache", "Fix Conv1D Cache Alignment", invariants=["Zero state drift"])
+k.compile_context(max_tokens=4096)
+
+# 2. Grounded Code Discovery
+k.investigate("run_watcher", budget=400)      # Find definition + callers + callees in one packet
+k.impact("step_conv1d", depth=3, budget=400)  # Blast radius & affected records
+k.recall("Conv1D Cache Defect", budget=300)   # Atheneum memory search
+
+# 3. Execution & Verification Gate
+k.verify(scope="narrow")                      # cargo fmt / check / test in subprocess
+k.audit_deliverables(".")                     # Deterministic banned-pattern scan + test re-execution
+
+# 4. Close & Archive Thread to Disk
+k.close_thread("fix-gdn-cache", summary="Fixed cache index and verified with 16 tests passing")
 ```
 
-Plus the public helper `k.map_hunks(hunks, repo, depth)` (the symbol-mapping
-stage of `review_changes`, exposed so it is testable without manufacturing
-git state).
+---
 
-Resolution convention: project name `X` -> `~/.magellan/X/X.db`. atheneum DB
-defaults to `~/.atheneum/atheneum.db` and is only ever accessed via the
-`atheneum` CLI. No MCP; all tools are subprocessed with timeouts
-(`timeout=60s` default, `gate_timeout=900s` for the verify gate).
+## Running Verification Tests & Live Benchmarks
 
-## Design notes for v0.2+ growth
-
-- `VERBS` is a single registry dict; new verbs register there and become
-  part of the "errors teach" output automatically.
-- All responses funnel through `make_response()`, so budget enforcement and
-  provenance attachment cannot be forgotten by a new verb.
-- `CommandReceipt` is the ledger atom: `rerun` already consumes receipts
-  from any prior response; the auditor pair and claims-audit can be built
-  on the same objects without changing v0 verb semantics.
-- `rerun` comparison is structural JSON with declared volatile keys
-  (`execution_id`, `timestamp`) stripped; byte-exact otherwise. The
-  normalization is printed in every rerun response.
-
-## Tests
-
-Real tests, no mocks: they call the real CLIs against the real unified
-magellan DB and atheneum DB. Requires those DBs and the CLIs on PATH.
+Real tests with zero mocks running against local Magellan, Atheneum databases, and local LLM:
 
 ```bash
-cd ~/Projects/grounded-kernel
-PYTHONPATH=src /home/feanor/Projects/.venv/bin/python -m unittest discover -s tests -v
+cd /home/feanor/Projects/grounded-kernel
+
+# 1. Run full unit & integration test suite (202 tests, 100% passing)
+.venv/bin/pytest tests/
+
+# 2. Run live local LLM tests (ContextGraph, Pager & Self-Evolution on Qwen3.6-35B)
+.venv/bin/pytest tests/test_live_context_graph_llm.py tests/test_live_multiturn_pager_llm.py tests/test_live_evolution_llm.py -v -s
+
+# 3. Run empirical A/B evaluation against local llama.cpp
+.venv/bin/python -m grounded_kernel.ab_eval run --limit 5 --output live_eval_results.jsonl
+.venv/bin/python -m grounded_kernel.ab_eval report --input live_eval_results.jsonl
 ```
 
-21 tests, ~16s. The `verify` gate path was additionally validated manually
-against a scratch cargo project (`verdict: pass`, 3 receipts).

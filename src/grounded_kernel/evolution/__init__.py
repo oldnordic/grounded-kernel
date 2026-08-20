@@ -1,0 +1,26 @@
+"""Grounded Kernel Harness — Autonomous Self-Evolution Engine.
+
+Combines reflective trajectory mining, abstract state invariant verification,
+and Darwinian anti-cheat gating to evolve skills, plugins, and harness guidance.
+"""
+
+from .miner import TrajectoryMiner, TrajectoryStep, TrajectorySummary
+from .invariants import StateInvariant, StateInvariantPredictor, InvariantCheckResult
+from .mutator import ReflectiveMutator, MutationCandidate
+from .fitness import MultiObjectiveFitness, FitnessScore
+from .gate import EvolutionGate, GateVerdict
+
+__all__ = [
+    "TrajectoryMiner",
+    "TrajectoryStep",
+    "TrajectorySummary",
+    "StateInvariant",
+    "StateInvariantPredictor",
+    "InvariantCheckResult",
+    "ReflectiveMutator",
+    "MutationCandidate",
+    "MultiObjectiveFitness",
+    "FitnessScore",
+    "EvolutionGate",
+    "GateVerdict",
+]

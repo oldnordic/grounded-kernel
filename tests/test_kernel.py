@@ -2454,8 +2454,48 @@ class TestSettleInterventions(unittest.TestCase):
                     os.environ.pop(k, None)
 
 
+
+@needs_magellan_db
+class TestContextGraphVerbs(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.k = connect("magellan", cwd=MAGELLAN_REPO)
+
+    def test_open_close_recall_compile_lifecycle(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            archive_db = Path(tmpdir) / "test_archive.db"
+
+            # 1. Open thread
+            r_open = self.k.open_thread("thread-fix-1", "Fix Conv1D State", invariants=["State invariant"])
+            self.assertEqual(r_open.verb, "open_thread")
+            self.assertEqual(r_open["thread_id"], "thread-fix-1")
+            self.assertEqual(r_open["status"], "OPEN")
+
+            # 2. Add action node to graph
+            self.k.context_graph.add_node("action-1", kind="action", label="Investigated kernel.py:42", thread_id="thread-fix-1")
+
+            # 3. Compile context
+            r_comp = self.k.compile_context(max_tokens=2048)
+            self.assertEqual(r_comp.verb, "compile_context")
+            self.assertIn("Fix Conv1D State", r_comp["compiled_context"])
+            self.assertIn("Investigated kernel.py:42", r_comp["compiled_context"])
+
+            # 4. Close thread and archive to disk
+            r_close = self.k.close_thread("thread-fix-1", "Resolved with tests passing", archive_db_path=str(archive_db))
+            self.assertEqual(r_close.verb, "close_thread")
+            self.assertEqual(r_close["status"], "ARCHIVED")
+            self.assertTrue(archive_db.exists())
+
+            # 5. Recall thread from disk
+            r_recall = self.k.recall_thread("thread-fix-1", archive_db_path=str(archive_db))
+            self.assertEqual(r_recall.verb, "recall_thread")
+            self.assertEqual(r_recall["thread_id"], "thread-fix-1")
+            self.assertEqual(r_recall["node_count"], 1)
+
+
 if __name__ == "__main__":
     unittest.main()
+
 
 
 

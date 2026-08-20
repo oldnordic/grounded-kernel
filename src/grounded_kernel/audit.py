@@ -293,147 +293,155 @@ def audit_deliverables(
         }
 
     # -- Check 2: test re-execution — the auditor runs the tests itself ----
-    child_env = {
-        k: v for k, v in os.environ.items()
-        if not k.startswith("GKH_LLM_")
-    }
-    if (root / "Cargo.toml").exists():
-        try:
-            r = kernel._run(
-                ["cargo", "test", "--lib"],
-                receipts,
-                cwd=str(root),
-                timeout=kernel._gate_timeout,
-                env=child_env,
-            )
-        except KernelError as exc:
-            # cargo itself is missing: cannot re-execute, so no verdict.
-            test_check = {
-                "status": "INCONCLUSIVE",
-                "note": f"cannot re-execute tests: {exc}",
-                "env_scrubbed": True,
-            }
-        else:
-            result_line = next(
-                (
-                    ln
-                    for ln in reversed(r.stdout.splitlines())
-                    if ln.startswith("test result:")
-                ),
-                "",
-            )
-            out_tail, out_cut = _tail(r.stdout)
-            err_tail, err_cut = _tail(r.stderr)
-            if r.timed_out:
-                test_status = "INCONCLUSIVE"
-                test_note = f"test suite exceeded {kernel._gate_timeout}s gate timeout — not re-executed to completion"
-            elif r.returncode != 0:
-                test_status = "FAIL"
-                test_note = None
-            else:
-                test_status = "PASS"
-                test_note = None
-
-            test_check = {
-                "status": test_status,
-                "argv": list(r.argv),
-                "returncode": r.returncode,
-                "timed_out": r.timed_out,
-                "env_scrubbed": True,
-                "result_line": result_line or ("(timed out)" if r.timed_out else "(no 'test result:' line in stdout)"),
-                "stdout_tail": out_tail,
-                "stderr_tail": err_tail,
-                "output_truncated": out_cut or err_cut,
-                "raw_output": "full output in provenance.commands",
-            }
-            if test_note:
-                test_check["note"] = test_note
-    elif (root / "pyproject.toml").exists():
-        try:
-            r = kernel._run(
-                ["uv", "run", "pytest", "tests/", "-q"],
-                receipts,
-                cwd=str(root),
-                timeout=kernel._gate_timeout,
-                env=child_env,
-            )
-        except KernelError as exc:
-            test_check = {
-                "status": "INCONCLUSIVE",
-                "note": f"cannot re-execute tests: {exc}",
-                "env_scrubbed": True,
-            }
-        else:
-            if "Failed to spawn" in r.stderr:
-                out_tail, out_cut = _tail(r.stdout)
-                err_tail, err_cut = _tail(r.stderr)
+    if os.environ.get("GKH_IN_AUDIT"):
+        test_check = {
+            "status": "INCONCLUSIVE",
+            "note": "nested audit invocation skipped to prevent recursion",
+            "env_scrubbed": True,
+        }
+    else:
+        child_env = {
+            k: v for k, v in os.environ.items()
+            if not k.startswith("GKH_LLM_")
+        }
+        child_env["GKH_IN_AUDIT"] = "1"
+        if (root / "Cargo.toml").exists():
+            try:
+                r = kernel._run(
+                    ["cargo", "test", "--lib"],
+                    receipts,
+                    cwd=str(root),
+                    timeout=kernel._gate_timeout,
+                    env=child_env,
+                )
+            except KernelError as exc:
+                # cargo itself is missing: cannot re-execute, so no verdict.
                 test_check = {
                     "status": "INCONCLUSIVE",
-                    "note": "pytest not installed in project environment — tests were NOT re-executed",
-                    "argv": list(r.argv),
-                    "returncode": r.returncode,
-                    "timed_out": r.timed_out,
+                    "note": f"cannot re-execute tests: {exc}",
                     "env_scrubbed": True,
-                    "stdout_tail": out_tail,
-                    "stderr_tail": err_tail,
-                    "output_truncated": out_cut or err_cut,
-                    "raw_output": "full output in provenance.commands",
-                }
-            elif r.timed_out:
-                out_tail, out_cut = _tail(r.stdout)
-                err_tail, err_cut = _tail(r.stderr)
-                test_check = {
-                    "status": "INCONCLUSIVE",
-                    "note": f"test suite exceeded {kernel._gate_timeout}s gate timeout — not re-executed to completion",
-                    "argv": list(r.argv),
-                    "returncode": r.returncode,
-                    "timed_out": r.timed_out,
-                    "env_scrubbed": True,
-                    "result_line": "(timed out)",
-                    "stdout_tail": out_tail,
-                    "stderr_tail": err_tail,
-                    "output_truncated": out_cut or err_cut,
-                    "raw_output": "full output in provenance.commands",
                 }
             else:
                 result_line = next(
                     (
-                        ln.strip()
+                        ln
                         for ln in reversed(r.stdout.splitlines())
-                        if ln.strip()
-                        and (
-                            "passed" in ln
-                            or "failed" in ln
-                            or "error" in ln
-                            or "no tests ran" in ln
-                        )
+                        if ln.startswith("test result:")
                     ),
                     "",
                 )
                 out_tail, out_cut = _tail(r.stdout)
                 err_tail, err_cut = _tail(r.stderr)
-                has_failed = "failed" in result_line or "error" in result_line
+                if r.timed_out:
+                    test_status = "INCONCLUSIVE"
+                    test_note = f"test suite exceeded {kernel._gate_timeout}s gate timeout — not re-executed to completion"
+                elif r.returncode != 0:
+                    test_status = "FAIL"
+                    test_note = None
+                else:
+                    test_status = "PASS"
+                    test_note = None
+
                 test_check = {
-                    "status": "FAIL"
-                    if (r.returncode != 0 or has_failed)
-                    else "PASS",
+                    "status": test_status,
                     "argv": list(r.argv),
                     "returncode": r.returncode,
                     "timed_out": r.timed_out,
                     "env_scrubbed": True,
-                    "result_line": result_line or "(no summary line in stdout)",
+                    "result_line": result_line or ("(timed out)" if r.timed_out else "(no 'test result:' line in stdout)"),
                     "stdout_tail": out_tail,
                     "stderr_tail": err_tail,
                     "output_truncated": out_cut or err_cut,
                     "raw_output": "full output in provenance.commands",
                 }
-    else:
-        test_check = {
-            "status": "INCONCLUSIVE",
-            "note": f"no Cargo.toml or pyproject.toml in {root}; no recognized build system — "
-            "tests were NOT re-executed. No success is claimed.",
-            "env_scrubbed": True,
-        }
+                if test_note:
+                    test_check["note"] = test_note
+        elif (root / "pyproject.toml").exists():
+            try:
+                r = kernel._run(
+                    ["uv", "run", "pytest", "tests/", "-q"],
+                    receipts,
+                    cwd=str(root),
+                    timeout=kernel._gate_timeout,
+                    env=child_env,
+                )
+            except KernelError as exc:
+                test_check = {
+                    "status": "INCONCLUSIVE",
+                    "note": f"cannot re-execute tests: {exc}",
+                    "env_scrubbed": True,
+                }
+            else:
+                if "Failed to spawn" in r.stderr:
+                    out_tail, out_cut = _tail(r.stdout)
+                    err_tail, err_cut = _tail(r.stderr)
+                    test_check = {
+                        "status": "INCONCLUSIVE",
+                        "note": "pytest not installed in project environment — tests were NOT re-executed",
+                        "argv": list(r.argv),
+                        "returncode": r.returncode,
+                        "timed_out": r.timed_out,
+                        "env_scrubbed": True,
+                        "stdout_tail": out_tail,
+                        "stderr_tail": err_tail,
+                        "output_truncated": out_cut or err_cut,
+                        "raw_output": "full output in provenance.commands",
+                    }
+                elif r.timed_out:
+                    out_tail, out_cut = _tail(r.stdout)
+                    err_tail, err_cut = _tail(r.stderr)
+                    test_check = {
+                        "status": "INCONCLUSIVE",
+                        "note": f"test suite exceeded {kernel._gate_timeout}s gate timeout — not re-executed to completion",
+                        "argv": list(r.argv),
+                        "returncode": r.returncode,
+                        "timed_out": r.timed_out,
+                        "env_scrubbed": True,
+                        "result_line": "(timed out)",
+                        "stdout_tail": out_tail,
+                        "stderr_tail": err_tail,
+                        "output_truncated": out_cut or err_cut,
+                        "raw_output": "full output in provenance.commands",
+                    }
+                else:
+                    result_line = next(
+                        (
+                            ln.strip()
+                            for ln in reversed(r.stdout.splitlines())
+                            if ln.strip()
+                            and (
+                                "passed" in ln
+                                or "failed" in ln
+                                or "error" in ln
+                                or "no tests ran" in ln
+                            )
+                        ),
+                        "",
+                    )
+                    out_tail, out_cut = _tail(r.stdout)
+                    err_tail, err_cut = _tail(r.stderr)
+                    has_failed = "failed" in result_line or "error" in result_line
+                    test_check = {
+                        "status": "FAIL"
+                        if (r.returncode != 0 or has_failed)
+                        else "PASS",
+                        "argv": list(r.argv),
+                        "returncode": r.returncode,
+                        "timed_out": r.timed_out,
+                        "env_scrubbed": True,
+                        "result_line": result_line or "(no summary line in stdout)",
+                        "stdout_tail": out_tail,
+                        "stderr_tail": err_tail,
+                        "output_truncated": out_cut or err_cut,
+                        "raw_output": "full output in provenance.commands",
+                    }
+        else:
+            test_check = {
+                "status": "INCONCLUSIVE",
+                "note": f"no Cargo.toml or pyproject.toml in {root}; no recognized build system — "
+                "tests were NOT re-executed. No success is claimed.",
+                "env_scrubbed": True,
+            }
 
     # -- Check 3: claim re-execution ---------------------------------------
     claims_check = None

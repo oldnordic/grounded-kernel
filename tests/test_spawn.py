@@ -318,4 +318,46 @@ manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
         self.assertEqual(len(manifest["receipt_ids"]), 1)
         self.assertEqual(len(manifest["claims"]), 1)
         self.assertEqual(manifest["receipt_ids"][0], _hash_receipt(dummy_receipt))
+        self.assertIn("context_subthread", manifest)
+        self.assertEqual(manifest["context_subthread"]["thread_id"], child_sid)
+
+    def test_spawn_subthread_merged_into_parent_context_graph(self):
+        parent_k = connect("magellan", cwd=self.cwd)
+        parent_k.open_thread("t-parent-main", "Parent Orchestrator")
+        parent_k.context_graph.add_node("p-init", "action", "Parent initialization", thread_id="t-parent-main")
+
+        child_sid = "magellan-spawn-subthread-test"
+        subthread_data = {
+            "thread_id": child_sid,
+            "title": "Subtask: Subagent Worker Task",
+            "status": "RESOLVED",
+            "summary": "Subtask finished successfully",
+            "invariants": [],
+            "node_ids": ["child-node-1"],
+            "nodes": [
+                {
+                    "node_id": "child-node-1",
+                    "kind": "receipt",
+                    "label": "git status",
+                    "payload": {"exit_code": 0, "argv": ["git", "status"]},
+                    "thread_id": child_sid,
+                }
+            ],
+            "edges": [],
+        }
+
+        # Merge subthread as parent
+        merged = parent_k.context_graph.merge_subthread(subthread_data, parent_thread_id="t-parent-main")
+        self.assertEqual(merged.thread_id, child_sid)
+        self.assertIn("child-node-1", parent_k.context_graph.nodes)
+
+        # Context compilation reflects the merged subthread
+        compiled = parent_k.compile_context()
+        self.assertIn("Parent Orchestrator", compiled["compiled_context"])
+        self.assertIn("Subtask: Subagent Worker Task", compiled["compiled_context"])
+
+
+if __name__ == "__main__":
+    unittest.main()
+
 

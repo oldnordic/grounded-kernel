@@ -24,7 +24,11 @@ Per the spec's plugin-layer section (v0.3 shape):
 
 from __future__ import annotations
 
+import ast
 import importlib
+import importlib.util
+import os
+from pathlib import Path
 
 from ..errors import KernelError, UnknownVerbError
 from ..responses import Response, make_response
@@ -126,7 +130,15 @@ class PluginHandle:
         if self._module is not None or self.quarantined:
             return
         try:
-            module = importlib.import_module(self._module_path)
+            if self._module_path.endswith(".py") or "/" in self._module_path:
+                file_path = Path(self._module_path)
+                spec = importlib.util.spec_from_file_location(self.name, file_path)
+                if spec is None or spec.loader is None:
+                    raise ImportError(f"Could not load spec for {file_path}")
+                module = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(module)
+            else:
+                module = importlib.import_module(self._module_path)
         except Exception as exc:
             self._quarantine(
                 f"import of {self._module_path} failed: "
@@ -268,6 +280,74 @@ class PluginManager:
             raise KernelError("plugin name must be a non-empty string")
         self._registry[name] = {"module": module, "purpose": purpose}
         self._handles.pop(name, None)
+
+    def register_code(
+        self,
+        name: str,
+        code: str,
+        purpose: str | None = None,
+        persist_dir: str | Path | None = None,
+    ) -> PluginHandle:
+        """Validate, persist to disk, and register Python plugin code live."""
+        if not name or not isinstance(name, str):
+            raise KernelError("plugin name must be a non-empty string")
+        if not code or not isinstance(code, str):
+            raise KernelError("plugin code must be a non-empty string")
+
+        # 1. AST syntax validation
+        try:
+            ast.parse(code)
+        except SyntaxError as e:
+            raise KernelError(f"Plugin code syntax error: {e}")
+
+        # 2. Target path resolution
+        if persist_dir:
+            base_dir = Path(persist_dir)
+        else:
+            base_dir = Path.home() / ".grounded_kernel" / "plugins"
+        base_dir.mkdir(parents=True, exist_ok=True)
+        file_path = base_dir / f"{name}.py"
+        file_path.write_text(code, encoding="utf-8")
+
+        # 3. Derive purpose if not explicitly provided
+        extracted_purpose = purpose
+        if not extracted_purpose:
+            try:
+                # Lightweight contract check on raw code
+                tree = ast.parse(code)
+                for node in tree.body:
+                    if isinstance(node, ast.FunctionDef) and node.name == "manifest":
+                        extracted_purpose = f"Dynamic plugin {name}"
+            except Exception:
+                extracted_purpose = f"Dynamic plugin {name}"
+        if not extracted_purpose:
+            extracted_purpose = f"Dynamic plugin {name}"
+
+        # 4. Register and load
+        self.register(name, str(file_path), extracted_purpose)
+        handle = self.plugin(name)
+        handle._load()
+        if handle.quarantined:
+            raise KernelError(f"Plugin {name} quarantined on registration: {handle.quarantine_reason}")
+        return handle
+
+    def load_persisted_plugins(self, plugins_dir: str | Path | None = None) -> int:
+        """Scan disk and register all valid persisted plugins."""
+        base_dir = Path(plugins_dir) if plugins_dir else Path.home() / ".grounded_kernel" / "plugins"
+        if not base_dir.exists() or not base_dir.is_dir():
+            return 0
+
+        loaded_count = 0
+        for py_file in sorted(base_dir.glob("*.py")):
+            plugin_name = py_file.stem
+            if plugin_name.startswith("__") or plugin_name in self._registry:
+                continue
+            try:
+                self.register(plugin_name, str(py_file), f"Persisted plugin {plugin_name}")
+                loaded_count += 1
+            except Exception:
+                pass
+        return loaded_count
 
     def listing(self) -> dict:
         """name -> one-line manifest. Never imports a plugin module.

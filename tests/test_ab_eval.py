@@ -44,10 +44,13 @@ class FixtureHandler(BaseHTTPRequestHandler):
                 }
             ]
         }
+        body = json.dumps(resp).encode("utf-8")
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Connection", "close")
         self.end_headers()
-        self.wfile.write(json.dumps(resp).encode("utf-8"))
+        self.wfile.write(body)
 
 
 class TestABEVal(unittest.TestCase):
@@ -125,3 +128,29 @@ class TestABEVal(unittest.TestCase):
             )
             # Just ensure it doesn't crash
             cmd_report(rep_args)
+
+    def test_cmd_evolve(self):
+        import argparse
+        from grounded_kernel.ab_eval import cmd_evolve
+
+        with tempfile.TemporaryDirectory() as td:
+            out_file = Path(td) / "eval_results.jsonl"
+            # Write 1 failed harness record
+            failed_rec = {
+                "task_id": "task_llm_function",
+                "condition": "harness",
+                "success": False,
+                "wrong_claim": True,
+                "tokens": 450,
+                "error": "Model failed to find function name",
+                "transcript": "Tried investigate('unknown') and failed",
+            }
+            out_file.write_text(json.dumps(failed_rec) + "\n", encoding="utf-8")
+
+            ev_args = argparse.Namespace(
+                command="evolve",
+                input=str(out_file),
+                limit=1,
+            )
+            cmd_evolve(ev_args)
+

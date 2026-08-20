@@ -301,6 +301,62 @@ class TestQuarantine(unittest.TestCase):
             self.k.plugins.good.pong()
         self.assertIn("ping", str(ctx.exception))
 
+    def test_kernel_list_and_register_plugin_verbs(self):
+        r_list = self.k.list_plugins()
+        self.assertIn("plugins", r_list.payload)
+        self.assertEqual(r_list.verb, "list_plugins")
+
+        r_reg = self.k.register_plugin("good_direct", "good_plugin", "honest test plugin direct")
+        self.assertTrue(r_reg["registered"])
+        self.assertEqual(r_reg.verb, "register_plugin")
+
+        r_list2 = self.k.list_plugins()
+        self.assertIn("good_direct", r_list2.payload["plugins"])
+
+        handle = self.k.plugin("good_direct")
+        r_ping = handle.ping()
+        self.assertTrue(r_ping["pong"])
+
+    def test_register_plugin_code_live(self):
+        dynamic_code = textwrap.dedent(
+            '''
+            def manifest():
+                return {"name": "dynamic_calc", "purpose": "dynamic math calculator"}
+
+            VERBS = {"calc_add": "calc_add(a, b) — add two numbers"}
+
+            def calc_add(ctx, a: int, b: int, budget: int = 400):
+                receipts = []
+                ctx.run(["echo", str(a + b)], receipts)
+                return ctx.respond({"sum": a + b}, receipts, budget)
+            '''
+        )
+        r_reg = self.k.register_plugin_code("dynamic_calc", dynamic_code, "dynamic calculator")
+        self.assertEqual(r_reg.verb, "register_plugin_code")
+        self.assertEqual(r_reg["status"], "registered")
+
+        # Invoke dynamically registered plugin
+        handle = self.k.plugin("dynamic_calc")
+        r_add = handle.calc_add(15, 27)
+        self.assertEqual(r_add.verb, "dynamic_calc.calc_add")
+        self.assertEqual(r_add["sum"], 42)
+        self.assertEqual(len(r_add.provenance.commands), 1)
+
+    def test_load_persisted_plugins(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            p1 = Path(tmp_dir) / "tool_a.py"
+            p1.write_text(GOOD_PLUGIN, encoding="utf-8")
+
+            # Load into manager
+            count = self.k.plugins.load_persisted_plugins(tmp_dir)
+            self.assertGreaterEqual(count, 1)
+            self.assertIn("tool_a", self.k.plugins.listing())
+            handle = self.k.plugin("tool_a")
+            r = handle.ping()
+            self.assertTrue(r["pong"])
+
 
 if __name__ == "__main__":
     unittest.main()
+
+

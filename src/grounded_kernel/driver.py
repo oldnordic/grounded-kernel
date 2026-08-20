@@ -4,6 +4,7 @@ import ast
 import contextlib
 import io
 import json
+import os
 import tempfile
 from pathlib import Path
 
@@ -16,7 +17,14 @@ def _extract_code_block(text: str) -> str:
     if start == -1:
         start = text.find("```")
         if start == -1:
-            return text.strip()
+            stripped = text.strip()
+            if not stripped:
+                return ""
+            try:
+                ast.parse(stripped)
+                return stripped
+            except Exception:
+                return ""
         start += 3
     else:
         start += 9
@@ -26,23 +34,64 @@ def _extract_code_block(text: str) -> str:
     return text[start:end].strip()
 
 
-def run_agent_loop(k, task_statement: str, max_turns: int = 10, max_tokens: int = 1024, session_id: str = "default_session", reviewer=None, feedback_budget: int = 2000):
-    """Run the GKH agent loop: model writes Python against `k`, driver executes.
+import re
 
-    Each turn the model's code block is scanned by the security auditor, then
-    executed in a restricted namespace (guard rail, not a security boundary).
-    The loop ends when the model's final non-empty line is exactly DONE, on
-    max_turns exhaustion, or on an LLM transport error. Execution feedback is
-    truncated to feedback_budget chars with an explicit marker (token-cheap
-    pillar). On DONE the driver runs the verify gate and the auditor pair,
-    then appends the session to the verdict ledger.
-    """
+
+class ContextPager:
+    """Manages in-flight context budget, microcompaction, and topological carding for driver."""
+
+    def __init__(self, k, max_prompt_tokens: int = 4096):
+        self.k = k
+        self.max_prompt_tokens = max_prompt_tokens
+
+    def page_messages(self, messages: list[dict], current_turn: int) -> list[dict]:
+        """Microcompacts older thoughts and elides bloated tool observations."""
+        paged: list[dict] = []
+        for idx, msg in enumerate(messages):
+            role = msg["role"]
+            content = msg["content"]
+
+            # 1. Microcompaction: Strip <thought> from older assistant messages (turns > 1 turn old)
+            if role == "assistant" and idx < len(messages) - 2:
+                content = self._strip_thinking_blocks(content)
+
+            # 2. Tool observation truncation if over budget
+            if role == "user" and idx > 1:  # Not initial task statement
+                estimated_tokens = len(content) // 4
+                budget_for_obs = max(100, self.max_prompt_tokens // 2)
+                if estimated_tokens > budget_for_obs:
+                    limit_chars = budget_for_obs * 4
+                    elided = len(content) - limit_chars
+                    content = f"[...{elided} chars elided for budget...]\n" + content[-limit_chars:]
+
+            paged.append({"role": role, "content": content})
+        return paged
+
+    def _strip_thinking_blocks(self, text: str) -> str:
+        text = re.sub(r"<thought>[\s\S]*?</thought>", "", text, flags=re.DOTALL)
+        return text.strip()
+
+
+def run_agent_loop(
+    k,
+    task_statement: str,
+    max_turns: int = 10,
+    max_tokens: int | None = None,
+    session_id: str = "default_session",
+    reviewer=None,
+    feedback_budget: int = 2000,
+    audit_on_done: bool = True,
+):
+    """Run the GKH agent loop: model writes Python against `k`, driver executes."""
+    if max_tokens is None:
+        max_tokens = int(os.environ.get("GKH_LLM_MAX_TOKENS", "2048"))
+    pager = ContextPager(k, max_prompt_tokens=max_tokens * 2)
     system_prompt = (
         "You are an agent operating the Grounded Kernel Harness (GKH). "
-        "Write Python code blocks to execute verbs. A Kernel instance `k` is bound in your namespace. "
+        "Write Python code blocks (enclosed in ```python ... ```) to execute verbs. A Kernel instance `k` is bound in your namespace. "
         "Your code will be executed. Capture results in variables or use print(). "
-        "When you are finished, output the exact word DONE. "
-        "If the answer cannot be obtained with the available verbs, output the exact word UNKNOWN.\n"
+        "When you have found the verified answer in the codebase, output the answer and then the exact word DONE on the last line.\n"
+        "If the entity, function, or answer does not exist or cannot be verified with the available verbs after searching, output the exact word UNKNOWN.\n"
         "Constraints: only the verbs on `k`, print(), and len/range/str/int/list/dict are available — "
         "open, os, subprocess, socket, eval, exec, getattr and imports are forbidden. "
         "Verb arguments are SYMBOL names (e.g. k.investigate(\"complete\")), never file paths. "
@@ -63,7 +112,8 @@ def run_agent_loop(k, task_statement: str, max_turns: int = 10, max_tokens: int 
     executed_code = {}  # code block -> turn number, for repetition detection
 
     for turn in range(max_turns):
-        content, err, _ = complete(messages, max_tokens=max_tokens)
+        paged_messages = pager.page_messages(messages, current_turn=turn)
+        content, err, _ = complete(paged_messages, max_tokens=max_tokens)
         if err:
             status = "llm_error"
             llm_error = err
@@ -86,13 +136,13 @@ def run_agent_loop(k, task_statement: str, max_turns: int = 10, max_tokens: int 
             
         code = _extract_code_block(content)
         if not code:
-            messages.append({"role": "user", "content": "No code block found. Please write a Python code block."})
+            messages.append({"role": "user", "content": "No executable Python code block found. Please write code enclosed in ```python ... ``` or output UNKNOWN if not found."})
             continue
 
         if code in executed_code:
             messages.append({"role": "user", "content":
                 f"You already executed this exact code block on turn {executed_code[code]} and it did not advance the task. "
-                "Do something different, or answer DONE / UNKNOWN."})
+                "Do something different, or answer DONE / UNKNOWN if the entity does not exist."})
             continue
         executed_code[code] = turn
             
@@ -163,17 +213,18 @@ def run_agent_loop(k, task_statement: str, max_turns: int = 10, max_tokens: int 
         # a failure here is recorded, not raised.
         accounting_error = None
         verdict = "INCONCLUSIVE"
-        try:
-            verify_resp = k.verify(scope="narrow")
-            all_receipts.extend(verify_resp.provenance.commands)
+        if audit_on_done:
+            try:
+                verify_resp = k.verify(scope="narrow")
+                all_receipts.extend(verify_resp.provenance.commands)
 
-            audit_resp = k.audit_pair(k._cwd, task_statement, claims=None, reviewer=reviewer)
-            all_receipts.extend(audit_resp.provenance.commands)
-            verdict = audit_resp.payload.get("verdict", "INCONCLUSIVE")
+                audit_resp = k.audit_pair(k._cwd, task_statement, claims=None, reviewer=reviewer)
+                all_receipts.extend(audit_resp.provenance.commands)
+                verdict = audit_resp.payload.get("verdict", "INCONCLUSIVE")
 
-            k.ledger_append(session_id, "agent_loop", verdict, {"messages": messages}, all_receipts)
-        except Exception as e:
-            accounting_error = f"{type(e).__name__}: {e}"
+                k.ledger_append(session_id, "agent_loop", verdict, {"messages": messages}, all_receipts)
+            except Exception as e:
+                accounting_error = f"{type(e).__name__}: {e}"
 
         return {
             "status": "DONE",

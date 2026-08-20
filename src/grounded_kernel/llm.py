@@ -12,11 +12,13 @@ class LLMError(Exception):
     """Honest error payloads."""
     pass
 
-def complete(messages, max_tokens=1024, temperature=0.0):
+def complete(messages, max_tokens=None, temperature=0.0):
     base_url = os.environ.get("GKH_LLM_BASE_URL")
     api_key = os.environ.get("GKH_LLM_API_KEY")
     model = os.environ.get("GKH_LLM_MODEL")
     timeout = int(os.environ.get("GKH_LLM_TIMEOUT", "120"))
+    if max_tokens is None:
+        max_tokens = int(os.environ.get("GKH_LLM_MAX_TOKENS", "2048"))
     
     if not base_url or not api_key or not model:
         return None, {"error": "Missing required LLM environment variables (GKH_LLM_BASE_URL, GKH_LLM_API_KEY, GKH_LLM_MODEL)"}, None
@@ -40,7 +42,8 @@ def complete(messages, max_tokens=1024, temperature=0.0):
             body = response.read().decode("utf-8")
             try:
                 resp_data = json.loads(body)
-                content = resp_data["choices"][0]["message"]["content"]
+                msg = resp_data["choices"][0]["message"]
+                content = msg.get("content") or msg.get("reasoning_content") or ""
                 usage = resp_data.get("usage")
                 return content, None, usage
             except (json.JSONDecodeError, KeyError, IndexError) as e:

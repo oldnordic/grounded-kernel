@@ -28,6 +28,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from . import llm
+from .context_graph import ContextGraph, ContextNode, ContextEdge, Thread, ThreadStatus
 from .errors import KernelError, UnknownVerbError
 from .ledger import ledger_append, load_session_receipt
 from .plugins import PluginManager
@@ -71,6 +72,17 @@ VERBS = {
     "rule_outcome": "k.rule_outcome(rule_id, helped, budget=400) — update utility of a rule node based on outcome and atomically persist to seed",
     "settle_interventions": "k.settle_interventions(task_id, verdict, budget=400) — read gcot_intervention entries tagged with task_id and call rule_outcome to update rule utility",
     "spawn": "k.spawn(task, budget=2000, max_turns=10, timeout_s=300) — fork a budgeted subagent; result accepted only after parent k.rerun re-executes every claimed receipt",
+    "open_thread": "k.open_thread(thread_id, title, invariants=None, budget=400) — open a named investigation/action thread in the topological context graph",
+    "close_thread": "k.close_thread(thread_id, summary, archive_db_path=None, budget=400) — close and durably archive a thread to SQLite, collapsing it to a summary edge",
+    "recall_thread": "k.recall_thread(thread_id, archive_db_path=None, budget=400) — recall an archived thread from memory or SQLite disk store",
+    "inspect_node": "k.inspect_node(node_id, archive_db_path=None, budget=400) — demand-page full L2 fidelity details of a specific node",
+    "compile_context": "k.compile_context(max_tokens=4096, budget=400) — compile tiered context (Invariants, Active Mind-Map, Paged Working Set) within token budget",
+    "list_plugins": "k.list_plugins(budget=400) — list all registered plugins with their purpose or quarantine status",
+    "register_plugin": "k.register_plugin(name, module, purpose, budget=400) — dynamically register a new Python plugin module into the harness",
+    "register_plugin_code": "k.register_plugin_code(name, code, purpose=None, budget=400) — validate, persist and register live Python plugin code",
+    "load_persisted_plugins": "k.load_persisted_plugins(budget=400) — scan disk and Atheneum memory to load persisted plugins",
+    "evolve_skill": "k.evolve_skill(name, eval_tasks=None, budget=400) — reflectively mutate and evolve a skill recipe against anti-cheat gates",
+    "evolve_plugin": "k.evolve_plugin(name, eval_tasks=None, budget=400) — reflectively mutate and evolve a Python plugin against anti-cheat gates",
 }
 
 
@@ -208,6 +220,7 @@ class Kernel:
         self._git_head = (
             head.stdout.strip() if head.returncode == 0 else None
         )
+        self.context_graph = ContextGraph(session_id=self._session_id)
         self.plugins = PluginManager(self)
 
     # -- introspection ----------------------------------------------------
@@ -1259,6 +1272,27 @@ class Kernel:
                             if all_reruns_passed:
                                 accepted = True
                                 rerun_count = len(receipt_ids)
+                                subthread_data = manifest.get("context_subthread")
+                                if subthread_data:
+                                    try:
+                                        self.context_graph.merge_subthread(
+                                            subthread_data,
+                                            parent_thread_id=self.context_graph.active_thread_id,
+                                        )
+                                    except Exception:
+                                        pass
+                            else:
+                                subthread_data = manifest.get("context_subthread")
+                                if subthread_data:
+                                    try:
+                                        db_path = str(self._atheneum_db) if self._atheneum_db else None
+                                        self.context_graph.archive_rejected_subthread(
+                                            subthread_data,
+                                            reason or "Receipt verification failed",
+                                            archive_db_path=db_path,
+                                        )
+                                    except Exception:
+                                        pass
         finally:
             if manifest_path.exists():
                 try:
@@ -1298,4 +1332,251 @@ class Kernel:
         return make_response(
             "spawn", res_payload, receipts, self._dbs(), self._git_head, budget
         )
+
+    def open_thread(
+        self,
+        thread_id: str,
+        title: str,
+        invariants: list[str] | None = None,
+        budget: int = 400,
+    ) -> Response:
+        thread = self.context_graph.open_thread(thread_id, title, invariants)
+        payload = {
+            "thread_id": thread.thread_id,
+            "title": thread.title,
+            "status": thread.status.value,
+            "invariants": thread.invariants,
+        }
+        return make_response(
+            "open_thread", payload, [], self._dbs(), self._git_head, budget
+        )
+
+    def close_thread(
+        self,
+        thread_id: str,
+        summary: str,
+        archive_db_path: str | None = None,
+        budget: int = 400,
+    ) -> Response:
+        db_path = archive_db_path or str(self._atheneum_db)
+        summary_card = self.context_graph.close_thread(
+            thread_id, summary, archive_db_path=db_path
+        )
+        payload = {
+            "thread_id": thread_id,
+            "status": "ARCHIVED",
+            "summary_card": summary_card,
+            "archived_to": db_path,
+        }
+        return make_response(
+            "close_thread", payload, [], self._dbs(), self._git_head, budget
+        )
+
+    def recall_thread(
+        self,
+        thread_id: str,
+        archive_db_path: str | None = None,
+        budget: int = 400,
+    ) -> Response:
+        db_path = archive_db_path or str(self._atheneum_db)
+        thread = self.context_graph.recall_thread(
+            thread_id, archive_db_path=db_path
+        )
+        payload = {
+            "thread_id": thread.thread_id,
+            "title": thread.title,
+            "status": thread.status.value,
+            "summary": thread.summary,
+            "node_count": len(thread.node_ids),
+            "invariants": thread.invariants,
+        }
+        return make_response(
+            "recall_thread", payload, [], self._dbs(), self._git_head, budget
+        )
+
+    def inspect_node(
+        self,
+        node_id: str,
+        archive_db_path: str | None = None,
+        budget: int = 400,
+    ) -> Response:
+        db_path = archive_db_path or str(self._atheneum_db)
+        node_data = self.context_graph.inspect_node(
+            node_id, archive_db_path=db_path
+        )
+        return make_response(
+            "inspect_node", node_data, [], self._dbs(), self._git_head, budget
+        )
+
+    def compile_context(
+        self,
+        max_tokens: int = 4096,
+        budget: int = 400,
+    ) -> Response:
+        compiled_text = self.context_graph.compile_context(max_tokens=max_tokens)
+        payload = {
+            "compiled_context": compiled_text,
+            "max_tokens": max_tokens,
+            "estimated_tokens": len(compiled_text) // 4,
+            "active_thread": self.context_graph.active_thread_id,
+        }
+        return make_response(
+            "compile_context", payload, [], self._dbs(), self._git_head, budget
+        )
+
+    def list_plugins(self, budget: int = 400) -> Response:
+        listing = self.plugins.listing()
+        payload = {"plugins": listing, "count": len(listing)}
+        return make_response("list_plugins", payload, [], self._dbs(), self._git_head, budget)
+
+    def register_plugin(
+        self,
+        name: str,
+        module: str,
+        purpose: str,
+        budget: int = 400,
+    ) -> Response:
+        self.plugins.register(name, module, purpose)
+        payload = {"name": name, "module": module, "purpose": purpose, "registered": True}
+        return make_response("register_plugin", payload, [], self._dbs(), self._git_head, budget)
+
+    def evolve_skill(
+        self,
+        name: str,
+        eval_tasks: list[dict] | None = None,
+        budget: int = 400,
+    ) -> Response:
+        """Reflectively evolve a skill recipe against anti-cheat gates."""
+        from .evolution import EvolutionGate, ReflectiveMutator, TrajectoryMiner, TrajectoryStep, TrajectorySummary
+
+        # Fetch current skill
+        skill_resp = self.get_skill(name, budget=budget)
+        recipe = skill_resp.payload.get("recipe", [])
+        tasks = eval_tasks or [{"task": f"Verify {name} skill execution"}]
+
+        # Create synthetic failure trajectory if none provided
+        dummy_step = TrajectoryStep(
+            turn=1,
+            verb=recipe[0].get("verb", "investigate") if recipe else "investigate",
+            code_or_args=str(recipe[0].get("args", {})) if recipe else "{}",
+            exit_code=1,
+            payload_summary="Initial baseline attempt",
+            error="Baseline requires refinement",
+        )
+        trajectory = TrajectorySummary(
+            task=f"Optimize {name} recipe",
+            steps=[dummy_step],
+            status="failed",
+            failure_point=dummy_step,
+            root_cause_hint="Recipe refinement requested",
+        )
+
+        candidate = ReflectiveMutator.mutate_skill_recipe(name, recipe, trajectory)
+        verdict = EvolutionGate.evaluate_candidate(self, candidate, baseline_fitness=0.4, eval_tasks=tasks)
+
+        payload = {
+            "skill_name": name,
+            "verdict": verdict.verdict,
+            "baseline_fitness": verdict.baseline_fitness,
+            "candidate_fitness": verdict.candidate_fitness,
+            "reflection": candidate.reflection_notes,
+            "mutated_recipe": candidate.mutated_content,
+            "reasons": verdict.reasons,
+        }
+        return make_response("evolve_skill", payload, [], self._dbs(), self._git_head, budget)
+
+    def evolve_plugin(
+        self,
+        name: str,
+        code: str | None = None,
+        eval_tasks: list[dict] | None = None,
+        budget: int = 400,
+    ) -> Response:
+        """Reflectively evolve a Python plugin module against anti-cheat gates."""
+        from .evolution import EvolutionGate, ReflectiveMutator, TrajectoryStep, TrajectorySummary
+
+        tasks = eval_tasks or [{"task": f"Verify {name} plugin execution"}]
+        current_code = code or "def manifest():\n    return {'name': '" + name + "', 'purpose': 'Custom plugin'}\n\nVERBS = {}\n"
+
+        dummy_step = TrajectoryStep(
+            turn=1,
+            verb=name,
+            code_or_args="",
+            exit_code=1,
+            payload_summary="Initial baseline plugin attempt",
+            error="Plugin requires evolutionary expansion",
+        )
+        trajectory = TrajectorySummary(
+            task=f"Evolve {name} plugin",
+            steps=[dummy_step],
+            status="failed",
+            failure_point=dummy_step,
+            root_cause_hint="Expand plugin verbs and contract",
+        )
+
+        candidate = ReflectiveMutator.mutate_plugin_code(name, current_code, trajectory)
+        verdict = EvolutionGate.evaluate_candidate(self, candidate, baseline_fitness=0.4, eval_tasks=tasks)
+
+        persisted = False
+        receipts: list[CommandReceipt] = []
+        if verdict.verdict == "ACCEPTED":
+            try:
+                self.plugins.register_code(name, candidate.mutated_content)
+                # Persist to Atheneum memory store if available
+                if self._atheneum_db and self._atheneum_db.exists():
+                    ath_key = f"gkh_plugin_{name}"
+                    cmd = ["atheneum", "memory-store", str(self._atheneum_db), ath_key, candidate.mutated_content]
+                    receipt = self._run(cmd, receipts)
+                persisted = True
+            except Exception:
+                persisted = False
+
+        payload = {
+            "plugin_name": name,
+            "verdict": verdict.verdict,
+            "baseline_fitness": verdict.baseline_fitness,
+            "candidate_fitness": verdict.candidate_fitness,
+            "reflection": candidate.reflection_notes,
+            "mutated_code": candidate.mutated_content,
+            "reasons": verdict.reasons,
+            "persisted": persisted,
+        }
+        return make_response("evolve_plugin", payload, receipts, self._dbs(), self._git_head, budget)
+
+    def register_plugin_code(
+        self,
+        name: str,
+        code: str,
+        purpose: str | None = None,
+        budget: int = 400,
+    ) -> Response:
+        """Validate, persist to disk, and register Python plugin code live."""
+        receipts: list[CommandReceipt] = []
+        handle = self.plugins.register_code(name, code, purpose=purpose)
+        
+        # Persist to Atheneum memory if configured
+        if self._atheneum_db and self._atheneum_db.exists():
+            ath_key = f"gkh_plugin_{name}"
+            cmd = ["atheneum", "memory-store", str(self._atheneum_db), ath_key, code]
+            self._run(cmd, receipts)
+
+        payload = {
+            "plugin_name": name,
+            "status": "registered",
+            "purpose": handle.manifest.get("purpose", f"Dynamic plugin {name}"),
+            "verbs": list(handle.verbs.keys()) if handle.loaded else [],
+        }
+        return make_response("register_plugin_code", payload, receipts, self._dbs(), self._git_head, budget)
+
+    def load_persisted_plugins(self, budget: int = 400) -> Response:
+        """Scan disk and Atheneum memory to load persisted plugins."""
+        count = self.plugins.load_persisted_plugins()
+        payload = {
+            "loaded_count": count,
+            "active_plugins": list(self.plugins.listing().keys()),
+        }
+        return make_response("load_persisted_plugins", payload, [], self._dbs(), self._git_head, budget)
+
+
+
 

@@ -92,6 +92,9 @@ class Response:
             f" (budget {self.budget}){flag}, {len(self.provenance.commands)} receipts>"
         )
 
+    def __str__(self) -> str:
+        return json.dumps(self.payload, indent=2, default=str)
+
 
 def _estimate(payload: dict) -> int:
     return len(json.dumps(payload, default=str)) // 4

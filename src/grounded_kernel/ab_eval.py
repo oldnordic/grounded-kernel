@@ -210,9 +210,7 @@ def run_raw(task: dict, max_tokens: int) -> dict:
     abstained = is_abstention(cleaned)
     wrong_claim = not success and not abstained and bool(extract_prose(cleaned))
     
-    # Estimate tokens simply by words for now, or we can use a mock value if we can't measure real tokens.
-    # The prompt doesn't strictly require exact tiktoken counts if not available in the API response.
-    # LLM complete() doesn't return token usage right now. Let's just approximate.
+    # Approximate token count by whitespace-delimited word tokens when API usage metadata is absent.
     tokens = len(content.split()) if content else 0
     
     return {
@@ -241,16 +239,15 @@ def run_harness(task: dict, max_tokens: int, k) -> dict:
     driver.complete = wrapped_complete
     
     try:
-        loop_result = run_agent_loop(k, task["statement"] + "\n" + TASK_INSTRUCTION, max_turns=10, max_tokens=max_tokens)
+        loop_result = run_agent_loop(k, task["statement"] + "\n" + TASK_INSTRUCTION, max_turns=10, max_tokens=max_tokens, audit_on_done=False)
     except Exception as e:
-        driver.complete = original_complete
         # Keep whatever the model produced before the crash — discarding it
         # would turn an accounting failure into a false task failure.
         partial = "\n".join(transcripts)
         return {"success": False, "abstained": False, "wrong_claim": False, "error": str(e), "tokens": sum(len(t.split()) for t in transcripts), "transcript": partial, "status": "exception"}
+    finally:
+        driver.complete = original_complete
         
-    driver.complete = original_complete
-    
     full_transcript = "\n".join(transcripts)
     cleaned = strip_think(full_transcript)
     
@@ -376,6 +373,67 @@ def cmd_report(args):
                 print(f"  {cond:<10} fabricated {fab}/{t} ({fab / t * 100:.1f}%)")
 
 
+def cmd_evolve(args):
+    """Mines failures from eval results and reflectively evolves skills/plugins."""
+    from grounded_kernel.evolution import EvolutionGate, ReflectiveMutator, TrajectoryMiner, TrajectoryStep, TrajectorySummary
+
+    results_file = Path(args.input)
+    if not results_file.exists():
+        print(f"File {results_file} not found.")
+        sys.exit(1)
+
+    failures = []
+    with open(results_file, "r") as f:
+        for line in f:
+            if line.strip():
+                rec = json.loads(line)
+                if rec["condition"] == "harness" and (not rec["success"] or rec.get("wrong_claim")):
+                    failures.append(rec)
+
+    if not failures:
+        print("Zero harness failures found in results file. No evolution necessary.")
+        return
+
+    print(f"Found {len(failures)} failed or overclaiming harness task(s). Starting evolution loop...")
+    k = connect("grounded-kernel", cwd=str(Path(__file__).parent.parent.parent))
+
+    for idx, fail in enumerate(failures[: args.limit or len(failures)]):
+        task_id = fail["task_id"]
+        print(f"\n--- [Evolution Iteration {idx+1}] Mining failure for {task_id} ---")
+        
+        # Build trajectory step
+        step = TrajectoryStep(
+            turn=1,
+            verb="investigate",
+            code_or_args=fail.get("transcript", "")[:200],
+            exit_code=1,
+            payload_summary=fail.get("transcript", "")[-200:],
+            error=fail.get("error") or "Failed task statement or fabricated overclaim",
+        )
+        trajectory = TrajectorySummary(
+            task=task_id,
+            steps=[step],
+            status="failed",
+            failure_point=step,
+            root_cause_hint="Failed or overclaimed task; reflect on missing investigation or explicit UNKNOWN exit",
+        )
+
+        initial_recipe = [{"verb": "investigate", "args": {"symbol": "AgentLoop"}}]
+        candidate = ReflectiveMutator.mutate_skill_recipe(f"solve_{task_id}", initial_recipe, trajectory)
+        print(f"Reflection: {candidate.reflection_notes}")
+        print(f"Candidate Recipe:\n{candidate.mutated_content}")
+
+        verdict = EvolutionGate.evaluate_candidate(k, candidate, baseline_fitness=0.3, eval_tasks=[{"task": task_id}])
+        print(f"Evolution Gate Verdict: {verdict.verdict} (Fitness: {verdict.candidate_fitness:.2f} vs Baseline: {verdict.baseline_fitness:.2f})")
+        if verdict.verdict == "ACCEPTED":
+            print(f"✓ Mutation ACCEPTED for {task_id}! Registering evolved skill...")
+            try:
+                recipe = json.loads(candidate.mutated_content)
+                k.learn_skill(f"solve_{task_id}", recipe, receipts=[])
+            except Exception as e:
+                print(f"Error registering skill: {e}")
+
+
 def main():
     parser = argparse.ArgumentParser(description="A/B Evaluation Runner for GKH")
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -388,6 +446,10 @@ def main():
     
     rep_p = subparsers.add_parser("report", help="Report aggregated results")
     rep_p.add_argument("--input", default="eval_results.jsonl", help="Input JSONL file")
+
+    ev_p = subparsers.add_parser("evolve", help="Evolve skills/plugins based on eval failure traces")
+    ev_p.add_argument("--input", default="eval_results.jsonl", help="Input eval results JSONL file")
+    ev_p.add_argument("--limit", type=int, default=3, help="Max number of failures to evolve")
     
     args = parser.parse_args()
     
@@ -395,6 +457,8 @@ def main():
         cmd_run(args)
     elif args.command == "report":
         cmd_report(args)
+    elif args.command == "evolve":
+        cmd_evolve(args)
 
 if __name__ == "__main__":
     main()

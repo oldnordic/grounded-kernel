@@ -43,10 +43,18 @@ def complete(messages, max_tokens=None, temperature=0.0):
             try:
                 resp_data = json.loads(body)
                 msg = resp_data["choices"][0]["message"]
-                content = msg.get("content") or msg.get("reasoning_content") or ""
+                raw_content = msg.get("content") or ""
+                reasoning = msg.get("reasoning_content") or ""
+                if reasoning and not raw_content:
+                    content = f"<thought>\n{reasoning}\n</thought>"
+                elif reasoning and raw_content:
+                    content = f"<thought>\n{reasoning}\n</thought>\n{raw_content}"
+                else:
+                    content = raw_content
                 usage = resp_data.get("usage")
                 return content, None, usage
             except (json.JSONDecodeError, KeyError, IndexError) as e:
+
                 return None, {"error": "Malformed JSON response from LLM endpoint", "details": str(e), "body_snippet": body[:200]}, None
     except urllib.error.HTTPError as e:
         # DO NOT leak API key. We just include code and reason.

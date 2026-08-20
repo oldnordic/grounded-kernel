@@ -274,3 +274,27 @@ def helper(ctx, budget=400):
         assert resp_skill.verb == "evolve_skill"
         assert "verdict" in resp_skill.payload
         assert resp_skill.payload["skill_name"] == "my_skill"
+
+    def test_synthesize_composite_plugin_fallback_and_structure(self) -> None:
+        cand = ReflectiveMutator.synthesize_composite_plugin(
+            plugin_name="composite_investigator",
+            workflow_description="Chain investigate and impact analysis",
+            verbs_to_chain=["investigate", "impact"],
+        )
+        assert cand.target_name == "composite_investigator"
+        assert cand.ast_valid is True
+        assert "manifest()" in cand.mutated_content
+        assert "VERBS" in cand.mutated_content
+        assert "investigate" in cand.mutated_content
+
+    def test_kernel_compose_plugin_verb(self, tmp_path: Path) -> None:
+        kernel = Kernel(db=tmp_path / "mock.db", project="mock", cwd=str(tmp_path), atheneum_db=tmp_path / "ath.db", timeout=30, gate_timeout=60)
+        resp = kernel.compose_plugin(
+            name="composite_tool",
+            workflow_spec="Run automated analysis",
+        )
+        assert resp.verb == "compose_plugin"
+        assert resp.payload["plugin_name"] == "composite_tool"
+        assert resp.payload["verdict"] in ("ACCEPTED", "REJECTED")
+        assert "code" in resp.payload
+

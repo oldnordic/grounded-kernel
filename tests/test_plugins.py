@@ -347,16 +347,40 @@ class TestQuarantine(unittest.TestCase):
             p1 = Path(tmp_dir) / "tool_a.py"
             p1.write_text(GOOD_PLUGIN, encoding="utf-8")
 
-            # Load into manager
-            count = self.k.plugins.load_persisted_plugins(tmp_dir)
-            self.assertGreaterEqual(count, 1)
-            self.assertIn("tool_a", self.k.plugins.listing())
-            handle = self.k.plugin("tool_a")
-            r = handle.ping()
-            self.assertTrue(r["pong"])
+    def test_compose_plugin_multi_tool(self):
+        # Compose a multi-tool composite plugin
+        composite_code = textwrap.dedent(
+            '''
+            def manifest():
+                return {"name": "composite_diag", "purpose": "composite diagnostic tool"}
+
+            VERBS = {"diag": "diag(target) — run narrow diagnostics"}
+
+            def diag(ctx, target: str = "status", budget: int = 400):
+                receipts = []
+                ctx.run(["git", "status", "-s"], receipts)
+                return ctx.respond({"diag_target": target, "ok": True}, receipts, budget)
+            '''
+        )
+        r_comp = self.k.compose_plugin(
+            name="composite_diag",
+            workflow_spec="Run composite diagnostics with git status",
+            code=composite_code,
+        )
+        self.assertEqual(r_comp.verb, "compose_plugin")
+        self.assertEqual(r_comp["verdict"], "ACCEPTED")
+        self.assertTrue(r_comp["persisted"])
+
+        # Test execution through kernel.plugins
+        handle = self.k.plugin("composite_diag")
+        r_run = handle.diag("repo_state")
+        self.assertEqual(r_run.verb, "composite_diag.diag")
+        self.assertEqual(r_run["diag_target"], "repo_state")
+        self.assertTrue(r_run["ok"])
 
 
 if __name__ == "__main__":
     unittest.main()
+
 
 

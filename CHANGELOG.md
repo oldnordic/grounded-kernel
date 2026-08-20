@@ -4,6 +4,18 @@ All notable changes to the Grounded Kernel Harness are documented in this file.
 
 ---
 
+## [0.4.6] - 2026-08-20
+
+### Added
+- **Multi-Tool Composite Plugin Synthesis** (`src/grounded_kernel/evolution/mutator.py`, `kernel.py`, `plugins/__init__.py`):
+  - `ReflectiveMutator.synthesize_composite_plugin(plugin_name, workflow_description)`: Programmatically synthesizes AST-valid Python plugins that orchestrate multiple kernel verbs in a single in-memory execution graph.
+  - `k.compose_plugin(name, workflow_spec, code=None)`: Evaluates candidate composite code against `EvolutionGate`, registers to `k.plugins.{name}`, persists to disk, and saves in Atheneum memory.
+  - Locally saved design spec: `docs/design/2026-08-20-multi-tool-composite-plugins.md`.
+- **Test Suite Expansion**:
+  - **212 passed unit/integration tests** (`pytest tests/`, exit code 0).
+
+---
+
 ## [0.4.5] - 2026-08-20
 
 ### Added

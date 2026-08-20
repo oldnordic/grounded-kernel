@@ -134,8 +134,10 @@ status, all_receipts, messages = run_agent_loop(
 ### G. Live Plugin Synthesis & Persistence
 - `k.register_plugin(name, module, purpose, budget=400) -> Response`: Register an installed module path.
 - `k.register_plugin_code(name, code, purpose=None, budget=400) -> Response`: Validate AST syntax, persist to `~/.grounded_kernel/plugins/{name}.py` and Atheneum memory (`gkh_plugin_{name}`), and register live on `k.plugins.{name}`.
+- `k.compose_plugin(name, workflow_spec, code=None, eval_tasks=None, budget=400) -> Response`: Synthesize, evaluate against `EvolutionGate`, persist, and mount a multi-tool composite plugin on `k.plugins.{name}`.
 - `k.load_persisted_plugins(budget=400) -> Response`: Scan disk and Atheneum memory to discover and register all saved plugins.
 - `k.list_plugins(budget=400) -> Response`: List registered plugins with manifest or quarantine status.
+
 
 ---
 

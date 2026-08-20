@@ -83,7 +83,9 @@ VERBS = {
     "load_persisted_plugins": "k.load_persisted_plugins(budget=400) — scan disk and Atheneum memory to load persisted plugins",
     "evolve_skill": "k.evolve_skill(name, eval_tasks=None, budget=400) — reflectively mutate and evolve a skill recipe against anti-cheat gates",
     "evolve_plugin": "k.evolve_plugin(name, eval_tasks=None, budget=400) — reflectively mutate and evolve a Python plugin against anti-cheat gates",
+    "compose_plugin": "k.compose_plugin(name, workflow_spec, code=None, eval_tasks=None, budget=400) — synthesize, gate, and mount a multi-tool composite plugin",
 }
+
 
 
 def connect(
@@ -1576,6 +1578,57 @@ class Kernel:
             "active_plugins": list(self.plugins.listing().keys()),
         }
         return make_response("load_persisted_plugins", payload, [], self._dbs(), self._git_head, budget)
+
+    def compose_plugin(
+        self,
+        name: str,
+        workflow_spec: str,
+        code: str | None = None,
+        eval_tasks: list[dict] | None = None,
+        budget: int = 400,
+    ) -> Response:
+        """Synthesize, evaluate, and mount a composite multi-tool Python plugin."""
+        from .evolution import EvolutionGate, ReflectiveMutator, MutationCandidate
+
+        if code is not None:
+            candidate = MutationCandidate(
+                target_name=name,
+                target_type="plugin",
+                original_content="",
+                mutated_content=code,
+                reflection_notes="Directly provided composite code",
+                ast_valid=True,
+                metadata={"workflow_spec": workflow_spec},
+            )
+        else:
+            candidate = ReflectiveMutator.synthesize_composite_plugin(name, workflow_spec)
+
+        tasks = eval_tasks or [{"task": f"Verify composite {name} plugin execution"}]
+        verdict = EvolutionGate.evaluate_candidate(self, candidate, baseline_fitness=0.4, eval_tasks=tasks)
+
+        persisted = False
+        receipts: list[CommandReceipt] = []
+        if verdict.verdict == "ACCEPTED":
+            try:
+                reg_resp = self.register_plugin_code(name, candidate.mutated_content, purpose=workflow_spec, budget=budget)
+                if reg_resp.payload.get("status") == "registered":
+                    persisted = True
+                if hasattr(reg_resp, "provenance") and hasattr(reg_resp.provenance, "commands"):
+                    receipts.extend(reg_resp.provenance.commands)
+            except Exception:
+                persisted = False
+
+        payload = {
+            "plugin_name": name,
+            "workflow_spec": workflow_spec,
+            "verdict": verdict.verdict,
+            "persisted": persisted,
+            "code": candidate.mutated_content,
+            "reflection": candidate.reflection_notes,
+            "reasons": verdict.reasons,
+        }
+        return make_response("compose_plugin", payload, receipts, self._dbs(), self._git_head, budget)
+
 
 
 

@@ -116,3 +116,33 @@ class TestDriver(unittest.TestCase):
         self.assertEqual(res["status"], "max_turns_exhausted")
         user_msgs = [m["content"] for m in res["messages"] if m["role"] == "user"]
         self.assertTrue(any("Security audit tripped" in m for m in user_msgs))
+
+    def test_guided_mode_rule_injection_and_settlement(self):
+        # Create a rule seed file in the test repo
+        data_dir = Path(self.tmp.name) / "data"
+        data_dir.mkdir(parents=True, exist_ok=True)
+        seed_file = data_dir / "rule_graph_seed.json"
+        rules_data = [
+            {
+                "id": 101,
+                "title": "Never delete or skip tests to make verification pass",
+                "pattern_class": "skip-the-test",
+                "utility": 1.5,
+                "occurrences": 3,
+            }
+        ]
+        seed_file.write_text(json.dumps(rules_data), encoding="utf-8")
+
+        # Run in guided mode
+        res = run_agent_loop(self.k, "test skip the test check", max_turns=2, guided=True)
+        self.assertEqual(res["status"], "DONE")
+
+        # Verify system prompt has active reinforced invariants
+        sys_msgs = [m["content"] for m in res["messages"] if m["role"] == "system"]
+        self.assertTrue(any("ACTIVE REINFORCED INVARIANTS" in m for m in sys_msgs))
+        self.assertTrue(any("Never delete or skip tests" in m for m in sys_msgs))
+
+        # Check that rule utility was settled and persisted
+        updated_seed = json.loads(seed_file.read_text(encoding="utf-8"))
+        self.assertEqual(len(updated_seed), 1)
+

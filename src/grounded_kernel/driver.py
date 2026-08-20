@@ -9,7 +9,7 @@ import tempfile
 from pathlib import Path
 
 from .kernel import VERBS
-from .llm import complete
+from .llm import complete, guided_complete
 
 
 def _extract_code_block(text: str) -> str:
@@ -81,11 +81,35 @@ def run_agent_loop(
     reviewer=None,
     feedback_budget: int = 2000,
     audit_on_done: bool = True,
+    guided: bool = False,
 ):
     """Run the GKH agent loop: model writes Python against `k`, driver executes."""
     if max_tokens is None:
         max_tokens = int(os.environ.get("GKH_LLM_MAX_TOKENS", "2048"))
     pager = ContextPager(k, max_prompt_tokens=max_tokens * 2)
+
+    # 1. Rule recall if guided mode active
+    recalled_rules = []
+    rule_section = ""
+    if guided and hasattr(k, "recall_rules"):
+        try:
+            r_resp = k.recall_rules(task_statement, top_k=3)
+            if r_resp.payload.get("ok"):
+                recalled_rules = r_resp.payload.get("rules", [])
+        except Exception:
+            pass
+
+    if recalled_rules:
+        rule_section = "\n[ACTIVE REINFORCED INVARIANTS]\n"
+        for r in recalled_rules:
+            rid = r.get("id", "")
+            u = float(r.get("utility", 1.0))
+            p_cls = r.get("pattern_class", "")
+            title = r.get("title", "")
+            rule_section += f"- Rule #{rid} [{p_cls}] (utility: {u:.2f}): {title}\n"
+        if hasattr(k, "context_graph") and k.context_graph is not None:
+            k.context_graph.set_root_invariants([r.get("title", "") for r in recalled_rules if r.get("title")])
+
     system_prompt = (
         "You are an agent operating the Grounded Kernel Harness (GKH). "
         "Write Python code blocks (enclosed in ```python ... ```) to execute verbs. A Kernel instance `k` is bound in your namespace. "
@@ -96,8 +120,10 @@ def run_agent_loop(
         "open, os, subprocess, socket, eval, exec, getattr and imports are forbidden. "
         "Verb arguments are SYMBOL names (e.g. k.investigate(\"complete\")), never file paths. "
         "Do not repeat a call that already failed; read the feedback and try something different.\n"
-        "Available verbs on `k`:\n"
     )
+    if rule_section:
+        system_prompt += rule_section
+    system_prompt += "\nAvailable verbs on `k`:\n"
     for verb, desc in VERBS.items():
         system_prompt += f"- {desc}\n"
     
@@ -113,7 +139,18 @@ def run_agent_loop(
 
     for turn in range(max_turns):
         paged_messages = pager.page_messages(messages, current_turn=turn)
-        content, err, _ = complete(paged_messages, max_tokens=max_tokens)
+        if guided:
+            content, err, _, _ = guided_complete(
+                paged_messages,
+                task=task_statement,
+                max_segments=8,
+                kernel=k,
+                session_id=session_id,
+                task_id=task_statement,
+                segment_tokens=max(128, max_tokens // 4),
+            )
+        else:
+            content, err, _ = complete(paged_messages, max_tokens=max_tokens)
         if err:
             status = "llm_error"
             llm_error = err
@@ -226,6 +263,24 @@ def run_agent_loop(
             except Exception as e:
                 accounting_error = f"{type(e).__name__}: {e}"
 
+        # Settle rule interventions and outcomes if guided mode was active
+        if guided and hasattr(k, "settle_interventions"):
+            try:
+                task_verdict = verdict if status == "DONE" else "FAIL"
+                k.settle_interventions(task_statement, verdict=task_verdict)
+                if task_verdict == "PASS":
+                    for r in recalled_rules:
+                        rid = r.get("id")
+                        if rid is not None:
+                            k.rule_outcome(rid, helped=True)
+                elif task_verdict == "FAIL":
+                    for r in recalled_rules:
+                        rid = r.get("id")
+                        if rid is not None:
+                            k.rule_outcome(rid, helped=False)
+            except Exception:
+                pass
+
         return {
             "status": "DONE",
             "verdict": verdict,
@@ -234,9 +289,21 @@ def run_agent_loop(
             "receipts": all_receipts,
         }
     else:
+        # Settle rule interventions as failed if loop terminated without DONE
+        if guided and hasattr(k, "settle_interventions"):
+            try:
+                k.settle_interventions(task_statement, verdict="FAIL")
+                for r in recalled_rules:
+                    rid = r.get("id")
+                    if rid is not None:
+                        k.rule_outcome(rid, helped=False)
+            except Exception:
+                pass
+
         return {
             "status": status,
             "error": llm_error,
             "messages": messages,
             "receipts": all_receipts
         }
+

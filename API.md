@@ -115,7 +115,7 @@ from grounded_kernel.driver import run_agent_loop, ContextPager
 pager = ContextPager(k, max_prompt_tokens=4096)
 paged_messages = pager.page_messages(messages, current_turn=3)
 
-# Agent loop executing Python code blocks against kernel k
+# Agent loop executing Python code blocks against kernel k with GCOT rule steerage
 status, all_receipts, messages = run_agent_loop(
     k,
     task_statement="Find the definition of complete in src/grounded_kernel/llm.py",
@@ -123,9 +123,11 @@ status, all_receipts, messages = run_agent_loop(
     max_tokens=2048,
     session_id="eval_session",
     audit_on_done=True,
+    guided=True,
 )
 # status: "DONE" | "UNKNOWN" | "max_turns_exhausted" | "llm_error"
 ```
+
 
 ---
 

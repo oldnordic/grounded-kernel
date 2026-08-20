@@ -4,6 +4,19 @@ All notable changes to the Grounded Kernel Harness are documented in this file.
 
 ---
 
+## [0.4.5] - 2026-08-20
+
+### Added
+- **Live Rule-Guided GCOT Driver Steerage & Outcome Settlement** (`src/grounded_kernel/driver.py`):
+  - `run_agent_loop(guided=True)`: Recalls high-utility rules (`k.recall_rules`) and injects them as active reinforced invariants into the system prompt and `ContextGraph`.
+  - In-flight GCOT Interception: Routes turn completions through `llm.guided_complete` to detect and steer banned reasoning patterns before execution.
+  - Autonomous Outcome Settlement: Calls `k.settle_interventions` and rewards/penalizes active rules via `k.rule_outcome` on `PASS`/`FAIL` audit results.
+  - Locally saved design spec: `docs/design/2026-08-20-live-rule-guided-gcot-driver.md`.
+- **Test Suite Expansion**:
+  - **209 passed unit/integration tests** (`pytest tests/`, exit code 0).
+
+---
+
 ## [0.4.4] - 2026-08-20
 
 ### Added

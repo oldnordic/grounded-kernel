@@ -65,8 +65,14 @@ graph TD
 | [`src/grounded_kernel/ledger.py`](file:///home/feanor/Projects/grounded-kernel/src/grounded_kernel/ledger.py) | Hash-chained append-only verdict ledger for auditability | `ledger_append`, `ledger_verify`, `load_session_receipt` |
 | [`src/grounded_kernel/rules.py`](file:///home/feanor/Projects/grounded-kernel/src/grounded_kernel/rules.py) | Incident-filtered rule graph, real-time GCOT steering, and utility accrual | `recall_rules`, `rule_outcome`, `settle_interventions`, `guided_serve` |
 | [`src/grounded_kernel/skills.py`](file:///home/feanor/Projects/grounded-kernel/src/grounded_kernel/skills.py) | Learned multi-step skill capture, verification, and step-by-step execution | `learn_skill`, `verify_skill`, `list_skills`, `get_skill`, `run_skill` |
-| [`src/grounded_kernel/driver.py`](file:///home/feanor/Projects/grounded-kernel/src/grounded_kernel/driver.py) | Multi-turn agent loop with GCOT guidance and terminal auditor check | `run_agent_loop`, `DriverConfig` |
-| [`src/grounded_kernel/llm.py`](file:///home/feanor/Projects/grounded-kernel/src/grounded_kernel/llm.py) | OpenAI-compatible HTTP client supporting local endpoints (`llama-server`) with reasoning headroom | `serve_llm`, `guided_serve_llm` |
+| [`src/grounded_kernel/driver.py`](file:///home/feanor/Projects/grounded-kernel/src/grounded_kernel/driver.py) | Multi-turn agent loop with active GCOT rule guidance, ContextPager, and terminal settlement | `run_agent_loop`, `DriverConfig` |
+| [`src/grounded_kernel/llm.py`](file:///home/feanor/Projects/grounded-kernel/src/grounded_kernel/llm.py) | OpenAI-compatible HTTP client supporting local endpoints (`llama.cpp`) with thought preservation | `complete`, `guided_complete` |
+| [`src/grounded_kernel/evolution/miner.py`](file:///home/feanor/Projects/grounded-kernel/src/grounded_kernel/evolution/miner.py) | Failure trace miner extracting AST/execution deltas from ContextGraph threads | `TrajectoryMiner`, `TrajectoryStep`, `TrajectorySummary` |
+| [`src/grounded_kernel/evolution/invariants.py`](file:///home/feanor/Projects/grounded-kernel/src/grounded_kernel/evolution/invariants.py) | State invariant predictor checking receipts, return codes, and forbidden markers | `StateInvariantPredictor`, `InvariantCheckResult` |
+| [`src/grounded_kernel/evolution/mutator.py`](file:///home/feanor/Projects/grounded-kernel/src/grounded_kernel/evolution/mutator.py) | Reflective mutator for skill recipes, plugin AST synthesis, and composite tools | `ReflectiveMutator`, `MutationCandidate` |
+| [`src/grounded_kernel/evolution/gate.py`](file:///home/feanor/Projects/grounded-kernel/src/grounded_kernel/evolution/gate.py) | Zero-tolerance evolution gate with AST verification and anti-cheat floor | `EvolutionGate`, `GateVerdict` |
+| [`src/grounded_kernel/evolution/dream.py`](file:///home/feanor/Projects/grounded-kernel/src/grounded_kernel/evolution/dream.py) | Continuous memory dream consolidation; deduplicates threads and prunes rotted rules | `MemoryDreamer`, `DreamReport` |
+
 
 ---
 
@@ -227,9 +233,27 @@ Live Python Code / Mutation Candidate
    - Writes verified code to `~/.grounded_kernel/plugins/{name}.py`.
    - Records code in Atheneum persistent memory (`atheneum memory-store ~/.atheneum/atheneum.db gkh_plugin_{name}`).
    - Mounts dynamically using `importlib.util.spec_from_file_location` so the model can invoke the plugin immediately.
-2. **`k.load_persisted_plugins()`**:
+2. **`k.compose_plugin(name, workflow_spec, code=None)`**:
+   - Synthesizes and mounts multi-verb composite plugins (e.g. `audit_and_fix`, `investigate_and_trace`) to collapse multi-turn loops into 1-turn verbs.
+3. **`k.dream(min_utility=0.20, dry_run=False)`**:
+   - Offline memory consolidation engine: deduplicates closed SQLite threads, prunes rotted rules, and runs SQLite `VACUUM`.
+4. **`k.load_persisted_plugins()`**:
    - Scans local directories and Atheneum memory to mount all previously verified plugins across sessions without re-compilation.
-3. **`ab_eval evolve --input eval_results.jsonl --limit 3`**:
+5. **`ab_eval evolve --input eval_results.jsonl --limit 3`**:
    - Automated benchmark loop connecting failed probe tasks directly into the self-evolution engine.
+
+---
+
+## 8. Verification & Deterministic Test Matrix
+
+GKH enforces a strict **Real Results Only** policy with zero mocks in production paths:
+
+| Verification Suite | Target & Scope | Test Count | Status |
+| :--- | :--- | :--- | :--- |
+| **Full Unit & Integration Suite** | Narrow waist, ContextGraph, receipt hashing, AST auditor, plugins, GCOT rules, dreaming | 215 tests | **100% PASSING** (`pytest tests/`) |
+| **Live LLM Self-Evolution** | `Qwen3.6-35B` via local `llama.cpp` (:8080) | 2 tests | **PASSING** (`test_live_evolution_llm.py`) |
+| **Live ContextGraph & Thread Archival** | Tiered context compilation, SQLite archival, 1-line cards | 1 test | **PASSING** (`test_live_context_graph_llm.py`) |
+| **Live Multi-Turn Agent Loop** | `run_agent_loop(guided=True)` with ContextPager | 1 test | **PASSING** (`test_live_multiturn_pager_llm.py`) |
+
 
 

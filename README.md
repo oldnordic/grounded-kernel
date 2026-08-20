@@ -53,7 +53,11 @@ k.recall("Conv1D Cache Defect", budget=300)   # Atheneum memory search
 k.verify(scope="narrow")                      # cargo fmt / check / test in subprocess
 k.audit_deliverables(".")                     # Deterministic banned-pattern scan + test re-execution
 
-# 4. Close & Archive Thread to Disk
+# 4. Composite Plugins & Memory Dreaming
+k.compose_plugin("audit_and_fix", "Run git diff audit and cargo test")
+k.dream(min_utility=0.20)                     # Deduplicate closed threads & prune rotted rules
+
+# 5. Close & Archive Thread to Disk
 k.close_thread("fix-gdn-cache", summary="Fixed cache index and verified with 16 tests passing")
 ```
 
@@ -61,12 +65,12 @@ k.close_thread("fix-gdn-cache", summary="Fixed cache index and verified with 16 
 
 ## Running Verification Tests & Live Benchmarks
 
-Real tests with zero mocks running against local Magellan, Atheneum databases, and local LLM:
+Real tests with zero mocks running against local Magellan, Atheneum databases, and local LLM (`llama.cpp`):
 
 ```bash
 cd /home/feanor/Projects/grounded-kernel
 
-# 1. Run full unit & integration test suite (202 tests, 100% passing)
+# 1. Run full unit & integration test suite (215 tests, 100% passing)
 .venv/bin/pytest tests/
 
 # 2. Run live local LLM tests (ContextGraph, Pager & Self-Evolution on Qwen3.6-35B)
@@ -76,4 +80,5 @@ cd /home/feanor/Projects/grounded-kernel
 .venv/bin/python -m grounded_kernel.ab_eval run --limit 5 --output live_eval_results.jsonl
 .venv/bin/python -m grounded_kernel.ab_eval report --input live_eval_results.jsonl
 ```
+
 

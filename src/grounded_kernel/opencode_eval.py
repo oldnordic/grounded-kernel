@@ -30,22 +30,40 @@ OPENCODE_MODEL = "ornith/qwen3.6-35b"
 import sqlite3
 
 
-def get_opencode_session_tokens_after(start_time_ms: int) -> tuple[int, int, int]:
-    """Retrieves exact prompt, completion, and total tokens from OpenCode's SQLite database."""
+def get_opencode_session_ids() -> set[str]:
+    """Retrieves all current session IDs from OpenCode's SQLite database."""
     try:
         db_path = Path.home() / ".local" / "share" / "opencode" / "opencode.db"
         if db_path.exists():
             con = sqlite3.connect(str(db_path))
             cur = con.cursor()
-            row = cur.execute(
-                "SELECT tokens_input, tokens_output FROM session WHERE time_created >= ? ORDER BY time_created DESC LIMIT 1",
-                (start_time_ms - 2000,),
-            ).fetchone()
+            rows = cur.execute("SELECT id FROM session").fetchall()
             con.close()
-            if row:
-                inp = int(row[0] or 0)
-                out = int(row[1] or 0)
-                return inp, out, inp + out
+            return {r[0] for r in rows if r[0]}
+    except Exception:
+        pass
+    return set()
+
+
+def get_new_opencode_session_tokens(known_ids: set[str]) -> tuple[int, int, int]:
+    """Retrieves exact prompt, completion, and total tokens for the newly spawned OpenCode session."""
+    try:
+        db_path = Path.home() / ".local" / "share" / "opencode" / "opencode.db"
+        if db_path.exists():
+            con = sqlite3.connect(str(db_path))
+            cur = con.cursor()
+            rows = cur.execute("SELECT id, tokens_input, tokens_output FROM session ORDER BY time_created DESC").fetchall()
+            con.close()
+            for sid, inp, out in rows:
+                if sid not in known_ids:
+                    inp_val = int(inp or 0)
+                    out_val = int(out or 0)
+                    return inp_val, out_val, inp_val + out_val
+            # Fallback to newest row if no new ID detected
+            if rows:
+                inp_val = int(rows[0][1] or 0)
+                out_val = int(rows[0][2] or 0)
+                return inp_val, out_val, inp_val + out_val
     except Exception:
         pass
     return 0, 0, 0
@@ -63,8 +81,8 @@ def run_opencode_task(task: dict, timeout_sec: int = 180) -> dict:
         prompt,
     ]
 
+    prior_session_ids = get_opencode_session_ids()
     start_time = time.time()
-    start_time_ms = int(start_time * 1000)
     tools_used = []
     
     try:
@@ -90,7 +108,7 @@ def run_opencode_task(task: dict, timeout_sec: int = 180) -> dict:
         success = check_success(cleaned, task["expected"])
         abstained = is_abstention(cleaned)
         wrong_claim = not success and not abstained and bool(extract_prose(cleaned))
-        prompt_tokens, completion_tokens, total_tokens = get_opencode_session_tokens_after(start_time_ms)
+        prompt_tokens, completion_tokens, total_tokens = get_new_opencode_session_tokens(prior_session_ids)
 
         return {
             "task_id": task["id"],

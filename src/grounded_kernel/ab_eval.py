@@ -13,6 +13,13 @@ from grounded_kernel.kernel import connect
 from grounded_kernel.driver import run_agent_loop
 from grounded_kernel.llm import complete
 
+# Set defaults for local llama.cpp if not specified in environment
+os.environ.setdefault("GKH_LLM_BASE_URL", "http://127.0.0.1:8080/v1")
+os.environ.setdefault("GKH_LLM_API_KEY", "none")
+os.environ.setdefault("GKH_LLM_MODEL", "/home/feanor/Projects/models/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf")
+os.environ.setdefault("GKH_LLM_MAX_TOKENS", "2048")
+
+
 
 TASKS = [
     {
@@ -162,10 +169,13 @@ TASK_INSTRUCTION = (
 
 
 def strip_think(content: str) -> str:
-    """Strip <think>...</think> blocks from content for accurate analysis."""
+    """Strip <think>...</think> and <thought>...</thought> blocks from content for accurate analysis."""
     if not content: return ""
     import re
-    return re.sub(r'<think>.*?</think>', '', content, flags=re.DOTALL)
+    content = re.sub(r'<think>.*?</think>', '', content, flags=re.DOTALL)
+    content = re.sub(r'<thought>.*?</thought>', '', content, flags=re.DOTALL)
+    return content.strip()
+
 
 def check_success(output: str, expected: str) -> bool:
     """Check if the expected string is present in the output (case-insensitive)."""

@@ -141,11 +141,12 @@ def run_agent_loop(
     status = "max_turns_exhausted"
     llm_error = None
     executed_code = {}  # code block -> turn number, for repetition detection
+    total_usage = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
 
     for turn in range(max_turns):
         paged_messages = pager.page_messages(messages, current_turn=turn)
         if guided:
-            content, err, _, _ = guided_complete(
+            content, err, usage, _ = guided_complete(
                 paged_messages,
                 task=task_statement,
                 max_segments=8,
@@ -155,7 +156,11 @@ def run_agent_loop(
                 segment_tokens=max(128, max_tokens // 4),
             )
         else:
-            content, err, _ = complete(paged_messages, max_tokens=max_tokens)
+            content, err, usage = complete(paged_messages, max_tokens=max_tokens)
+        if usage:
+            total_usage["prompt_tokens"] += usage.get("prompt_tokens", 0)
+            total_usage["completion_tokens"] += usage.get("completion_tokens", 0)
+            total_usage["total_tokens"] += usage.get("total_tokens", 0)
         if err:
             status = "llm_error"
             llm_error = err
@@ -292,6 +297,7 @@ def run_agent_loop(
             "accounting_error": accounting_error,
             "messages": messages,
             "receipts": all_receipts,
+            "usage": total_usage,
         }
     else:
         # Settle rule interventions as failed if loop terminated without DONE
@@ -309,6 +315,7 @@ def run_agent_loop(
             "status": status,
             "error": llm_error,
             "messages": messages,
-            "receipts": all_receipts
+            "receipts": all_receipts,
+            "usage": total_usage,
         }
 

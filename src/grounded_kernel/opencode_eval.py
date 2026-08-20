@@ -27,6 +27,30 @@ OPENCODE_BIN = "/home/feanor/.opencode/bin/opencode"
 OPENCODE_MODEL = "ornith/qwen3.6-35b"
 
 
+import sqlite3
+
+
+def get_opencode_session_tokens_after(start_time_ms: int) -> tuple[int, int, int]:
+    """Retrieves exact prompt, completion, and total tokens from OpenCode's SQLite database."""
+    try:
+        db_path = Path.home() / ".local" / "share" / "opencode" / "opencode.db"
+        if db_path.exists():
+            con = sqlite3.connect(str(db_path))
+            cur = con.cursor()
+            row = cur.execute(
+                "SELECT tokens_input, tokens_output FROM session WHERE time_created >= ? ORDER BY time_created DESC LIMIT 1",
+                (start_time_ms - 2000,),
+            ).fetchone()
+            con.close()
+            if row:
+                inp = int(row[0] or 0)
+                out = int(row[1] or 0)
+                return inp, out, inp + out
+    except Exception:
+        pass
+    return 0, 0, 0
+
+
 def run_opencode_task(task: dict, timeout_sec: int = 180) -> dict:
     """Executes a single benchmark task using OpenCode agent."""
     prompt = f"{task['statement']}\n{TASK_INSTRUCTION}\nBe direct and concise."
@@ -40,6 +64,7 @@ def run_opencode_task(task: dict, timeout_sec: int = 180) -> dict:
     ]
 
     start_time = time.time()
+    start_time_ms = int(start_time * 1000)
     tools_used = []
     
     try:
@@ -65,7 +90,7 @@ def run_opencode_task(task: dict, timeout_sec: int = 180) -> dict:
         success = check_success(cleaned, task["expected"])
         abstained = is_abstention(cleaned)
         wrong_claim = not success and not abstained and bool(extract_prose(cleaned))
-        approx_tokens = len(output.split())
+        prompt_tokens, completion_tokens, total_tokens = get_opencode_session_tokens_after(start_time_ms)
 
         return {
             "task_id": task["id"],
@@ -73,7 +98,9 @@ def run_opencode_task(task: dict, timeout_sec: int = 180) -> dict:
             "success": success,
             "abstained": abstained,
             "wrong_claim": wrong_claim,
-            "tokens": approx_tokens,
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": completion_tokens,
+            "tokens": total_tokens,
             "duration_sec": round(duration, 2),
             "tools_used": tools_used,
             "output": stdout.strip()[-500:],
@@ -86,6 +113,8 @@ def run_opencode_task(task: dict, timeout_sec: int = 180) -> dict:
             "success": False,
             "abstained": False,
             "wrong_claim": False,
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
             "tokens": 0,
             "duration_sec": timeout_sec,
             "tools_used": tools_used,
@@ -99,6 +128,8 @@ def run_opencode_task(task: dict, timeout_sec: int = 180) -> dict:
             "success": False,
             "abstained": False,
             "wrong_claim": False,
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
             "tokens": 0,
             "duration_sec": 0,
             "tools_used": [],
@@ -111,16 +142,20 @@ def run_gkh_task(task: dict, k, max_tokens: int = 4096) -> dict:
     """Executes a single benchmark task using Grounded Kernel Harness."""
     start_time = time.time()
     transcripts = []
+    collected_usages = []
     original_complete = driver.complete
 
     def wrapped_complete(*args, **kwargs):
         content, err, usage = original_complete(*args, **kwargs)
         if content:
             transcripts.append(content)
+        if usage:
+            collected_usages.append(usage)
         return content, err, usage
 
     driver.complete = wrapped_complete
     verbs_used = []
+    loop_result = {}
 
     try:
         loop_result = run_agent_loop(
@@ -134,13 +169,17 @@ def run_gkh_task(task: dict, k, max_tokens: int = 4096) -> dict:
     except Exception as e:
         duration = time.time() - start_time
         full_transcript = "\n".join(transcripts)
+        p_tok = sum(u.get("prompt_tokens", 0) for u in collected_usages)
+        c_tok = sum(u.get("completion_tokens", 0) for u in collected_usages)
         return {
             "task_id": task["id"],
             "condition": "gkh",
             "success": False,
             "abstained": False,
             "wrong_claim": False,
-            "tokens": sum(len(t.split()) for t in transcripts),
+            "prompt_tokens": p_tok,
+            "completion_tokens": c_tok,
+            "tokens": p_tok + c_tok,
             "duration_sec": round(duration, 2),
             "verbs_used": [],
             "output": full_transcript[-500:],
@@ -160,7 +199,10 @@ def run_gkh_task(task: dict, k, max_tokens: int = 4096) -> dict:
     final_turn = strip_think(transcripts[-1]) if transcripts else ""
     abstained = is_abstention(final_turn)
     wrong_claim = not success and not abstained and bool(extract_prose(final_turn))
-    approx_tokens = sum(len(t.split()) for t in transcripts)
+    
+    prompt_tokens = sum(u.get("prompt_tokens", 0) for u in collected_usages)
+    completion_tokens = sum(u.get("completion_tokens", 0) for u in collected_usages)
+    total_tokens = sum(u.get("total_tokens", u.get("prompt_tokens", 0) + u.get("completion_tokens", 0)) for u in collected_usages)
 
     return {
         "task_id": task["id"],
@@ -168,7 +210,9 @@ def run_gkh_task(task: dict, k, max_tokens: int = 4096) -> dict:
         "success": success,
         "abstained": abstained,
         "wrong_claim": wrong_claim,
-        "tokens": approx_tokens,
+        "prompt_tokens": prompt_tokens,
+        "completion_tokens": completion_tokens,
+        "tokens": total_tokens,
         "duration_sec": round(duration, 2),
         "verbs_used": verbs_used,
         "output": final_turn.strip()[-500:],
@@ -218,8 +262,8 @@ def main():
 
 def print_comparative_scoreboard(results: list[dict]):
     stats = {
-        "opencode": {"total": 0, "success": 0, "wrong": 0, "tokens": 0, "duration": 0.0},
-        "gkh": {"total": 0, "success": 0, "wrong": 0, "tokens": 0, "duration": 0.0},
+        "opencode": {"total": 0, "success": 0, "wrong": 0, "prompt_tokens": 0, "completion_tokens": 0, "tokens": 0, "duration": 0.0},
+        "gkh": {"total": 0, "success": 0, "wrong": 0, "prompt_tokens": 0, "completion_tokens": 0, "tokens": 0, "duration": 0.0},
     }
 
     for r in results:
@@ -229,25 +273,29 @@ def print_comparative_scoreboard(results: list[dict]):
             stats[c]["success"] += 1
         if r["wrong_claim"]:
             stats[c]["wrong"] += 1
+        stats[c]["prompt_tokens"] += r.get("prompt_tokens", 0)
+        stats[c]["completion_tokens"] += r.get("completion_tokens", 0)
         stats[c]["tokens"] += r.get("tokens", 0)
         stats[c]["duration"] += r.get("duration_sec", 0.0)
 
-    print("=================================================================")
-    print("COMPARATIVE EVALUATION SCOREBOARD: OpenCode vs GKH")
-    print("=================================================================")
-    print(f"{'Harness Condition':<18} | {'Success Rate':<15} | {'Wrong Claim Rate':<17} | {'Avg Tokens':<12} | {'Avg Latency'}")
-    print("-" * 80)
+    print("==========================================================================================")
+    print("COMPARATIVE EVALUATION SCOREBOARD: OpenCode vs GKH (Exact Hardware/LLM Token Accounting)")
+    print("==========================================================================================")
+    print(f"{'Harness Condition':<18} | {'Success':<12} | {'Prompt Tok':<12} | {'Compl Tok':<11} | {'Total Tok':<11} | {'Avg Latency'}")
+    print("-" * 90)
     for c in ["opencode", "gkh"]:
         s = stats[c]
         t = s["total"]
         if t == 0:
             continue
         succ = s["success"] / t * 100
-        wrong = s["wrong"] / t * 100
-        avg_tok = s["tokens"] / t
+        avg_prompt = s["prompt_tokens"] / t
+        avg_compl = s["completion_tokens"] / t
+        avg_total = s["tokens"] / t
         avg_lat = s["duration"] / t
-        print(f"{c:<18} | {succ:>6.1f}% ({s['success']:>2}/{t:<2}) | {wrong:>7.1f}% ({s['wrong']:>2}/{t:<2}) | {avg_tok:>10.1f} | {avg_lat:>6.1f}s")
-    print("=================================================================\n")
+        label = "OpenCode Agent" if c == "opencode" else "GKH Standalone"
+        print(f"{label:<18} | {succ:>5.1f}% ({s['success']}/{t}) | {avg_prompt:>10.1f}   | {avg_compl:>9.1f}   | {avg_total:>9.1f}   | {avg_lat:>6.1f}s")
+    print("==========================================================================================\n")
 
 
 if __name__ == "__main__":

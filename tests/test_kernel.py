@@ -2575,6 +2575,34 @@ def execute(ctx, x: int, y: int, budget: int = 400):
             self.assertEqual(len(r.provenance.commands), 1)
             self.assertEqual(r.provenance.commands[0].argv[0], "ast-inspect")
 
+    def test_write_and_patch(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            k = connect(cwd=tmpdir)
+            
+            # 1. Write new file in subdirectory
+            r_write = k.write("src/calculator.rs", "pub fn add(a: f64, b: f64) -> f64 {\n    a + b\n}\n")
+            self.assertEqual(r_write.verb, "write")
+            self.assertTrue(r_write.payload["written"])
+            self.assertEqual(r_write.payload["lines"], 3)
+            self.assertEqual(len(r_write.provenance.commands), 1)
+            self.assertEqual(r_write.provenance.commands[0].argv[0], "write")
+
+            # 2. Read back
+            r_read = k.read("src/calculator.rs")
+            self.assertTrue(r_read.payload["found"])
+            self.assertIn("pub fn add", r_read.payload["content"])
+
+            # 3. Patch file
+            r_patch = k.patch("src/calculator.rs", "a + b", "a + b /* verified */")
+            self.assertEqual(r_patch.verb, "patch")
+            self.assertTrue(r_patch.payload["patched"])
+            self.assertEqual(len(r_patch.provenance.commands), 1)
+            self.assertEqual(r_patch.provenance.commands[0].argv[0], "patch")
+
+            # 4. Verify patch applied
+            r_read2 = k.read("src/calculator.rs")
+            self.assertIn("a + b /* verified */", r_read2.payload["content"])
+
 
 if __name__ == "__main__":
     unittest.main()

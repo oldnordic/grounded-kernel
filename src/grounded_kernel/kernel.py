@@ -45,6 +45,8 @@ VOLATILE_JSON_KEYS = frozenset({"execution_id", "timestamp"})
 
 VERBS = {
     "read": "k.read(path, start=1, end=None, budget=400) — read lines from any file in workspace bounded by token budget",
+    "write": "k.write(path, content, overwrite=True, budget=400) — create or overwrite a file in workspace producing CommandReceipt",
+    "patch": "k.patch(path, target, replacement, budget=400) — replace exact target text in an existing file with replacement",
     "exec": "k.exec(cmd, timeout=30, budget=400) — execute shell command in workspace producing CommandReceipt",
     "build_tool": "k.build_tool(name, code, purpose=None, budget=400) — synthesize and register a new self-contained Python tool",
     "status": "k.status(budget=400) — workspace status, git head, registered plugins and available verbs",
@@ -435,6 +437,112 @@ class Kernel:
             "content": content_numbered,
         }
         return make_response("read", payload, receipts, self._dbs(), self._git_head, budget)
+
+    def write(self, path: str, content: str, overwrite: bool = True, budget: int = 400) -> Response:
+        """Create or overwrite a file in workspace producing CommandReceipt."""
+        receipts: list = []
+        target = Path(self._cwd) / path if not Path(path).is_absolute() else Path(path)
+        if target.exists() and not overwrite:
+            payload = {
+                "path": str(path),
+                "written": False,
+                "error": f"file exists and overwrite=False: {path}",
+            }
+            return make_response("write", payload, receipts, self._dbs(), self._git_head, budget)
+
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(content, encoding="utf-8")
+        except OSError as err:
+            payload = {
+                "path": str(path),
+                "written": False,
+                "error": f"cannot write {path}: {err}",
+            }
+            return make_response("write", payload, receipts, self._dbs(), self._git_head, budget)
+
+        num_lines = len(content.splitlines())
+        num_bytes = len(content.encode("utf-8"))
+        receipt = CommandReceipt(
+            argv=["write", str(path), f"--bytes={num_bytes}", f"--lines={num_lines}"],
+            cwd=self._cwd,
+            returncode=0,
+            stdout=f"wrote {num_bytes} bytes ({num_lines} lines) to {path}",
+            stderr="",
+            started_at=datetime.now(timezone.utc).isoformat(),
+            duration_ms=1,
+            timed_out=False,
+        )
+        receipts.append(receipt)
+
+        payload = {
+            "path": str(path),
+            "written": True,
+            "bytes": num_bytes,
+            "lines": num_lines,
+        }
+        return make_response("write", payload, receipts, self._dbs(), self._git_head, budget)
+
+    def patch(self, path: str, target: str, replacement: str, budget: int = 400) -> Response:
+        """Replace exact target text in an existing file with replacement producing CommandReceipt."""
+        receipts: list = []
+        file_path = Path(self._cwd) / path if not Path(path).is_absolute() else Path(path)
+        if not file_path.is_file():
+            payload = {
+                "path": str(path),
+                "patched": False,
+                "error": f"file not found: {path}",
+            }
+            return make_response("patch", payload, receipts, self._dbs(), self._git_head, budget)
+
+        try:
+            text = file_path.read_text(encoding="utf-8", errors="ignore")
+        except OSError as err:
+            payload = {
+                "path": str(path),
+                "patched": False,
+                "error": f"cannot read {path}: {err}",
+            }
+            return make_response("patch", payload, receipts, self._dbs(), self._git_head, budget)
+
+        if target not in text:
+            payload = {
+                "path": str(path),
+                "patched": False,
+                "error": f"target string not found in {path}",
+            }
+            return make_response("patch", payload, receipts, self._dbs(), self._git_head, budget)
+
+        occurrences = text.count(target)
+        new_text = text.replace(target, replacement, 1)
+        try:
+            file_path.write_text(new_text, encoding="utf-8")
+        except OSError as err:
+            payload = {
+                "path": str(path),
+                "patched": False,
+                "error": f"cannot write patch to {path}: {err}",
+            }
+            return make_response("patch", payload, receipts, self._dbs(), self._git_head, budget)
+
+        receipt = CommandReceipt(
+            argv=["patch", str(path)],
+            cwd=self._cwd,
+            returncode=0,
+            stdout=f"patched 1 occurrence in {path}",
+            stderr="",
+            started_at=datetime.now(timezone.utc).isoformat(),
+            duration_ms=1,
+            timed_out=False,
+        )
+        receipts.append(receipt)
+
+        payload = {
+            "path": str(path),
+            "patched": True,
+            "occurrences_found": occurrences,
+        }
+        return make_response("patch", payload, receipts, self._dbs(), self._git_head, budget)
 
     def exec(self, cmd: str | list[str], timeout: int = 30, budget: int = 400) -> Response:
         """Execute a shell command safely in workspace producing CommandReceipt."""

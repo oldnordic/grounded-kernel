@@ -123,7 +123,7 @@ def run_agent_loop(
         "If the entity, function, or answer does not exist or cannot be verified with the available verbs after searching, output the exact word UNKNOWN.\n"
         "Constraints: only the verbs on `k`, print(), and len/range/str/int/list/dict are available — "
         "open, os, subprocess, socket, eval, exec, getattr and imports are forbidden. "
-        "Use k.read(path) for reading files like configs/docs/code, k.search(pattern) for string/text searches across the repo, and k.investigate(symbol) for symbol definitions/callers. "
+        "Use k.read(path) for reading files, k.write(path, content) for writing/creating files, k.patch(path, target, replacement) for editing files, k.exec(cmd) for running build/test commands (e.g. cargo test, cargo check), k.search(pattern) for text searches, and k.investigate(symbol) for symbol definitions. "
         "Do not repeat a call that already failed; read the feedback and try something different.\n"
     )
     if rule_section:

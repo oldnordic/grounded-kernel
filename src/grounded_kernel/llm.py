@@ -16,7 +16,7 @@ def complete(messages, max_tokens=None, temperature=0.0):
     base_url = os.environ.get("GKH_LLM_BASE_URL")
     api_key = os.environ.get("GKH_LLM_API_KEY")
     model = os.environ.get("GKH_LLM_MODEL")
-    timeout = int(os.environ.get("GKH_LLM_TIMEOUT", "120"))
+    timeout = int(os.environ.get("GKH_LLM_TIMEOUT", "300"))
     if max_tokens is None:
         max_tokens = int(os.environ.get("GKH_LLM_MAX_TOKENS", "2048"))
     

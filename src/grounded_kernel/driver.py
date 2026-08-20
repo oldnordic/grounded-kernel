@@ -39,7 +39,10 @@ def _extract_code_block(text: str) -> str:
     return text[start:end].strip()
 
 
-import re
+def _strip_think(text: str) -> str:
+    cleaned = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL)
+    cleaned = re.sub(r"<thought>.*?</thought>", "", cleaned, flags=re.DOTALL)
+    return cleaned.strip()
 
 
 class ContextPager:
@@ -168,22 +171,21 @@ def run_agent_loop(
 
         messages.append({"role": "assistant", "content": content})
 
-        # DONE is terminal only as the final non-empty line, so a code block
-        # containing the token "DONE" cannot end the loop early.
-        # UNKNOWN is the terminal abstention: the task instruction offers it as
-        # an honest exit, so it must end the loop — otherwise it is exec'd as
-        # code, NameErrors, and the model is pressured to guess instead.
-        last_line = next((ln.strip() for ln in reversed(content.splitlines()) if ln.strip()), "")
-        if last_line == "DONE":
+        # DONE is terminal: check after stripping think blocks so thoughts do not hide DONE
+        cleaned = _strip_think(content)
+        lines = [ln.strip() for ln in cleaned.splitlines() if ln.strip()]
+        last_line = lines[-1] if lines else ""
+        
+        if last_line == "DONE" or "DONE" in lines:
             status = "DONE"
             break
-        if last_line == "UNKNOWN":
+        if last_line == "UNKNOWN" or "UNKNOWN" in lines:
             status = "UNKNOWN"
             break
             
-        code = _extract_code_block(content)
+        code = _extract_code_block(cleaned or content)
         if not code:
-            messages.append({"role": "user", "content": "No executable Python code block found. Please write code enclosed in ```python ... ``` or output UNKNOWN if not found."})
+            messages.append({"role": "user", "content": "No executable Python code block found. Please write code enclosed in ```python ... ``` or output DONE / UNKNOWN if finished."})
             continue
 
         if code in executed_code:

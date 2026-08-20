@@ -11,6 +11,11 @@ from pathlib import Path
 from .kernel import VERBS
 from .llm import complete, guided_complete
 
+os.environ.setdefault("GKH_LLM_BASE_URL", "http://127.0.0.1:8080/v1")
+os.environ.setdefault("GKH_LLM_API_KEY", "none")
+os.environ.setdefault("GKH_LLM_MODEL", "/home/feanor/Projects/models/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf")
+os.environ.setdefault("GKH_LLM_MAX_TOKENS", "2048")
+
 
 def _extract_code_block(text: str) -> str:
     start = text.find("```python")
@@ -118,7 +123,7 @@ def run_agent_loop(
         "If the entity, function, or answer does not exist or cannot be verified with the available verbs after searching, output the exact word UNKNOWN.\n"
         "Constraints: only the verbs on `k`, print(), and len/range/str/int/list/dict are available — "
         "open, os, subprocess, socket, eval, exec, getattr and imports are forbidden. "
-        "Verb arguments are SYMBOL names (e.g. k.investigate(\"complete\")), never file paths. "
+        "Use k.read(path) for reading files like configs/docs/code, k.search(pattern) for string/text searches across the repo, and k.investigate(symbol) for symbol definitions/callers. "
         "Do not repeat a call that already failed; read the feedback and try something different.\n"
     )
     if rule_section:

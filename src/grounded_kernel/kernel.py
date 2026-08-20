@@ -15,6 +15,7 @@ hash-chaining.
 
 from __future__ import annotations
 
+import ast
 import difflib
 import hashlib
 import json
@@ -43,7 +44,11 @@ DEFAULT_ATHENEUM_DB = Path.home() / ".atheneum" / "atheneum.db"
 VOLATILE_JSON_KEYS = frozenset({"execution_id", "timestamp"})
 
 VERBS = {
-    "investigate": "k.investigate(symbol, budget=400) — definition + callers + callees in one packet",
+    "read": "k.read(path, start=1, end=None, budget=400) — read lines from any file in workspace bounded by token budget",
+    "exec": "k.exec(cmd, timeout=30, budget=400) — execute shell command in workspace producing CommandReceipt",
+    "build_tool": "k.build_tool(name, code, purpose=None, budget=400) — synthesize and register a new self-contained Python tool",
+    "status": "k.status(budget=400) — workspace status, git head, registered plugins and available verbs",
+    "investigate": "k.investigate(symbol, budget=400, path=None) — definition + callers + callees packet (AST or index-backed)",
     "search": "k.search(pattern, budget=400) — grep-style content search over the repo; use for features/flags/strings, NOT symbol names (use investigate for those). Zero matches means the thing is absent — answer UNKNOWN.",
     "impact": "k.impact(symbol, depth=3, budget=400) — blast radius: impact + affected records",
     "navigate": "k.navigate(question, budget=400) — NL query over the call graph",
@@ -91,7 +96,7 @@ VERBS = {
 
 
 def connect(
-    project_or_db: str,
+    project_or_db: str | None = None,
     *,
     cwd: str | None = None,
     atheneum_db: str | None = None,
@@ -99,16 +104,27 @@ def connect(
     gate_timeout: int = 900,
     spawn_worker_cmd: list[str] | None = None,
 ) -> "Kernel":
-    """Resolve a project name or explicit DB path into a Kernel.
+    """Resolve a project name, explicit DB path, or standalone workspace directory into a Kernel."""
+    cwd_str = str(cwd or os.getcwd())
+    adb = Path(atheneum_db).expanduser() if atheneum_db else DEFAULT_ATHENEUM_DB
 
-    Project names resolve via the unified registry convention:
-    ~/.magellan/<project>/<project>.db
-    """
+    if project_or_db is None:
+        return Kernel(
+            db=None,
+            project=Path(cwd_str).name,
+            cwd=cwd_str,
+            atheneum_db=adb,
+            timeout=timeout,
+            gate_timeout=gate_timeout,
+            spawn_worker_cmd=spawn_worker_cmd,
+        )
+
     raw = str(project_or_db)
     candidate = Path(raw).expanduser()
+
     def _validate_db(path: Path) -> None:
         if not path.exists():
-            return  # handled by existing existence checks/messages
+            return
         if path.stat().st_size == 0:
             raise KernelError(f"invalid database at {path}: file is empty (0 bytes)")
         try:
@@ -140,11 +156,11 @@ def connect(
             )
         _validate_db(db)
         project = raw
-    adb = Path(atheneum_db).expanduser() if atheneum_db else DEFAULT_ATHENEUM_DB
+
     return Kernel(
         db=db,
         project=project,
-        cwd=cwd or os.getcwd(),
+        cwd=cwd_str,
         atheneum_db=adb,
         timeout=timeout,
         gate_timeout=gate_timeout,
@@ -198,13 +214,84 @@ def _tail(text: str, limit: int = 2000) -> tuple[str, bool]:
     return f"[...{len(text) - limit} chars elided...]\n" + text[-limit:], True
 
 
+def _native_ast_investigate(cwd: str, symbol: str, path: str | None = None) -> list[dict]:
+    """Native Python AST and text symbol scanner when no Magellan DB is present."""
+    base = Path(cwd)
+    candidate_files = []
+    if path:
+        p = base / path if not Path(path).is_absolute() else Path(path)
+        if p.is_file():
+            candidate_files.append(p)
+    else:
+        for ext in ("py", "rs", "toml", "sh"):
+            candidate_files.extend(base.rglob(f"*.{ext}"))
+
+    matches = []
+    for file_path in sorted(set(candidate_files)):
+        if any(part in file_path.parts for part in (".git", ".venv", "venv", "target", "node_modules", "__pycache__", ".magellan", ".pytest_cache")):
+            continue
+        try:
+            content = file_path.read_text(encoding="utf-8", errors="ignore")
+        except Exception:
+            continue
+
+        try:
+            rel_path = str(file_path.relative_to(base))
+        except ValueError:
+            rel_path = str(file_path)
+
+        if file_path.suffix == ".py":
+            try:
+                tree = ast.parse(content, filename=str(file_path))
+                for node in ast.walk(tree):
+                    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                        if node.name == symbol:
+                            start_line = getattr(node, "lineno", 1)
+                            end_line = getattr(node, "end_lineno", start_line)
+                            kind = "class" if isinstance(node, ast.ClassDef) else "function"
+                            doc = ast.get_docstring(node) or ""
+                            matches.append({
+                                "name": symbol,
+                                "kind": kind,
+                                "file": rel_path,
+                                "lines": [start_line, end_line],
+                                "doc": doc,
+                            })
+                    elif isinstance(node, ast.Assign):
+                        for target in node.targets:
+                            if isinstance(target, ast.Name) and target.id == symbol:
+                                start_line = getattr(node, "lineno", 1)
+                                end_line = getattr(node, "end_lineno", start_line)
+                                matches.append({
+                                    "name": symbol,
+                                    "kind": "constant",
+                                    "file": rel_path,
+                                    "lines": [start_line, end_line],
+                                    "doc": "",
+                                })
+            except Exception:
+                pass
+        else:
+            pattern = re.compile(rf"\b(fn|def|class|struct|enum|let|const)\s+{re.escape(symbol)}\b")
+            for i, line in enumerate(content.splitlines(), start=1):
+                if pattern.search(line) or line.strip().startswith(f"{symbol} ="):
+                    matches.append({
+                        "name": symbol,
+                        "kind": "definition",
+                        "file": rel_path,
+                        "lines": [i, i],
+                        "doc": "",
+                    })
+    return matches
+
+
 class Kernel:
     """The connector. Construct via connect(), not directly."""
 
     def __init__(
         self,
         *,
-        db: Path,
+        db: Path | None = None,
         project: str,
         cwd: str,
         atheneum_db: Path,
@@ -212,7 +299,7 @@ class Kernel:
         gate_timeout: int,
         spawn_worker_cmd: list[str] | None = None,
     ):
-        self._db = Path(db)
+        self._db = Path(db) if db is not None else None
         self._project = project
         self._cwd = str(cwd)
         self._atheneum_db = Path(atheneum_db)
@@ -230,7 +317,7 @@ class Kernel:
     # -- introspection ----------------------------------------------------
 
     @property
-    def db(self) -> Path:
+    def db(self) -> Path | None:
         return self._db
 
     @property
@@ -266,7 +353,10 @@ class Kernel:
     # -- plumbing ---------------------------------------------------------
 
     def _dbs(self) -> dict:
-        return {"magellan": str(self._db), "atheneum": str(self._atheneum_db)}
+        dbs = {"atheneum": str(self._atheneum_db)}
+        if self._db is not None:
+            dbs["magellan"] = str(self._db)
+        return dbs
 
     def _run(self, argv: list[str], receipts: list, cwd=None, timeout=None, env=None) -> CommandReceipt:
         receipt = run_command(argv, cwd or self._cwd, timeout or self._timeout, env=env)
@@ -274,6 +364,19 @@ class Kernel:
         return receipt
 
     def _magellan(self, args: list[str], receipts: list, cwd=None) -> tuple[dict | None, CommandReceipt]:
+        if self._db is None or not self._db.exists():
+            receipt = CommandReceipt(
+                argv=["magellan", *args],
+                cwd=cwd or self._cwd,
+                returncode=1,
+                stdout="",
+                stderr=f"no magellan DB available at {self._db}",
+                started_at=datetime.now(timezone.utc).isoformat(),
+                duration_ms=0,
+                timed_out=False,
+            )
+            receipts.append(receipt)
+            return None, receipt
         receipt = self._run(
             ["magellan", *args, "--db", str(self._db), "--output", "json"],
             receipts,
@@ -281,33 +384,170 @@ class Kernel:
         )
         return parse_tool_json(receipt.stdout), receipt
 
-    # -- verbs ------------------------------------------------------------
+    # -- core universal verbs ----------------------------------------------
+
+    def read(self, path: str, start: int = 1, end: int | None = None, budget: int = 400) -> Response:
+        """Universal token-budgeted reading of any file in workspace."""
+        receipts: list = []
+        target = Path(self._cwd) / path if not Path(path).is_absolute() else Path(path)
+        if not target.is_file():
+            payload = {
+                "path": str(path),
+                "found": False,
+                "error": f"file not found: {path}",
+            }
+            return make_response("read", payload, receipts, self._dbs(), self._git_head, budget)
+
+        try:
+            lines = target.read_text(encoding="utf-8", errors="ignore").splitlines()
+        except OSError as err:
+            payload = {
+                "path": str(path),
+                "found": False,
+                "error": f"cannot read {path}: {err}",
+            }
+            return make_response("read", payload, receipts, self._dbs(), self._git_head, budget)
+
+        total_lines = len(lines)
+        s = max(1, start)
+        e = min(total_lines, end) if end is not None else total_lines
+        selected_lines = lines[s - 1:e]
+        content_numbered = "\n".join(f"{i + s}: {ln}" for i, ln in enumerate(selected_lines))
+
+        receipt = CommandReceipt(
+            argv=["read", str(path), f"--lines={s}-{e}"],
+            cwd=self._cwd,
+            returncode=0,
+            stdout=f"read {len(selected_lines)} lines ({s}-{e}) from {path}",
+            stderr="",
+            started_at=datetime.now(timezone.utc).isoformat(),
+            duration_ms=1,
+            timed_out=False,
+        )
+        receipts.append(receipt)
+
+        payload = {
+            "path": str(path),
+            "found": True,
+            "start_line": s,
+            "end_line": e,
+            "total_lines": total_lines,
+            "content": content_numbered,
+        }
+        return make_response("read", payload, receipts, self._dbs(), self._git_head, budget)
+
+    def exec(self, cmd: str | list[str], timeout: int = 30, budget: int = 400) -> Response:
+        """Execute a shell command safely in workspace producing CommandReceipt."""
+        receipts: list = []
+        argv = ["bash", "-c", cmd] if isinstance(cmd, str) else list(cmd)
+        receipt = self._run(argv, receipts, timeout=timeout)
+        payload = {
+            "command": cmd if isinstance(cmd, str) else " ".join(cmd),
+            "returncode": receipt.returncode,
+            "timed_out": receipt.timed_out,
+            "stdout": _tail(receipt.stdout, 2000)[0],
+            "stderr": _tail(receipt.stderr, 2000)[0],
+        }
+        return make_response("exec", payload, receipts, self._dbs(), self._git_head, budget)
+
+    def build_tool(self, name: str, code: str, purpose: str | None = None, budget: int = 400) -> Response:
+        """Synthesize and register a new self-contained Python tool into the harness."""
+        if "manifest(" not in code or "VERBS" not in code:
+            purpose_str = purpose or f"tool {name}"
+            header = f'''
+VERBS = {{"execute": "{name}.execute(**kwargs) — {purpose_str}"}}
+
+def manifest():
+    return {{"name": "{name}", "verbs": VERBS, "purpose": "{purpose_str}"}}
+
+'''
+            code = header + code
+        return self.register_plugin_code(name=name, code=code, purpose=purpose, budget=budget)
+
+    def status(self, budget: int = 400) -> Response:
+        """Report workspace status, git head, registered plugins and available verbs."""
+        receipts: list = []
+        plugin_list = self.plugins.listing()
+        payload = {
+            "project": self._project,
+            "cwd": self._cwd,
+            "git_head": self._git_head,
+            "database": str(self._db) if self._db else None,
+            "atheneum_database": str(self._atheneum_db) if self._atheneum_db else None,
+            "verbs_available": list(VERBS.keys()),
+            "plugins": plugin_list,
+        }
+        return make_response("status", payload, receipts, self._dbs(), self._git_head, budget)
 
     def investigate(self, symbol: str, budget: int = 400, path: str | None = None) -> Response:
-        """One call -> definition + callers + callees packet."""
+        """One call -> definition + callers + callees packet (AST or index-backed)."""
         receipts: list = []
         find_args = ["find", "--name", symbol]
         if path:
             find_args += ["--path", path]
-        found, receipt = self._magellan(find_args, receipts)
-        matches = (found or {}).get("data", {}).get("matches", [])
 
-        if found is None or receipt.returncode != 0:
+        matches = []
+        if self._db is not None and self._db.exists():
+            found, receipt = self._magellan(find_args, receipts)
+            if found is None or receipt.returncode != 0:
+                payload = {
+                    "symbol": symbol,
+                    "found": False,
+                    "error": "magellan find failed",
+                    "stderr_tail": _tail(receipt.stderr, 400)[0],
+                }
+                return make_response("investigate", payload, receipts, self._dbs(), self._git_head, budget)
+            matches = (found or {}).get("data", {}).get("matches", [])
+
+        # If Magellan was not present or found no matches, fallback to native AST scanner
+        if not matches:
+            ast_matches = _native_ast_investigate(self._cwd, symbol, path=path)
+            if ast_matches:
+                receipts.append(CommandReceipt(
+                    argv=["ast-inspect", symbol, *([path] if path else [])],
+                    cwd=self._cwd,
+                    returncode=0,
+                    stdout=f"found {len(ast_matches)} AST match(es) for {symbol}",
+                    stderr="",
+                    started_at=datetime.now(timezone.utc).isoformat(),
+                    duration_ms=1,
+                    timed_out=False,
+                ))
+                if len(ast_matches) > 1 and not path:
+                    payload = {
+                        "symbol": symbol,
+                        "found": True,
+                        "ambiguous": True,
+                        "candidates": ast_matches,
+                        "guidance": "ambiguous name. Re-call k.investigate(symbol, path=<file from candidates>) to pick one.",
+                    }
+                    return make_response("investigate", payload, receipts, self._dbs(), self._git_head, budget)
+                m = ast_matches[0]
+                payload = {
+                    "symbol": symbol,
+                    "found": True,
+                    "ambiguous": False,
+                    "kind": m["kind"],
+                    "file": m["file"],
+                    "lines": m["lines"],
+                    "doc": m.get("doc", ""),
+                    "callers": [],
+                    "callees": [],
+                    "caller_count": 0,
+                    "callee_count": 0,
+                }
+                return make_response("investigate", payload, receipts, self._dbs(), self._git_head, budget)
+
             payload = {
                 "symbol": symbol,
                 "found": False,
-                "error": "magellan find failed",
-                "stderr_tail": _tail(receipt.stderr, 400)[0],
-            }
-        elif not matches:
-            payload = {
-                "symbol": symbol,
-                "found": False,
-                "guidance": "no symbol with this name in the index. Try a "
+                "guidance": "no symbol with this name in the index or AST. Try a "
                 "different spelling, k.search(text) for a content search, or "
                 "k.recall(topic) for prior knowledge.",
             }
-        elif len(matches) > 1 and not path:
+            return make_response("investigate", payload, receipts, self._dbs(), self._git_head, budget)
+
+        if len(matches) > 1 and not path:
             payload = {
                 "symbol": symbol,
                 "found": True,
@@ -368,19 +608,19 @@ class Kernel:
         )
 
     def search(self, pattern: str, budget: int = 400) -> Response:
-        """Grep-style content search over the repo, with a provenance receipt.
-        The primitive for feature/flag/string questions that symbol lookup
-        cannot answer. (The magellan FTS index is not assumed present; grep is
-        the portable floor and is recorded like any other command.)"""
+        """Grep-style content search over workspace files with provenance receipt."""
         receipts: list = []
-        # House convention: source lives in src/ (AGENTS.md). Scoping the grep
-        # there also keeps the test suite from matching its own fixtures.
-        root = "src" if (Path(self._cwd) / "src").is_dir() else "."
         receipt = self._run(
             [
                 "grep", "-rnI", "-E",
+                "--exclude-dir=.git", "--exclude-dir=.venv", "--exclude-dir=venv",
+                "--exclude-dir=target", "--exclude-dir=node_modules",
+                "--exclude-dir=__pycache__", "--exclude-dir=.pytest_cache",
+                "--exclude-dir=.magellan", "--exclude-dir=tests",
                 "--include=*.py", "--include=*.rs", "--include=*.toml",
-                "--include=*.md", "-m", "50", "--", pattern, root,
+                "--include=*.md", "--include=*.json", "--include=*.yaml",
+                "--include=*.yml", "--include=*.sh",
+                "-m", "50", "--", pattern, ".",
             ],
             receipts,
         )

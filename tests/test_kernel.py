@@ -2493,8 +2493,92 @@ class TestContextGraphVerbs(unittest.TestCase):
             self.assertEqual(r_recall["node_count"], 1)
 
 
+class TestStandaloneKernelAndUniversalVerbs(unittest.TestCase):
+    """Test standalone DB-less workspace connections and universal verbs."""
+
+    def test_connect_standalone_without_args(self):
+        k = connect()
+        self.assertIsNone(k.db)
+        self.assertEqual(k.project, Path(os.getcwd()).name)
+        self.assertIn("read", k.verbs)
+        self.assertIn("exec", k.verbs)
+        self.assertIn("build_tool", k.verbs)
+        self.assertIn("status", k.verbs)
+
+    def test_read_existing_file(self):
+        k = connect()
+        r = k.read("pyproject.toml", start=1, end=5)
+        self.assertEqual(r.verb, "read")
+        self.assertTrue(r.payload["found"])
+        self.assertEqual(r.payload["start_line"], 1)
+        self.assertEqual(r.payload["end_line"], 5)
+        self.assertIn("1:", r.payload["content"])
+        self.assertEqual(len(r.provenance.commands), 1)
+        self.assertEqual(r.provenance.commands[0].argv[0], "read")
+
+    def test_read_nonexistent_file(self):
+        k = connect()
+        r = k.read("non_existent_file_xyz_123.txt")
+        self.assertEqual(r.verb, "read")
+        self.assertFalse(r.payload["found"])
+        self.assertIn("not found", r.payload["error"])
+
+    def test_exec_command_success(self):
+        k = connect()
+        r = k.exec("echo 'hello from gkh'")
+        self.assertEqual(r.verb, "exec")
+        self.assertEqual(r.payload["returncode"], 0)
+        self.assertIn("hello from gkh", r.payload["stdout"])
+        self.assertEqual(len(r.provenance.commands), 1)
+
+    def test_build_tool_synthesizes_plugin(self):
+        k = connect()
+        tool_code = '''
+def execute(ctx, x: int, y: int, budget: int = 400):
+    val = x + y
+    return ctx.respond({"result": val}, [], budget)
+'''
+        r = k.build_tool("summer_tool", tool_code, purpose="sums two numbers")
+        self.assertEqual(r.verb, "register_plugin_code")
+        self.assertEqual(r.payload["status"], "registered")
+        self.assertIn("summer_tool", k.plugins.listing())
+
+        plugin_res = k.plugin("summer_tool").execute(x=10, y=32)
+        self.assertEqual(plugin_res.payload["result"], 42)
+
+    def test_status_reports_workspace_state(self):
+        k = connect()
+        r = k.status()
+        self.assertEqual(r.verb, "status")
+        self.assertIn("project", r.payload)
+        self.assertIn("verbs_available", r.payload)
+        self.assertIn("plugins", r.payload)
+        self.assertIn("read", r.payload["verbs_available"])
+
+    def test_ast_investigate_fallback_without_db(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            src_dir = Path(tmpdir) / "src"
+            src_dir.mkdir(parents=True)
+            py_file = src_dir / "math_ops.py"
+            py_file.write_text("def compute_hypotenuse(a, b):\n    '''Compute hypotenuse.'''\n    return (a**2 + b**2)**0.5\n", encoding="utf-8")
+
+            k = connect(cwd=tmpdir)
+            self.assertIsNone(k.db)
+
+            r = k.investigate("compute_hypotenuse")
+            self.assertEqual(r.verb, "investigate")
+            self.assertTrue(r.payload["found"])
+            self.assertEqual(r.payload["kind"], "function")
+            self.assertEqual(r.payload["file"], "src/math_ops.py")
+            self.assertEqual(r.payload["lines"], [1, 3])
+            self.assertIn("Compute hypotenuse", r.payload["doc"])
+            self.assertEqual(len(r.provenance.commands), 1)
+            self.assertEqual(r.provenance.commands[0].argv[0], "ast-inspect")
+
+
 if __name__ == "__main__":
     unittest.main()
+
 
 
 

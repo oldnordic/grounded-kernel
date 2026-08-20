@@ -50,6 +50,22 @@ _PLUGIN_REGISTRY = {
         "module": "grounded_kernel.plugins.context_manage",
         "purpose": "model-callable context management: inspect and manage context segment policy & state",
     },
+    "magellan": {
+        "module": "grounded_kernel.plugins.magellan",
+        "purpose": "magellan code index: compiler-grade symbol graph, ICFG callers/callees, blast radius",
+    },
+    "mirage": {
+        "module": "grounded_kernel.plugins.mirage",
+        "purpose": "mirage control flow graph: paths, dominance, loops, hotspots, blast zones",
+    },
+    "llmgrep": {
+        "module": "grounded_kernel.plugins.llmgrep",
+        "purpose": "llmgrep structural & semantic search: symbol references, facts, concepts",
+    },
+    "splice": {
+        "module": "grounded_kernel.plugins.splice",
+        "purpose": "splice span-safe refactoring: graph-backed patching, rename, code suggestions",
+    },
 }
 
 

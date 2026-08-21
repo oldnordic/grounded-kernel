@@ -192,8 +192,11 @@ def extract_relevant_context(workspace_dir: Path, problem_statement: str, budget
     return ""
 
 
+from grounded_kernel.evolution.supervisor import SupervisorMetaAgent
+
+
 def run_single_gkh_task(instance: dict, max_turns: int = 14) -> dict:
-    """Runs a single task under GKH with mandatory test verification."""
+    """Runs a single task under GKH Evolutionary Supervisor with mandatory test verification."""
     workspace_dir = setup_workspace(instance)
     run_dir = EVAL_RUNS_DIR / instance["instance_id"]
     run_dir.mkdir(parents=True, exist_ok=True)
@@ -201,30 +204,28 @@ def run_single_gkh_task(instance: dict, max_turns: int = 14) -> dict:
     test_cmd, py_ver = determine_test_command(instance)
     grounded_context = extract_relevant_context(workspace_dir, instance["problem_statement"])
 
-    prompt = (
+    full_problem = (
         f"You are tasked with fixing a bug in {instance['repo']} at commit {instance['base_commit'][:8]}.\n\n"
         f"### Problem Statement:\n{instance['problem_statement']}\n\n"
         f"{grounded_context}"
-        f"### Instructions:\n"
-        f"1. Use `k.search()` and `k.read()` to investigate the codebase and identify the root cause.\n"
-        f"2. Apply targeted edits using `k.patch(path, target=..., replacement=...)`.\n"
-        f"3. Run reproduction tests and verification using `k.exec('{test_cmd}')`.\n"
-        f"   - For inline python execution: `k.exec('uv run --python {py_ver} python -c \"...\"')`\n"
-        f"4. Verify both standard and edge cases.\n"
-        f"5. Once verified, output DONE."
+        f"### Test Command:\n`{test_cmd}` (Inline python: `uv run --python {py_ver} python -c \"...\"`)"
     )
 
     kernel = connect("magellan", cwd=str(workspace_dir))
-    start_time = time.time()
+    
+    def _run_verify() -> tuple[bool, int, int, str]:
+        ev = evaluate_patch_against_swebench(workspace_dir, instance, test_cmd)
+        return ev["resolved"], ev["f2p_passed"], ev["f2p_total"], ev.get("stdout", "")
 
-    loop_result = run_agent_loop(
-        kernel,
-        prompt,
-        max_turns=max_turns,
-        verify_cmd=test_cmd if "sympy" in instance["repo"] else None,
-        guided=True,
+    supervisor = SupervisorMetaAgent()
+    evo_result = supervisor.evolve_solution(
+        k=kernel,
+        task_id=instance["instance_id"],
+        problem_statement=full_problem,
+        max_generations=3,
+        turns_per_generation=4,
+        verify_fn=_run_verify,
     )
-    duration = time.time() - start_time
 
     # Capture final git diff
     diff_proc = subprocess.run(["git", "diff"], cwd=str(workspace_dir), capture_output=True, text=True)
@@ -241,12 +242,14 @@ def run_single_gkh_task(instance: dict, max_turns: int = 14) -> dict:
             "instance_id": instance["instance_id"],
             "repo": instance["repo"],
             "base_commit": instance["base_commit"],
-            "duration": duration,
-            "status": loop_result.get("status", "UNKNOWN"),
+            "duration": evo_result["duration"],
+            "status": "resolved" if eval_result["resolved"] else "failed",
             "resolved": eval_result["resolved"],
             "f2p": f"{eval_result['f2p_passed']}/{eval_result['f2p_total']}",
             "p2p": f"{eval_result['p2p_passed']}/{eval_result['p2p_total']}",
-            "usage": loop_result.get("usage", {}),
+            "usage": {"total_tokens": evo_result["tokens"]},
+            "generations_run": evo_result["generations_run"],
+            "best_fitness": evo_result["best_fitness"],
             "patch_lines": len(generated_patch.splitlines()),
         }, f, indent=2)
 
@@ -254,10 +257,10 @@ def run_single_gkh_task(instance: dict, max_turns: int = 14) -> dict:
         "instance_id": instance["instance_id"],
         "repo": instance["repo"],
         "resolved": eval_result["resolved"],
-        "status": loop_result.get("status", "UNKNOWN"),
-        "turns": len(loop_result.get("receipts", [])),
-        "duration": duration,
-        "tokens": loop_result.get("usage", {}).get("total_tokens", 0),
+        "status": "resolved" if eval_result["resolved"] else "failed",
+        "turns": evo_result["generations_run"] * 4,
+        "duration": evo_result["duration"],
+        "tokens": evo_result["tokens"],
         "patch_lines": len(generated_patch.splitlines()),
     }
 

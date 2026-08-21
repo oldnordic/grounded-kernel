@@ -125,7 +125,8 @@ def guided_complete(
         if finding is not None:
             rule_id = finding["rule_id"]
             matched_text = finding["matched_text"]
-            intervention_msg = f"[HARNESS RULE {rule_id}]: {matched_text} — correct course and continue."
+            guidance = finding.get("guidance", f"{matched_text} — correct course and proceed with code edits or verification.")
+            intervention_msg = f"[HARNESS RULE {rule_id}]: {guidance}"
 
             intervention_entry = {
                 "rule_id": rule_id,

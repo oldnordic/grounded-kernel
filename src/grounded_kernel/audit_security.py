@@ -70,13 +70,12 @@ SECRET_PATTERNS = (
 # .env-style files: any non-empty KEY=value assignment is a hit.
 DOTENV_ASSIGNMENT_RE = re.compile(r"^\s*(?:export\s+)?[A-Za-z_][A-Za-z0-9_]*\s*=\s*(\S.*)$")
 
-# Check 2: dangerous calls. Python substring rules; a hit needs the literal
-# on the line (multi-line call sites are out of scope for a mechanical floor).
-PY_DANGEROUS_SUBSTRINGS = (
-    ("eval()", "eval("),
-    ("exec()", "exec("),
-    ("os.system()", "os.system("),
-    ("pickle.load", "pickle.load"),
+# Check 2: dangerous calls. Python regex rules; avoids flagging method calls like k.exec(
+PY_DANGEROUS_PATTERNS = (
+    ("eval()", re.compile(r"(?<!\.)\beval\s*\(")),
+    ("exec()", re.compile(r"(?<!\.)\bexec\s*\(")),
+    ("os.system()", re.compile(r"\bos\.system\s*\(")),
+    ("pickle.load", re.compile(r"\bpickle\.load\b")),
 )
 PY_SUBPROCESS_RE = re.compile(r"\bsubprocess\b.*\bshell\s*=\s*True|\bshell\s*=\s*True.*\bsubprocess\b")
 PY_YAML_LOAD_RE = re.compile(r"\byaml\.load\(")
@@ -197,8 +196,8 @@ def _scan_dangerous(path: Path, root: Path, language: str) -> list[dict]:
     for lineno, line in enumerate(text.splitlines(), start=1):
         snippet = _redact(line.strip()[:160])
         if language == "python":
-            for name, literal in PY_DANGEROUS_SUBSTRINGS:
-                if literal in line:
+            for name, pattern in PY_DANGEROUS_PATTERNS:
+                if pattern.search(line):
                     hits.append(
                         {"file": rel, "line": lineno, "pattern": name, "text": snippet}
                     )

@@ -50,6 +50,7 @@ VERBS = {
     "exec": "k.exec(cmd, timeout=30, budget=400) — execute shell command in workspace producing CommandReceipt",
     "build_tool": "k.build_tool(name, code, purpose=None, budget=400) — synthesize and register a new self-contained Python tool",
     "status": "k.status(budget=400) — workspace status, git head, registered plugins and available verbs",
+    "context": "k.context(symbol, budget=1500, path=None, depth=2) — priority-ranked context pack (target definition + callees + callers + tests, backed by grounded-graph)",
     "investigate": "k.investigate(symbol, budget=400, path=None) — definition + callers + callees packet (AST or index-backed)",
     "search": "k.search(pattern, budget=400) — grep-style content search over the repo; use for features/flags/strings, NOT symbol names (use investigate for those). Zero matches means the thing is absent — answer UNKNOWN.",
     "impact": "k.impact(symbol, depth=3, budget=400) — blast radius: impact + affected records",
@@ -252,24 +253,32 @@ def _native_ast_investigate(cwd: str, symbol: str, path: str | None = None) -> l
                             end_line = getattr(node, "end_lineno", start_line)
                             kind = "class" if isinstance(node, ast.ClassDef) else "function"
                             doc = ast.get_docstring(node) or ""
+                            file_lines = content.splitlines()
+                            source_snippet = "\n".join(file_lines[start_line - 1:end_line])
+                            if len(source_snippet) > 2500:
+                                source_snippet = source_snippet[:2500] + "\n[...truncated...]"
                             matches.append({
                                 "name": symbol,
                                 "kind": kind,
                                 "file": rel_path,
                                 "lines": [start_line, end_line],
                                 "doc": doc,
+                                "source": source_snippet,
                             })
                     elif isinstance(node, ast.Assign):
                         for target in node.targets:
                             if isinstance(target, ast.Name) and target.id == symbol:
                                 start_line = getattr(node, "lineno", 1)
                                 end_line = getattr(node, "end_lineno", start_line)
+                                file_lines = content.splitlines()
+                                source_snippet = "\n".join(file_lines[start_line - 1:end_line])
                                 matches.append({
                                     "name": symbol,
                                     "kind": "constant",
                                     "file": rel_path,
                                     "lines": [start_line, end_line],
                                     "doc": "",
+                                    "source": source_snippet,
                                 })
             except Exception:
                 pass
@@ -315,6 +324,9 @@ class Kernel:
         )
         self.context_graph = ContextGraph(session_id=self._session_id)
         self.plugins = PluginManager(self)
+        self._read_counts: dict[str, int] = {}
+        self._search_counts: dict[str, int] = {}
+        self._read_cache: dict[str, dict] = {}
 
     # -- introspection ----------------------------------------------------
 
@@ -388,10 +400,12 @@ class Kernel:
 
     # -- core universal verbs ----------------------------------------------
 
-    def read(self, path: str, start: int = 1, end: int | None = None, budget: int = 400) -> Response:
+    def read(self, path: str, start: int = 1, end: int | None = None, budget: int = 1200) -> Response:
         """Universal token-budgeted reading of any file in workspace."""
         receipts: list = []
         target = Path(self._cwd) / path if not Path(path).is_absolute() else Path(path)
+        norm_key = str(path)
+
         if not target.is_file():
             payload = {
                 "path": str(path),
@@ -413,7 +427,34 @@ class Kernel:
         total_lines = len(lines)
         s = max(1, start)
         e = min(total_lines, end) if end is not None else total_lines
+
+        # Quantize span into 50-line buckets to allow reading different functions in large files
+        bucket_start = (s // 50) * 50
+        bucket_end = ((e + 49) // 50) * 50
+        span_bucket = f"{norm_key}:{bucket_start}-{bucket_end}"
+        self._read_counts[span_bucket] = self._read_counts.get(span_bucket, 0) + 1
+
         selected_lines = lines[s - 1:e]
+        raw_text = "\n".join(selected_lines)
+        self._read_cache[span_bucket] = {
+            "start": s,
+            "end": e,
+            "raw": raw_text,
+        }
+
+        if self._read_counts[span_bucket] >= 3:
+            raw_snippet = raw_text
+            if len(raw_snippet) > 2000:
+                raw_snippet = raw_snippet[:2000] + "\n[...remaining lines cached...]"
+            payload = {
+                "warning": "HARNESS_READ_SATURATION_LIMIT",
+                "path": norm_key,
+                "cached_snippet_lines": f"{s}-{e}",
+                "cached_raw_source": raw_snippet,
+                "guidance": f"You have inspected {norm_key} lines {s}-{e} {self._read_counts[span_bucket]} times. Above is the exact cached source snippet you previously read. Construct and apply your fix directly with k.patch('{norm_key}', target=..., replacement=...) using this exact snippet.",
+            }
+            return make_response("read", payload, receipts, self._dbs(), self._git_head, budget)
+
         content_numbered = "\n".join(f"{i + s}: {ln}" for i, ln in enumerate(selected_lines))
 
         receipt = CommandReceipt(
@@ -506,10 +547,19 @@ class Kernel:
             return make_response("patch", payload, receipts, self._dbs(), self._git_head, budget)
 
         if target not in text:
+            target_stripped_lines = [line.strip() for line in target.splitlines() if line.strip()]
+            found_span = None
+            if target_stripped_lines:
+                first_line = target_stripped_lines[0]
+                for idx, line in enumerate(text.splitlines()):
+                    if first_line in line:
+                        found_span = f"line {idx + 1}: {line.strip()}"
+                        break
+            hint = f" Did you mean near {found_span}?" if found_span else ""
             payload = {
                 "path": str(path),
                 "patched": False,
-                "error": f"target string not found in {path}",
+                "error": f"target string not found in {path}.{hint}",
             }
             return make_response("patch", payload, receipts, self._dbs(), self._git_head, budget)
 
@@ -517,6 +567,8 @@ class Kernel:
         new_text = text.replace(target, replacement, 1)
         try:
             file_path.write_text(new_text, encoding="utf-8")
+            # Reset read count on successful patch so user can inspect modified code if desired
+            self._read_counts[str(path)] = 0
         except OSError as err:
             payload = {
                 "path": str(path),
@@ -639,6 +691,7 @@ def manifest():
                     "file": m["file"],
                     "lines": m["lines"],
                     "doc": m.get("doc", ""),
+                    "source": m.get("source", ""),
                     "callers": [],
                     "callees": [],
                     "caller_count": 0,
@@ -715,23 +768,39 @@ def manifest():
             "investigate", payload, receipts, self._dbs(), self._git_head, budget
         )
 
-    def search(self, pattern: str, budget: int = 400) -> Response:
+    def search(self, pattern: str, path: str = ".", include_tests: bool = False, context_lines: int = 0, budget: int = 1000) -> Response:
         """Grep-style content search over workspace files with provenance receipt."""
         receipts: list = []
-        receipt = self._run(
-            [
-                "grep", "-rnI", "-E",
-                "--exclude-dir=.git", "--exclude-dir=.venv", "--exclude-dir=venv",
-                "--exclude-dir=target", "--exclude-dir=node_modules",
-                "--exclude-dir=__pycache__", "--exclude-dir=.pytest_cache",
-                "--exclude-dir=.magellan", "--exclude-dir=tests",
-                "--include=*.py", "--include=*.rs", "--include=*.toml",
-                "--include=*.md", "--include=*.json", "--include=*.yaml",
-                "--include=*.yml", "--include=*.sh",
-                "-m", "50", "--", pattern, ".",
-            ],
-            receipts,
-        )
+        search_key = f"{pattern}::{path}"
+        self._search_counts[search_key] = self._search_counts.get(search_key, 0) + 1
+        if self._search_counts[search_key] >= 3:
+            payload = {
+                "warning": "HARNESS_SEARCH_SATURATION_LIMIT",
+                "pattern": pattern,
+                "path": path,
+                "inspections": self._search_counts[search_key],
+                "guidance": f"You have searched pattern {pattern!r} {self._search_counts[search_key]} times and have located the target symbols. Further searches of this pattern are blocked. Proceed directly to applying your fix with k.patch(path, target=..., replacement=...) or verifying with k.exec().",
+            }
+            return make_response("search", payload, receipts, self._dbs(), self._git_head, budget)
+
+        search_target = path or "."
+        cmd = [
+            "grep", "-rnI", "-E",
+            "--exclude-dir=.git", "--exclude-dir=.venv", "--exclude-dir=venv",
+            "--exclude-dir=target", "--exclude-dir=node_modules",
+            "--exclude-dir=__pycache__", "--exclude-dir=.pytest_cache",
+            "--exclude-dir=.magellan",
+            "--include=*.py", "--include=*.rs", "--include=*.toml",
+            "--include=*.md", "--include=*.json", "--include=*.yaml",
+            "--include=*.yml", "--include=*.sh",
+        ]
+        if search_target == "." and not include_tests:
+            cmd.append("--exclude-dir=tests")
+        if context_lines > 0:
+            cmd.extend(["-C", str(context_lines)])
+        cmd.extend(["-m", "50", "--", pattern, search_target])
+
+        receipt = self._run(cmd, receipts)
         lines = [ln for ln in receipt.stdout.splitlines() if ln.strip()][:50]
         payload = {
             "pattern": pattern,
@@ -747,6 +816,52 @@ def manifest():
         return make_response(
             "search", payload, receipts, self._dbs(), self._git_head, budget
         )
+
+    def context(self, symbol: str, budget: int = 1500, path: str | None = None, depth: int = 2) -> Response:
+        """Priority-ranked context pack builder (backed by grounded-graph / AST).
+        Extracts target definition, direct callees, direct callers, and tests up to token budget."""
+        receipts: list = []
+        try:
+            import grounded_graph.loader
+            import grounded_graph.context
+            import grounded_index.indexer
+
+            gi_db = Path(self._cwd) / ".grounded_index.db"
+            if not gi_db.exists():
+                indexer = grounded_index.indexer.Indexer(self._cwd, gi_db)
+                indexer.index()
+
+            graph = grounded_graph.loader.load_from_index(gi_db)
+            candidates = [n for n in graph.nodes.values() if n.name == symbol and (not path or path in n.path)]
+            if candidates:
+                target_node = candidates[0]
+                packed = grounded_graph.context.pack_context(graph, target_node.id, budget=budget)
+                payload = {
+                    "symbol": symbol,
+                    "found": True,
+                    "target_file": target_node.path,
+                    "line_start": target_node.line_start,
+                    "line_end": target_node.line_end,
+                    "packed_context": packed,
+                }
+                receipts.append(CommandReceipt(
+                    argv=["grounded-graph-pack", symbol],
+                    cwd=self._cwd,
+                    returncode=0,
+                    stdout=f"packed {len(packed)} chars of grounded graph context",
+                    stderr="",
+                    started_at=datetime.now(timezone.utc).isoformat(),
+                    duration_ms=5,
+                    timed_out=False,
+                ))
+                return make_response("context", payload, receipts, self._dbs(), self._git_head, budget)
+        except Exception:
+            pass
+
+        # Fallback to investigate AST
+        inv_resp = self.investigate(symbol, budget=budget, path=path)
+        payload = inv_resp.payload
+        return make_response("context", payload, inv_resp.provenance.commands, self._dbs(), self._git_head, budget)
 
     def impact(self, symbol: str, depth: int = 3, budget: int = 400) -> Response:
         """Blast radius: who breaks if this symbol changes (impact) and what

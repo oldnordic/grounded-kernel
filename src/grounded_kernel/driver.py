@@ -5,6 +5,7 @@ import contextlib
 import io
 import json
 import os
+import re
 import tempfile
 from pathlib import Path
 
@@ -18,25 +19,80 @@ os.environ.setdefault("GKH_LLM_MAX_TOKENS", "2048")
 
 
 def _extract_code_block(text: str) -> str:
+    # If a harness rule intervention occurred in this turn, prioritize the code block following the intervention
+    if "[HARNESS RULE" in text:
+        rule_pos = text.rfind("[HARNESS RULE")
+        after_rule = text[rule_pos:]
+        cand = _extract_code_block_raw(after_rule)
+        if cand:
+            return cand
+    return _extract_code_block_raw(text)
+
+
+def _extract_code_block_raw(text: str) -> str:
+    # 1. Try finding ```python ... ```
     start = text.find("```python")
-    if start == -1:
-        start = text.find("```")
-        if start == -1:
-            stripped = text.strip()
-            if not stripped:
-                return ""
-            try:
-                ast.parse(stripped)
-                return stripped
-            except Exception:
-                return ""
-        start += 3
-    else:
+    if start != -1:
         start += 9
-    end = text.find("```", start)
-    if end == -1:
-        return text[start:].strip()
-    return text[start:end].strip()
+        end = text.rfind("```")
+        if end > start:
+            candidate = text[start:end].strip()
+            try:
+                ast.parse(candidate)
+                return candidate
+            except Exception:
+                pass
+        pos = start
+        while True:
+            end = text.find("```", pos)
+            if end == -1:
+                candidate = text[start:].strip()
+                try:
+                    ast.parse(candidate)
+                    return candidate
+                except Exception:
+                    break
+            candidate = text[start:end].strip()
+            try:
+                ast.parse(candidate)
+                return candidate
+            except Exception:
+                pos = end + 3
+                continue
+
+    # 2. Try generic ``` ... ```
+    start = text.find("```")
+    if start != -1:
+        start += 3
+        end = text.rfind("```")
+        if end > start:
+            candidate = text[start:end].strip()
+            try:
+                ast.parse(candidate)
+                return candidate
+            except Exception:
+                pass
+
+    # 3. Fallback to bare text if valid AST
+    stripped = text.strip()
+    if stripped:
+        try:
+            ast.parse(stripped)
+            return stripped
+        except Exception:
+            pass
+
+    # 4. Fallback: If model wrote a non-python code block targeting a file (e.g. ```rust ... ```)
+    m = re.search(r"```(?:rust|toml|json|yaml|c|cpp|rs)\s*\n(.*?)(?:\n```|$)", text, re.DOTALL)
+    if m:
+        file_m = re.search(r"[`'\"]([a-zA-Z0-9_\-./]+\.(?:rs|toml|json|yaml|c|cpp|py|txt))[`'\"]", text[:m.start()])
+        if file_m:
+            target_file = file_m.group(1)
+            content_code = m.group(1).strip()
+            if content_code:
+                return f"k.write({target_file!r}, {content_code!r})\nk.exec('cargo check')"
+
+    return ""
 
 
 def _strip_think(text: str) -> str:
@@ -53,31 +109,128 @@ class ContextPager:
         self.max_prompt_tokens = max_prompt_tokens
 
     def page_messages(self, messages: list[dict], current_turn: int) -> list[dict]:
-        """Microcompacts older thoughts and elides bloated tool observations."""
-        paged: list[dict] = []
-        for idx, msg in enumerate(messages):
-            role = msg["role"]
+        """Microcompacts older thoughts and compiles older turns into compact structural cards."""
+        if len(messages) <= 4:
+            # First 1-2 turns: keep full fidelity while stripping old thoughts
+            paged: list[dict] = []
+            for idx, msg in enumerate(messages):
+                content = msg["content"]
+                if msg["role"] == "assistant" and idx < len(messages) - 2:
+                    content = self._strip_thinking_blocks(content)
+                if msg["role"] == "user" and idx > 1:
+                    content = self._truncate_heavy_observation(content)
+                paged.append({"role": msg["role"], "content": content})
+            return paged
+
+        # For turns > 2:
+        paged = []
+        # Keep system prompt (0) and initial task statement (1)
+        paged.append(messages[0])
+        paged.append(messages[1])
+
+        # Intermediate turns (idx 2 to len(messages)-3): compact into structured history card
+        intermediate_turns = messages[2:-2]
+        summary_blocks = []
+        for m in intermediate_turns:
+            r = m["role"]
+            c = m["content"]
+            if r == "assistant":
+                c_clean = self._strip_thinking_blocks(c)
+                code_m = re.findall(r"```python\s*([\s\S]*?)\s*```", c_clean)
+                if code_m:
+                    summary_blocks.append(f"[Executed Code]:\n{code_m[0].strip()}")
+                else:
+                    summary_blocks.append(f"[Plan]: {c_clean[:180]}")
+            elif r == "user":
+                try:
+                    data = json.loads(c)
+                    if isinstance(data, dict):
+                        cmd = data.get("command") or data.get("path") or data.get("pattern") or "verb"
+                        ret = data.get("returncode", 0)
+                        matches = data.get("match_count") or (len(data.get("matches", [])) if "matches" in data else None)
+                        extra = f", matches: {matches}" if matches is not None else ""
+                        summary_blocks.append(f"[Observation]: {cmd} -> exit {ret}{extra}")
+                    else:
+                        summary_blocks.append(f"[Observation]: {c[:140]}")
+                except Exception:
+                    summary_blocks.append(f"[Observation]: {c[:140]}")
+
+        if summary_blocks:
+            compressed_card = "[COMPACTED PREVIOUS TURNS CONTEXT GRAPH]\n" + "\n".join(summary_blocks)
+            paged.append({"role": "user", "content": compressed_card})
+
+        # Recent 2 turns (last assistant turn + last user observation): keep full fidelity
+        for idx, msg in enumerate(messages[-2:]):
             content = msg["content"]
-
-            # 1. Microcompaction: Strip <thought> from older assistant messages (turns > 1 turn old)
-            if role == "assistant" and idx < len(messages) - 2:
+            is_very_last = (idx == len(messages[-2:]) - 1)
+            if msg["role"] == "assistant" and not is_very_last:
                 content = self._strip_thinking_blocks(content)
+            elif msg["role"] == "user":
+                content = self._truncate_heavy_observation(content)
+            paged.append({"role": msg["role"], "content": content})
 
-            # 2. Tool observation truncation if over budget
-            if role == "user" and idx > 1:  # Not initial task statement
-                estimated_tokens = len(content) // 4
-                budget_for_obs = max(100, self.max_prompt_tokens // 2)
-                if estimated_tokens > budget_for_obs:
-                    limit_chars = budget_for_obs * 4
-                    elided = len(content) - limit_chars
-                    content = f"[...{elided} chars elided for budget...]\n" + content[-limit_chars:]
-
-            paged.append({"role": role, "content": content})
         return paged
+
+    def _truncate_heavy_observation(self, content: str) -> str:
+        estimated_tokens = len(content) // 4
+        budget_for_obs = max(100, self.max_prompt_tokens // 2)
+        if estimated_tokens > budget_for_obs:
+            limit_chars = budget_for_obs * 4
+            elided = len(content) - limit_chars
+            return f"[...{elided} chars elided for budget...]\n" + content[-limit_chars:]
+        return content
 
     def _strip_thinking_blocks(self, text: str) -> str:
         text = re.sub(r"<thought>[\s\S]*?</thought>", "", text, flags=re.DOTALL)
         return text.strip()
+
+
+class RepeatToolReminder:
+    """Advisory repeat-call detector matching @deepseek-ai/dsh-repeat-tool-reminder."""
+    def __init__(self, thresholds: list[int] | None = None):
+        self.thresholds = thresholds or [2, 3, 5]
+        self.counts: dict[str, int] = {}
+
+    def observe(self, tree: ast.AST) -> str | None:
+        calls = []
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call):
+                if isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Name) and node.func.value.id == "k":
+                    verb = node.func.attr
+                    args_repr = []
+                    for a in node.args:
+                        try:
+                            args_repr.append(repr(ast.literal_eval(a)))
+                        except Exception:
+                            args_repr.append(ast.unparse(a))
+                    for kw in node.keywords:
+                        try:
+                            args_repr.append(f"{kw.arg}={repr(ast.literal_eval(kw.value))}")
+                        except Exception:
+                            args_repr.append(f"{kw.arg}={ast.unparse(kw.value)}")
+                    calls.append(f"{verb}({', '.join(args_repr)})")
+
+        if not calls:
+            return None
+
+        call_key = calls[0]
+        self.counts[call_key] = self.counts.get(call_key, 0) + 1
+        count = self.counts[call_key]
+
+        if count == 2:
+            return (
+                f"\n\n[REPEAT TOOL NOTICE]: You have called `{call_key}` {count} times with identical arguments. "
+                f"Carefully analyze previous output before calling again: if sufficient context is gathered, construct your fix with `k.patch()`."
+            )
+        elif count >= 3:
+            return (
+                f"\n\n[REPEATED TOOL CALL INTERVENTION]:\n"
+                f"- Tool: `{call_key}`\n"
+                f"- Consecutive calls: {count}\n"
+                f"The repeated calls are not making progress. Do not repeat this query. "
+                f"Construct and apply your fix immediately using `k.patch(path, target=..., replacement=...)`."
+            )
+        return None
 
 
 def run_agent_loop(
@@ -90,11 +243,14 @@ def run_agent_loop(
     feedback_budget: int = 2000,
     audit_on_done: bool = True,
     guided: bool = False,
+    verify_cmd: str | None = None,
+    auto_evolve: bool = True,
 ):
     """Run the GKH agent loop: model writes Python against `k`, driver executes."""
     if max_tokens is None:
         max_tokens = int(os.environ.get("GKH_LLM_MAX_TOKENS", "2048"))
     pager = ContextPager(k, max_prompt_tokens=max_tokens * 2)
+    repeat_reminder = RepeatToolReminder()
 
     # 1. Rule recall if guided mode active
     recalled_rules = []
@@ -118,16 +274,37 @@ def run_agent_loop(
         if hasattr(k, "context_graph") and k.context_graph is not None:
             k.context_graph.set_root_invariants([r.get("title", "") for r in recalled_rules if r.get("title")])
 
+    # 2. Atheneum memory recall for past discoveries/patterns
+    atheneum_section = ""
+    if hasattr(k, "recall"):
+        try:
+            ath_resp = k.recall(task_statement, budget=300)
+            if ath_resp.payload.get("found"):
+                results = ath_resp.payload.get("results", [])
+                if results:
+                    atheneum_section = "\n[RECALLED ATHENEUM KNOWLEDGE & PAST PATTERNS]\n"
+                    for item in results[:3]:
+                        text = item.get("text", "") or item.get("title", "")
+                        if text:
+                            atheneum_section += f"- {text.strip()}\n"
+        except Exception:
+            pass
+
     system_prompt = (
         "You are an agent operating the Grounded Kernel Harness (GKH). "
         "Write Python code blocks (enclosed in ```python ... ```) to execute verbs. A Kernel instance `k` is bound in your namespace. "
-        "Your code will be executed. Capture results in variables or use print(). "
-        "When you have found the verified answer in the codebase, output the answer and then the exact word DONE on the last line.\n"
-        "If the entity, function, or answer does not exist or cannot be verified with the available verbs after searching, output the exact word UNKNOWN.\n"
-        "Constraints: only the verbs on `k`, print(), and len/range/str/int/list/dict are available — "
-        "open, os, subprocess, socket, eval, exec, getattr and imports are forbidden. "
-        "Use k.read(path) for reading files, k.write(path, content) for writing/creating files, k.patch(path, target, replacement) for editing files, k.exec(cmd) for running build/test commands (e.g. cargo test, cargo check), k.search(pattern) for text searches, and k.investigate(symbol) for symbol definitions. "
-        "Do not repeat a call that already failed; read the feedback and try something different.\n"
+        f"{rule_section}"
+        f"{atheneum_section}"
+        "Your code will be executed in-process. Capture results in variables or use print(). "
+        "When you have found and verified the fix/answer in the codebase, output the answer and then the exact word DONE on the last line.\n"
+        "If the entity, function, or answer does not exist or cannot be verified after searching, output UNKNOWN.\n"
+        "Best Practices & Execution Guidelines:\n"
+        "1. Write multi-line Python scripts per turn. You can combine search, read, patch, and test commands in a single code block.\n"
+        "2. Read broad line spans (e.g. `k.read(path, start=100, end=250)`) to inspect entire methods or classes in one shot, rather than incrementally paging small 10-line chunks.\n"
+        "3. Use `k.search(pattern, path='sub/dir', context_lines=2)` to search files with surrounding context.\n"
+        "4. Always verify fixes with `k.exec(...)` before outputting DONE.\n"
+        "Constraints: only the verbs on `k`, print(), and standard Python builtins (len, range, str, int, list, dict, set, max, min, sum, zip) are available. "
+        "Write Python code immediately in ```python ... ``` without conversational preambles.\n"
     )
     if rule_section:
         system_prompt += rule_section
@@ -145,6 +322,7 @@ def run_agent_loop(
     llm_error = None
     executed_code = {}  # code block -> turn number, for repetition detection
     total_usage = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
+    current_segment_tokens = max(1024, max_tokens or 1024)
 
     for turn in range(max_turns):
         paged_messages = pager.page_messages(messages, current_turn=turn)
@@ -152,11 +330,11 @@ def run_agent_loop(
             content, err, usage, _ = guided_complete(
                 paged_messages,
                 task=task_statement,
-                max_segments=8,
+                max_segments=4,
                 kernel=k,
                 session_id=session_id,
                 task_id=task_statement,
-                segment_tokens=max(128, max_tokens // 4),
+                segment_tokens=current_segment_tokens,
             )
         else:
             content, err, usage = complete(paged_messages, max_tokens=max_tokens)
@@ -177,13 +355,22 @@ def run_agent_loop(
         last_line = lines[-1] if lines else ""
         
         if last_line == "DONE" or "DONE" in lines:
+            if verify_cmd:
+                v_resp = k.exec(verify_cmd, budget=1200)
+                all_receipts.extend(v_resp.provenance.commands)
+                rc = v_resp.payload.get("returncode", -1)
+                if rc != 0:
+                    err_output = v_resp.payload.get("stderr") or v_resp.payload.get("stdout") or "Command failed with non-zero exit code."
+                    print(f"[Driver Turn {turn}] Verification failed (exit code {rc}). Injecting feedback to model...")
+                    messages.append({"role": "user", "content": f"Cannot complete task: verification tests failed (exit code {rc}):\n{err_output}\nPlease investigate and fix the failures before marking DONE."})
+                    continue
             status = "DONE"
             break
         if last_line == "UNKNOWN" or "UNKNOWN" in lines:
             status = "UNKNOWN"
             break
             
-        code = _extract_code_block(cleaned or content)
+        code = _extract_code_block(cleaned) or _extract_code_block(content)
         if not code:
             messages.append({"role": "user", "content": "No executable Python code block found. Please write code enclosed in ```python ... ``` or output DONE / UNKNOWN if finished."})
             continue
@@ -194,6 +381,7 @@ def run_agent_loop(
                 "Do something different, or answer DONE / UNKNOWN if the entity does not exist."})
             continue
         executed_code[code] = turn
+        print(f"[Driver Turn {turn}] Executing code block:\n{code[:180]}...")
             
         # Security scan
         with tempfile.TemporaryDirectory() as td:
@@ -213,7 +401,30 @@ def run_agent_loop(
                 
         # Sandboxed execution
         out = io.StringIO()
-        namespace = {"k": k, "print": print, "len": len, "range": range, "str": str, "int": int, "list": list, "dict": dict}
+        namespace = {
+            "k": k,
+            "print": print,
+            "len": len,
+            "range": range,
+            "str": str,
+            "int": int,
+            "float": float,
+            "bool": bool,
+            "list": list,
+            "dict": dict,
+            "set": set,
+            "tuple": tuple,
+            "max": max,
+            "min": min,
+            "sum": sum,
+            "zip": zip,
+            "enumerate": enumerate,
+            "reversed": reversed,
+            "sorted": sorted,
+            "all": all,
+            "any": any,
+            "isinstance": isinstance,
+        }
         
         try:
             tree = ast.parse(code)
@@ -247,13 +458,27 @@ def run_agent_loop(
                     res_str = payload if isinstance(payload, str) else json.dumps(payload, indent=2, default=str)
             if not res_str:
                 res_str = "Executed successfully, no output."
-            if len(res_str) > feedback_budget:
-                dropped = len(res_str) - feedback_budget
-                res_str = res_str[:feedback_budget] + f"\n[truncated: {dropped} chars dropped]"
+            repeat_notice = repeat_reminder.observe(tree)
+            if repeat_notice:
+                res_str += repeat_notice
 
+            has_patched = any("k.patch(" in m.get("content", "") for m in messages if m.get("role") == "assistant")
+            if not has_patched and turn >= 3:
+                res_str += (
+                    f"\n\n[HARNESS COMMIT MANDATE (Turn {turn + 1}/{max_turns})]: "
+                    f"Investigation phase is complete ({turn + 1} turns). Do NOT issue more k.read() or k.search() queries. "
+                    f"Construct and apply your fix now using `k.patch(path, target=..., replacement=...)`."
+                )
+
+            print(f"[Driver Turn {turn}] Sandbox result: {res_str[:160]}...")
             messages.append({"role": "user", "content": res_str})
         except Exception as e:
+            if isinstance(e, SyntaxError):
+                current_segment_tokens = min(4096, current_segment_tokens * 2)
             res_str = f"Execution failed: {type(e).__name__}: {str(e)}"
+            if isinstance(e, (ImportError, NameError)):
+                res_str += "\nGuidance: Do not execute raw 'import' or top-level 'def' in this Python block. To run shell/python scripts in workspace, use k.exec('python3 -c \"...\"'). To patch files, use k.patch('path', target='...', replacement='...')."
+            print(f"[Driver Turn {turn}] Sandbox exception: {res_str}")
             messages.append({"role": "user", "content": res_str})
 
     # Post-loop
@@ -310,6 +535,15 @@ def run_agent_loop(
                     rid = r.get("id")
                     if rid is not None:
                         k.rule_outcome(rid, helped=False)
+            except Exception:
+                pass
+
+        if auto_evolve:
+            try:
+                from .evolution.miner import TrajectoryMiner
+                t_sum = TrajectoryMiner.mine_from_history(task_statement, messages)
+                if t_sum.status == "failed" or t_sum.failure_point:
+                    print(f"[Driver Evolution] Mined trajectory failure: {t_sum.root_cause_hint}")
             except Exception:
                 pass
 

@@ -23,6 +23,8 @@ class DriverFixtureHandler(BaseHTTPRequestHandler):
             resp_content = "I cannot determine this.\nUNKNOWN"
         elif "test_autoprint" in last_msg:
             resp_content = "```python\nk.investigate(\"anything\")\n```"
+        elif "test_naked_def" in last_msg:
+            resp_content = "```python\ndef my_fix(x):\n    return x + 1\n```"
         elif "test_exhaust" in last_msg or (len(messages) < 6 and "test_exhaust" in messages[1]["content"]):
             resp_content = "```python\nprint('hello')\n```"
         elif "test_security" in last_msg:
@@ -145,4 +147,11 @@ class TestDriver(unittest.TestCase):
         # Check that rule utility was settled and persisted
         updated_seed = json.loads(seed_file.read_text(encoding="utf-8"))
         self.assertEqual(len(updated_seed), 1)
+
+    def test_naked_def_rejection(self):
+        # When model writes def foo(): ... without k.patch, it must be rejected with actionable guidance
+        res = run_agent_loop(self.k, "test_naked_def", max_turns=2)
+        user_msgs = [m["content"] for m in res["messages"] if m["role"] == "user"]
+        self.assertTrue(any("locally in the Python sandbox namespace" in m for m in user_msgs),
+                        f"Expected sandbox local def warning, got: {user_msgs}")
 

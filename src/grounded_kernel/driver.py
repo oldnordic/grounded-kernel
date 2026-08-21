@@ -434,6 +434,26 @@ def run_agent_loop(
                 if isinstance(node, ast.Name) and node.id in ("os", "subprocess", "socket", "open", "eval", "exec", "getattr", "setattr", "delattr"):
                     raise ValueError(f"Name '{node.id}' is forbidden.")
 
+            # Intercept raw function/class definitions without patch/write verbs
+            has_patch_verb = any(
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and isinstance(node.func.value, ast.Name)
+                and node.func.value.id == "k"
+                and node.func.attr in ("patch", "write", "build_tool")
+                for node in ast.walk(tree)
+            )
+            top_level_defs = [
+                node.name for node in tree.body
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+            ]
+            if top_level_defs and not has_patch_verb:
+                target_names = ", ".join(repr(n) for n in top_level_defs)
+                raise ValueError(
+                    f"You defined {target_names} locally in the Python sandbox namespace, which did NOT modify any files in the workspace repository. "
+                    f"To apply your fix to the codebase, you MUST call `k.patch(path, target='<original code>', replacement='<your fix>')` or `k.write(path, content)`."
+                )
+
             # Auto-observe: models routinely call a verb as a bare expression
             # and never print() it, which leaves them blind (feedback was
             # "no output"). If the last statement is an expression, capture it

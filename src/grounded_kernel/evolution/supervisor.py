@@ -70,7 +70,7 @@ class SupervisorMetaAgent:
             # 3. Dispatch worker subagent with clean context
             worker_result = run_agent_loop(
                 k=k,
-                user_prompt=gen_prompt,
+                task_statement=gen_prompt,
                 max_turns=turns_per_generation,
                 guided=True,
             )

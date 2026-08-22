@@ -7,6 +7,23 @@ All notable changes to the Grounded Kernel Harness are documented in this file.
 ## [Unreleased]
 
 ### Fixed
+- **GCOT rule feedback never settling from live runs** (`kernel.py`): `settle_interventions` accepted only lowercase `pass`/`fail`/`rejected` while the driver passes uppercase `PASS`/`FAIL`; the invalid-verdict branch fired and the driver's try/except swallowed it, so intervention-utility learning was dead on every live run. Case now normalized at the entry. Found by code audit 2026-08-22; fail-first test uses the driver's exact uppercase call shape.
+- **RepeatToolReminder blind to multi-call blocks** (`driver.py`): repetition fingerprinting keyed only on the first k-call per code block, so any block with multiple calls evaded the detector. All calls are now fingerprinted; thresholds unchanged (notice at 2, hard intervention at 3). Motivated by memoria phase34 probes: small models re-emit identical tool calls 184–439×.
+- **DONE-before-execute: completion without work** (`driver.py`): a message containing both a ```python block and a DONE claim took the terminal path without executing the block. The block now executes, its result is injected, and the DONE claim is rejected for that turn — DONE only counts after the model has seen its work's output. Found by the phase35 live smoke.
+
+### Added
+- **Memoria plugin** (`plugins/memoria.py`): `calc` / `memorize` / `recollect` verbs driving the memoria certified engine through the phase35 bridge binary (JSON CLI). Certified answers carry `certified: true`; abstains and bridge failures are honest structured payloads, never raised into the driver. All calls via the receipts layer; env `GKH_MEMORIA_BRIDGE` / `GKH_MEMORIA_STORE`.
+- **Phase XXXV battery runner** (`scripts/run_phase35_battery.py` + `tests/test_phase35_battery.py`): 20-task measured battery (seed-42 artifact in memoria repo) driving a small local brain through `run_agent_loop` with the bridge verbs.
+
+### Measured (phase35 battery, gemma-4-E2B @ 2B)
+- Verdict FAIL: B1 4/20 correct+honest (bar 70%), B2 interventions fired (28 across 7 tasks; both induced loops caught) but no task recovered; **B3 clean: zero wrong certified answers, zero false recalls, cortex rejected all garbage admissions; B4 clean: leak-check + engine envelope parity**.
+- New recorded failure taxonomy for the deferral curriculum: re-emission loops, abstain-ignoring, certified-answer override, DONE-trap alternation (correct answer on turn 0, then termination loops), Response-object stringification into memorize (cortex-rejected).
+- Scaffold gap: intervention text is code-review-shaped ("apply your fix with k.patch()") and does not tell a calc-looping model how to terminate — interventions must become task-shaped. Fork under consideration: harness termination-protocol fix vs "caveman-talk" protocol (terse output discipline to starve chatter loops).
+
+### Verified
+- **230 passed** after the plugin (219 after the three fixes; 236 with battery tests) — `python -m unittest discover -s tests`, venv interpreter.
+
+### Fixed
 - **`k.context()` hang on slow/COW filesystems** (`kernel.py`): removed the `grounded_graph`/`grounded_index` path entirely. It built a fresh per-workspace SQLite index (`.grounded_index.db`) on every call; on btrfs with copy-on-write over a spinning disk, a cold index build hung 20+ minutes in uninterruptible disk sleep (`D` state) with no exception raised, so the `investigate()` fallback never triggered. `context()` is now a thin alias for `investigate()`, the same magellan-backed path that ran reliably all session.
 - **`SupervisorMetaAgent` unbounded `git diff`** (`evolution/supervisor.py`): added `timeout=15` to the per-generation `git diff` subprocess call; previously unbounded and the confirmed cause of an evolutionary run appearing permanently stuck.
 - **Silent zero-token accounting** (`evolution/supervisor.py`): `worker_result.get("tokens", 0)` always read 0 — the real key is nested under `worker_result["usage"]["total_tokens"]`. Fixed both call sites; token totals now match live llama-server telemetry.

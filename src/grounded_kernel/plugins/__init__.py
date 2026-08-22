@@ -66,6 +66,10 @@ _PLUGIN_REGISTRY = {
         "module": "grounded_kernel.plugins.splice",
         "purpose": "splice span-safe refactoring: graph-backed patching, rename, code suggestions",
     },
+    "memoria": {
+        "module": "grounded_kernel.plugins.memoria",
+        "purpose": "memoria certified bridge: exact arithmetic, cortex-gated memory, floor-gated recall",
+    },
 }
 
 

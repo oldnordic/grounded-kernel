@@ -18,7 +18,11 @@ class DriverFixtureHandler(BaseHTTPRequestHandler):
         last_msg = messages[-1]["content"] if messages else ""
         
         # State machine
-        if "test_done" in last_msg:
+        if "test_codeplusdone" in last_msg:
+            resp_content = "```python\nk.write('marker.txt', 'executed')\n```\nI wrote the marker file.\nDONE"
+        elif "DONE claim was rejected" in last_msg:
+            resp_content = "The marker is confirmed written.\nDONE"
+        elif "test_done" in last_msg:
             resp_content = "I am done.\nDONE"
         elif "test_unknown" in last_msg:
             resp_content = "I cannot determine this.\nUNKNOWN"
@@ -92,6 +96,29 @@ class TestDriver(unittest.TestCase):
         user_msgs = [m["content"] for m in res["messages"] if m["role"] == "user"]
         self.assertEqual(user_msgs, ["test_done"])
         self.assertIn("verdict", res)
+
+    def test_done_claim_with_code_block_is_rejected_and_code_still_executes(self):
+        # A message carrying BOTH an executable code block and a DONE claim is
+        # completion without execution: the block must run, the DONE claim must
+        # be rejected for that turn, and a bare DONE next turn must be accepted.
+        res = run_agent_loop(self.k, "test_codeplusdone", max_turns=4)
+        self.assertEqual(res["status"], "DONE")
+
+        # (a) The code block executed: its side effect is observable.
+        marker = Path(self.tmp.name) / "marker.txt"
+        self.assertTrue(marker.exists(), "code block riding on a DONE claim never executed")
+        self.assertEqual(marker.read_text(encoding="utf-8"), "executed")
+
+        user_msgs = [m["content"] for m in res["messages"] if m["role"] == "user"]
+        assistant_turns = [m for m in res["messages"] if m["role"] == "assistant"]
+
+        # (b) The turn-0 DONE claim was rejected with a corrective message.
+        self.assertTrue(
+            any("DONE claim was rejected" in m for m in user_msgs),
+            f"no DONE-rejection corrective injected: {user_msgs}")
+
+        # (c) The turn-1 bare DONE was accepted: exactly two assistant turns.
+        self.assertEqual(len(assistant_turns), 2)
 
     def test_unknown_detection(self):
         res = run_agent_loop(self.k, "test_unknown", max_turns=3)

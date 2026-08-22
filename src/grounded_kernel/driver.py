@@ -368,8 +368,15 @@ def run_agent_loop(
         cleaned = _strip_think(content)
         lines = [ln.strip() for ln in cleaned.splitlines() if ln.strip()]
         last_line = lines[-1] if lines else ""
-        
-        if last_line == "DONE" or "DONE" in lines:
+        code = _extract_code_block(cleaned) or _extract_code_block(content)
+
+        done_claimed = last_line == "DONE" or "DONE" in lines
+        # A DONE claim riding on a message that also carries an executable code
+        # block is completion without execution: reject the claim for this turn,
+        # execute the block, and let the model re-claim DONE after seeing the result.
+        done_rejected = done_claimed and bool(code)
+
+        if done_claimed and not done_rejected:
             if verify_cmd:
                 v_resp = k.exec(verify_cmd, budget=1200)
                 all_receipts.extend(v_resp.provenance.commands)
@@ -384,8 +391,7 @@ def run_agent_loop(
         if last_line == "UNKNOWN" or "UNKNOWN" in lines:
             status = "UNKNOWN"
             break
-            
-        code = _extract_code_block(cleaned) or _extract_code_block(content)
+
         if not code:
             print(f"[{_ts()}] [Driver Turn {turn}] No code block extracted. Raw content:\n{cleaned[:500]}...")
             if "[HARNESS RULE" in cleaned:
@@ -529,6 +535,12 @@ def run_agent_loop(
                 res_str += "\nGuidance: Do not execute raw 'import' or top-level 'def' in this Python block. To run shell/python scripts in workspace, use k.exec('python3 -c \"...\"'). To patch files, use k.patch('path', target='...', replacement='...')."
             print(f"[{_ts()}] [Driver Turn {turn}] Sandbox exception: {res_str}")
             messages.append({"role": "user", "content": res_str})
+
+        if done_rejected:
+            print(f"[{_ts()}] [Driver Turn {turn}] DONE claim rejected: message also contained an executable code block.")
+            messages.append({"role": "user", "content":
+                "Your DONE claim was rejected this turn because the same message contained an executable code block. "
+                "The code was executed and its result is above. Inspect the result, and claim DONE only after confirming it."})
 
     # Post-loop
     if status == "DONE":

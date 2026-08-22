@@ -34,16 +34,25 @@ k = connect(
   Compiles the 4-tiered token-budgeted prompt (Tier 0 Invariants, Tier 1 Active Mind-Map, Tier 2 Paged Working Set, Tier 3 Output Headroom).
 
 ### B. Code Navigation & Discovery
-- **`k.investigate(symbol: str, budget: int = 400) -> Response`**
+- **`k.investigate(symbol: str, budget: int = 400, path: str | None = None) -> Response`**
   Returns definition + callers + callees in ONE structured packet.
+- **`k.context(symbol: str, budget: int = 1500, path: str | None = None, depth: int = 2) -> Response`**
+  Priority-ranked context pack, magellan-backed via `investigate()`. Thin alias, not a
+  separate index build — an earlier version built a fresh per-workspace SQLite index
+  (`grounded_index`) first and fell back to `investigate()` on exception, but that index
+  build could hang indefinitely on slow/COW filesystems with no exception raised, so the
+  fallback never triggered. Now always routes through the same magellan path as
+  `investigate()`.
 - **`k.search(pattern: str, budget: int = 400) -> Response`**
   Grep-style regex/string search over the repository; zero matches returns `found: False`.
 - **`k.impact(symbol: str, depth: int = 3, budget: int = 400) -> Response`**
   Computes blast radius: forward impact and affected records up to specified depth.
 - **`k.navigate(question: str, budget: int = 400) -> Response`**
   Natural language graph traversal over the codebase index.
-- **`k.recall(topic: str, budget: int = 300) -> Response`**
-  Searches Atheneum memory and walks decision threads with provenance.
+- **`k.recall(topic: str, budget: int = 300, project: str | None = None) -> Response`**
+  Searches Atheneum memory and walks decision threads with provenance. Atheneum's search
+  is a hash-projected bag-of-tokens/graph-BFS index, not a neural embedding model. Pass
+  `project` to scope both the search and thread-walk to one project.
 
 ### C. Review & Execution
 - **`k.review_changes(repo: str | None = None, depth: int = 2) -> Response`**

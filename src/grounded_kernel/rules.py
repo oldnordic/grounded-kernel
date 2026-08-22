@@ -402,14 +402,27 @@ def _tokenize(text: str) -> set[str]:
     return {w for w in words if len(w) >= 3 and w not in STOP_WORDS}
 
 
+CODING_INVARIANT_CLASSES = frozenset(
+    {"unverified-claim", "defer-work", "moved-bar", "stub-risk", "skip-the-test"}
+)
+
+
 def match_rules(nodes: List[Dict[str, Any]], task_statement: str) -> List[Dict[str, Any]]:
-    """Filter rule nodes that share >= 1 significant token with the task statement."""
+    """Filter rule nodes that share >= 1 significant token with the task statement.
+
+    Restricted to CODING_INVARIANT_CLASSES: the seed also carries general-knowledge
+    notes (Medium posts, job-hunt notes, benchmarks) tagged 'uncategorized' that are
+    never relevant to a code-patching task and only add noise/false-positive token
+    overlap.
+    """
     task_tokens = _tokenize(task_statement)
     if not task_tokens:
         return []
 
     matched: List[Dict[str, Any]] = []
     for node in nodes:
+        if node.get("pattern_class") not in CODING_INVARIANT_CLASSES:
+            continue
         node_text = f"{node.get('pattern_class', '')} {node.get('title', '')}"
         node_tokens = _tokenize(node_text)
         if task_tokens & node_tokens:

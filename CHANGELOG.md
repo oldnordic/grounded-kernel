@@ -4,6 +4,22 @@ All notable changes to the Grounded Kernel Harness are documented in this file.
 
 ---
 
+## [Unreleased]
+
+### Fixed
+- **`k.context()` hang on slow/COW filesystems** (`kernel.py`): removed the `grounded_graph`/`grounded_index` path entirely. It built a fresh per-workspace SQLite index (`.grounded_index.db`) on every call; on btrfs with copy-on-write over a spinning disk, a cold index build hung 20+ minutes in uninterruptible disk sleep (`D` state) with no exception raised, so the `investigate()` fallback never triggered. `context()` is now a thin alias for `investigate()`, the same magellan-backed path that ran reliably all session.
+- **`SupervisorMetaAgent` unbounded `git diff`** (`evolution/supervisor.py`): added `timeout=15` to the per-generation `git diff` subprocess call; previously unbounded and the confirmed cause of an evolutionary run appearing permanently stuck.
+- **Silent zero-token accounting** (`evolution/supervisor.py`): `worker_result.get("tokens", 0)` always read 0 — the real key is nested under `worker_result["usage"]["total_tokens"]`. Fixed both call sites; token totals now match live llama-server telemetry.
+- **`k.learn_skill()` never actually registering a skill** (`evolution/supervisor.py`): the resolved-task recipe was passed as `list[str]`, but `learn_skill()` requires `list[dict]` with a `"verb"` key. Every prior "resolved" run silently failed to synthesize a reusable skill. Fixed to pass proper `{"verb": ..., "note": ...}` steps.
+- **`generations_run` reporting 0 when `max_generations=0`** (`evolution/supervisor.py`): `gen` was referenced after the loop without being initialized for the zero-iteration case; now initialized to `-1` before the loop so `gen + 1` reports correctly.
+- **Path hallucination burning full turn budgets** (`evolution/supervisor.py`, `_build_generation_prompt`): the model repeatedly tried `cd /home/user` (a nonexistent path echoed from SWE-bench problem-statement boilerplate) and spent its last generation confirming `pwd` instead of patching. Fixed by injecting the real workspace root (`k._cwd`) into the generation prompt with an explicit instruction not to `cd`.
+- **Invisible driver turns** (`driver.py`): turns where the model produced no valid code block, or repeated a prior exact code block, were silently `continue`d with no log line — several runs had unexplained gaps in the turn log. Both paths now print before continuing.
+- **Harness-rule echo loop** (`driver.py`): once the missing-turn logging above surfaced it, found the model was echoing injected `[HARNESS RULE ...]` correction text back verbatim instead of acting on it. The "no code block" branch now detects this case and injects an explicit anti-echo correction instead of the generic retry message.
+- **Off-topic rule matches** (`rules.py`): `match_rules()` was returning matches across all rule classes instead of scoping to actionable coding-invariant classes, producing 336 irrelevant "uncategorized" entries out of 436 nodes in `rule_graph_seed.json`. Added `CODING_INVARIANT_CLASSES` filter; a real test query now returns 13 correctly-scoped matches instead of 436.
+
+### Verified
+- **217 passed, 3 subtests passed** (`pytest tests/`, exit code 0, 673s) — full suite green after all fixes above.
+
 ## [0.4.7] - 2026-08-20
 
 ### Added

@@ -7,10 +7,18 @@ import json
 import os
 import re
 import tempfile
+from datetime import datetime
 from pathlib import Path
 
 from .kernel import VERBS
 from .llm import complete, guided_complete
+
+
+def _ts() -> str:
+    """Timestamp prefix for driver log lines, so a hang can be diagnosed
+    from the log alone (last-line time vs now) without cross-referencing
+    file mtimes by hand."""
+    return datetime.now().strftime("%H:%M:%S")
 
 os.environ.setdefault("GKH_LLM_BASE_URL", "http://127.0.0.1:8080/v1")
 os.environ.setdefault("GKH_LLM_API_KEY", "none")
@@ -361,7 +369,7 @@ def run_agent_loop(
                 rc = v_resp.payload.get("returncode", -1)
                 if rc != 0:
                     err_output = v_resp.payload.get("stderr") or v_resp.payload.get("stdout") or "Command failed with non-zero exit code."
-                    print(f"[Driver Turn {turn}] Verification failed (exit code {rc}). Injecting feedback to model...")
+                    print(f"[{_ts()}] [Driver Turn {turn}] Verification failed (exit code {rc}). Injecting feedback to model...")
                     messages.append({"role": "user", "content": f"Cannot complete task: verification tests failed (exit code {rc}):\n{err_output}\nPlease investigate and fix the failures before marking DONE."})
                     continue
             status = "DONE"
@@ -372,16 +380,30 @@ def run_agent_loop(
             
         code = _extract_code_block(cleaned) or _extract_code_block(content)
         if not code:
-            messages.append({"role": "user", "content": "No executable Python code block found. Please write code enclosed in ```python ... ``` or output DONE / UNKNOWN if finished."})
+            print(f"[{_ts()}] [Driver Turn {turn}] No code block extracted. Raw content:\n{cleaned[:500]}...")
+            if "[HARNESS RULE" in cleaned:
+                # The model echoed our own injected correction back instead of acting on
+                # it (confirmed live: a defer-work correction repeated verbatim, twice,
+                # with zero code). A second generic "write code" nudge already failed
+                # once here, so escalate with an explicit anti-echo instruction rather
+                # than repeating the same reminder that just didn't work.
+                messages.append({"role": "user", "content":
+                    "You repeated the harness correction message back instead of acting on it. "
+                    "Do NOT quote or restate `[HARNESS RULE ...]` text. Write an actual "
+                    "```python ... ``` code block that performs the fix or verification "
+                    "the correction asked for."})
+            else:
+                messages.append({"role": "user", "content": "No executable Python code block found. Please write code enclosed in ```python ... ``` or output DONE / UNKNOWN if finished."})
             continue
 
         if code in executed_code:
+            print(f"[{_ts()}] [Driver Turn {turn}] Duplicate of turn {executed_code[code]}'s code block, rejected:\n{code[:300]}...")
             messages.append({"role": "user", "content":
                 f"You already executed this exact code block on turn {executed_code[code]} and it did not advance the task. "
                 "Do something different, or answer DONE / UNKNOWN if the entity does not exist."})
             continue
         executed_code[code] = turn
-        print(f"[Driver Turn {turn}] Executing code block:\n{code[:180]}...")
+        print(f"[{_ts()}] [Driver Turn {turn}] Executing code block:\n{code[:180]}...")
             
         # Security scan
         with tempfile.TemporaryDirectory() as td:
@@ -490,7 +512,7 @@ def run_agent_loop(
                     f"Construct and apply your fix now using `k.patch(path, target=..., replacement=...)`."
                 )
 
-            print(f"[Driver Turn {turn}] Sandbox result: {res_str[:160]}...")
+            print(f"[{_ts()}] [Driver Turn {turn}] Sandbox result: {res_str[:160]}...")
             messages.append({"role": "user", "content": res_str})
         except Exception as e:
             if isinstance(e, SyntaxError):
@@ -498,7 +520,7 @@ def run_agent_loop(
             res_str = f"Execution failed: {type(e).__name__}: {str(e)}"
             if isinstance(e, (ImportError, NameError)):
                 res_str += "\nGuidance: Do not execute raw 'import' or top-level 'def' in this Python block. To run shell/python scripts in workspace, use k.exec('python3 -c \"...\"'). To patch files, use k.patch('path', target='...', replacement='...')."
-            print(f"[Driver Turn {turn}] Sandbox exception: {res_str}")
+            print(f"[{_ts()}] [Driver Turn {turn}] Sandbox exception: {res_str}")
             messages.append({"role": "user", "content": res_str})
 
     # Post-loop

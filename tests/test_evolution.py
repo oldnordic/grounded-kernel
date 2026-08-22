@@ -16,7 +16,7 @@ class TestEvolution(unittest.TestCase):
         self.fts_path = Path(self.tmp_dir.name) / "test_fts.db"
         self.evo_log = EvolutionaryLog(self.db_path)
         self.log_store = LogStore(self.fts_path)
-        self.novelty = NoveltyJudge(stagnation_threshold=0.85)
+        self.novelty = NoveltyJudge(stagnation_threshold=0.90)
 
     def tearDown(self):
         self.tmp_dir.cleanup()
@@ -81,6 +81,53 @@ class TestEvolution(unittest.TestCase):
 
         stagnant2, sim2, _ = self.novelty.is_stagnant(diff_c, [diff_a])
         self.assertFalse(stagnant2)
+
+    def test_novelty_judge_threshold_boundary(self):
+        # Base diff and two variants: one ~88% similar (below the 0.90
+        # threshold, should NOT be flagged stagnant), one ~93% similar
+        # (above threshold, should be flagged).
+        base = (
+            "--- a/sympy/matrices/common.py\n+++ b/sympy/matrices/common.py\n"
+            "@@ -360,7 +360,7 @@ class MatrixCommon:\n"
+            "     def hstack(cls, *args):\n"
+            "         if len(args) == 0:\n"
+            "             return cls._new()\n"
+            "-        kls = type(args[0])\n"
+            "+        kls_new = type(args[0])\n"
+            "         return reduce(kls_new.row_join, args)"
+        )
+        above_threshold = base + ("\n# padding line " * 3)  # ~0.927 ratio, ABOVE 0.90 -> stagnant
+        below_threshold = base + ("\n# padding line " * 5)  # ~0.883 ratio, BELOW 0.90 -> not stagnant
+
+        stagnant_hi, sim_hi, _ = self.novelty.is_stagnant(above_threshold, [base])
+        self.assertTrue(stagnant_hi, f"expected stagnant at sim={sim_hi}")
+        self.assertGreaterEqual(sim_hi, 0.90)
+
+        stagnant_lo, sim_lo, _ = self.novelty.is_stagnant(below_threshold, [base])
+        self.assertFalse(stagnant_lo, f"expected NOT stagnant at sim={sim_lo}")
+        self.assertLess(sim_lo, 0.90)
+        self.assertGreaterEqual(sim_lo, 0.80)  # confirms it's genuinely in the near-duplicate band, not trivially different
+
+    def test_learning_log_view_lineage_scoping(self):
+        # Two independent lineages for the same task. Lineage B's only
+        # organism has higher fitness than lineage A's, but render_context
+        # scoped to lineage A's current_parent_id must not pull in B's data.
+        a_root = EpisodeOrganism(
+            task_id="scoped-task", iteration=1, target_files=["a_file.py"],
+            fitness=0.3, status="failed",
+        )
+        self.evo_log.add_organism(a_root)
+
+        b_root = EpisodeOrganism(
+            task_id="scoped-task", iteration=1, target_files=["b_file.py"],
+            fitness=0.9, status="failed",
+        )
+        self.evo_log.add_organism(b_root)
+
+        view = LearningLogView(self.evo_log)
+        rendered = view.render_context("scoped-task", current_parent_id=a_root.id)
+        self.assertIn("a_file.py", rendered)
+        self.assertNotIn("b_file.py", rendered)
 
     def test_log_store_fts(self):
         self.log_store.insert_trace(

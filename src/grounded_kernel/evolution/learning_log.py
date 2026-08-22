@@ -159,8 +159,15 @@ class LearningLogView:
         self.log = log
 
     def render_context(self, task_id: str, current_parent_id: Optional[str] = None, max_chars: int = 1500) -> str:
-        """Renders lineage guidance for the next worker episode."""
-        pop = self.log.get_task_population(task_id, limit=10)
+        """Renders lineage guidance for the next worker episode, capped at
+        max_chars characters (~1500 chars ~= 375 tokens estimated, not
+        measured with a real tokenizer). Scoped to the current lineage
+        (ancestors of current_parent_id) when a parent is given, otherwise
+        falls back to the task's overall population."""
+        if current_parent_id:
+            pop = self.log.get_lineage(current_parent_id)
+        else:
+            pop = self.log.get_task_population(task_id, limit=10)
         if not pop:
             return ""
 

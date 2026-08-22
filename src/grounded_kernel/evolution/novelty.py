@@ -14,11 +14,12 @@ from typing import Sequence
 class NoveltyJudge:
     """Evaluates behavioral and lexical novelty of proposed patches."""
 
-    def __init__(self, stagnation_threshold: float = 0.85) -> None:
+    def __init__(self, stagnation_threshold: float = 0.90) -> None:
         self.stagnation_threshold = stagnation_threshold
 
     def calculate_similarity(self, diff_a: str, diff_b: str) -> float:
-        """Normalized similarity ratio [0.0, 1.0] between two diffs."""
+        """Normalized text similarity ratio [0.0, 1.0] between two diffs via
+        difflib.SequenceMatcher on raw diff text. Not AST-based."""
         if not diff_a and not diff_b:
             return 1.0
         if not diff_a or not diff_b:

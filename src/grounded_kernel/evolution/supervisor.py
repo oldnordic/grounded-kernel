@@ -19,6 +19,12 @@ from grounded_kernel.evolution.log_store import LogStore
 from grounded_kernel.evolution.novelty import NoveltyJudge
 
 
+def _ts() -> str:
+    """Timestamp prefix for supervisor log lines — same rationale as
+    driver._ts(): diagnose a hang from the log alone."""
+    return time.strftime("%H:%M:%S")
+
+
 class SupervisorMetaAgent:
     """Evolutionary Supervisor orchestrating clean-context subagent worker episodes."""
 
@@ -47,13 +53,14 @@ class SupervisorMetaAgent:
         best_organism: Optional[EpisodeOrganism] = None
         total_tokens = 0
         start_time = time.time()
+        gen = -1  # generations_run reports 0 if max_generations=0 (loop body never runs)
 
         print(f"\n============================================================")
         print(f"=== [SUPERVISOR] Starting Evolutionary Run for {task_id} ===")
         print(f"============================================================")
 
         for gen in range(max_generations):
-            print(f"\n--- [SUPERVISOR] Generation {gen + 1}/{max_generations} (Parent: {current_parent_id or 'ROOT'}) ---")
+            print(f"\n--- [{_ts()}] [SUPERVISOR] Generation {gen + 1}/{max_generations} (Parent: {current_parent_id or 'ROOT'}) ---")
 
             # 1. Gather evolutionary context and past lineage
             lineage_context = self.log_view.render_context(task_id, current_parent_id)
@@ -65,6 +72,7 @@ class SupervisorMetaAgent:
                 max_generations,
                 turns_per_generation,
                 lineage_context,
+                workspace_root=str(k._cwd),
             )
 
             # 3. Dispatch worker subagent with clean context
@@ -74,11 +82,15 @@ class SupervisorMetaAgent:
                 max_turns=turns_per_generation,
                 guided=True,
             )
-            total_tokens += worker_result.get("tokens", 0)
+            total_tokens += worker_result.get("usage", {}).get("total_tokens", 0)
 
             # 4. Extract diff and test results
-            diff_proc = subprocess.run(["git", "diff"], cwd=k._cwd, capture_output=True, text=True)
-            candidate_diff = diff_proc.stdout
+            candidate_diff = ""
+            try:
+                diff_proc = subprocess.run(["git", "diff"], cwd=k._cwd, capture_output=True, text=True, timeout=15)
+                candidate_diff = diff_proc.stdout
+            except (subprocess.SubprocessError, FileNotFoundError, OSError) as e:
+                print(f"⚠️ [SUPERVISOR] git diff failed: {e}")
 
             # Check for reproduction script in workspace
             repro_code = ""
@@ -87,8 +99,11 @@ class SupervisorMetaAgent:
                 rp = Path(k._cwd) / repro_path
                 if rp.exists():
                     repro_code = rp.read_text(encoding="utf-8", errors="replace")
-                    repro_run = subprocess.run(["python3", str(rp)], cwd=k._cwd, capture_output=True, text=True, timeout=15)
-                    repro_passed = (repro_run.returncode == 0)
+                    try:
+                        repro_run = subprocess.run(["python3", str(rp)], cwd=k._cwd, capture_output=True, text=True, timeout=15)
+                        repro_passed = (repro_run.returncode == 0)
+                    except (subprocess.SubprocessError, FileNotFoundError, OSError) as e:
+                        print(f"⚠️ [SUPERVISOR] reproduction script failed to run: {e}")
                     break
 
             # 5. Run verification if provided
@@ -117,7 +132,7 @@ class SupervisorMetaAgent:
                 reproduction_passed=repro_passed,
                 patch_diff=candidate_diff,
                 test_output=test_output[:1000],
-                tokens_used=worker_result.get("tokens", 0),
+                tokens_used=worker_result.get("usage", {}).get("total_tokens", 0),
             )
             org.compute_fitness(tests_passed, total_tests)
 
@@ -126,17 +141,20 @@ class SupervisorMetaAgent:
                 org.reflection = "Tests passed! Solution verified."
                 self.learning_log.add_organism(org)
                 best_organism = org
-                print(f"🎉 [SUPERVISOR] Task {task_id} RESOLVED on Generation {gen + 1} (Fitness: {org.fitness})!")
+                print(f"🎉 [{_ts()}] [SUPERVISOR] Task {task_id} RESOLVED on Generation {gen + 1} (Fitness: {org.fitness})!")
                 
                 # Synthesize and register reusable skill
                 try:
                     k.learn_skill(
                         name=f"solve_{task_id.replace('-', '_')}",
-                        recipe=[f"Apply verified patch for {task_id}"],
+                        recipe=[
+                            {"verb": "patch", "note": f"apply verified fix for {task_id}"},
+                            {"verb": "exec", "note": "run verification suite"},
+                        ],
                         receipts=worker_result.get("receipts", []),
                     )
-                except Exception:
-                    pass
+                except Exception as e:
+                    print(f"⚠️ [SUPERVISOR] skill registration failed: {e}")
                 break
 
             elif stagnant:
@@ -146,7 +164,7 @@ class SupervisorMetaAgent:
             else:
                 org.status = "failed"
                 org.reflection = f"Tests failed ({tests_passed}/{total_tests}). Reviewing test errors for mutation."
-                print(f"❌ [SUPERVISOR] Generation {gen + 1} failed. (Fitness: {org.fitness})")
+                print(f"❌ [{_ts()}] [SUPERVISOR] Generation {gen + 1} failed. (Fitness: {org.fitness})")
 
             self.learning_log.add_organism(org)
             if best_organism is None or org.fitness > best_organism.fitness:
@@ -183,11 +201,23 @@ class SupervisorMetaAgent:
         max_generations: int,
         turns_per_gen: int,
         lineage_context: str,
+        workspace_root: str | None = None,
     ) -> str:
         parts = [
             f"# EVOLUTIONARY EPISODE (Generation {generation}/{max_generations})",
             f"You have a strict budget of {turns_per_gen} turns for this episode.",
             "",
+        ]
+        if workspace_root:
+            parts.extend([
+                f"## WORKSPACE: `k.exec()` already runs with cwd={workspace_root!r}. "
+                "Never prefix commands with `cd /home/user` or any other path from the "
+                "problem statement's own example text — that path does not exist here. "
+                "Run commands directly (e.g. `k.exec('uv run --python 3.9 python test_bug.py')`), "
+                "no `cd` needed.",
+                "",
+            ])
+        parts.extend([
             "## 3-PHASE EPISODE MANDATE:",
             "1. Turn 0-1: Locate AST symbol via `k.context()` and confirm reproduction script via `k.exec('python3 test_bug.py')`.",
             "2. Turn 2: Apply precise fix directly via `k.patch(path, target='...', replacement='...')`.",
@@ -195,7 +225,7 @@ class SupervisorMetaAgent:
             "",
             "## PROBLEM STATEMENT:",
             problem_statement,
-        ]
+        ])
         if lineage_context:
             parts.extend(["", "## LINEAGE MEMORY & LESSONS LEARNED:", lineage_context])
         return "\n".join(parts)

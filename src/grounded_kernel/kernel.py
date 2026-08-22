@@ -59,7 +59,7 @@ VERBS = {
     "guided_serve": "k.guided_serve(prompt, system=None, max_segments=8, budget=400) — query LLM with rule-guided completion (GCOT); intercepts banned reasoning patterns and steers back to compliance",
     "review_changes": "k.review_changes(repo=None, depth=2) — git diff -> changed symbols -> blast radius -> minimal read set",
     "verify": "k.verify(scope='narrow', repo=None) — run the repo's gate (cargo fmt/check/test); raw outputs in receipts",
-    "recall": "k.recall(topic, budget=300) — atheneum search + decision-thread walk, with provenance",
+    "recall": "k.recall(topic, budget=300, project=None) — atheneum search + decision-thread walk, with provenance; project scopes results to one project's graph (e.g. 'grounded-kernel'), avoids cross-project noise",
     "rerun": "k.rerun(receipt) — re-execute a recorded command and diff the result (subagent-check protocol)",
     "audit_deliverables": "k.audit_deliverables(path, claims=None, budget=1200) — deterministic floor: banned-pattern scan + cargo test re-execution + claim re-execution; PASS/FAIL/INCONCLUSIVE with receipts",
     "audit_security": "k.audit_security(path, budget=1200) — deterministic floor of the security auditor: secret scan (masked, never raw values) + dangerous-call scan + dependency-manifest deltas; PASS/FAIL/INCONCLUSIVE with receipts",
@@ -818,47 +818,17 @@ def manifest():
         )
 
     def context(self, symbol: str, budget: int = 1500, path: str | None = None, depth: int = 2) -> Response:
-        """Priority-ranked context pack builder (backed by grounded-graph / AST).
-        Extracts target definition, direct callees, direct callers, and tests up to token budget."""
-        receipts: list = []
-        try:
-            import grounded_graph.loader
-            import grounded_graph.context
-            import grounded_index.indexer
+        """Priority-ranked context pack builder (AST/magellan-backed via investigate()).
 
-            gi_db = Path(self._cwd) / ".grounded_index.db"
-            if not gi_db.exists():
-                indexer = grounded_index.indexer.Indexer(self._cwd, gi_db)
-                indexer.index()
-
-            graph = grounded_graph.loader.load_from_index(gi_db)
-            candidates = [n for n in graph.nodes.values() if n.name == symbol and (not path or path in n.path)]
-            if candidates:
-                target_node = candidates[0]
-                packed = grounded_graph.context.pack_context(graph, target_node.id, budget=budget)
-                payload = {
-                    "symbol": symbol,
-                    "found": True,
-                    "target_file": target_node.path,
-                    "line_start": target_node.line_start,
-                    "line_end": target_node.line_end,
-                    "packed_context": packed,
-                }
-                receipts.append(CommandReceipt(
-                    argv=["grounded-graph-pack", symbol],
-                    cwd=self._cwd,
-                    returncode=0,
-                    stdout=f"packed {len(packed)} chars of grounded graph context",
-                    stderr="",
-                    started_at=datetime.now(timezone.utc).isoformat(),
-                    duration_ms=5,
-                    timed_out=False,
-                ))
-                return make_response("context", payload, receipts, self._dbs(), self._git_head, budget)
-        except Exception:
-            pass
-
-        # Fallback to investigate AST
+        Previously tried grounded_graph/grounded_index first, falling back to
+        investigate() on exception. Removed: that path built a fresh SQLite
+        index (.grounded_index.db) per workspace via grounded_index.indexer,
+        and on Taciboss (btrfs, copy-on-write, spinning disk) a cold index
+        build hung for 20+ minutes mid-write with no exception raised —
+        a hang bypasses try/except entirely, so the fallback never triggered.
+        investigate() is the same magellan-backed path that ran reliably all
+        session; context() is now a thin alias for it rather than a second,
+        unproven implementation."""
         inv_resp = self.investigate(symbol, budget=budget, path=path)
         payload = inv_resp.payload
         return make_response("context", payload, inv_resp.provenance.commands, self._dbs(), self._git_head, budget)
@@ -1242,9 +1212,13 @@ def manifest():
             "verify", payload, receipts, self._dbs(), self._git_head, budget
         )
 
-    def recall(self, topic: str, budget: int = 300) -> Response:
+    def recall(self, topic: str, budget: int = 300, project: str | None = None) -> Response:
         """atheneum first: prior discoveries and decision threads are cheaper
-        than re-derivation."""
+        than re-derivation. project scopes to one project's graph (e.g.
+        'grounded-kernel') via atheneum's own --project filter, avoiding
+        cross-project noise without any embedding-model dependency (atheneum's
+        search index is a hash-projected bag-of-tokens HNSW, lexical, no
+        model inference — see crates/atheneum/src/graph/search.rs)."""
         receipts: list = []
         if not self._atheneum_db.exists():
             payload = {
@@ -1257,11 +1231,11 @@ def manifest():
             return make_response(
                 "recall", payload, receipts, self._dbs(), self._git_head, budget
             )
-        search = self._run(
-            ["atheneum", "search", str(self._atheneum_db), topic,
-             "--k", "8", "--max-tokens", str(budget)],
-            receipts,
-        )
+        search_cmd = ["atheneum", "search", str(self._atheneum_db), topic,
+                      "--k", "8", "--max-tokens", str(budget)]
+        if project:
+            search_cmd += ["--project", project]
+        search = self._run(search_cmd, receipts)
         parsed = parse_tool_json(search.stdout)
         results = [
             {
@@ -1272,13 +1246,14 @@ def manifest():
             }
             for r in (parsed or {}).get("results", [])
         ]
-        thread = self._run(
-            ["atheneum", "thread", str(self._atheneum_db), topic,
-             "--tokens", str(budget)],
-            receipts,
-        )
+        thread_cmd = ["atheneum", "thread", str(self._atheneum_db), topic,
+                      "--tokens", str(budget)]
+        if project:
+            thread_cmd += ["--project", project]
+        thread = self._run(thread_cmd, receipts)
         payload = {
             "topic": topic,
+            "project": project,
             "available": True,
             "results": results,
             "thread": thread.stdout if thread.returncode == 0 else "",

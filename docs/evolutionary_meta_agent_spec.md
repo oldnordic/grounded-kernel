@@ -62,12 +62,12 @@ flowchart TD
 - **Lineage Tree**: Stores each episode attempt as an `Organism` node with `id`, `parent_id`, `task_id`, `strategy_summary`, `patch_diff`, `reproduction_code`, and `fitness_score`.
 - **Fitness Scoring Function**:
   $$\text{Fitness} = 0.3 \times \mathbb{I}(\text{Repro Succeeded}) + 0.3 \times \mathbb{I}(\text{Patch Applied}) + 0.4 \times \frac{\text{Passed Tests}}{\text{Total Tests}}$$
-- **`LearningLogView`**: Dynamically renders a token-budgeted prompt section (< 500 tokens) providing:
+- **`LearningLogView`**: Dynamically renders a prompt section capped at 1500 characters (~375 tokens estimated, not measured with a real tokenizer), providing:
   - `[TOP 2 PARENT SUCCESSES & REPRO SCRIPTS]`
   - `[KNOWN FATAL DEAD ENDS TO AVOID]`
 
 #### Module 2: `NoveltyJudge` (`src/grounded_kernel/evolution/novelty.py`)
-- AST diff hasher and string similarity evaluator (from `openevolve`).
+- Text similarity evaluator (`difflib.SequenceMatcher` on raw diff text; not AST-based) (from `openevolve`).
 - Rejects candidate patches that are >= 90% identical to previously failed attempts before running expensive tests.
 
 #### Module 3: `SupervisorMetaAgent` (`src/grounded_kernel/evolution/supervisor.py`)

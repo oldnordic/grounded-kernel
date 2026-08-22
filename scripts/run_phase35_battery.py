@@ -725,9 +725,12 @@ def run_caveman_loop(
         lines = [ln for ln in text.splitlines() if ln.strip()]
 
         observation: str
-        if len(lines) != 1:
-            observation = CAVEMAN_PROTOCOL_REJECTION
-        else:
+        two_line_answer_done = (
+            len(lines) == 2
+            and bool(re.match(r"^ANSWER\s*:\s*(.+)$", lines[0].strip()))
+            and lines[1].strip() == "DONE"
+        )
+        if len(lines) == 1:
             line = lines[0].strip()
             verb_line = re.match(r"^(CALC|MEMORIZE|RECOLLECT|ANSWER|ASK)\s*:\s*(.+)$", line)
             if line == "DONE":
@@ -770,6 +773,24 @@ def run_caveman_loop(
                         observation += _caveman_repeat_notice(key, count)
             else:
                 observation = CAVEMAN_PROTOCOL_REJECTION
+        elif two_line_answer_done:
+            m = re.match(r"^ANSWER\s*:\s*(.+)$", lines[0].strip())
+            arg = m.group(1).strip()
+            certified = (
+                _certified_values(call_log[log_mark:]) if call_log is not None else set()
+            )
+            answer_numbers = _numbers(arg)
+            answer_provenance = (
+                "CERTIFIED" if answer_numbers & certified else "GENERATED"
+            )
+            candidate_answer = arg
+            if candidate_answer is None:
+                observation = CAVEMAN_DONE_REJECTION
+            else:
+                status = "DONE"
+                break
+        else:
+            observation = CAVEMAN_PROTOCOL_REJECTION
         messages.append({"role": "user", "content": observation})
 
     return {

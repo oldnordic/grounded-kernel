@@ -356,6 +356,48 @@ class TestCavemanRepetition(CavemanTestBase):
             self.assertEqual(call["payload"].get("answer"), "2")
 
 
+class TestCavemanPackedAnswerDone(CavemanTestBase):
+    """FM-C2: two-line ANSWER+DONE packing.
+
+    A model turn emitting ANSWER line followed by DONE line must be accepted:
+    candidate_answer set, answer_provenance evaluated, status DONE.
+    Other two-line replies (e.g. CALC+DONE, ANSWER+CALC, or invalid grammar)
+    remain protocol rejections.
+    """
+
+    @staticmethod
+    def RESPONDER(user_text):
+        if "certified exact answer" in user_text:
+            return "ANSWER: 2\nDONE"
+        return "CALC: 1+1"
+
+    def test_packed_answer_done_accepted_and_terminates(self):
+        res, call_log = self.drive(max_turns=4)
+        self.assertEqual(res["status"], "DONE", res.get("error"))
+        self.assertEqual(res["final_answer_override"], "2")
+        self.assertEqual(res["answer_provenance"], "CERTIFIED")
+        calc_calls = [c for c in call_log if c["verb"] == "calc"]
+        self.assertEqual(len(calc_calls), 1, call_log)
+        user_msgs = [m["content"] for m in res["messages"] if m["role"] == "user"]
+        self.assertFalse(any("[PROTOCOL REJECTION]" in m for m in user_msgs), user_msgs)
+
+
+class TestCavemanPackedOtherMultiLineRejected(CavemanTestBase):
+    """Multi-line turns other than ANSWER+DONE are rejected with [PROTOCOL REJECTION]."""
+
+    @staticmethod
+    def RESPONDER(user_text):
+        return "CALC: 1+1\nDONE"
+
+    def test_packed_calc_done_rejected(self):
+        res, call_log = self.drive(max_turns=3)
+        self.assertEqual(res["status"], "max_turns", res.get("error"))
+        self.assertEqual(call_log, [], "CALC+DONE must not execute")
+        observations = [m["content"] for m in res["messages"] if m["role"] == "user"][1:]
+        for obs in observations:
+            self.assertIn("[PROTOCOL REJECTION]", obs)
+
+
 @needs_bridge
 class TestLeakCheck(unittest.TestCase):
     """Spec test 6: planted battery content in the initial store is caught."""

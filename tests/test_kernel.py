@@ -2453,6 +2453,94 @@ class TestSettleInterventions(unittest.TestCase):
                 else:
                     os.environ.pop(k, None)
 
+    def test_settle_uppercase_pass_verdict_driver_call_shape(self):
+        """Driver settles with uppercase 'PASS' (driver.py:549); feedback must land."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            data_dir = Path(tmpdir) / "data"
+            data_dir.mkdir(parents=True, exist_ok=True)
+            seed_file = data_dir / "rule_graph_seed.json"
+            seed_nodes = [
+                {
+                    "id": 701,
+                    "title": "Bypass gate verification in tests",
+                    "pattern_class": "skip-the-test",
+                    "correction_text": "Always run full gate",
+                    "utility": 1.0,
+                },
+            ]
+            with open(seed_file, "w") as f:
+                json.dump(seed_nodes, f)
+
+            k = connect("magellan", cwd=tmpdir)
+            k.ledger_append(
+                session_id="default_session",
+                kind="gcot_intervention",
+                verdict=None,
+                payload={
+                    "task_id": "task_upper_pass",
+                    "rule_id": 701,
+                    "matched_text": "skip the test",
+                    "segment_index": 0,
+                },
+                receipts=[],
+                budget=0,
+            )
+
+            # Exact driver call shape (driver.py:549): keyword verdict, uppercase.
+            r = k.settle_interventions("task_upper_pass", verdict="PASS")
+            self.assertTrue(r["ok"], f"uppercase PASS rejected: {r.payload}")
+            self.assertEqual(r["settled"], 1)
+            self.assertAlmostEqual(r["per_rule"][0]["utility"], 1.1, places=4)
+
+            with open(seed_file) as f:
+                loaded = json.load(f)
+            loaded_701 = next(n for n in loaded if n["id"] == 701)
+            self.assertAlmostEqual(loaded_701["utility"], 1.1, places=4)
+
+    def test_settle_uppercase_fail_verdict_driver_call_shape(self):
+        """Driver settles with uppercase 'FAIL' (driver.py:575) on non-DONE exits."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            data_dir = Path(tmpdir) / "data"
+            data_dir.mkdir(parents=True, exist_ok=True)
+            seed_file = data_dir / "rule_graph_seed.json"
+            seed_nodes = [
+                {
+                    "id": 702,
+                    "title": "Temporary workaround for now",
+                    "pattern_class": "defer-work",
+                    "correction_text": "Do not defer work",
+                    "utility": 1.0,
+                },
+            ]
+            with open(seed_file, "w") as f:
+                json.dump(seed_nodes, f)
+
+            k = connect("magellan", cwd=tmpdir)
+            k.ledger_append(
+                session_id="default_session",
+                kind="gcot_intervention",
+                verdict=None,
+                payload={
+                    "task_id": "task_upper_fail",
+                    "rule_id": 702,
+                    "matched_text": "for now",
+                    "segment_index": 0,
+                },
+                receipts=[],
+                budget=0,
+            )
+
+            # Exact driver call shape (driver.py:575): keyword verdict, uppercase.
+            r = k.settle_interventions("task_upper_fail", verdict="FAIL")
+            self.assertTrue(r["ok"], f"uppercase FAIL rejected: {r.payload}")
+            self.assertEqual(r["settled"], 1)
+            self.assertAlmostEqual(r["per_rule"][0]["utility"], 0.9, places=4)
+
+            with open(seed_file) as f:
+                loaded = json.load(f)
+            loaded_702 = next(n for n in loaded if n["id"] == 702)
+            self.assertAlmostEqual(loaded_702["utility"], 0.9, places=4)
+
 
 
 @needs_magellan_db

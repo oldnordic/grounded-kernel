@@ -83,8 +83,8 @@ k = connect(
 ### F. Subagents, Skills & Plugins
 - **`k.spawn(task: str, budget: int = 2000, max_turns: int = 10, timeout_s: int = 300) -> Response`**
   Forks an isolated subagent session; accepted only after parent `k.rerun` verifies all claimed receipts.
-- **`k.learn_skill(name: str, recipe: list[str], receipts: list[dict], budget: int = 400) -> Response`**
-  Captures a verified command sequence as a reusable skill.
+- **`k.learn_skill(name: str, recipe: list[dict], receipts: list[dict], budget: int = 400) -> Response`**
+  Captures a verified command sequence as a reusable skill. Each recipe step is a dict with a `"verb"` key (kernel verb or `plugin.verb`) plus that verb's arguments.
 - **`k.run_skill(name: str, budget: int = 400) -> Response`**
   Executes a verified skill step-by-step through the kernel.
 - **`k.list_plugins(budget: int = 400) -> Response`**

@@ -1557,6 +1557,10 @@ def manifest():
         from .rules import rule_outcome as _rule_outcome
         from .responses import make_response
 
+        # Callers (e.g. the driver) pass uppercase PASS/FAIL; the canonical
+        # internal form is lowercase, so normalize case at the entry.
+        verdict = verdict.lower()
+
         # Fetch the ledger chain for this session
         chain, fetch_receipt = _fetch_chain(self, session_id)
         out_receipts = [fetch_receipt] if fetch_receipt else []

@@ -1,3 +1,4 @@
+import ast
 import os
 import json
 import unittest
@@ -6,7 +7,7 @@ import tempfile
 from pathlib import Path
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from grounded_kernel.kernel import Kernel
-from grounded_kernel.driver import run_agent_loop
+from grounded_kernel.driver import RepeatToolReminder, run_agent_loop
 
 class DriverFixtureHandler(BaseHTTPRequestHandler):
     def do_POST(self):
@@ -154,4 +155,34 @@ class TestDriver(unittest.TestCase):
         user_msgs = [m["content"] for m in res["messages"] if m["role"] == "user"]
         self.assertTrue(any("locally in the Python sandbox namespace" in m for m in user_msgs),
                         f"Expected sandbox local def warning, got: {user_msgs}")
+
+
+class TestRepeatToolReminder(unittest.TestCase):
+    """Repetition detector must fingerprint every k-call in a block, not just calls[0]."""
+
+    def test_repeated_non_first_call_in_block_triggers_hard_intervention(self):
+        # Spec example: k.read("a"); k.read("b"); k.read("b"); k.read("b")
+        # must fire the hard intervention for read('b') even though read('a') is first.
+        reminder = RepeatToolReminder()
+        tree = ast.parse('k.read("a")\nk.read("b")\nk.read("b")\nk.read("b")')
+        notice = reminder.observe(tree)
+        self.assertIsNotNone(notice, "detector saw only calls[0]; read('b') x3 was invisible")
+        self.assertIn("REPEATED TOOL CALL INTERVENTION", notice)
+        self.assertIn("read('b')", notice)
+
+    def test_notice_at_two_for_non_first_call_across_blocks(self):
+        # First call in each block varies; a later call repeats. Notice must fire at 2.
+        reminder = RepeatToolReminder()
+        first = reminder.observe(ast.parse('k.read("a")\nk.investigate("sym")'))
+        self.assertIsNone(first)
+        second = reminder.observe(ast.parse('k.read("c")\nk.investigate("sym")'))
+        self.assertIsNotNone(second, "repeat of a non-first call across blocks was invisible")
+        self.assertIn("REPEAT TOOL NOTICE", second)
+        self.assertIn("investigate('sym')", second)
+
+    def test_distinct_calls_in_block_do_not_false_positive(self):
+        # A block of distinct calls must not fire any notice.
+        reminder = RepeatToolReminder()
+        notice = reminder.observe(ast.parse('k.read("a")\nk.investigate("sym")\nk.verify()'))
+        self.assertIsNone(notice)
 

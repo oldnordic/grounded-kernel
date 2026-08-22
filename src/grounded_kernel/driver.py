@@ -221,23 +221,30 @@ class RepeatToolReminder:
         if not calls:
             return None
 
-        call_key = calls[0]
-        self.counts[call_key] = self.counts.get(call_key, 0) + 1
-        count = self.counts[call_key]
+        # Fingerprint every k-call in the block, not just the first: a
+        # multi-call block whose repeated call sits behind a varying first
+        # call must not evade the detector.
+        for call_key in calls:
+            self.counts[call_key] = self.counts.get(call_key, 0) + 1
 
-        if count == 2:
-            return (
-                f"\n\n[REPEAT TOOL NOTICE]: You have called `{call_key}` {count} times with identical arguments. "
-                f"Carefully analyze previous output before calling again: if sufficient context is gathered, construct your fix with `k.patch()`."
-            )
-        elif count >= 3:
-            return (
-                f"\n\n[REPEATED TOOL CALL INTERVENTION]:\n"
-                f"- Tool: `{call_key}`\n"
-                f"- Consecutive calls: {count}\n"
-                f"The repeated calls are not making progress. Do not repeat this query. "
-                f"Construct and apply your fix immediately using `k.patch(path, target=..., replacement=...)`."
-            )
+        notices = []
+        for call_key in dict.fromkeys(calls):
+            count = self.counts[call_key]
+            if count == 2:
+                notices.append(
+                    f"\n\n[REPEAT TOOL NOTICE]: You have called `{call_key}` {count} times with identical arguments. "
+                    f"Carefully analyze previous output before calling again: if sufficient context is gathered, construct your fix with `k.patch()`."
+                )
+            elif count >= 3:
+                notices.append(
+                    f"\n\n[REPEATED TOOL CALL INTERVENTION]:\n"
+                    f"- Tool: `{call_key}`\n"
+                    f"- Consecutive calls: {count}\n"
+                    f"The repeated calls are not making progress. Do not repeat this query. "
+                    f"Construct and apply your fix immediately using `k.patch(path, target=..., replacement=...)`."
+                )
+        if notices:
+            return "".join(notices)
         return None
 
 

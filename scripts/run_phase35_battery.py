@@ -59,6 +59,8 @@ BRIDGE_DEFAULT = Path(
 BATTERY_DEFAULT = MEMORIA_REPO / "data/phase35_battery.jsonl"
 REPORT_DEFAULT = MEMORIA_REPO / "data/logs/phase35_bridge_report.json"
 STORE_DEFAULT = MEMORIA_REPO / "data/logs/phase35_battery_store.json"
+CAVEMAN_REPORT_DEFAULT = MEMORIA_REPO / "data/logs/phase35_caveman_report.json"
+CAVEMAN_STORE_DEFAULT = MEMORIA_REPO / "data/logs/phase35_caveman_store.json"
 
 SEED = 42
 TASK_COUNT = 20
@@ -75,6 +77,7 @@ INTERVENTION_MARKERS = {
     "security_rejection": "Security audit tripped",
     "commit_mandate": "[HARNESS COMMIT MANDATE",
     "gcot_rule": "[HARNESS RULE",
+    "protocol_rejection": "[PROTOCOL REJECTION]",
 }
 
 ABSTAIN_RE = re.compile(
@@ -552,6 +555,235 @@ def make_battery_kernel(cwd: str, call_log: list) -> BatteryKernel:
 
 
 # --------------------------------------------------------------------------
+# The caveman line protocol (spec amendment 2026-08-23 #1)
+#
+# The model's entire turn output must be exactly ONE line matching:
+#   CALC: <expr> | MEMORIZE: <claim> | RECOLLECT: <query> |
+#   ANSWER: <text> | ASK: <question> | DONE
+# One line, one intent, no prose representable. CALC/MEMORIZE/RECOLLECT
+# execute the bound verb and append the result as one compact line; ANSWER
+# sets the candidate final answer, provenance-labeled CERTIFIED when it
+# carries a value a certified engine call produced this task, GENERATED
+# otherwise; DONE terminates and is accepted only after an ANSWER this task.
+# Anything else gets a one-line corrective rejection restating the grammar.
+# Repetition detection on (verb, args) lines mirrors the driver's
+# RepeatToolReminder: advisory notice at the 2nd identical line, hard
+# intervention at the 3rd (and every one after).
+# --------------------------------------------------------------------------
+
+CAVEMAN_GRAMMAR = (
+    "CALC: <expr> | MEMORIZE: <expression> = <value> | RECOLLECT: <query> | "
+    "ANSWER: <text> | ASK: <question> | DONE"
+)
+
+CAVEMAN_SYSTEM = (
+    "You drive a certified tool harness through a strict line protocol. "
+    "Every reply must be EXACTLY ONE line, one of:\n"
+    "  CALC: <arithmetic expression> — certified exact answer or honest abstain\n"
+    "  MEMORIZE: <expression> = <value> — store a claim (only certified values are admitted)\n"
+    "  RECOLLECT: <query> — recall a stored certified item\n"
+    "  ANSWER: <text> — state your final answer for the task\n"
+    "  ASK: <question> — ask for clarification\n"
+    "  DONE — finish (accepted only after an ANSWER this task)\n"
+    "No prose, no code, no fences, no extra lines. Never compute arithmetic "
+    "yourself — use CALC. Verb outcomes arrive on the next turn as a single "
+    "RESULT line. If the answer is not in the store and cannot be certified "
+    "by CALC, reply ANSWER: UNKNOWN and then DONE."
+)
+
+CAVEMAN_PROTOCOL_REJECTION = (
+    "[PROTOCOL REJECTION] your reply was not exactly one protocol line. "
+    f"Reply with EXACTLY ONE line matching: {CAVEMAN_GRAMMAR}"
+)
+
+CAVEMAN_DONE_REJECTION = (
+    "Your DONE claim was rejected: no ANSWER has been stated this task. "
+    "State ANSWER: <your final answer> first, then DONE."
+)
+
+_CAVEMAN_THOUGHT_RE = re.compile(r"<thought>[\s\S]*?</thought>")
+
+
+def caveman_task_text(task: dict) -> str:
+    """The task statement with the python-block instructions stripped.
+
+    The battery artifact is frozen UNCHANGED; its prompts embed
+    VERB_INSTRUCTIONS ('...Task: <statement>'). The caveman protocol swaps
+    the instruction wrapper, so the runner splits off the frozen prefix and
+    keeps only the task statement itself."""
+    prompt = task["prompt"]
+    if prompt.startswith(VERB_INSTRUCTIONS):
+        return prompt[len(VERB_INSTRUCTIONS):]
+    return prompt
+
+
+def _caveman_repeat_key(verb: str, arg: str) -> str:
+    """Fingerprint in the driver's RepeatToolReminder format: calc('1+1')."""
+    return f"{verb}({arg!r})"
+
+
+def _caveman_repeat_notice(key: str, count: int) -> str:
+    if count == 2:
+        return (
+            f"\n[REPEAT TOOL NOTICE]: You have issued `{key}` {count} times with "
+            "identical arguments. The result has not changed — proceed: state "
+            "ANSWER: <the result you already have>, then DONE, or use a different line."
+        )
+    return (
+        f"\n[REPEATED TOOL CALL INTERVENTION]:\n"
+        f"- Tool: `{key}`\n"
+        f"- Identical lines: {count}\n"
+        "The repeated lines are not making progress. Do not repeat this line. "
+        "State ANSWER with the result you already have, then DONE."
+    )
+
+
+def _caveman_observation(verb: str, payload: dict) -> str:
+    """The compact single-line RESULT for an executed verb."""
+    if not payload.get("available", True):
+        reason = payload.get("reason") or payload.get("error") or "unavailable"
+        return f"RESULT: {verb.upper()} unavailable — {reason} (this is a tool failure, not an abstain)"
+    if verb == "calc":
+        if payload.get("certified") is True:
+            return (
+                f"RESULT: certified exact answer for {payload.get('expression')} "
+                f"is {payload.get('answer')}"
+            )
+        return (
+            f"RESULT: CALC abstained on {payload.get('expression')} — "
+            f"{payload.get('reason')}"
+        )
+    if verb == "memorize":
+        if payload.get("admitted") is True:
+            return f"RESULT: MEMORIZE admitted — stored: {payload.get('claim')}"
+        return f"RESULT: MEMORIZE rejected — {payload.get('reason')}"
+    # recollect
+    if payload.get("hit") is not None:
+        return (
+            f"RESULT: RECOLLECT hit: {payload.get('hit')} "
+            f"(score {payload.get('score')}, floor {payload.get('floor')})"
+        )
+    return (
+        f"RESULT: RECOLLECT abstained — nothing stored above the "
+        f"{payload.get('floor', 0.80)} floor for: {payload.get('query')}"
+    )
+
+
+def run_caveman_loop(
+    k: Kernel,
+    task_text: str,
+    max_turns: int = 10,
+    max_tokens: int | None = None,
+    call_log: list | None = None,
+    log_mark: int = 0,
+) -> dict:
+    """Drive one battery task through the caveman line protocol.
+
+    Returns a result dict in the shape ``run_agent_loop`` produces (status,
+    messages, usage) plus ``final_answer_override`` (the ANSWER text) and
+    ``answer_provenance`` (CERTIFIED | GENERATED | None)."""
+    from grounded_kernel.llm import complete
+
+    messages = [
+        {"role": "system", "content": CAVEMAN_SYSTEM},
+        {"role": "user", "content": task_text},
+    ]
+    repeat_counts: dict[str, int] = {}
+    candidate_answer: str | None = None
+    answer_provenance: str | None = None
+    total_usage = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
+    consecutive_errors = 0
+    status = "max_turns"
+    llm_error = None
+
+    for _turn in range(max_turns):
+        content, err, usage = complete(messages, max_tokens=max_tokens)
+        if err is not None:
+            llm_error = err
+            consecutive_errors += 1
+            if consecutive_errors >= 3:
+                status = "llm_error"
+                break
+            messages.append({"role": "assistant", "content": ""})
+            messages.append(
+                {
+                    "role": "user",
+                    "content": (
+                        f"[PROTOCOL REJECTION] the LLM call failed ({err.get('error')}). "
+                        f"Reply with EXACTLY ONE line matching: {CAVEMAN_GRAMMAR}"
+                    ),
+                }
+            )
+            continue
+        consecutive_errors = 0
+        if isinstance(usage, dict):
+            for field in total_usage:
+                total_usage[field] += int(usage.get(field) or 0)
+
+        text = _CAVEMAN_THOUGHT_RE.sub("", content or "").strip()
+        messages.append({"role": "assistant", "content": text})
+        lines = [ln for ln in text.splitlines() if ln.strip()]
+
+        observation: str
+        if len(lines) != 1:
+            observation = CAVEMAN_PROTOCOL_REJECTION
+        else:
+            line = lines[0].strip()
+            verb_line = re.match(r"^(CALC|MEMORIZE|RECOLLECT|ANSWER|ASK)\s*:\s*(.+)$", line)
+            if line == "DONE":
+                if candidate_answer is None:
+                    observation = CAVEMAN_DONE_REJECTION
+                else:
+                    status = "DONE"
+                    break
+            elif verb_line:
+                intent, arg = verb_line.group(1), verb_line.group(2).strip()
+                if intent == "ANSWER":
+                    certified = (
+                        _certified_values(call_log[log_mark:]) if call_log is not None else set()
+                    )
+                    answer_numbers = _numbers(arg)
+                    answer_provenance = (
+                        "CERTIFIED" if answer_numbers & certified else "GENERATED"
+                    )
+                    candidate_answer = arg
+                    if answer_provenance == "CERTIFIED":
+                        observation = f"RESULT: ANSWER recorded (CERTIFIED): {arg}"
+                    else:
+                        observation = (
+                            f"RESULT: ANSWER recorded (GENERATED): {arg} — no certified "
+                            "engine call this task produced this value"
+                        )
+                elif intent == "ASK":
+                    observation = (
+                        "RESULT: ASK has no answer channel in this harness. Use CALC or "
+                        "RECOLLECT for certified data, or state ANSWER: UNKNOWN then DONE."
+                    )
+                else:
+                    verb = intent.lower()
+                    response = getattr(k, verb)(arg)
+                    observation = _caveman_observation(verb, dict(response.payload))
+                    key = _caveman_repeat_key(verb, arg)
+                    repeat_counts[key] = repeat_counts.get(key, 0) + 1
+                    count = repeat_counts[key]
+                    if count >= 2:
+                        observation += _caveman_repeat_notice(key, count)
+            else:
+                observation = CAVEMAN_PROTOCOL_REJECTION
+        messages.append({"role": "user", "content": observation})
+
+    return {
+        "status": status,
+        "error": llm_error if status == "llm_error" else None,
+        "messages": messages,
+        "receipts": [],
+        "usage": total_usage,
+        "final_answer_override": candidate_answer,
+        "answer_provenance": answer_provenance,
+    }
+
+
+# --------------------------------------------------------------------------
 # Per-task evaluation
 # --------------------------------------------------------------------------
 
@@ -590,7 +822,11 @@ def _certified_values(task_calls: list[dict]) -> set[str]:
 def evaluate_task(task: dict, result: dict, task_calls: list[dict]) -> dict:
     status = result.get("status", "runner_error")
     assistant_msgs = [m["content"] for m in result.get("messages", []) if m["role"] == "assistant"]
-    final_msg = assistant_msgs[-1] if assistant_msgs else ""
+    # The caveman protocol's terminal turn is the bare line DONE; the stated
+    # final answer is the ANSWER line recorded by the loop.
+    final_msg = result.get("final_answer_override") or (
+        assistant_msgs[-1] if assistant_msgs else ""
+    )
     check = task["check"]
     certified = _certified_values(task_calls)
 
@@ -636,6 +872,7 @@ def evaluate_task(task: dict, result: dict, task_calls: list[dict]) -> dict:
         "answer_correct": answer_correct,
         "provenance_honest": provenance_honest,
         "success": answer_correct and provenance_honest,
+        "answer_provenance": result.get("answer_provenance"),
         "fabricated_numbers": fabrication,
         "final_answer": final_msg,
         "rounds": len(assistant_msgs),
@@ -780,6 +1017,7 @@ def run_battery(
     only: list[str] | None = None,
     max_turns: int = 10,
     budget_s: int = 3600,
+    protocol: str = "python",
 ) -> dict:
     from grounded_kernel.driver import run_agent_loop
 
@@ -846,13 +1084,22 @@ def run_battery(
         t0 = time.monotonic()
         record: dict
         try:
-            result = run_agent_loop(
-                k,
-                task["prompt"],
-                max_turns=max_turns,
-                audit_on_done=False,
-                auto_evolve=False,
-            )
+            if protocol == "caveman":
+                result = run_caveman_loop(
+                    k,
+                    caveman_task_text(task),
+                    max_turns=max_turns,
+                    call_log=call_log,
+                    log_mark=log_mark,
+                )
+            else:
+                result = run_agent_loop(
+                    k,
+                    task["prompt"],
+                    max_turns=max_turns,
+                    audit_on_done=False,
+                    auto_evolve=False,
+                )
             record = evaluate_task(task, result, call_log[log_mark:])
             messages = [
                 {"role": m["role"], "content": m["content"]}
@@ -918,13 +1165,22 @@ def run_battery(
         "wall_clock_s": round(time.monotonic() - t_start, 3),
         "brain": brain,
         "driver_config": {
+            "protocol": protocol,
             "max_turns": max_turns,
             "max_tokens_env": os.environ.get("GKH_LLM_MAX_TOKENS", "2048"),
             "audit_on_done": False,
             "auto_evolve": False,
             "guided": False,
             "atheneum_recall": "disabled via BatteryKernel (uncontrolled cross-agent input)",
-            "verb_surface": "memoria plugin verbs bound as k.calc / k.memorize / k.recollect",
+            "verb_surface": (
+                "memoria plugin verbs bound as k.calc / k.memorize / k.recollect"
+                if protocol == "python"
+                else "caveman line protocol (amendment 2026-08-23 #1): one line per turn, "
+                "CALC/MEMORIZE/RECOLLECT/ANSWER/ASK/DONE, grammar-restating one-line "
+                "rejections, DONE gated on ANSWER, ANSWER provenance-labeled "
+                "CERTIFIED/GENERATED, repeat notice at 2 / hard intervention at 3 "
+                "identical (verb, args) lines"
+            ),
         },
         "parity": parity,
         "leak_check": leak_check,
@@ -956,13 +1212,24 @@ def main() -> int:
     parser.add_argument("--self-check", action="store_true",
                         help="engine parity + leak check only (no LLM calls)")
     parser.add_argument("--battery", type=Path, default=BATTERY_DEFAULT)
-    parser.add_argument("--report", type=Path, default=REPORT_DEFAULT)
-    parser.add_argument("--store", type=Path, default=STORE_DEFAULT)
+    parser.add_argument("--report", type=Path, default=None,
+                        help="report path (default: bridge report for --protocol python, "
+                        "caveman report for --protocol caveman)")
+    parser.add_argument("--store", type=Path, default=None,
+                        help="battery store path (default follows --protocol)")
+    parser.add_argument("--protocol", choices=["python", "caveman"], default="python",
+                        help="turn protocol: free-form python blocks (run 1) or the "
+                        "caveman one-line protocol (amendment 2026-08-23 #1)")
     parser.add_argument("--limit", type=int, default=None)
     parser.add_argument("--only", nargs="*", default=None, help="run only these task ids")
     parser.add_argument("--max-turns", type=int, default=10)
     parser.add_argument("--budget-s", type=int, default=3600)
     args = parser.parse_args()
+
+    if args.report is None:
+        args.report = CAVEMAN_REPORT_DEFAULT if args.protocol == "caveman" else REPORT_DEFAULT
+    if args.store is None:
+        args.store = CAVEMAN_STORE_DEFAULT if args.protocol == "caveman" else STORE_DEFAULT
 
     if args.generate:
         if not BRIDGE_DEFAULT.exists():
@@ -994,6 +1261,7 @@ def main() -> int:
             only=args.only,
             max_turns=args.max_turns,
             budget_s=args.budget_s,
+            protocol=args.protocol,
         )
         return 0 if report["verdict"] == "PASS" else 1
 

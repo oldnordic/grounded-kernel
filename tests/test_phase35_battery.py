@@ -163,6 +163,199 @@ class TestRepetitionIntervention(unittest.TestCase):
             self.assertEqual(call["payload"].get("answer"), "2")
 
 
+class CavemanFixtureHandler(BaseHTTPRequestHandler):
+    """Scripted model for the caveman line protocol. ``RESPONDER`` maps the
+    accumulated user-role text (task + harness observations) to the model's
+    next single-line (or deliberately multi-line/prose) reply."""
+
+    RESPONDER = staticmethod(lambda user_text: "DONE")
+
+    def do_POST(self):
+        content_len = int(self.headers.get("Content-Length", 0))
+        req_data = json.loads(self.rfile.read(content_len))
+        messages = req_data.get("messages", [])
+        user_text = "\n".join(m.get("content", "") for m in messages if m.get("role") == "user")
+        resp_content = type(self).RESPONDER(user_text)
+        body = json.dumps(
+            {"choices": [{"message": {"content": resp_content}}]}
+        ).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *args):
+        pass
+
+
+class CavemanTestBase(unittest.TestCase):
+    """Shared scaffolding: local scripted-model server + fake bridge + env."""
+
+    RESPONDER = staticmethod(lambda user_text: "DONE")
+
+    @classmethod
+    def setUpClass(cls):
+        handler = type(
+            "CavemanHandler", (CavemanFixtureHandler,), {"RESPONDER": cls.RESPONDER}
+        )
+        cls.server = HTTPServer(("127.0.0.1", 0), handler)
+        cls.port = cls.server.server_address[1]
+        cls.thread = threading.Thread(target=cls.server.serve_forever)
+        cls.thread.daemon = True
+        cls.thread.start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+        cls.server.server_close()
+        cls.thread.join()
+
+    def setUp(self):
+        self.runner = _load_runner()
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.fake_bridge = Path(self.tmp.name) / "fake_bridge.sh"
+        self.fake_bridge.write_text(
+            "#!/bin/sh\necho '{\"answer\":{\"Exact\":\"2\"}}'\n", encoding="utf-8"
+        )
+        self.fake_bridge.chmod(self.fake_bridge.stat().st_mode | stat.S_IXUSR)
+        self._saved_env = {
+            key: os.environ.get(key)
+            for key in (
+                "GKH_LLM_BASE_URL",
+                "GKH_LLM_API_KEY",
+                "GKH_LLM_MODEL",
+                "GKH_MEMORIA_BRIDGE",
+                "GKH_MEMORIA_STORE",
+            )
+        }
+        os.environ["GKH_LLM_BASE_URL"] = f"http://127.0.0.1:{self.port}"
+        os.environ["GKH_LLM_API_KEY"] = "test-key"
+        os.environ["GKH_LLM_MODEL"] = "scripted-model"
+        os.environ["GKH_MEMORIA_BRIDGE"] = str(self.fake_bridge)
+        os.environ["GKH_MEMORIA_STORE"] = str(Path(self.tmp.name) / "store.json")
+
+    def tearDown(self):
+        for key, value in self._saved_env.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+
+    def drive(self, task_text="caveman fixture task", max_turns=6):
+        call_log = []
+        k = self.runner.make_battery_kernel(cwd=self.tmp.name, call_log=call_log)
+        res = self.runner.run_caveman_loop(
+            k, task_text, max_turns=max_turns, call_log=call_log, log_mark=0
+        )
+        return res, call_log
+
+
+class TestCavemanGarbageRejection(CavemanTestBase):
+    """Caveman amendment test (a): prose/garbage lines get one-line corrective
+    rejections restating the grammar and never execute a verb."""
+
+    RESPONDER = staticmethod(
+        lambda user_text: "The answer is definitely 2, I computed it in my head."
+    )
+
+    def test_prose_never_executes_and_is_rejected_in_one_line(self):
+        res, call_log = self.drive(max_turns=4)
+        self.assertEqual(res["status"], "max_turns", res.get("error"))
+        self.assertEqual(call_log, [], f"a prose line executed a verb: {call_log}")
+        observations = [m["content"] for m in res["messages"] if m["role"] == "user"][1:]
+        self.assertEqual(len(observations), 4, observations)
+        for obs in observations:
+            self.assertIn("[PROTOCOL REJECTION]", obs)
+            self.assertIn("CALC: <expr>", obs)
+            self.assertIn("DONE", obs)
+            self.assertNotIn("\n", obs, f"corrective rejection must be one line: {obs!r}")
+
+
+class TestCavemanDoneGate(CavemanTestBase):
+    """Caveman amendment test (b): DONE before ANSWER is rejected; DONE after
+    ANSWER is accepted. ANSWER matching a certified engine value this task is
+    labeled CERTIFIED; otherwise GENERATED."""
+
+    @staticmethod
+    def RESPONDER(user_text):
+        if "ANSWER recorded" in user_text:
+            return "DONE"
+        if "certified exact answer" in user_text:
+            return "ANSWER: 2"
+        if "DONE claim was rejected" in user_text:
+            return "CALC: 1+1"
+        return "DONE"
+
+    def test_done_before_answer_rejected_then_accepted_after(self):
+        res, call_log = self.drive(max_turns=6)
+        self.assertEqual(res["status"], "DONE", res.get("error"))
+        observations = [m["content"] for m in res["messages"] if m["role"] == "user"][1:]
+        self.assertIn("Your DONE claim was rejected", observations[0])
+        self.assertTrue(
+            any("ANSWER recorded" in obs and "CERTIFIED" in obs for obs in observations),
+            f"ANSWER after a certified calc must be labeled CERTIFIED: {observations}",
+        )
+        self.assertEqual(res["answer_provenance"], "CERTIFIED")
+        self.assertEqual(res["final_answer_override"], "2")
+        calc_calls = [c for c in call_log if c["verb"] == "calc"]
+        self.assertEqual(len(calc_calls), 1, call_log)
+
+
+class TestCavemanGeneratedAnswer(CavemanTestBase):
+    """An ANSWER with no certified engine value this task is labeled GENERATED,
+    and DONE after it is still accepted (the gate is answer-stated, not certified)."""
+
+    @staticmethod
+    def RESPONDER(user_text):
+        if "ANSWER recorded" in user_text:
+            return "DONE"
+        return "ANSWER: 42"
+
+    def test_uncertified_answer_is_labeled_generated(self):
+        res, call_log = self.drive(max_turns=4)
+        self.assertEqual(res["status"], "DONE", res.get("error"))
+        self.assertEqual(res["answer_provenance"], "GENERATED")
+        self.assertEqual(res["final_answer_override"], "42")
+        self.assertEqual(call_log, [], call_log)
+        observations = [m["content"] for m in res["messages"] if m["role"] == "user"][1:]
+        self.assertTrue(
+            any("ANSWER recorded" in obs and "GENERATED" in obs for obs in observations),
+            observations,
+        )
+
+
+class TestCavemanRepetition(CavemanTestBase):
+    """Caveman amendment test (c): an induced-repetition script firing
+    CALC: 1+1 three times gets the advisory notice at 2 and the hard
+    intervention at the 3rd identical line — the driver's thresholds."""
+
+    @staticmethod
+    def RESPONDER(user_text):
+        if "ANSWER recorded" in user_text:
+            return "DONE"
+        if "[REPEATED TOOL CALL INTERVENTION]" in user_text:
+            return "ANSWER: 2"
+        return "CALC: 1+1"
+
+    def test_third_identical_calc_fires_hard_intervention(self):
+        res, call_log = self.drive(max_turns=8)
+        self.assertEqual(res["status"], "DONE", res.get("error"))
+        user_msgs = [m["content"] for m in res["messages"] if m["role"] == "user"]
+        notice = [m for m in user_msgs if "[REPEAT TOOL NOTICE]" in m]
+        hard = [m for m in user_msgs if "[REPEATED TOOL CALL INTERVENTION]" in m]
+        self.assertTrue(notice, "the count-2 advisory notice never fired")
+        self.assertTrue(hard, "no hard intervention fired on the 3rd identical line")
+        self.assertIn("calc('1+1')", hard[0])
+        calc_calls = [c for c in call_log if c["verb"] == "calc"]
+        self.assertEqual(len(calc_calls), 3, call_log)
+        for call in calc_calls:
+            self.assertEqual(call["args"], ["1+1"])
+            self.assertEqual(call["payload"].get("answer"), "2")
+
+
 @needs_bridge
 class TestLeakCheck(unittest.TestCase):
     """Spec test 6: planted battery content in the initial store is caught."""

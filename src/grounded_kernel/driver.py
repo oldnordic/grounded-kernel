@@ -138,7 +138,7 @@ class ContextPager:
 
         # Intermediate turns (idx 2 to len(messages)-3): compact into structured history card
         intermediate_turns = messages[2:-2]
-        summary_blocks = []
+        summary_items: list[dict] = []
         for m in intermediate_turns:
             r = m["role"]
             c = m["content"]
@@ -146,24 +146,81 @@ class ContextPager:
                 c_clean = self._strip_thinking_blocks(c)
                 code_m = re.findall(r"```python\s*([\s\S]*?)\s*```", c_clean)
                 if code_m:
-                    summary_blocks.append(f"[Executed Code]:\n{code_m[0].strip()}")
+                    summary_items.append({"type": "text", "text": f"[Executed Code]:\n{code_m[0].strip()}"})
                 else:
-                    summary_blocks.append(f"[Plan]: {c_clean[:180]}")
+                    summary_items.append({"type": "text", "text": f"[Plan]: {c_clean[:180]}"})
             elif r == "user":
+                data = None
                 try:
                     data = json.loads(c)
-                    if isinstance(data, dict):
-                        cmd = data.get("command") or data.get("path") or data.get("pattern") or "verb"
+                except Exception:
+                    if "{" in c and "}" in c:
+                        start_idx = c.find("{")
+                        end_idx = c.rfind("}")
+                        if end_idx > start_idx:
+                            try:
+                                data = json.loads(c[start_idx : end_idx + 1])
+                            except Exception:
+                                pass
+
+                if isinstance(data, dict):
+                    path = data.get("path")
+                    read_content = data.get("content") or data.get("cached_raw_source")
+                    found = data.get("found", True)
+                    if path and read_content and found:
+                        start = data.get("start_line")
+                        end = data.get("end_line")
+                        cached_lines = data.get("cached_snippet_lines")
+                        if start is not None and end is not None:
+                            span_str = f" (lines {start}-{end})"
+                        elif cached_lines:
+                            span_str = f" (lines {cached_lines})"
+                        else:
+                            span_str = ""
+
+                        content_str = str(read_content)
+                        if len(content_str) > 2048:
+                            content_str = content_str[:2048] + "\n[...remaining lines truncated for compaction...]"
+                        summary_items.append({
+                            "type": "read",
+                            "header": f"[Observation - Read {path}{span_str}]:",
+                            "content": content_str,
+                        })
+                    elif path and not found:
+                        err = data.get("error", "file not found")
+                        summary_items.append({"type": "text", "text": f"[Observation]: read {path} -> {err}"})
+                    else:
+                        cmd = data.get("command") or data.get("path") or data.get("pattern") or data.get("symbol") or "verb"
                         ret = data.get("returncode", 0)
                         matches = data.get("match_count") or (len(data.get("matches", [])) if "matches" in data else None)
                         extra = f", matches: {matches}" if matches is not None else ""
-                        summary_blocks.append(f"[Observation]: {cmd} -> exit {ret}{extra}")
-                    else:
-                        summary_blocks.append(f"[Observation]: {c[:140]}")
-                except Exception:
-                    summary_blocks.append(f"[Observation]: {c[:140]}")
+                        summary_items.append({"type": "text", "text": f"[Observation]: {cmd} -> exit {ret}{extra}"})
+                else:
+                    summary_items.append({"type": "text", "text": f"[Observation]: {c[:140]}"})
 
-        if summary_blocks:
+        if summary_items:
+            max_budget_chars = max(8192, self.max_prompt_tokens * 4)
+            current_total_chars = sum(
+                len(item["text"]) if item["type"] == "text" else len(item["header"]) + 1 + len(item["content"])
+                for item in summary_items
+            )
+
+            if current_total_chars > max_budget_chars:
+                for item in summary_items:
+                    if item["type"] == "read" and item["content"] != "[...content elided for budget...]":
+                        saved = len(item["content"]) - len("[...content elided for budget...]")
+                        item["content"] = "[...content elided for budget...]"
+                        current_total_chars -= saved
+                        if current_total_chars <= max_budget_chars:
+                            break
+
+            summary_blocks = []
+            for item in summary_items:
+                if item["type"] == "text":
+                    summary_blocks.append(item["text"])
+                elif item["type"] == "read":
+                    summary_blocks.append(f"{item['header']}\n{item['content']}")
+
             compressed_card = "[COMPACTED PREVIOUS TURNS CONTEXT GRAPH]\n" + "\n".join(summary_blocks)
             paged.append({"role": "user", "content": compressed_card})
 
@@ -260,12 +317,29 @@ def run_agent_loop(
     guided: bool = False,
     verify_cmd: str | None = None,
     auto_evolve: bool = True,
+    temperature: float | None = None,
 ):
     """Run the GKH agent loop: model writes Python against `k`, driver executes."""
     if max_tokens is None:
         max_tokens = int(os.environ.get("GKH_LLM_MAX_TOKENS", "2048"))
     pager = ContextPager(k, max_prompt_tokens=max_tokens * 2)
     repeat_reminder = RepeatToolReminder()
+
+    if temperature is None:
+        driver_temp_env = os.environ.get("GKH_DRIVER_TEMPERATURE")
+        if driver_temp_env is not None and driver_temp_env.strip() != "":
+            try:
+                temperature = float(driver_temp_env)
+            except (ValueError, TypeError):
+                try:
+                    temperature = float(os.environ.get("GKH_LLM_TEMPERATURE", "0.0"))
+                except (ValueError, TypeError):
+                    temperature = 0.0
+        else:
+            try:
+                temperature = float(os.environ.get("GKH_LLM_TEMPERATURE", "0.0"))
+            except (ValueError, TypeError):
+                temperature = 0.0
 
     # 1. Rule recall if guided mode active
     recalled_rules = []
@@ -350,9 +424,14 @@ def run_agent_loop(
                 session_id=session_id,
                 task_id=task_statement,
                 segment_tokens=current_segment_tokens,
+                temperature=temperature,
             )
         else:
-            content, err, usage = complete(paged_messages, max_tokens=max_tokens)
+            content, err, usage = complete(
+                paged_messages,
+                max_tokens=max_tokens,
+                temperature=temperature,
+            )
         if usage:
             total_usage["prompt_tokens"] += usage.get("prompt_tokens", 0)
             total_usage["completion_tokens"] += usage.get("completion_tokens", 0)

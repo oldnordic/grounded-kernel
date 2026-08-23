@@ -10,10 +10,13 @@ from grounded_kernel.kernel import Kernel
 from grounded_kernel.driver import RepeatToolReminder, run_agent_loop
 
 class DriverFixtureHandler(BaseHTTPRequestHandler):
+    last_request = None
+
     def do_POST(self):
         content_len = int(self.headers.get('Content-Length', 0))
         post_body = self.rfile.read(content_len)
         req_data = json.loads(post_body)
+        DriverFixtureHandler.last_request = req_data
         messages = req_data.get("messages", [])
         last_msg = messages[-1]["content"] if messages else ""
         
@@ -215,6 +218,28 @@ class TestDriver(unittest.TestCase):
             f"Recalled item missing from system prompt: {sys_msgs}",
         )
 
+    def test_driver_temperature_env_wiring(self):
+        os.environ["GKH_DRIVER_TEMPERATURE"] = "0.3"
+        os.environ["GKH_LLM_TEMPERATURE"] = "0.1"
+        try:
+            res = run_agent_loop(self.k, "test_done", max_turns=1)
+            self.assertEqual(res["status"], "DONE")
+            self.assertIsNotNone(DriverFixtureHandler.last_request)
+            self.assertAlmostEqual(DriverFixtureHandler.last_request.get("temperature"), 0.3)
+        finally:
+            os.environ.pop("GKH_DRIVER_TEMPERATURE", None)
+            os.environ.pop("GKH_LLM_TEMPERATURE", None)
+
+    def test_driver_temperature_fallback_to_llm_temperature(self):
+        os.environ.pop("GKH_DRIVER_TEMPERATURE", None)
+        os.environ["GKH_LLM_TEMPERATURE"] = "0.4"
+        try:
+            res = run_agent_loop(self.k, "test_done", max_turns=1)
+            self.assertEqual(res["status"], "DONE")
+            self.assertIsNotNone(DriverFixtureHandler.last_request)
+            self.assertAlmostEqual(DriverFixtureHandler.last_request.get("temperature"), 0.4)
+        finally:
+            os.environ.pop("GKH_LLM_TEMPERATURE", None)
 
 
 class TestRepeatToolReminder(unittest.TestCase):

@@ -6,11 +6,14 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from grounded_kernel.llm import complete, LLMError
 
 class FixtureHandler(BaseHTTPRequestHandler):
+    last_request = None
+
     def do_POST(self):
         content_len = int(self.headers.get('Content-Length', 0))
         post_body = self.rfile.read(content_len)
         try:
             req_data = json.loads(post_body)
+            FixtureHandler.last_request = req_data
         except json.JSONDecodeError:
             self.send_response(400)
             self.end_headers()
@@ -33,6 +36,61 @@ class FixtureHandler(BaseHTTPRequestHandler):
             if req_data.get("messages") and req_data["messages"][-1]["content"] == "error500":
                 self.send_response(500)
                 self.end_headers()
+                return
+
+            if req_data.get("stream"):
+                content_msg = req_data.get("messages", [{}])[-1].get("content", "")
+                if content_msg == "stream_reasoning":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.send_header("Cache-Control", "no-cache")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    chunks = [
+                        'data: {"choices":[{"index":0,"delta":{"role":"assistant"},"finish_reason":null}]}\n\n',
+                        'data: {"choices":[{"index":0,"delta":{"reasoning_content":"Thinking step 1. "},"finish_reason":null}]}\n\n',
+                        'data: {"choices":[{"index":0,"delta":{"reasoning_content":"Thinking step 2."},"finish_reason":null}]}\n\n',
+                        'data: {"choices":[{"index":0,"delta":{"content":"Answer part 1. "},"finish_reason":null}]}\n\n',
+                        'data: {"choices":[{"index":0,"delta":{"content":"Answer part 2."},"finish_reason":"stop"}]}\n\n',
+                        'data: {"choices":[],"usage":{"prompt_tokens":15,"completion_tokens":20,"total_tokens":35}}\n\n',
+                        'data: [DONE]\n\n',
+                    ]
+                    for chunk in chunks:
+                        self.wfile.write(chunk.encode("utf-8"))
+                        self.wfile.flush()
+                    return
+
+                if content_msg == "stream_interrupted":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.send_header("Cache-Control", "no-cache")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    chunks = [
+                        'data: {"choices":[{"index":0,"delta":{"role":"assistant"},"finish_reason":null}]}\n\n',
+                        'data: {"choices":[{"index":0,"delta":{"reasoning_content":"Thinking partial..."},"finish_reason":null}]}\n\n',
+                        'data: {"choices":[{"index":0,"delta":{"content":"Partial answer before disconnect"},"finish_reason":null}]}\n\n',
+                    ]
+                    for chunk in chunks:
+                        self.wfile.write(chunk.encode("utf-8"))
+                        self.wfile.flush()
+                    # Abruptly finish/close without sending [DONE] or closing cleanly
+                    return
+
+                # Default streaming response for happy path
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Cache-Control", "no-cache")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                chunks = [
+                    'data: {"choices":[{"index":0,"delta":{"content":"Hello from fixture"},"finish_reason":"stop"}]}\n\n',
+                    'data: {"choices":[],"usage":{"prompt_tokens":8,"completion_tokens":3,"total_tokens":11}}\n\n',
+                    'data: [DONE]\n\n',
+                ]
+                for chunk in chunks:
+                    self.wfile.write(chunk.encode("utf-8"))
+                    self.wfile.flush()
                 return
 
             resp = {
@@ -81,7 +139,7 @@ class TestLLM(unittest.TestCase):
         os.environ["GKH_LLM_MODEL"] = "test-model"
 
     def tearDown(self):
-        for k in ["GKH_LLM_BASE_URL", "GKH_LLM_API_KEY", "GKH_LLM_MODEL"]:
+        for k in ["GKH_LLM_BASE_URL", "GKH_LLM_API_KEY", "GKH_LLM_MODEL", "GKH_LLM_TEMPERATURE", "GKH_LLM_STREAM"]:
             os.environ.pop(k, None)
 
     def test_happy_path(self):
@@ -119,3 +177,43 @@ class TestLLM(unittest.TestCase):
         self.assertIn("Unreachable", err["error"])
         err_str = json.dumps(err)
         self.assertNotIn("super_secret_test_key_123", err_str)
+
+    def test_temperature_env_fallback(self):
+        os.environ["GKH_LLM_TEMPERATURE"] = "0.7"
+        content, err, usage = complete([{"role": "user", "content": "hi"}])
+        self.assertIsNone(err)
+        self.assertIsNotNone(FixtureHandler.last_request)
+        self.assertAlmostEqual(FixtureHandler.last_request.get("temperature"), 0.7)
+
+    def test_explicit_temperature_overrides_env(self):
+        os.environ["GKH_LLM_TEMPERATURE"] = "0.7"
+        content, err, usage = complete([{"role": "user", "content": "hi"}], temperature=0.2)
+        self.assertIsNone(err)
+        self.assertIsNotNone(FixtureHandler.last_request)
+        self.assertAlmostEqual(FixtureHandler.last_request.get("temperature"), 0.2)
+
+    def test_stream_assembly_with_reasoning(self):
+        content, err, usage = complete([{"role": "user", "content": "stream_reasoning"}])
+        self.assertIsNone(err)
+        expected_content = "<thought>\nThinking step 1. Thinking step 2.\n</thought>\nAnswer part 1. Answer part 2."
+        self.assertEqual(content, expected_content)
+        self.assertEqual(usage, {"prompt_tokens": 15, "completion_tokens": 20, "total_tokens": 35})
+        self.assertTrue(FixtureHandler.last_request.get("stream"))
+        self.assertEqual(FixtureHandler.last_request.get("stream_options"), {"include_usage": True})
+
+    def test_stream_interrupted_returns_partial(self):
+        content, err, usage = complete([{"role": "user", "content": "stream_interrupted"}])
+        self.assertIsNone(err)
+        expected_content = "<thought>\nThinking partial...\n</thought>\nPartial answer before disconnect"
+        self.assertEqual(content, expected_content)
+        self.assertIsNotNone(usage)
+        self.assertTrue(usage.get("stream_interrupted"))
+
+    def test_stream_fallback_env_zero(self):
+        os.environ["GKH_LLM_STREAM"] = "0"
+        content, err, usage = complete([{"role": "user", "content": "hi"}])
+        self.assertIsNone(err)
+        self.assertEqual(content, "Hello from fixture")
+        self.assertEqual(usage, {"prompt_tokens": 8, "completion_tokens": 3, "total_tokens": 11})
+        self.assertFalse(FixtureHandler.last_request.get("stream", False))
+

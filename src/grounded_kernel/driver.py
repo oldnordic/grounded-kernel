@@ -294,14 +294,14 @@ def run_agent_loop(
     if hasattr(k, "recall"):
         try:
             ath_resp = k.recall(task_statement, budget=300)
-            if ath_resp.payload.get("found"):
-                results = ath_resp.payload.get("results", [])
-                if results:
-                    atheneum_section = "\n[RECALLED ATHENEUM KNOWLEDGE & PAST PATTERNS]\n"
-                    for item in results[:3]:
-                        text = item.get("text", "") or item.get("title", "")
-                        if text:
-                            atheneum_section += f"- {text.strip()}\n"
+            payload = getattr(ath_resp, "payload", {}) if ath_resp else {}
+            if payload.get("available") and payload.get("results"):
+                results = payload.get("results", [])
+                atheneum_section = "\n[RECALLED ATHENEUM KNOWLEDGE & PAST PATTERNS]\n"
+                for item in results[:3]:
+                    text = item.get("text", "") or item.get("title", "") or item.get("name", "")
+                    if text:
+                        atheneum_section += f"- {text.strip()}\n"
         except Exception:
             pass
 

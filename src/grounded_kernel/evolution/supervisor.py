@@ -6,7 +6,9 @@ Manages lineage branching, post-mortem reflection, novelty filtering, and skill 
 
 from __future__ import annotations
 
+import ast
 import json
+import re
 import subprocess
 import time
 from pathlib import Path
@@ -16,6 +18,8 @@ from grounded_kernel.driver import run_agent_loop
 from grounded_kernel.kernel import Kernel
 from grounded_kernel.evolution.learning_log import EpisodeOrganism, EvolutionaryLog, LearningLogView
 from grounded_kernel.evolution.log_store import LogStore
+from grounded_kernel.evolution.miner import TrajectoryMiner
+from grounded_kernel.evolution.mutator import ReflectiveMutator
 from grounded_kernel.evolution.novelty import NoveltyJudge
 
 
@@ -23,6 +27,126 @@ def _ts() -> str:
     """Timestamp prefix for supervisor log lines — same rationale as
     driver._ts(): diagnose a hang from the log alone."""
     return time.strftime("%H:%M:%S")
+
+
+def _extract_failure_reflection(test_output: str, tests_passed: int, total_tests: int) -> str:
+    """Extract a concrete failure summary (failing test name, exception class, error message) from test output."""
+    if not test_output or not test_output.strip():
+        return f"Tests failed ({tests_passed}/{total_tests}). No test output captured."
+
+    lines = [line.strip() for line in test_output.strip().splitlines() if line.strip()]
+    failing_test = ""
+    exception_line = ""
+
+    # Look for failing test names (pytest or unittest style)
+    for line in lines:
+        if line.startswith("FAILED ") or line.startswith("ERROR "):
+            failing_test = line
+            break
+        elif line.startswith("FAIL: ") or line.startswith("ERROR: "):
+            failing_test = line
+            break
+
+    # Look for exception lines
+    exc_pattern = re.compile(
+        r"^(?:E\s+)?([A-Z][A-Za-z0-9_]*(?:Error|Exception|Warning|Interrupt|Exit|Fault|Failure))(?::\s*(.*))?$"
+    )
+    for line in reversed(lines):
+        m = exc_pattern.match(line)
+        if m:
+            exception_line = line.lstrip("E ").strip()
+            break
+
+    if failing_test and exception_line:
+        if exception_line in failing_test:
+            return f"Tests failed ({tests_passed}/{total_tests}): {failing_test}"
+        return f"Tests failed ({tests_passed}/{total_tests}): {failing_test} -> {exception_line}"
+    elif failing_test:
+        return f"Tests failed ({tests_passed}/{total_tests}): {failing_test}"
+    elif exception_line:
+        return f"Tests failed ({tests_passed}/{total_tests}): {exception_line}"
+
+    for line in lines:
+        lower = line.lower()
+        if "error" in lower or "fail" in lower or "exception" in lower:
+            return f"Tests failed ({tests_passed}/{total_tests}): {line[:120]}"
+
+    return f"Tests failed ({tests_passed}/{total_tests}). Extracted error output: {lines[-1][:120]}"
+
+
+def _extract_recipe_from_history(messages: list[dict[str, Any]], available_verbs: set[str]) -> list[dict[str, Any]]:
+    """Extract real verb invocations and arguments from worker conversation history."""
+    recipe: list[dict[str, Any]] = []
+    for msg in messages:
+        if msg.get("role") != "assistant":
+            continue
+        content = msg.get("content", "")
+        code_blocks: list[str] = []
+        if "```python" in content:
+            parts = content.split("```python")
+            for p in parts[1:]:
+                code = p.split("```")[0].strip()
+                if code:
+                    code_blocks.append(code)
+        elif "```" in content:
+            parts = content.split("```")
+            for i in range(1, len(parts), 2):
+                code = parts[i].strip()
+                if code:
+                    code_blocks.append(code)
+
+        for code in code_blocks:
+            try:
+                tree = ast.parse(code)
+                for node in ast.walk(tree):
+                    if isinstance(node, ast.Call):
+                        if (
+                            isinstance(node.func, ast.Attribute)
+                            and isinstance(node.func.value, ast.Name)
+                            and node.func.value.id == "k"
+                        ):
+                            verb = node.func.attr
+                            if verb in available_verbs:
+                                args_dict: dict[str, Any] = {}
+                                for idx, arg in enumerate(node.args):
+                                    try:
+                                        args_dict[f"arg_{idx}"] = ast.literal_eval(arg)
+                                    except Exception:
+                                        pass
+                                for kw in node.keywords:
+                                    if kw.arg:
+                                        try:
+                                            args_dict[kw.arg] = ast.literal_eval(kw.value)
+                                        except Exception:
+                                            pass
+                                # Map positional arguments to standard keyword arguments
+                                if verb == "patch":
+                                    if "arg_0" in args_dict:
+                                        args_dict["path"] = args_dict.pop("arg_0")
+                                    if "arg_1" in args_dict:
+                                        args_dict["target"] = args_dict.pop("arg_1")
+                                    if "arg_2" in args_dict:
+                                        args_dict["replacement"] = args_dict.pop("arg_2")
+                                elif verb in ("exec", "run"):
+                                    if "arg_0" in args_dict:
+                                        args_dict["cmd"] = args_dict.pop("arg_0")
+                                    elif "command" in args_dict:
+                                        args_dict["cmd"] = args_dict.pop("command")
+                                elif verb in ("read", "write"):
+                                    if "arg_0" in args_dict:
+                                        args_dict["path"] = args_dict.pop("arg_0")
+                                    if verb == "write" and "arg_1" in args_dict:
+                                        args_dict["content"] = args_dict.pop("arg_1")
+                                elif verb in ("search", "find", "investigate", "context"):
+                                    if "arg_0" in args_dict:
+                                        key = "symbol" if verb in ("investigate", "context") else "pattern"
+                                        args_dict[key] = args_dict.pop("arg_0")
+
+                                cleaned_args = {k: v for k, v in args_dict.items() if not k.startswith("arg_")}
+                                recipe.append({"verb": verb, "args": cleaned_args})
+            except Exception:
+                pass
+    return recipe
 
 
 class SupervisorMetaAgent:
@@ -64,7 +188,26 @@ class SupervisorMetaAgent:
 
             # 1. Gather evolutionary context and past lineage
             lineage_context = self.log_view.render_context(task_id, current_parent_id)
-            
+
+            # Retrieve available stored skills
+            skills_context = ""
+            try:
+                if hasattr(k, "list_skills"):
+                    s_resp = k.list_skills()
+                    payload = getattr(s_resp, "payload", {}) if s_resp else {}
+                    if payload.get("available") and payload.get("skills"):
+                        skills_list = payload.get("skills", [])
+                        verified = [s for s in skills_list if s.get("status") == "verified"]
+                        to_show = (verified if verified else skills_list)[:3]
+                        if to_show:
+                            lines = ["### [STORED SKILLS AVAILABLE]:"]
+                            for s in to_show:
+                                status_str = f" ({s.get('status')})" if s.get("status") else ""
+                                lines.append(f"- `k.run_skill('{s.get('name')}')`{status_str}")
+                            skills_context = "\n".join(lines)
+            except Exception:
+                pass
+
             # 2. Formulate generation prompt brief
             gen_prompt = self._build_generation_prompt(
                 problem_statement,
@@ -73,6 +216,7 @@ class SupervisorMetaAgent:
                 turns_per_generation,
                 lineage_context,
                 workspace_root=str(k._cwd),
+                skills_context=skills_context,
             )
 
             # 3. Dispatch worker subagent with clean context
@@ -138,21 +282,25 @@ class SupervisorMetaAgent:
 
             if resolved:
                 org.status = "resolved"
+                org.strategy_summary = f"Generation {gen + 1} succeeded"
                 org.reflection = "Tests passed! Solution verified."
                 self.learning_log.add_organism(org)
                 best_organism = org
                 print(f"🎉 [{_ts()}] [SUPERVISOR] Task {task_id} RESOLVED on Generation {gen + 1} (Fitness: {org.fitness})!")
-                
-                # Synthesize and register reusable skill
+
+                # Synthesize and register reusable skill from actual winning actions
                 try:
-                    k.learn_skill(
-                        name=f"solve_{task_id.replace('-', '_')}",
-                        recipe=[
-                            {"verb": "patch", "note": f"apply verified fix for {task_id}"},
-                            {"verb": "exec", "note": "run verification suite"},
-                        ],
-                        receipts=worker_result.get("receipts", []),
-                    )
+                    available_verbs = set(k.verbs.keys()) if hasattr(k, "verbs") else {"patch", "exec"}
+                    extracted_recipe = _extract_recipe_from_history(worker_result.get("messages", []), available_verbs)
+                    if extracted_recipe:
+                        skill_name = f"solve_{task_id.replace('-', '_')}"
+                        k.learn_skill(
+                            name=skill_name,
+                            recipe=extracted_recipe,
+                            receipts=worker_result.get("receipts", []),
+                        )
+                        if hasattr(k, "verify_skill"):
+                            k.verify_skill(skill_name)
                 except Exception as e:
                     print(f"⚠️ [SUPERVISOR] skill registration failed: {e}")
                 break
@@ -163,8 +311,26 @@ class SupervisorMetaAgent:
                 print(f"⚠️ [SUPERVISOR] Stagnant patch detected ({sim*100:.1f}% similarity). Mutating strategy.")
             else:
                 org.status = "failed"
-                org.reflection = f"Tests failed ({tests_passed}/{total_tests}). Reviewing test errors for mutation."
+                org.reflection = _extract_failure_reflection(test_output, tests_passed, total_tests)
                 print(f"❌ [{_ts()}] [SUPERVISOR] Generation {gen + 1} failed. (Fitness: {org.fitness})")
+
+            # FIX 4: Wire mutator into failure / stagnation branch
+            try:
+                messages = worker_result.get("messages", [])
+                trajectory = TrajectoryMiner.mine_from_history(task=problem_statement, history=messages)
+                if not trajectory.steps or not messages:
+                    org.strategy_summary = "No usable trajectory mined from worker messages"
+                else:
+                    available_verbs = set(k.verbs.keys()) if hasattr(k, "verbs") else set()
+                    current_recipe = _extract_recipe_from_history(messages, available_verbs)
+                    mutation = ReflectiveMutator.mutate_skill_recipe(
+                        skill_name=f"solve_{task_id.replace('-', '_')}",
+                        current_recipe=current_recipe,
+                        trajectory=trajectory,
+                    )
+                    org.strategy_summary = f"Mutated strategy: {mutation.reflection_notes}"
+            except Exception as e:
+                org.strategy_summary = f"Mutation error: {e}"
 
             self.learning_log.add_organism(org)
             if best_organism is None or org.fitness > best_organism.fitness:
@@ -202,6 +368,7 @@ class SupervisorMetaAgent:
         turns_per_gen: int,
         lineage_context: str,
         workspace_root: str | None = None,
+        skills_context: str = "",
     ) -> str:
         parts = [
             f"# EVOLUTIONARY EPISODE (Generation {generation}/{max_generations})",
@@ -228,4 +395,7 @@ class SupervisorMetaAgent:
         ])
         if lineage_context:
             parts.extend(["", "## LINEAGE MEMORY & LESSONS LEARNED:", lineage_context])
+        if skills_context:
+            parts.extend(["", "## REUSABLE SKILLS:", skills_context])
         return "\n".join(parts)
+

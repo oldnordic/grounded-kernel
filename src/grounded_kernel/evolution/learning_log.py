@@ -158,12 +158,10 @@ class LearningLogView:
     def __init__(self, log: EvolutionaryLog) -> None:
         self.log = log
 
-    def render_context(self, task_id: str, current_parent_id: Optional[str] = None, max_chars: int = 1500) -> str:
-        """Renders lineage guidance for the next worker episode, capped at
-        max_chars characters (~1500 chars ~= 375 tokens estimated, not
-        measured with a real tokenizer). Scoped to the current lineage
-        (ancestors of current_parent_id) when a parent is given, otherwise
-        falls back to the task's overall population."""
+    def render_context(self, task_id: str, current_parent_id: Optional[str] = None, max_chars: int = 5000) -> str:
+        """Renders lineage guidance for the next worker episode.
+        Scoped to the current lineage (ancestors of current_parent_id) when a parent is given,
+        otherwise falls back to the task's overall population."""
         if current_parent_id:
             pop = self.log.get_lineage(current_parent_id)
         else:
@@ -192,6 +190,30 @@ class LearningLogView:
         if failures:
             notes = [f"- Attempt {f.iteration} ({f.status}): {f.reflection[:120]}" for f in failures[:3]]
             sections.append("### [ANTI-PATTERNS / DEAD ENDS TO AVOID]:\n" + "\n".join(notes))
+
+        # 4. Most recent failed attempt failure details (test output tail and patch diff)
+        failed_candidates = [o for o in pop if o.status != "resolved"]
+        if failed_candidates:
+            if current_parent_id:
+                recent_failed = failed_candidates[0]
+            else:
+                recent_failed = max(failed_candidates, key=lambda o: o.iteration)
+        else:
+            recent_failed = None
+
+        if recent_failed:
+            if recent_failed.test_output and recent_failed.test_output.strip():
+                test_tail = recent_failed.test_output.strip()[-1500:]
+                sections.append(
+                    f"### [MOST RECENT TEST FAILURE OUTPUT (Attempt {recent_failed.iteration})]:\n"
+                    f"```\n{test_tail}\n```"
+                )
+            if recent_failed.patch_diff and recent_failed.patch_diff.strip():
+                diff_sample = recent_failed.patch_diff.strip()[:2000]
+                sections.append(
+                    f"### [MOST RECENT FAILED PATCH (Attempt {recent_failed.iteration})]:\n"
+                    f"```diff\n{diff_sample}\n```"
+                )
 
         out = "\n\n".join(sections)
         return out[:max_chars]

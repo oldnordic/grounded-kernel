@@ -183,6 +183,39 @@ class TestDriver(unittest.TestCase):
         self.assertTrue(any("locally in the Python sandbox namespace" in m for m in user_msgs),
                         f"Expected sandbox local def warning, got: {user_msgs}")
 
+    def test_recall_injection_with_available_payload(self):
+        # FIX 2: driver must inject recall results when available=True and results is non-empty.
+        from unittest.mock import MagicMock
+        from grounded_kernel.responses import make_response
+
+        # Mock k.recall returning standard contract payload
+        self.k.recall = MagicMock(return_value=make_response(
+            "recall",
+            {
+                "topic": "test_done",
+                "available": True,
+                "results": [{"id": 1, "kind": "Pattern", "name": "Always check for zero division in matrix inversion", "score": 0.95}],
+                "thread": "",
+                "thread_note": "",
+            },
+            [],
+            {},
+            None,
+            300,
+        ))
+
+        res = run_agent_loop(self.k, "test_done", max_turns=1)
+        sys_msgs = [m["content"] for m in res["messages"] if m["role"] == "system"]
+        self.assertTrue(
+            any("RECALLED ATHENEUM KNOWLEDGE & PAST PATTERNS" in m for m in sys_msgs),
+            f"Recall section missing from system prompt: {sys_msgs}",
+        )
+        self.assertTrue(
+            any("Always check for zero division" in m for m in sys_msgs),
+            f"Recalled item missing from system prompt: {sys_msgs}",
+        )
+
+
 
 class TestRepeatToolReminder(unittest.TestCase):
     """Repetition detector must fingerprint every k-call in a block, not just calls[0]."""

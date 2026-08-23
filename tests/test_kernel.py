@@ -2691,9 +2691,35 @@ def execute(ctx, x: int, y: int, budget: int = 400):
             r_read2 = k.read("src/calculator.rs")
             self.assertIn("a + b /* verified */", r_read2.payload["content"])
 
+    def test_patch_intercepts_placeholder_arguments(self):
+        # FIX 3: k.patch must intercept literal placeholder variable names
+        with tempfile.TemporaryDirectory() as tmpdir:
+            k = connect(cwd=tmpdir)
+
+            # Test literal 'path'
+            r1 = k.patch("path", "target", "replacement")
+            self.assertEqual(r1.verb, "patch")
+            self.assertFalse(r1.payload["patched"])
+            self.assertIn("placeholder variable name", r1.payload["error"])
+            self.assertIn("[HARNESS INTERVENTION]", r1.payload["error"])
+            self.assertIn("path", r1.payload["error"])
+
+            # Test other common placeholder names
+            for placeholder in ["file", "file_path", "target", "filename", "<path>", "<file>"]:
+                r = k.patch(placeholder, "old", "new")
+                self.assertFalse(r.payload["patched"], f"Expected placeholder interception for {placeholder}")
+                self.assertIn("placeholder variable name", r.payload["error"])
+
+            # Verify guard does not overfire on real valid paths
+            k.write("real_file.py", "value = 1\n")
+            r_real = k.patch("real_file.py", "value = 1", "value = 2")
+            self.assertTrue(r_real.payload["patched"])
+            self.assertIn("value = 2", k.read("real_file.py").payload["content"])
+
 
 if __name__ == "__main__":
     unittest.main()
+
 
 
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import json
+import re
 from dataclasses import dataclass
 from typing import Any
 
@@ -70,10 +71,28 @@ class ReflectiveMutator:
 
         if not err and content:
             try:
-                start = content.find("{")
-                end = content.rfind("}")
+                # Strip thought tags from reasoning models
+                cleaned = re.sub(r"<thought>.*?</thought>", "", content, flags=re.DOTALL).strip()
+
+                # Extract JSON string, handling markdown codeblocks if present
+                json_str = cleaned
+                if "```json" in cleaned:
+                    j_start = cleaned.find("```json") + len("```json")
+                    j_end = cleaned.find("```", j_start)
+                    if j_end != -1:
+                        json_str = cleaned[j_start:j_end].strip()
+                elif "```" in cleaned:
+                    c_start = cleaned.find("```") + len("```")
+                    c_end = cleaned.find("```", c_start)
+                    if c_end != -1:
+                        candidate = cleaned[c_start:c_end].strip()
+                        if candidate.startswith("{"):
+                            json_str = candidate
+
+                start = json_str.find("{")
+                end = json_str.rfind("}")
                 if start != -1 and end != -1:
-                    parsed = json.loads(content[start : end + 1])
+                    parsed = json.loads(json_str[start : end + 1])
                     if "improved_recipe" in parsed and isinstance(parsed["improved_recipe"], list):
                         mutated_recipe = parsed["improved_recipe"]
                         reflection = parsed.get("reflection", "Evolved via reflective trace analysis")
@@ -130,26 +149,40 @@ class ReflectiveMutator:
         ast_valid = True
 
         if not err and content:
+            # Strip thought tags from reasoning models
+            cleaned = re.sub(r"<thought>.*?</thought>", "", content, flags=re.DOTALL).strip()
+
             # Extract Python code first
-            if "```python" in content:
-                c_start = content.find("```python") + len("```python")
-                c_end = content.find("```", c_start)
+            if "```python" in cleaned:
+                c_start = cleaned.find("```python") + len("```python")
+                c_end = cleaned.find("```", c_start)
                 if c_end != -1:
-                    raw_code = content[c_start:c_end].strip()
+                    raw_code = cleaned[c_start:c_end].strip()
                     try:
                         ast.parse(raw_code)
                         mutated_code = raw_code
                         ast_valid = True
                     except SyntaxError:
                         ast_valid = False
+            elif "```" in cleaned:
+                c_start = cleaned.find("```") + len("```")
+                c_end = cleaned.find("```", c_start)
+                if c_end != -1:
+                    raw_code = cleaned[c_start:c_end].strip()
+                    try:
+                        ast.parse(raw_code)
+                        mutated_code = raw_code
+                        ast_valid = True
+                    except SyntaxError:
+                        pass
 
             # Extract reflection
-            if "<reflection>" in content and "</reflection>" in content:
-                r_start = content.find("<reflection>") + len("<reflection>")
-                r_end = content.find("</reflection>")
-                reflection = content[r_start:r_end].strip()
-            elif "```python" in content:
-                pre_code = content[: content.find("```python")].strip()
+            if "<reflection>" in cleaned and "</reflection>" in cleaned:
+                r_start = cleaned.find("<reflection>") + len("<reflection>")
+                r_end = cleaned.find("</reflection>")
+                reflection = cleaned[r_start:r_end].strip()
+            elif "```python" in cleaned:
+                pre_code = cleaned[: cleaned.find("```python")].strip()
                 if pre_code:
                     reflection = pre_code[:400]
 
@@ -203,11 +236,14 @@ class ReflectiveMutator:
         ast_valid = False
 
         if not err and content:
-            if "```python" in content:
-                c_start = content.find("```python") + len("```python")
-                c_end = content.find("```", c_start)
+            # Strip thought tags from reasoning models
+            cleaned = re.sub(r"<thought>.*?</thought>", "", content, flags=re.DOTALL).strip()
+
+            if "```python" in cleaned:
+                c_start = cleaned.find("```python") + len("```python")
+                c_end = cleaned.find("```", c_start)
                 if c_end != -1:
-                    raw_code = content[c_start:c_end].strip()
+                    raw_code = cleaned[c_start:c_end].strip()
                     try:
                         ast.parse(raw_code)
                         code = raw_code
@@ -215,13 +251,24 @@ class ReflectiveMutator:
                     except SyntaxError:
                         code = raw_code
                         ast_valid = False
+            elif "```" in cleaned:
+                c_start = cleaned.find("```") + len("```")
+                c_end = cleaned.find("```", c_start)
+                if c_end != -1:
+                    raw_code = cleaned[c_start:c_end].strip()
+                    try:
+                        ast.parse(raw_code)
+                        code = raw_code
+                        ast_valid = True
+                    except SyntaxError:
+                        pass
 
-            if "<reflection>" in content and "</reflection>" in content:
-                r_start = content.find("<reflection>") + len("<reflection>")
-                r_end = content.find("</reflection>")
-                reflection = content[r_start:r_end].strip()
-            elif "```python" in content:
-                pre_code = content[: content.find("```python")].strip()
+            if "<reflection>" in cleaned and "</reflection>" in cleaned:
+                r_start = cleaned.find("<reflection>") + len("<reflection>")
+                r_end = cleaned.find("</reflection>")
+                reflection = cleaned[r_start:r_end].strip()
+            elif "```python" in cleaned:
+                pre_code = cleaned[: cleaned.find("```python")].strip()
                 if pre_code:
                     reflection = pre_code[:400]
 

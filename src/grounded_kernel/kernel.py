@@ -527,6 +527,18 @@ class Kernel:
     def patch(self, path: str, target: str, replacement: str, budget: int = 400) -> Response:
         """Replace exact target text in an existing file with replacement producing CommandReceipt."""
         receipts: list = []
+        placeholders = {"path", "file", "file_path", "target", "filename", "<path>", "<file>"}
+        if str(path).strip().lower() in placeholders:
+            payload = {
+                "path": str(path),
+                "patched": False,
+                "error": (
+                    f"[HARNESS INTERVENTION] '{path}' is a placeholder variable name. "
+                    "Please substitute the real file path you intend to edit (e.g. 'src/module.py')."
+                ),
+            }
+            return make_response("patch", payload, receipts, self._dbs(), self._git_head, budget)
+
         file_path = Path(self._cwd) / path if not Path(path).is_absolute() else Path(path)
         if not file_path.is_file():
             payload = {

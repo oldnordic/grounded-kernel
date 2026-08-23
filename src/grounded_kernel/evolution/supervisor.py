@@ -349,6 +349,24 @@ class SupervisorMetaAgent:
                     diff_sample=candidate_diff[:1000],
                 )
 
+        # Restore best organism's patch to physical workspace on disk (Elitism workspace restoration)
+        if best_organism is not None and best_organism.patch_diff:
+            try:
+                subprocess.run(["git", "checkout", "."], cwd=k._cwd, capture_output=True, text=True, timeout=15)
+                subprocess.run(["git", "clean", "-fd"], cwd=k._cwd, capture_output=True, text=True, timeout=15)
+                apply_proc = subprocess.run(
+                    ["git", "apply", "-"],
+                    input=best_organism.patch_diff,
+                    cwd=k._cwd,
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+                if apply_proc.returncode != 0:
+                    print(f"⚠️ [SUPERVISOR] git apply failed: {apply_proc.stderr}")
+            except (subprocess.SubprocessError, FileNotFoundError, OSError) as e:
+                print(f"⚠️ [SUPERVISOR] git apply failed: {e}")
+
         duration = time.time() - start_time
         return {
             "task_id": task_id,

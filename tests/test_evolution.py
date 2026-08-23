@@ -264,6 +264,184 @@ class TestEvolution(unittest.TestCase):
         # reflection should contain real failure reflection, not the generic template
         self.assertIn("KeyError", org.reflection)
 
+    def test_mutator_strips_thought_tags_and_parses_json_codeblock(self):
+        # FIX 2: ReflectiveMutator must strip <thought> tags containing curly braces and parse ```json
+        from unittest.mock import patch
+        from grounded_kernel.evolution.miner import TrajectorySummary
+        from grounded_kernel.evolution.mutator import ReflectiveMutator
+
+        thought_wrapped_llm_response = (
+            "<thought>\n"
+            "The previous attempt failed because args was {'empty': True}.\n"
+            "We should update the recipe to use real arguments: {key: value}.\n"
+            "</thought>\n"
+            "```json\n"
+            "{\n"
+            '  "reflection": "Fixed arguments by extracting real values",\n'
+            '  "improved_recipe": [\n'
+            '    {"verb": "patch", "args": {"path": "src/core.py", "target": "a", "replacement": "b"}}\n'
+            "  ]\n"
+            "}\n"
+            "```"
+        )
+
+        trajectory = TrajectorySummary(
+            task="Fix core issue",
+            steps=[],
+            status="failed",
+            failure_point=None,
+            root_cause_hint="missing target",
+        )
+
+        with patch("grounded_kernel.evolution.mutator.complete", return_value=(thought_wrapped_llm_response, None, None)):
+            candidate = ReflectiveMutator.mutate_skill_recipe(
+                skill_name="solve_core",
+                current_recipe=[{"verb": "patch", "args": {}}],
+                trajectory=trajectory,
+            )
+
+        self.assertNotEqual(candidate.reflection_notes, "Fallback mutation due to LLM error or unparseable response")
+        self.assertEqual(candidate.reflection_notes, "Fixed arguments by extracting real values")
+        import json
+        mutated_recipe = json.loads(candidate.mutated_content)
+        self.assertEqual(len(mutated_recipe), 1)
+        self.assertEqual(mutated_recipe[0]["args"]["path"], "src/core.py")
+
+    def test_mutator_strips_thought_tags_and_parses_generic_markdown_codeblock(self):
+        from unittest.mock import patch
+        from grounded_kernel.evolution.miner import TrajectorySummary
+        from grounded_kernel.evolution.mutator import ReflectiveMutator
+
+        generic_fenced_response = (
+            "<thought>\n"
+            "Reasoning with {nested: {objects: 123}}\n"
+            "</thought>\n"
+            "```\n"
+            "{\n"
+            '  "reflection": "Parsed from generic markdown fence",\n'
+            '  "improved_recipe": [\n'
+            '    {"verb": "exec", "args": {"cmd": "pytest"}}\n'
+            "  ]\n"
+            "}\n"
+            "```"
+        )
+
+        trajectory = TrajectorySummary(
+            task="Fix test",
+            steps=[],
+            status="failed",
+            failure_point=None,
+            root_cause_hint="wrong command",
+        )
+
+        with patch("grounded_kernel.evolution.mutator.complete", return_value=(generic_fenced_response, None, None)):
+            candidate = ReflectiveMutator.mutate_skill_recipe(
+                skill_name="solve_exec",
+                current_recipe=[],
+                trajectory=trajectory,
+            )
+
+        self.assertEqual(candidate.reflection_notes, "Parsed from generic markdown fence")
+        import json
+        mutated_recipe = json.loads(candidate.mutated_content)
+        self.assertEqual(len(mutated_recipe), 1)
+        self.assertEqual(mutated_recipe[0]["verb"], "exec")
+
+    def test_mutator_strips_thought_tags_from_plugin_mutation(self):
+        from unittest.mock import patch
+        from grounded_kernel.evolution.miner import TrajectorySummary
+        from grounded_kernel.evolution.mutator import ReflectiveMutator
+
+        thought_plugin_response = (
+            "<thought>\n"
+            "I need to implement get_score() {complexity: O(1)}.\n"
+            "</thought>\n"
+            "<reflection>Added get_score verb</reflection>\n"
+            "```python\n"
+            "def manifest():\n"
+            "    return {'name': 'scorer', 'purpose': 'score', 'commands': ['get_score']}\n"
+            "VERBS = {'get_score': 'get_score(ctx, target)'}\n"
+            "def get_score(ctx, target: str, budget: int = 400):\n"
+            "    return ctx.respond({'score': 100}, [], budget)\n"
+            "```"
+        )
+
+        trajectory = TrajectorySummary(task="Score", steps=[], status="failed", failure_point=None, root_cause_hint="add verb")
+
+
+        with patch("grounded_kernel.evolution.mutator.complete", return_value=(thought_plugin_response, None, None)):
+            candidate = ReflectiveMutator.mutate_plugin_code(
+                plugin_name="scorer",
+                current_code="",
+                trajectory=trajectory,
+            )
+
+        self.assertTrue(candidate.ast_valid)
+        self.assertEqual(candidate.reflection_notes, "Added get_score verb")
+        self.assertIn("def get_score", candidate.mutated_content)
+        self.assertNotIn("<thought>", candidate.mutated_content)
+
+    def test_supervisor_elitism_restores_best_organism_patch(self):
+        # FIX 1: Supervisor must restore best_organism.patch_diff to disk workspace
+        import subprocess
+        from unittest.mock import patch
+        from grounded_kernel.evolution.supervisor import SupervisorMetaAgent
+
+        # Create a real git repository in a temp directory
+        git_dir = tempfile.mkdtemp()
+        try:
+            subprocess.run(["git", "init"], cwd=git_dir, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.name", "Test User"], cwd=git_dir, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=git_dir, check=True, capture_output=True)
+            
+            calc_file = Path(git_dir) / "calc.py"
+            calc_file.write_text("def add(a, b):\n    return 0\n", encoding="utf-8")
+            subprocess.run(["git", "add", "calc.py"], cwd=git_dir, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "initial"], cwd=git_dir, check=True, capture_output=True)
+
+            supervisor = SupervisorMetaAgent(self.evo_log, self.log_store, self.novelty)
+            mock_kernel = unittest.mock.MagicMock()
+            mock_kernel._cwd = git_dir
+            mock_kernel.verbs = {"patch": "patch", "exec": "exec"}
+
+            # Generation 1 produces a winning patch (returns a+b), fitness 0.9 (e.g. 9/10 tests pass)
+            # Generation 2 leaves workspace broken (returns 999), fitness 0.1 (e.g. 1/10 tests pass)
+            gen_count = 0
+            def fake_agent_loop(**kwargs):
+                nonlocal gen_count
+                gen_count += 1
+                if gen_count == 1:
+                    calc_file.write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
+                else:
+                    calc_file.write_text("def add(a, b):\n    return 999\n", encoding="utf-8")
+                return {"status": "max_turns_exhausted", "messages": [], "receipts": [], "usage": {"total_tokens": 50}}
+
+            def fake_verify():
+                if gen_count == 1:
+                    return (False, 9, 10, "1 failed")
+                else:
+                    return (False, 1, 10, "9 failed")
+
+            with patch("grounded_kernel.evolution.supervisor.run_agent_loop", side_effect=fake_agent_loop):
+                result = supervisor.evolve_solution(
+                    k=mock_kernel,
+                    task_id="elitism-test-task",
+                    problem_statement="Fix calc.py add function",
+                    max_generations=2,
+                    turns_per_generation=2,
+                    verify_fn=fake_verify,
+                )
+
+            # Verification: Generation 1 was best (fitness 0.9 > 0.1).
+            # The workspace on disk MUST be restored to Generation 1's patch (return a + b), NOT Generation 2 (return 999).
+            current_content = calc_file.read_text(encoding="utf-8")
+            self.assertIn("return a + b", current_content)
+            self.assertNotIn("return 999", current_content)
+        finally:
+            import shutil
+            shutil.rmtree(git_dir, ignore_errors=True)
+
 
 if __name__ == "__main__":
     unittest.main()
+

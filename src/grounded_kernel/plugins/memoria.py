@@ -40,6 +40,8 @@ VERBS = {
     "calc": "calc(expression, budget=400) — certified exact answer or honest abstain (stateless)",
     "memorize": "memorize(claim, budget=300) — cortex-gated admission into the persistent store",
     "recollect": "recollect(query, budget=300) — recall with 0.80 score floor; abstains below it",
+    "solve": "solve(equation, budget=300) — symbolic linear equation solver with Cortex certification (stateless)",
+    "check_invariants": "check_invariants(trace, budget=300) — validate Rust borrow & C++ RAII traces with Cortex validator (stateless)",
 }
 
 
@@ -176,5 +178,55 @@ def recollect(ctx, query: str, budget: int = 300):
         # domain outcome so a miss is never confused with a bridge failure.
         "abstained": hit is None,
         "store": str(store),
+    }
+    return ctx.respond(payload, receipts, budget)
+
+
+def solve(ctx, equation: str, budget: int = 300):
+    receipts: list = []
+    if not _bridge().exists():
+        return _unavailable(ctx, "solve", receipts, budget)
+    # Stateless: no --store.
+    receipt = ctx.run([str(_bridge()), "solve", equation], receipts)
+    parsed = parse_tool_json(receipt.stdout)
+    if parsed is None or receipt.returncode != 0:
+        return _bridge_error(ctx, receipts, receipt, budget, {"equation": equation})
+    if not isinstance(parsed, dict) or not ({"solution", "error"} & set(parsed)):
+        return _bad_shape(ctx, receipts, budget, "solve", parsed)
+    if "solution" in parsed:
+        payload = {
+            "available": True,
+            "equation": equation,
+            "solution": parsed["solution"],
+            "cortex_certified": parsed.get("cortex_certified", False),
+        }
+    else:
+        payload = {
+            "available": True,
+            "equation": equation,
+            "error": parsed["error"],
+        }
+    return ctx.respond(payload, receipts, budget)
+
+
+def check_invariants(ctx, trace: str | list | dict, budget: int = 300):
+    receipts: list = []
+    if not _bridge().exists():
+        return _unavailable(ctx, "check_invariants", receipts, budget)
+    if isinstance(trace, str):
+        trace_str = trace
+    else:
+        import json
+        trace_str = json.dumps(trace)
+    receipt = ctx.run([str(_bridge()), "check-invariants", trace_str], receipts)
+    parsed = parse_tool_json(receipt.stdout)
+    if parsed is None or receipt.returncode != 0:
+        return _bridge_error(ctx, receipts, receipt, budget, {"trace": trace_str})
+    if not isinstance(parsed, dict) or "valid" not in parsed or not isinstance(parsed["valid"], bool):
+        return _bad_shape(ctx, receipts, budget, "check_invariants", parsed)
+    payload = {
+        "available": True,
+        "valid": parsed["valid"],
+        "violation": parsed.get("violation"),
     }
     return ctx.respond(payload, receipts, budget)

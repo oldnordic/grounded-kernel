@@ -65,7 +65,7 @@ class ReflectiveMutator:
             {"role": "user", "content": user_prompt},
         ]
 
-        content, err, _ = complete(messages, max_tokens=2048)
+        content, err, _ = complete(messages, max_tokens=8192)  # reasoning models burn most of the budget on <thought>; 2048 truncated the JSON (run-4 fallback loop)
         mutated_recipe = current_recipe
         reflection = "Fallback mutation due to LLM error or unparseable response"
 
@@ -143,7 +143,7 @@ class ReflectiveMutator:
             {"role": "user", "content": user_prompt},
         ]
 
-        content, err, _ = complete(messages, max_tokens=2048)
+        content, err, _ = complete(messages, max_tokens=8192)  # reasoning models burn most of the budget on <thought>; 2048 truncated the JSON (run-4 fallback loop)
         mutated_code = current_code
         reflection = "Fallback: preserved current code"
         ast_valid = True
@@ -230,7 +230,7 @@ class ReflectiveMutator:
             {"role": "user", "content": user_prompt},
         ]
 
-        content, err, _ = complete(messages, max_tokens=2048)
+        content, err, _ = complete(messages, max_tokens=8192)  # reasoning models burn most of the budget on <thought>; 2048 truncated the JSON (run-4 fallback loop)
         code = ""
         reflection = ""
         ast_valid = False

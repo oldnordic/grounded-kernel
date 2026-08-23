@@ -63,7 +63,10 @@ class TestRegistration(MemoriaPluginTestBase):
         self.assertEqual(handle.manifest["name"], "memoria")
         self.assertTrue(handle.manifest["purpose"])
         verbs = handle.verbs
-        self.assertEqual(set(verbs), {"calc", "memorize", "recollect"})
+        self.assertEqual(
+            set(verbs),
+            {"calc", "memorize", "recollect", "solve", "check_invariants"},
+        )
         for usage in verbs.values():
             self.assertTrue(usage.strip())
 
@@ -72,8 +75,13 @@ class TestFailurePaths(MemoriaPluginTestBase):
     def test_missing_bridge_reports_unavailable_without_running(self):
         missing = Path(self.tmp.name) / "no_such_binary"
         self._set_bridge(missing)
-        for verb, arg in (("calc", "1 + 1"), ("memorize", "1 + 1 = 2"),
-                          ("recollect", "1 + 1")):
+        for verb, arg in (
+            ("calc", "1 + 1"),
+            ("memorize", "1 + 1 = 2"),
+            ("recollect", "1 + 1"),
+            ("solve", "3*x + 6 = 21"),
+            ("check_invariants", "[]"),
+        ):
             r = getattr(self.k.plugins.memoria, verb)(arg)
             self.assertFalse(r["available"], r.payload)
             self.assertIn(str(missing), r["reason"])
@@ -82,6 +90,8 @@ class TestFailurePaths(MemoriaPluginTestBase):
             self.assertNotIn("answer", r.payload)
             self.assertNotIn("admitted", r.payload)
             self.assertNotIn("hit", r.payload)
+            self.assertNotIn("solution", r.payload)
+            self.assertNotIn("valid", r.payload)
 
     def test_nonzero_exit_is_an_honest_error(self):
         script = self._make_script("echo 'bridge exploded' >&2\nexit 3\n")
@@ -181,6 +191,52 @@ class TestLiveBridge(MemoriaPluginTestBase):
         self.assertTrue(r["available"], r.payload)
         self.assertTrue(r["admitted"])
         self.assertTrue(store.parent.exists())
+
+    def test_solve_valid_equation(self):
+        r = self.k.plugins.memoria.solve("3*x + 6 = 21")
+        self.assertTrue(r["available"], r.payload)
+        self.assertEqual(r["solution"], 5)
+        self.assertTrue(r["cortex_certified"])
+        self.assertEqual(r.verb, "memoria.solve")
+        cmd = r.provenance.commands[0]
+        self.assertEqual(cmd.argv[0], str(BRIDGE))
+        self.assertEqual(list(cmd.argv[1:]), ["solve", "3*x + 6 = 21"])
+        self.assertEqual(cmd.returncode, 0)
+
+    def test_solve_degenerate_equation(self):
+        r = self.k.plugins.memoria.solve("0*x = 5")
+        self.assertTrue(r["available"], r.payload)
+        self.assertIn("error", r.payload)
+        self.assertIn("degenerate", r["error"])
+
+    def test_check_invariants_clean_trace(self):
+        clean_trace = [
+            {"type": "alloc", "place_id": 0, "name": "x", "is_mut": True},
+            {"type": "borrow_shared", "loan_id": 0, "place_id": 0},
+            {"type": "read", "place_id": 0},
+            {"type": "release_loan", "loan_id": 0},
+            {"type": "mutate", "place_id": 0},
+        ]
+        r = self.k.plugins.memoria.check_invariants(clean_trace)
+        self.assertTrue(r["available"], r.payload)
+        self.assertTrue(r["valid"])
+        self.assertIsNone(r["violation"])
+        self.assertEqual(r.verb, "memoria.check_invariants")
+        cmd = r.provenance.commands[0]
+        self.assertEqual(cmd.argv[0], str(BRIDGE))
+        self.assertEqual(cmd.argv[1], "check-invariants")
+        self.assertEqual(cmd.returncode, 0)
+
+    def test_check_invariants_violation_trace(self):
+        bad_trace = [
+            {"type": "alloc", "place_id": 0, "name": "x", "is_mut": True},
+            {"type": "borrow_shared", "loan_id": 0, "place_id": 0},
+            {"type": "borrow_mut", "loan_id": 1, "place_id": 0},
+        ]
+        r = self.k.plugins.memoria.check_invariants(bad_trace)
+        self.assertTrue(r["available"], r.payload)
+        self.assertFalse(r["valid"])
+        self.assertIn("Aliasing", r["violation"])
 
 
 if __name__ == "__main__":

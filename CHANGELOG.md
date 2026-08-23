@@ -6,6 +6,27 @@ All notable changes to the Grounded Kernel Harness are documented in this file.
 
 ## [Unreleased]
 
+### Added
+- **Memoria Neuro-Symbolic Plugin Expansion** (`src/grounded_kernel/plugins/memoria.py`, `tests/test_memoria_plugin.py`):
+  - Added `k.solve(equation, var='x')` verb driving Memoria's pure Rust E-Graph linear solver.
+  - Added `k.check_invariants(trace, language='rust')` verb driving Memoria's Rust ownership/borrow and C++ RAII Cortex validator.
+  - Upgraded `k.calc(expression)` to evaluate multi-digit arithmetic, powers, and constant-folded symbolic expressions with Cortex certification.
+  - Verified with 15 dedicated unit/integration tests in `tests/test_memoria_plugin.py`.
+
+### Fixed
+- **Elitism Workspace Restoration on Evolutionary Completion** (`src/grounded_kernel/evolution/supervisor.py`):
+  - Resolved defect where `supervisor.run_episode()` tracked `best_organism`, but subsequent mutating generations left the workspace on disk in a failed state, causing external SWE-bench evaluators to measure broken files instead of the best patch.
+  - Added automatic workspace cleanup (`git checkout . && git clean -fd`) and application of `best_organism.patch_diff` before episode exit.
+- **ReflectiveMutator Thought-Tag Stripping & Robust JSON Parsing** (`src/grounded_kernel/evolution/mutator.py`):
+  - Resolved issue where reasoning models outputting `<thought>` blocks caused JSON decoding failures.
+  - Strips thought blocks and extracts markdown code blocks before JSON decoding, enabling live diversification based on 1,000-character test failure logs.
+- **Execution-Only Placeholder Argument Interception** (`src/grounded_kernel/kernel.py`):
+  - Intercepts literal `'path'`, `'target'`, and `'replacement'` strings strictly during `Kernel.patch()` runtime execution with an actionable `[HARNESS INTERVENTION]` prompt, while keeping free-form natural language and GCoT reasoning 100% unrestricted.
+
+### Verified
+- **259 passed, 3 subtests passed** (`pytest tests/`, exit code 0, 477.77s) — full test suite green across all modules.
+
+
 ### Fixed
 - **GCOT rule feedback never settling from live runs** (`kernel.py`): `settle_interventions` accepted only lowercase `pass`/`fail`/`rejected` while the driver passes uppercase `PASS`/`FAIL`; the invalid-verdict branch fired and the driver's try/except swallowed it, so intervention-utility learning was dead on every live run. Case now normalized at the entry. Found by code audit 2026-08-22; fail-first test uses the driver's exact uppercase call shape.
 - **RepeatToolReminder blind to multi-call blocks** (`driver.py`): repetition fingerprinting keyed only on the first k-call per code block, so any block with multiple calls evaded the detector. All calls are now fingerprinted; thresholds unchanged (notice at 2, hard intervention at 3). Motivated by memoria phase34 probes: small models re-emit identical tool calls 184–439×.

@@ -173,13 +173,27 @@ def run_opencode_swebench_task(instance: dict, timeout_sec: int = 600, python_ve
         "-m",
         OPENCODE_MODEL,
         "--auto",
+        "--pure",  # no external plugins: opencode-plugin-envoy re-roots the
+        # session's project dir to whatever dir envoy considers current
+        # (2026-08-23: all bench sessions landed in grounded-kernel, and one
+        # run repointed that repo's origin to sympy and checked out a sympy
+        # commit inside it). Verified by probe: --pure => session directory
+        # matches the subprocess cwd.
         prompt,
     ]
 
     try:
+        # opencode resolves its project dir from the PWD env var, NOT the
+        # process cwd (verified by controlled probes 2026-08-23: subprocess
+        # cwd=worktree + inherited PWD => session rooted at the caller's
+        # PWD; correcting PWD => session rooted at the worktree). Without
+        # this, bench sessions ran inside the orchestrator's repo and one
+        # run rewrote that repo's remote/HEAD.
+        run_env = {**os.environ, "PWD": str(workspace_dir)}
         proc = subprocess.run(
             cmd,
             cwd=str(workspace_dir),
+            env=run_env,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,

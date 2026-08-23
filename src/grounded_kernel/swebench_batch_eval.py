@@ -215,7 +215,7 @@ def run_single_gkh_task(instance: dict, max_turns: int = 14) -> dict:
     
     def _run_verify() -> tuple[bool, int, int, str]:
         ev = evaluate_patch_against_swebench(workspace_dir, instance, test_cmd)
-        return ev["resolved"], ev["f2p_passed"], ev["f2p_total"], ev.get("stdout", "")
+        return ev["resolved"], ev["f2p_passed"], ev["f2p_total"], ev.get("test_stdout", "")
 
     supervisor = SupervisorMetaAgent()
     evo_result = supervisor.evolve_solution(

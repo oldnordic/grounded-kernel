@@ -19,6 +19,7 @@ BANNED_REGEXES = [
     re.compile(r"#\[allow\(dead_code\)\]"),
     re.compile(r"#\[allow\(warnings\)\]"),
     re.compile(r"(#|//)\s*(TODO|FIXME|HACK|XXX|todo|fixme|for now|temporary|will fix)"),
+    re.compile(r"\b\d+(?:\.\d+)?\s*[\+\-\*\/\^]\s*\d+(?:\.\d+)?\s*=\s*-?\d+(?:\.\d+)?\b"),
 ]
 
 

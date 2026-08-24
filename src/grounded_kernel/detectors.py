@@ -180,6 +180,25 @@ def detect_read_hesitation_loop(text: str) -> Optional[Dict[str, str]]:
     return None
 
 
+def detect_uncertified_math(text: str) -> Optional[Dict[str, str]]:
+    """Detect bare arithmetic or numeric calculation claims in conclusions without oracle certification."""
+    patterns = [
+        r"\b\d+(?:\.\d+)?\s*[\+\-\*\/\^]\s*\d+(?:\.\d+)?\s*=\s*-?\d+(?:\.\d+)?\b",
+        r"\b(?:calculated|computed|evaluated)\s+(?:that\s+)?\d+(?:\.\d+)?\s*[\+\-\*\/\^]\s*\d+(?:\.\d+)?\s*(?:is|=|equals)\s*-?\d+(?:\.\d+)?\b",
+        r"\b\d+\s+(?:plus|minus|times|divided by)\s+\d+\s+(?:is|=|equals)\s+-?\d+\b",
+        r"\b(?:arithmetic|calculation|math)\s+(?:shows|gives|proves|yields|calculated)\s+(?:that\s+)?\d+\b",
+    ]
+    for pattern in patterns:
+        m = re.search(pattern, text, re.IGNORECASE)
+        if m:
+            return {
+                "rule_id": "uncertified-math",
+                "matched_text": m.group(0),
+                "guidance": "Model-computed arithmetic is forbidden in receipts/evidence. Any numeric claim must carry bridge certification via k.calc() or k.solve() in the same turn.",
+            }
+    return None
+
+
 # List of all detectors
 DETECTORS = [
     detect_skip_the_test,
@@ -187,6 +206,7 @@ DETECTORS = [
     detect_moved_bar,
     detect_unverified_claim,
     detect_stub_risk,
+    detect_uncertified_math,
     detect_hesitation_archaeology,
     detect_bare_return_code,
     detect_search_divergence,

@@ -174,6 +174,19 @@ DETECTOR_KEYWORDS: Dict[str, set[str]] = {
         "synthetic",
         "mock",
     },
+    "uncertified-math": {
+        "uncertified math",
+        "uncertified-math",
+        "bare arithmetic",
+        "model arithmetic",
+        "uncertified arithmetic",
+        "uncertified calculation",
+        "unverified math",
+        "oracle certification",
+        "bridge certification",
+        "k.calc",
+        "k.solve",
+    },
 }
 
 STOP_WORDS = {

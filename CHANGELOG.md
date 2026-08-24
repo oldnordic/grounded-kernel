@@ -7,6 +7,25 @@ All notable changes to the Grounded Kernel Harness are documented in this file.
 ## [Unreleased]
 
 ### Added
+- **Supervisor Multi-Generation Lineage Memory** (`src/grounded_kernel/evolution/supervisor.py:19-140, 303-322, 383-390, 414`, `tests/test_evolution.py:444-526`, commit `a85f36cde4`):
+  - `SupervisorMetaAgent` extracts and accumulates discovered target file paths (from `k.read`, `k.patch`, `k.write`, and git diffs) and successful search/context queries (from `k.search`, `k.context`, `k.investigate`, `k.find`) across worker generations.
+  - Subsequent generation prompts receive accumulated deduplicated target files (`### [PRIOR DISCOVERED TARGET FILES]`, capped at 10) and query results (`### [PRIOR SUCCESSFUL QUERIES & CONTEXT]`, capped at 10), preventing loss of discovery context across evolutionary generations.
+- **SSE Streaming LLM Client with Partial Trajectory Survival** (`src/grounded_kernel/llm.py:72-168`, `tests/test_llm.py:194-219`, commit `b8604d1ae7`):
+  - `complete()` now defaults to Server-Sent Events (`stream: true`, `stream_options: {"include_usage": true}`), incrementally parsing streaming chunks and assembling `content` alongside `reasoning_content` (wrapped in `<thought>` blocks).
+  - Partial trajectory survival: if the stream disconnects before `[DONE]`, `complete()` returns the accumulated tokens with `usage["stream_interrupted"] = True` instead of raising an unhandled exception.
+  - Added `GKH_LLM_STREAM=0` (or `false`/`no`/`off`) environment variable switch to fall back to unary non-streaming HTTP POST requests.
+- **Driver & LLM Temperature Environment Wiring** (`src/grounded_kernel/driver.py:320-343`, `src/grounded_kernel/llm.py:194-202`, `tests/test_driver.py:112-136`, `tests/test_llm.py:181-192`, commit `b8604d1ae7`):
+  - Wired `GKH_DRIVER_TEMPERATURE` and `GKH_LLM_TEMPERATURE` environment variables to configure agent loop and LLM completion temperatures (defaulting to `0.0` if unset). Explicit `temperature` arguments take precedence over environment variables.
+
+### Changed / Fixed
+- **Turn Budget Expansion for SWE-bench Batch Evaluation** (`src/grounded_kernel/swebench_batch_eval.py:226`, commit `a85f36cde4`):
+  - Increased `turns_per_generation` from 4 to 12 in `run_single_gkh_task`, resolving task starvation on complex multi-turn investigations.
+- **Bounded Exec Observations in ContextPager** (`src/grounded_kernel/driver.py:194-209`, `tests/test_driver_pager.py:96-165`, commit `a85f36cde4`):
+  - `ContextPager` preserves bounded stdout/stderr execution output (up to 500 characters with 250+250 middle truncation `...` when oversized) as `Output: <snippet>` within compacted observation cards, retaining essential traceback/error signals across compaction while respecting the compaction budget.
+- **ContextPager Preservation of `k.read` Content Across Compaction** (`src/grounded_kernel/driver.py:166-218`, `tests/test_driver_pager.py:65-94`, commit `b8604d1ae7`):
+  - Fixed duplicate-turn loops caused by compaction stripping `k.read` file contents. `ContextPager` now retains read spans (up to 2,048 chars per read with `[Observation - Read {path}{span_str}]:` headers) in the compacted card. The card is bounded by `max(8192, max_prompt_tokens * 4)` characters with graceful elision to `[...content elided for budget...]` under memory pressure.
+
+### Added
 - **Memoria Neuro-Symbolic Plugin Expansion** (`src/grounded_kernel/plugins/memoria.py`, `tests/test_memoria_plugin.py`):
   - Added `k.solve(equation, var='x')` verb driving Memoria's pure Rust E-Graph linear solver.
   - Added `k.check_invariants(trace, language='rust')` verb driving Memoria's Rust ownership/borrow and C++ RAII Cortex validator.

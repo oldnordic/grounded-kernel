@@ -122,12 +122,17 @@ class Response:
 
 ```python
 from grounded_kernel.driver import run_agent_loop, ContextPager
+from grounded_kernel.llm import complete
 
-# ContextPager microcompacts conversation history and elides oversized observations
+# ContextPager microcompacts conversation history while preserving critical context:
+# - k.read content preserved up to 2048 chars (commit b8604d1ae7, driver.py:166-218)
+# - Exec stdout/stderr snippet preserved up to 500 chars (250+250 middle truncation) (commit a85f36cde4, driver.py:194-209)
+# - Compaction budget ceiling: max(8192, max_prompt_tokens * 4) chars before eliding older content
 pager = ContextPager(k, max_prompt_tokens=4096)
 paged_messages = pager.page_messages(messages, current_turn=3)
 
 # Agent loop executing Python code blocks against kernel k with GCOT rule steerage
+# Temperature resolution order: explicit temperature argument -> GKH_DRIVER_TEMPERATURE -> GKH_LLM_TEMPERATURE -> 0.0 (driver.py:320-343)
 status, all_receipts, messages = run_agent_loop(
     k,
     task_statement="Find the definition of complete in src/grounded_kernel/llm.py",
@@ -136,9 +141,16 @@ status, all_receipts, messages = run_agent_loop(
     session_id="eval_session",
     audit_on_done=True,
     guided=True,
+    temperature=0.0,
 )
 # status: "DONE" | "UNKNOWN" | "max_turns_exhausted" | "llm_error"
+
+# LLM complete() uses Server-Sent Events (SSE) streaming by default (stream: true, stream_options: {"include_usage": true})
+# Disconnects survive with partial tokens and usage["stream_interrupted"] = True (llm.py:72-168)
+# Non-streaming fallback: set GKH_LLM_STREAM=0
+content, err, usage = complete(paged_messages, max_tokens=2048)
 ```
+
 
 
 ---

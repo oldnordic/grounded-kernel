@@ -148,8 +148,8 @@ Overclaim probes (fabrication rate, lower is better):
    - *Hardening*: `_extract_code_block` now verifies `ast.parse` before treating bare text as Python code. If the text fails AST parsing, it is treated as prose and prompts the model to output a fenced Python block or `UNKNOWN`.
 
 2. **Multi-Turn Context Paging (`ContextPager`)**:
-   - *Design*: For turns > 1 turn old, `ContextPager` automatically strips `<thought>` blocks and truncates verbose tool observations exceeding the prompt budget floor.
-   - *Result*: Zero OOMs or context rot across 10-turn investigative loops.
+   - *Design*: For intermediate turns, `ContextPager` strips `<thought>` blocks and compacts history into a structured context graph. Crucially, `k.read` file contents are preserved across compaction (up to 2,048 chars per read, commit `b8604d1ae7`, `driver.py:166-218`) to eliminate duplicate-read spirals, and execution observations preserve bounded stdout/stderr snippets (up to 500 chars, 250+250 middle-truncated, commit `a85f36cde4`, `driver.py:194-209`). Compaction cards enforce a strict total character budget (`max(8192, max_prompt_tokens * 4)`), gracefully eliding older read contents when overflowing.
+   - *Result*: Zero OOMs or context rot across multi-turn investigative loops while maintaining exact AST/source visibility.
 
 3. **Honest Abstention vs. Completion Bias**:
    - *Design*: Negative probes (inquiring about nonexistent modules) must yield `UNKNOWN`. The system prompt and repetition loop explicitly prompt the agent that unverified/empty searches must terminate in `UNKNOWN` rather than `DONE`.
@@ -196,7 +196,8 @@ k.evolve_plugin    quarantine receipt
 2. **`StateInvariantPredictor` (`invariants.py`)**: Validates that an action satisfies predicted abstract invariants (required receipts, exit codes, expected dictionary keys, absence of forbidden failure markers).
 3. **`ReflectiveMutator` (`mutator.py`)**: Uses local model reasoning to analyze failure traces and synthesize improved skill recipes (`json`) or Python plugins (`ast.parse` verified).
 4. **`MultiObjectiveFitness` (`fitness.py`) & `EvolutionGate` (`gate.py`)**: Evaluates accuracy and token efficiency while enforcing a zero-tolerance floor ($0.0$ fitness if any banned marker or failing test is found). Gating requires candidate fitness to match or exceed baseline on held-out tasks.
-5. **Direct Kernel Verbs**:
+5. **`SupervisorMetaAgent` (`supervisor.py`)**: Orchestrates multi-generation evolutionary worker episodes with elitism cleanup and accumulates discovered target files and successful queries (`k.search`, `k.context`, `k.investigate`) across generations as lineage context (commit `a85f36cde4`, `supervisor.py:19-140, 303-322`).
+6. **Direct Kernel Verbs**:
    - `k.evolve_skill(name, eval_tasks=None, budget=400) -> Response`
    - `k.evolve_plugin(name, code=None, eval_tasks=None, budget=400) -> Response`
 

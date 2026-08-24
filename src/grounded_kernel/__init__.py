@@ -10,7 +10,7 @@ from .plugins import PluginManager
 from .receipts import CommandReceipt
 from .responses import Provenance, Response
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 __all__ = [
     "connect",
     "Kernel",

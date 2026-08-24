@@ -63,6 +63,27 @@ k.close_thread("fix-gdn-cache", summary="Fixed cache index and verified with 16 
 
 ---
 
+## CLI Usage (Offload Engine)
+
+Install and run the `gkh` CLI locally with zero cloud quota:
+
+```bash
+# 1. Single episode execution
+gkh run --task "Fix bug in module" --target src/mod.py
+
+# 2. Autonomous overnight evolutionary optimization (Forever mode)
+gkh evolve \
+  --task "Optimize matrix multiplication in phase17f" \
+  --target src/bin/phase17f_symbolic_egraph.rs \
+  --verify-cmd "cargo test --bin phase17f_symbolic_egraph" \
+  --forever
+
+# 3. Walk-away status & results.tsv ledger readout
+gkh status
+```
+
+---
+
 ## Running Verification Tests & Live Benchmarks
 
 Real tests with zero mocks running against local Magellan, Atheneum databases, and local LLM (`llama.cpp`):
@@ -70,15 +91,8 @@ Real tests with zero mocks running against local Magellan, Atheneum databases, a
 ```bash
 cd /home/feanor/Projects/grounded-kernel
 
-# 1. Run full unit & integration test suite (215 tests, 100% passing)
-.venv/bin/pytest tests/
-
-# 2. Run live local LLM tests (ContextGraph, Pager & Self-Evolution on Qwen3.6-35B)
-.venv/bin/pytest tests/test_live_context_graph_llm.py tests/test_live_multiturn_pager_llm.py tests/test_live_evolution_llm.py -v -s
-
-# 3. Run empirical A/B evaluation against local llama.cpp
-.venv/bin/python -m grounded_kernel.ab_eval run --limit 5 --output live_eval_results.jsonl
-.venv/bin/python -m grounded_kernel.ab_eval report --input live_eval_results.jsonl
+# 1. Run full unit & integration test suite (291 tests, 100% passing)
+.venv/bin/python -m unittest discover -s tests
 ```
 
 

@@ -112,15 +112,30 @@ def _strip_think(text: str) -> str:
 class ContextPager:
     """Manages in-flight context budget, microcompaction, and topological carding for driver."""
 
-    def __init__(self, k, max_prompt_tokens: int = 4096):
+    def __init__(self, k, max_prompt_tokens: int | None = None):
         self.k = k
-        self.max_prompt_tokens = max_prompt_tokens
+        if max_prompt_tokens is not None:
+            self.max_prompt_tokens = max_prompt_tokens
+        else:
+            self.max_prompt_tokens = int(os.environ.get("GKH_CTX_BUDGET_TOKENS", "48000"))
 
     def page_messages(self, messages: list[dict], current_turn: int) -> list[dict]:
-        """Microcompacts older thoughts and compiles older turns into compact structural cards."""
-        if len(messages) <= 4:
-            # First 1-2 turns: keep full fidelity while stripping old thoughts
+        """Size-triggered compaction: full fidelity while prompt fits attention budget."""
+        estimated_total_tokens = sum(len(str(m.get("content", ""))) // 4 for m in messages)
+
+        if estimated_total_tokens <= self.max_prompt_tokens:
+            # Below attention budget: keep full fidelity history, zero compaction
             paged: list[dict] = []
+            for idx, msg in enumerate(messages):
+                content = msg["content"]
+                is_very_last = (idx == len(messages) - 1)
+                if msg["role"] == "assistant" and not is_very_last:
+                    content = self._strip_thinking_blocks(content)
+                paged.append({"role": msg["role"], "content": content})
+            return paged
+
+        if len(messages) <= 4:
+            paged = []
             for idx, msg in enumerate(messages):
                 content = msg["content"]
                 if msg["role"] == "assistant" and idx < len(messages) - 2:
@@ -130,14 +145,22 @@ class ContextPager:
                 paged.append({"role": msg["role"], "content": content})
             return paged
 
-        # For turns > 2:
+        # For messages exceeding budget:
         paged = []
-        # Keep system prompt (0) and initial task statement (1)
         paged.append(messages[0])
         paged.append(messages[1])
 
         # Intermediate turns (idx 2 to len(messages)-3): compact into structured history card
         intermediate_turns = messages[2:-2]
+        
+        # Record intermediate turns into cold store graph
+        if hasattr(self.k, "cold_store") and self.k.cold_store:
+            for i in range(0, len(intermediate_turns) - 1, 2):
+                asst_m = intermediate_turns[i]
+                user_m = intermediate_turns[i + 1] if i + 1 < len(intermediate_turns) else {"content": ""}
+                turn_num = 1 + (i // 2)
+                self.k.cold_store.record_turn(asst_m.get("content", ""), user_m.get("content", ""), turn=turn_num)
+
         summary_items: list[dict] = []
         for m in intermediate_turns:
             r = m["role"]
@@ -211,7 +234,10 @@ class ContextPager:
                     summary_items.append({"type": "text", "text": f"[Observation]: {c[:140]}"})
 
         if summary_items:
-            max_budget_chars = max(8192, self.max_prompt_tokens * 4)
+            # Card budget is a compaction-artifact cap, not the attention budget:
+            # do not let it scale with GKH_CTX_BUDGET_TOKENS or the "compacted"
+            # history card could grow to fill the whole window.
+            max_budget_chars = min(16384, max(8192, self.max_prompt_tokens * 4))
             current_total_chars = sum(
                 len(item["text"]) if item["type"] == "text" else len(item["header"]) + 1 + len(item["content"])
                 for item in summary_items
@@ -250,7 +276,9 @@ class ContextPager:
 
     def _truncate_heavy_observation(self, content: str) -> str:
         estimated_tokens = len(content) // 4
-        budget_for_obs = max(100, self.max_prompt_tokens // 2)
+        # Cap a single observation at 4k tokens regardless of the attention
+        # budget, so one giant tool output cannot dominate the live prompt.
+        budget_for_obs = max(100, min(self.max_prompt_tokens // 2, 4096))
         if estimated_tokens > budget_for_obs:
             limit_chars = budget_for_obs * 4
             elided = len(content) - limit_chars
@@ -334,7 +362,7 @@ def run_agent_loop(
     """Run the GKH agent loop: model writes Python against `k`, driver executes."""
     if max_tokens is None:
         max_tokens = int(os.environ.get("GKH_LLM_MAX_TOKENS", "2048"))
-    pager = ContextPager(k, max_prompt_tokens=max_tokens * 2)
+    pager = ContextPager(k)
     repeat_reminder = RepeatToolReminder()
 
     if temperature is None:
@@ -501,11 +529,14 @@ def run_agent_loop(
             continue
 
         if code in executed_code:
-            print(f"[{_ts()}] [Driver Turn {turn}] Duplicate of turn {executed_code[code]}'s code block, rejected:\n{code[:300]}...")
-            messages.append({"role": "user", "content":
-                f"You already executed this exact code block on turn {executed_code[code]} and it did not advance the task. "
-                "Do something different, or answer DONE / UNKNOWN if the entity does not exist."})
-            continue
+            if hasattr(k, "is_hot_cache_hit") and k.is_hot_cache_hit(code):
+                print(f"[{_ts()}] [Driver Turn {turn}] Replaying cached read (hot cache hit, free replay): {code[:120]}...")
+            else:
+                print(f"[{_ts()}] [Driver Turn {turn}] Duplicate of turn {executed_code[code]}'s code block, rejected:\n{code[:300]}...")
+                messages.append({"role": "user", "content":
+                    f"You already executed this exact code block on turn {executed_code[code]} and it did not advance the task. "
+                    "Do something different, or answer DONE / UNKNOWN if the entity does not exist."})
+                continue
         executed_code[code] = turn
         print(f"[{_ts()}] [Driver Turn {turn}] Executing code block:\n{code[:180]}...")
             

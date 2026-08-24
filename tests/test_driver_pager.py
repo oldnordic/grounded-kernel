@@ -65,7 +65,7 @@ class TestDriverContextPager(unittest.TestCase):
         self.assertIn("elided", paged[3]["content"].lower())
 
     def test_page_messages_preserves_k_read_content_across_compaction(self):
-        pager = ContextPager(self.k, max_prompt_tokens=4096)
+        pager = ContextPager(self.k, max_prompt_tokens=100)
         read_payload = {
             "path": "sympy/matrices/dense.py",
             "found": True,
@@ -94,7 +94,7 @@ class TestDriverContextPager(unittest.TestCase):
         self.assertIn("return self._mat == 0", compacted_card)
 
     def test_page_messages_preserves_bounded_exec_output_across_compaction(self):
-        pager = ContextPager(self.k, max_prompt_tokens=4096)
+        pager = ContextPager(self.k, max_prompt_tokens=100)
         exec_payload_short = {
             "command": "python repro.py",
             "returncode": 1,

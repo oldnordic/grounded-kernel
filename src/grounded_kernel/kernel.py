@@ -16,6 +16,7 @@ hash-chaining.
 from __future__ import annotations
 
 import ast
+from collections import OrderedDict
 import difflib
 import hashlib
 import json
@@ -29,6 +30,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from . import llm
+from .cold_store import ColdStore
 from .context_graph import ContextGraph, ContextNode, ContextEdge, Thread, ThreadStatus
 from .errors import KernelError, UnknownVerbError
 from .ledger import ledger_append, load_session_receipt
@@ -327,6 +329,9 @@ class Kernel:
         self._read_counts: dict[str, int] = {}
         self._search_counts: dict[str, int] = {}
         self._read_cache: dict[str, dict] = {}
+        self._cold_store = ColdStore()
+        self._hot_cache: OrderedDict[tuple[str, int, int | None], dict] = OrderedDict()
+        self._max_hot_cache_entries = 8
 
     # -- introspection ----------------------------------------------------
 
@@ -341,6 +346,33 @@ class Kernel:
     @property
     def verbs(self) -> dict:
         return dict(VERBS)
+
+    @property
+    def cold_store(self) -> ColdStore:
+        return self._cold_store
+
+    @property
+    def hot_cache(self) -> OrderedDict:
+        return self._hot_cache
+
+    def has_hot_cache(self, path: str, start: int = 1, end: int | None = None) -> bool:
+        """Check if a path and line span is currently present in the hot cache."""
+        norm_key = str(path)
+        return (norm_key, int(start), int(end) if end is not None else None) in self._hot_cache
+
+    def is_hot_cache_hit(self, code: str) -> bool:
+        """Determines if the given code block is a read query that hits the hot cache."""
+        code_str = code.strip()
+        m = re.search(r"k\.read\(\s*['\"]([^'\"]+)['\"](?:\s*,\s*(\d+))?(?:\s*,\s*(\d+))?", code_str)
+        if m:
+            path = m.group(1)
+            start = int(m.group(2)) if m.group(2) else 1
+            end = int(m.group(3)) if m.group(3) else None
+            for (c_path, c_s, c_e) in self._hot_cache:
+                if c_path == path:
+                    if end is None or (c_s == start and (c_e == end or c_e is None)):
+                        return True
+        return False
 
     def plugin(self, name: str, **config):
         """Get a plugin handle (lazy: manifest only until first verb call).
@@ -406,6 +438,16 @@ class Kernel:
         target = Path(self._cwd) / path if not Path(path).is_absolute() else Path(path)
         norm_key = str(path)
 
+        s = max(1, start)
+        e = int(end) if end is not None else None
+        cache_key = (norm_key, s, e)
+
+        if cache_key in self._hot_cache:
+            self._hot_cache.move_to_end(cache_key)
+            cached_payload = dict(self._hot_cache[cache_key])
+            cached_payload["cached"] = True
+            return make_response("read", cached_payload, receipts, self._dbs(), self._git_head, budget)
+
         if not target.is_file():
             payload = {
                 "path": str(path),
@@ -427,6 +469,13 @@ class Kernel:
         total_lines = len(lines)
         s = max(1, start)
         e = min(total_lines, end) if end is not None else total_lines
+        cache_key = (norm_key, s, e)
+
+        if cache_key in self._hot_cache:
+            self._hot_cache.move_to_end(cache_key)
+            cached_payload = dict(self._hot_cache[cache_key])
+            cached_payload["cached"] = True
+            return make_response("read", cached_payload, receipts, self._dbs(), self._git_head, budget)
 
         # Quantize span into 50-line buckets to allow reading different functions in large files
         bucket_start = (s // 50) * 50
@@ -477,6 +526,9 @@ class Kernel:
             "total_lines": total_lines,
             "content": content_numbered,
         }
+        self._hot_cache[cache_key] = dict(payload)
+        if len(self._hot_cache) > self._max_hot_cache_entries:
+            self._hot_cache.popitem(last=False)
         return make_response("read", payload, receipts, self._dbs(), self._git_head, budget)
 
     def write(self, path: str, content: str, overwrite: bool = True, budget: int = 400) -> Response:
@@ -494,6 +546,10 @@ class Kernel:
         try:
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_text(content, encoding="utf-8")
+            # Invalidate hot cache entries for this file
+            keys_to_del = [k for k in self._hot_cache if k[0] == str(path) or k[0] == target.name]
+            for k in keys_to_del:
+                del self._hot_cache[k]
         except OSError as err:
             payload = {
                 "path": str(path),
@@ -581,6 +637,10 @@ class Kernel:
             file_path.write_text(new_text, encoding="utf-8")
             # Reset read count on successful patch so user can inspect modified code if desired
             self._read_counts[str(path)] = 0
+            # Invalidate hot cache entries for this file
+            keys_to_del = [k for k in self._hot_cache if k[0] == str(path) or k[0] == file_path.name]
+            for k in keys_to_del:
+                del self._hot_cache[k]
         except OSError as err:
             payload = {
                 "path": str(path),
@@ -1224,54 +1284,70 @@ def manifest():
             "verify", payload, receipts, self._dbs(), self._git_head, budget
         )
 
-    def recall(self, topic: str, budget: int = 300, project: str | None = None) -> Response:
-        """atheneum first: prior discoveries and decision threads are cheaper
-        than re-derivation. project scopes to one project's graph (e.g.
-        'grounded-kernel') via atheneum's own --project filter, avoiding
-        cross-project noise without any embedding-model dependency (atheneum's
-        search index is a hash-projected bag-of-tokens HNSW, lexical, no
-        model inference — see crates/atheneum/src/graph/search.rs)."""
+    def recall(self, topic: str, budget: int = 300, project: str | None = None, limit: int = 8) -> Response:
+        """Recall prior discoveries from trajectory cold store graph and Atheneum memory.
+
+        Node-first query over cold store returns matching nodes with their 1-hop
+        neighborhoods (typed edge relations). If atheneum DB is present, also queries
+        project-scoped decision threads.
+        """
         receipts: list = []
-        if not self._atheneum_db.exists():
+        cold_hits = self._cold_store.query(topic, limit=limit)
+        atheneum_available = self._atheneum_db.exists()
+        results = []
+        thread_stdout = ""
+        thread_note = ""
+
+        if atheneum_available:
+            search_cmd = ["atheneum", "search", str(self._atheneum_db), topic,
+                          "--k", str(limit), "--max-tokens", str(budget)]
+            if project:
+                search_cmd += ["--project", project]
+            search = self._run(search_cmd, receipts)
+            parsed = parse_tool_json(search.stdout)
+            results = [
+                {
+                    "id": r.get("id"),
+                    "kind": r.get("kind"),
+                    "name": r.get("name"),
+                    "score": r.get("score"),
+                }
+                for r in (parsed or {}).get("results", [])
+            ]
+            thread_cmd = ["atheneum", "thread", str(self._atheneum_db), topic,
+                          "--tokens", str(budget)]
+            if project:
+                thread_cmd += ["--project", project]
+            thread = self._run(thread_cmd, receipts)
+            if thread.returncode == 0:
+                thread_stdout = thread.stdout
+                thread_note = "decision-chain walk (markdown)"
+            else:
+                thread_note = f"thread walk failed: {_tail(thread.stderr, 200)[0]}"
+
+        if not cold_hits and not atheneum_available:
             payload = {
                 "topic": topic,
                 "available": False,
-                "reason": f"no atheneum DB at {self._atheneum_db}; memory "
-                "recall is unavailable. Nothing was recalled — do not treat "
-                "this as 'no prior knowledge exists'.",
+                "cold_store": [],
+                "results": [],
+                "reason": f"no atheneum DB at {self._atheneum_db} and no cold store hits; memory recall is unavailable. Nothing was recalled — do not treat this as 'no prior knowledge exists'.",
             }
             return make_response(
                 "recall", payload, receipts, self._dbs(), self._git_head, budget
             )
-        search_cmd = ["atheneum", "search", str(self._atheneum_db), topic,
-                      "--k", "8", "--max-tokens", str(budget)]
-        if project:
-            search_cmd += ["--project", project]
-        search = self._run(search_cmd, receipts)
-        parsed = parse_tool_json(search.stdout)
-        results = [
-            {
-                "id": r.get("id"),
-                "kind": r.get("kind"),
-                "name": r.get("name"),
-                "score": r.get("score"),
-            }
-            for r in (parsed or {}).get("results", [])
-        ]
-        thread_cmd = ["atheneum", "thread", str(self._atheneum_db), topic,
-                      "--tokens", str(budget)]
-        if project:
-            thread_cmd += ["--project", project]
-        thread = self._run(thread_cmd, receipts)
+
         payload = {
             "topic": topic,
             "project": project,
             "available": True,
-            "results": results,
-            "thread": thread.stdout if thread.returncode == 0 else "",
-            "thread_note": "decision-chain walk (markdown)"
-            if thread.returncode == 0
-            else f"thread walk failed: {_tail(thread.stderr, 200)[0]}",
+            "cold_store": cold_hits,
+            "results": results if atheneum_available else [
+                {"id": h["node"]["id"], "kind": h["node"]["node_type"], "name": h["node"]["name"], "score": 1.0}
+                for h in cold_hits
+            ],
+            "thread": thread_stdout,
+            "thread_note": thread_note,
         }
         return make_response(
             "recall", payload, receipts, self._dbs(), self._git_head, budget

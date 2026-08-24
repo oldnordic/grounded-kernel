@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import time
 import uuid
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
@@ -45,7 +46,7 @@ class EpisodeOrganism:
 
 
 class EvolutionaryLog:
-    """SQLite-backed persistent lineage tree for task strategies."""
+    """SQLite-backed persistent lineage tree and graph memory for task strategies."""
 
     def __init__(self, db_path: Path | str | None = None) -> None:
         if db_path is None:
@@ -80,7 +81,31 @@ class EvolutionaryLog:
             conn.execute("CREATE INDEX IF NOT EXISTS idx_task ON organisms(task_id)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_parent ON organisms(parent_id)")
 
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS lineage_nodes (
+                    id TEXT PRIMARY KEY,
+                    kind TEXT,
+                    name TEXT,
+                    payload TEXT,
+                    created_at REAL
+                )
+            """)
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS lineage_edges (
+                    id TEXT PRIMARY KEY,
+                    source TEXT,
+                    target TEXT,
+                    relation TEXT,
+                    payload TEXT,
+                    created_at REAL
+                )
+            """)
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_edge_src ON lineage_edges(source)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_edge_tgt ON lineage_edges(target)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_edge_rel ON lineage_edges(relation)")
+
     def add_organism(self, org: EpisodeOrganism) -> None:
+        now_ts = time.time()
         with sqlite3.connect(self.db_path) as conn:
             conn.execute("""
                 INSERT OR REPLACE INTO organisms VALUES (
@@ -104,6 +129,84 @@ class EvolutionaryLog:
                 org.created_at,
             ))
 
+            # 1. Organism node
+            org_payload = {
+                "task_id": org.task_id,
+                "iteration": org.iteration,
+                "fitness": org.fitness,
+                "status": org.status,
+                "reflection": org.reflection,
+            }
+            conn.execute(
+                "INSERT OR REPLACE INTO lineage_nodes VALUES (?, ?, ?, ?, ?)",
+                (org.id, "organism", f"Organism {org.id}", json.dumps(org_payload), now_ts),
+            )
+
+            # 2. Ancestor edge
+            if org.parent_id:
+                edge_id = f"anc:{org.parent_id}:{org.id}"
+                conn.execute(
+                    "INSERT OR REPLACE INTO lineage_edges VALUES (?, ?, ?, ?, ?, ?)",
+                    (edge_id, org.parent_id, org.id, "ancestor_of", json.dumps({"task_id": org.task_id}), now_ts),
+                )
+
+            # 3. Target file nodes & touched_file + same_target_as edges
+            for f in org.target_files:
+                file_id = f"file:{f}"
+                conn.execute(
+                    "INSERT OR REPLACE INTO lineage_nodes VALUES (?, ?, ?, ?, ?)",
+                    (file_id, "file", f, json.dumps({"path": f}), now_ts),
+                )
+                tf_edge = f"tf:{org.id}:{f}"
+                conn.execute(
+                    "INSERT OR REPLACE INTO lineage_edges VALUES (?, ?, ?, ?, ?, ?)",
+                    (tf_edge, org.id, file_id, "touched_file", json.dumps({"task_id": org.task_id}), now_ts),
+                )
+
+                # Connect same_target_as with other organisms that touched this file
+                other_rows = conn.execute(
+                    "SELECT id, task_id FROM organisms WHERE target_files LIKE ? AND id != ?",
+                    (f"%{f}%", org.id),
+                ).fetchall()
+                for other_id, other_task in other_rows:
+                    e1 = f"st:{org.id}:{other_id}:{f}"
+                    e2 = f"st:{other_id}:{org.id}:{f}"
+                    conn.execute(
+                        "INSERT OR REPLACE INTO lineage_edges VALUES (?, ?, ?, ?, ?, ?)",
+                        (e1, org.id, other_id, "same_target_as", json.dumps({"file": f, "task_id": other_task}), now_ts),
+                    )
+                    conn.execute(
+                        "INSERT OR REPLACE INTO lineage_edges VALUES (?, ?, ?, ?, ?, ?)",
+                        (e2, other_id, org.id, "same_target_as", json.dumps({"file": f, "task_id": org.task_id}), now_ts),
+                    )
+
+            # 4. Reproduction node & edge
+            if org.reproduction_code and org.reproduction_passed:
+                repro_id = f"repro:{org.id}"
+                conn.execute(
+                    "INSERT OR REPLACE INTO lineage_nodes VALUES (?, ?, ?, ?, ?)",
+                    (repro_id, "reproduction", f"Repro for {org.id}", json.dumps({"code": org.reproduction_code, "fitness": org.fitness}), now_ts),
+                )
+                rel = "fixed_by" if org.fitness >= 1.0 else "verified_by"
+                edge_id = f"rep:{org.id}:{repro_id}"
+                conn.execute(
+                    "INSERT OR REPLACE INTO lineage_edges VALUES (?, ?, ?, ?, ?, ?)",
+                    (edge_id, org.id, repro_id, rel, json.dumps({"fitness": org.fitness}), now_ts),
+                )
+
+            # 5. Reflection node & edge
+            if org.reflection and org.fitness < 0.6:
+                ref_id = f"reflection:{org.id}"
+                conn.execute(
+                    "INSERT OR REPLACE INTO lineage_nodes VALUES (?, ?, ?, ?, ?)",
+                    (ref_id, "reflection", f"Reflection {org.id}", json.dumps({"reflection": org.reflection, "status": org.status}), now_ts),
+                )
+                edge_id = f"fail:{org.id}:{ref_id}"
+                conn.execute(
+                    "INSERT OR REPLACE INTO lineage_edges VALUES (?, ?, ?, ?, ?, ?)",
+                    (edge_id, org.id, ref_id, "failed_with", json.dumps({"iteration": org.iteration}), now_ts),
+                )
+
     def get_organism(self, org_id: str) -> Optional[EpisodeOrganism]:
         with sqlite3.connect(self.db_path) as conn:
             row = conn.execute("SELECT * FROM organisms WHERE id = ?", (org_id,)).fetchone()
@@ -122,6 +225,51 @@ class EvolutionaryLog:
             lineage.append(org)
             curr_id = org.parent_id
         return lineage
+
+    def graph_walk_lineage(self, start_org_id: str, max_depth: int = 3) -> dict:
+        """Performs a bounded graph walk from start_org_id collecting ancestors,
+        related organisms with shared targets, reproductions, and reflections."""
+        with sqlite3.connect(self.db_path) as conn:
+            ancestor_orgs = self.get_lineage(start_org_id)
+            ancestor_ids = {o.id for o in ancestor_orgs}
+
+            related_org_ids = set()
+            for a_id in ancestor_ids:
+                rows = conn.execute(
+                    "SELECT target FROM lineage_edges WHERE source = ? AND relation = 'same_target_as'",
+                    (a_id,),
+                ).fetchall()
+                for r in rows:
+                    if r[0] not in ancestor_ids:
+                        related_org_ids.add(r[0])
+
+            related_orgs = []
+            for r_id in related_org_ids:
+                org = self.get_organism(r_id)
+                if org:
+                    related_orgs.append(org)
+
+            all_targets = set()
+            for o in ancestor_orgs + related_orgs:
+                all_targets.update(o.target_files)
+
+            reflections = []
+            for o in ancestor_orgs + related_orgs:
+                if o.fitness < 0.6 and o.reflection:
+                    reflections.append(o)
+
+            reproductions = [
+                o for o in ancestor_orgs + related_orgs
+                if o.reproduction_passed and o.reproduction_code
+            ]
+
+            return {
+                "lineage": ancestor_orgs,
+                "related": related_orgs,
+                "all_targets": sorted(list(all_targets)),
+                "reflections": reflections,
+                "reproductions": reproductions,
+            }
 
     def get_task_population(self, task_id: str, limit: int = 20) -> list[EpisodeOrganism]:
         """Fetch organisms for a specific task ordered by fitness descending."""
@@ -159,19 +307,30 @@ class LearningLogView:
         self.log = log
 
     def render_context(self, task_id: str, current_parent_id: Optional[str] = None, max_chars: int = 5000) -> str:
-        """Renders lineage guidance for the next worker episode.
-        Scoped to the current lineage (ancestors of current_parent_id) when a parent is given,
-        otherwise falls back to the task's overall population."""
+        """Renders bounded graph-walk context including current lineage and related lineages sharing targets."""
         if current_parent_id:
-            pop = self.log.get_lineage(current_parent_id)
+            walk = self.log.graph_walk_lineage(current_parent_id)
+            pop = walk["lineage"]
+            related = walk["related"]
+            all_targets = walk["all_targets"]
+            failures = walk["reflections"]
+            repros = walk["reproductions"]
         else:
             pop = self.log.get_task_population(task_id, limit=10)
-        if not pop:
+            if not pop:
+                return ""
+            walk = self.log.graph_walk_lineage(pop[0].id)
+            related = walk["related"]
+            all_targets = walk["all_targets"]
+            failures = walk["reflections"]
+            repros = walk["reproductions"]
+
+        if not pop and not related:
             return ""
 
         sections = []
         # 1. Best ancestor / parent reproduction script
-        best_with_repro = next((o for o in pop if o.reproduction_passed and o.reproduction_code), None)
+        best_with_repro = max(repros, key=lambda o: o.fitness) if repros else None
         if best_with_repro:
             sections.append(
                 f"### [PROVEN REPRODUCTION SCRIPT (Fitness: {best_with_repro.fitness})]\n"
@@ -179,19 +338,24 @@ class LearningLogView:
             )
 
         # 2. Top target files confirmed in population
-        all_targets = set()
-        for o in pop:
-            all_targets.update(o.target_files)
         if all_targets:
-            sections.append(f"### [CONFIRMED TARGET FILES]: {', '.join(sorted(all_targets))}")
+            sections.append(f"### [CONFIRMED TARGET FILES]: {', '.join(all_targets)}")
 
-        # 3. Fatal dead ends / anti-patterns from failed attempts
-        failures = [o for o in pop if o.fitness < 0.6 and o.reflection]
+        # 3. Related lineage discoveries (shared targets across tasks)
+        if related:
+            rel_notes = []
+            for r in related[:3]:
+                note_text = r.reflection if r.reflection else r.strategy_summary
+                rel_notes.append(f"- Task {r.task_id} (Attempt {r.iteration}, {r.status}): {note_text[:120]}")
+            if rel_notes:
+                sections.append("### [RELATED LINEAGE DISCOVERIES (Shared Targets)]:\n" + "\n".join(rel_notes))
+
+        # 4. Fatal dead ends / anti-patterns from failed attempts
         if failures:
-            notes = [f"- Attempt {f.iteration} ({f.status}): {f.reflection[:120]}" for f in failures[:3]]
+            notes = [f"- Attempt {f.iteration} ({f.status}): {f.reflection[:120]}" for f in failures[:4]]
             sections.append("### [ANTI-PATTERNS / DEAD ENDS TO AVOID]:\n" + "\n".join(notes))
 
-        # 4. Most recent failed attempt failure details (test output tail and patch diff)
+        # 5. Most recent failed attempt failure details
         failed_candidates = [o for o in pop if o.status != "resolved"]
         if failed_candidates:
             if current_parent_id:

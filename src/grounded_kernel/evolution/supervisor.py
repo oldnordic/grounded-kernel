@@ -16,7 +16,7 @@ from typing import Any, Callable, Optional
 
 from grounded_kernel.driver import run_agent_loop
 from grounded_kernel.kernel import Kernel
-from grounded_kernel.evolution.learning_log import EpisodeOrganism, EvolutionaryLog, LearningLogView
+from grounded_kernel.evolution.learning_log import EpisodeOrganism, EvolutionaryLog, LearningLogView, append_results_tsv
 from grounded_kernel.evolution.log_store import LogStore
 from grounded_kernel.evolution.miner import TrajectoryMiner
 from grounded_kernel.evolution.mutator import ReflectiveMutator
@@ -275,6 +275,63 @@ class SupervisorMetaAgent:
         self.novelty_judge = novelty_judge or NoveltyJudge()
         self.log_view = LearningLogView(self.learning_log)
 
+    @staticmethod
+    def git_get_head_commit(cwd: Path | str) -> str:
+        """Returns the current HEAD commit hash in the specified directory."""
+        try:
+            res = subprocess.run(
+                ["git", "rev-parse", "HEAD"],
+                cwd=str(cwd),
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            if res.returncode == 0 and res.stdout.strip():
+                return res.stdout.strip()
+        except Exception:
+            pass
+        return "0000000"
+
+    @staticmethod
+    def git_commit_candidate(cwd: Path | str, message: str) -> Optional[str]:
+        """Stages all working directory changes and creates a git commit for the candidate."""
+        try:
+            subprocess.run(["git", "add", "-A"], cwd=str(cwd), capture_output=True, timeout=10)
+            res = subprocess.run(
+                ["git", "commit", "-m", message],
+                cwd=str(cwd),
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            if res.returncode == 0:
+                return SupervisorMetaAgent.git_get_head_commit(cwd)
+        except Exception:
+            pass
+        return None
+
+    @staticmethod
+    def git_rollback_candidate(cwd: Path | str, baseline_commit: str) -> bool:
+        """Executes git reset --hard to baseline commit and git clean -fd to remove scratch files."""
+        try:
+            res_reset = subprocess.run(
+                ["git", "reset", "--hard", baseline_commit],
+                cwd=str(cwd),
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            res_clean = subprocess.run(
+                ["git", "clean", "-fd"],
+                cwd=str(cwd),
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            return res_reset.returncode == 0 and res_clean.returncode == 0
+        except Exception:
+            return False
+
     def evolve_solution(
         self,
         k: Kernel,
@@ -515,6 +572,128 @@ class SupervisorMetaAgent:
             "tokens": total_tokens,
             "patch_diff": best_organism.patch_diff if best_organism else "",
         }
+
+    def evolve_solution_forever(
+        self,
+        k: Kernel,
+        task_id: str,
+        problem_statement: str,
+        turns_per_generation: int = 4,
+        verify_fn: Optional[Callable[[], tuple[bool, int, int, str]]] = None,
+        stop_file: str = ".stop_evolution",
+        max_stagnation_depth: int = 5,
+        target_file: Optional[str] = None,
+        tsv_path: Optional[Path | str] = None,
+    ) -> dict[str, Any]:
+        """Runs an open-ended, continuous evolution loop until interrupted or stop-file detected.
+        Implements Karpathy autoresearch mechanics with stagnation backoff and lineage backtracking.
+        NEVER pauses to ask the user whether to continue.
+        """
+        start_time = time.time()
+        gen = 0
+        total_tokens = 0
+        current_parent_id: Optional[str] = None
+        best_organism: Optional[EpisodeOrganism] = None
+        stagnation_depth = 0
+        stopped_by_signal = False
+        tsv_file = Path(tsv_path) if tsv_path else (Path(k._cwd) / "results.tsv")
+
+        print(f"\n============================================================")
+        print(f"=== [SUPERVISOR] Starting FOREVER Evolution for {task_id} ===")
+        print(f"=== Stop condition: touch {stop_file} or send SIGINT/SIGTERM ===")
+        print(f"============================================================")
+
+        try:
+            while True:
+                # Check stop file
+                if (Path(k._cwd) / stop_file).exists():
+                    print(f"🛑 [{_ts()}] [SUPERVISOR] Stop file '{stop_file}' detected. Terminating forever loop.")
+                    stopped_by_signal = True
+                    break
+
+                gen += 1
+                print(f"\n--- [{_ts()}] [SUPERVISOR FOREVER] Iteration {gen} (Parent: {current_parent_id or 'ROOT'}, Stagnation Depth: {stagnation_depth}) ---")
+
+                baseline_commit = self.git_get_head_commit(k._cwd)
+
+                # Run one generation
+                res = self.evolve_solution(
+                    k=k,
+                    task_id=f"{task_id}_iter_{gen}",
+                    problem_statement=problem_statement,
+                    max_generations=1,
+                    turns_per_generation=turns_per_generation,
+                    verify_fn=verify_fn,
+                )
+                total_tokens += res.get("tokens", 0)
+
+                # Check if solved
+                if res.get("resolved"):
+                    print(f"🎉 [{_ts()}] [SUPERVISOR FOREVER] Task resolved on iteration {gen}!")
+                    append_results_tsv(
+                        tsv_path=tsv_file,
+                        commit=self.git_get_head_commit(k._cwd),
+                        score=res.get("best_fitness", 1.0),
+                        status="keep",
+                        complexity_delta=0,
+                        description=f"Iteration {gen} resolved task",
+                    )
+                    break
+
+                # Stagnation tracking & Backtracking
+                pop = self.learning_log.get_task_population(f"{task_id}_iter_{gen}")
+                latest_org = pop[-1] if pop else None
+                if latest_org and latest_org.status == "stagnant":
+                    stagnation_depth += 1
+                    append_results_tsv(
+                        tsv_path=tsv_file,
+                        commit=baseline_commit,
+                        score=latest_org.fitness,
+                        status="discard",
+                        complexity_delta=0,
+                        description=f"Iteration {gen} stagnant mutation",
+                    )
+                    if stagnation_depth >= max_stagnation_depth:
+                        print(f"🔄 [{_ts()}] [SUPERVISOR FOREVER] Stagnation limit ({max_stagnation_depth}) hit. Backtracking lineage to ROOT.")
+                        current_parent_id = None
+                        stagnation_depth = 0
+                else:
+                    stagnation_depth = 0
+                    if latest_org and (best_organism is None or latest_org.fitness > best_organism.fitness):
+                        best_organism = latest_org
+                        current_parent_id = latest_org.id
+                        append_results_tsv(
+                            tsv_path=tsv_file,
+                            commit=self.git_get_head_commit(k._cwd),
+                            score=latest_org.fitness,
+                            status="keep",
+                            complexity_delta=0,
+                            description=f"Iteration {gen} fitness improvement ({latest_org.fitness})",
+                        )
+                    elif latest_org:
+                        append_results_tsv(
+                            tsv_path=tsv_file,
+                            commit=baseline_commit,
+                            score=latest_org.fitness,
+                            status="discard",
+                            complexity_delta=0,
+                            description=f"Iteration {gen} discarded (no improvement)",
+                        )
+        except KeyboardInterrupt:
+            print(f"\n⚠️ [{_ts()}] [SUPERVISOR FOREVER] Received KeyboardInterrupt. Gracefully halting.")
+            stopped_by_signal = True
+
+        duration = time.time() - start_time
+        return {
+            "task_id": task_id,
+            "generations_run": gen,
+            "best_fitness": best_organism.fitness if best_organism else 0.0,
+            "duration": duration,
+            "tokens": total_tokens,
+            "stopped_by_signal": stopped_by_signal,
+            "patch_diff": best_organism.patch_diff if best_organism else "",
+        }
+
 
     def _build_generation_prompt(
         self,

@@ -11,6 +11,8 @@ evals/data/
 *.backup
 staging/
 run_test_prop.py
+results.tsv
+.stop_evolution
 
 
 

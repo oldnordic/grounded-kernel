@@ -381,3 +381,27 @@ class LearningLogView:
 
         out = "\n\n".join(sections)
         return out[:max_chars]
+
+
+def append_results_tsv(
+    tsv_path: Path | str,
+    commit: str,
+    score: float,
+    status: str,
+    complexity_delta: int,
+    description: str,
+) -> None:
+    """Appends an untracked TSV record of an experimental candidate outcome.
+
+    Schema (matches Karpathy autoresearch):
+    commit \\t score \\t status \\t complexity_delta \\t description
+    """
+    path = Path(tsv_path)
+    if path.parent and not path.parent.exists():
+        path.parent.mkdir(parents=True, exist_ok=True)
+    write_header = not path.exists() or path.stat().st_size == 0
+    with open(path, "a", encoding="utf-8") as f:
+        if write_header:
+            f.write("commit\tscore\tstatus\tcomplexity_delta\tdescription\n")
+        short_commit = commit[:7] if commit else "0000000"
+        f.write(f"{short_commit}\t{score:.6f}\t{status}\t{complexity_delta:+d}\t{description}\n")

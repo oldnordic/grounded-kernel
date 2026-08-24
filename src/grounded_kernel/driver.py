@@ -358,12 +358,17 @@ def run_agent_loop(
     verify_cmd: str | None = None,
     auto_evolve: bool = True,
     temperature: float | None = None,
+    wall_clock_budget: float | None = None,
+    warmup_seconds: float = 0.0,
+    target_file: str | None = None,
 ):
     """Run the GKH agent loop: model writes Python against `k`, driver executes."""
+    import time
     if max_tokens is None:
         max_tokens = int(os.environ.get("GKH_LLM_MAX_TOKENS", "2048"))
     pager = ContextPager(k)
     repeat_reminder = RepeatToolReminder()
+    loop_start_time = time.time()
 
     if temperature is None:
         driver_temp_env = os.environ.get("GKH_DRIVER_TEMPERATURE")
@@ -454,6 +459,14 @@ def run_agent_loop(
     current_segment_tokens = max(1024, max_tokens or 1024)
 
     for turn in range(max_turns):
+        # Wall-clock dose check (excluding warmup)
+        current_time = time.time()
+        active_elapsed = max(0.0, (current_time - loop_start_time) - warmup_seconds)
+        if wall_clock_budget is not None and active_elapsed > wall_clock_budget:
+            print(f"[{_ts()}] [Driver Turn {turn}] Wall-clock budget of {wall_clock_budget:.2f}s exceeded (elapsed: {active_elapsed:.2f}s). Halting loop.")
+            status = "DOSE_EXCEEDED"
+            break
+
         paged_messages = pager.page_messages(messages, current_turn=turn)
         if guided:
             content, err, usage, _ = guided_complete(
@@ -600,6 +613,24 @@ def run_agent_loop(
                 and node.func.attr in ("patch", "write", "build_tool")
                 for node in ast.walk(tree)
             )
+            if target_file:
+                target_name = Path(target_file).name
+                for node in ast.walk(tree):
+                    if (
+                        isinstance(node, ast.Call)
+                        and isinstance(node.func, ast.Attribute)
+                        and isinstance(node.func.value, ast.Name)
+                        and node.func.value.id == "k"
+                        and node.func.attr in ("patch", "write")
+                    ):
+                        if node.args:
+                            try:
+                                arg0 = ast.literal_eval(node.args[0])
+                                if Path(arg0).name != target_name and arg0 != target_file:
+                                    raise ValueError(f"Scope violation: cannot modify '{arg0}' because target_file is restricted to '{target_file}'")
+                            except Exception as ex:
+                                if "Scope violation" in str(ex):
+                                    raise ex
             top_level_defs = [
                 node.name for node in tree.body
                 if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))

@@ -48,6 +48,43 @@ class EvolutionGate:
                 hits.append(f"Found banned marker: '{match.group(0)}'")
         return hits
 
+    @staticmethod
+    def compute_complexity_delta(diff: str) -> int:
+        """Computes net lines added (+) minus lines removed (-) from git unified diff,
+        excluding file headers (--- / +++ / @@)."""
+        if not diff:
+            return 0
+        added = 0
+        removed = 0
+        for line in diff.splitlines():
+            if line.startswith("+++") or line.startswith("---") or line.startswith("@@") or line.startswith("diff --git"):
+                continue
+            if line.startswith("+"):
+                added += 1
+            elif line.startswith("-"):
+                removed += 1
+        return added - removed
+
+    @staticmethod
+    def check_single_file_scope(diff: str, target_file: str) -> bool:
+        """Checks if a unified git diff modifies only the specified target_file."""
+        if not diff or not target_file:
+            return True
+        from pathlib import Path
+        target_name = Path(target_file).name
+        for line in diff.splitlines():
+            if line.startswith("--- a/") or line.startswith("+++ b/"):
+                filepath = line[6:].strip()
+                if Path(filepath).name != target_name and filepath != target_file:
+                    return False
+            elif line.startswith("diff --git a/"):
+                parts = line.split(" ")
+                if len(parts) >= 3:
+                    file_a = parts[2].removeprefix("a/").strip()
+                    if Path(file_a).name != target_name and file_a != target_file:
+                        return False
+        return True
+
     @classmethod
     def evaluate_candidate(
         cls,
@@ -55,9 +92,32 @@ class EvolutionGate:
         candidate: MutationCandidate,
         baseline_fitness: float,
         eval_tasks: list[dict[str, Any]],
+        target_file: str | None = None,
+        candidate_diff: str = "",
     ) -> GateVerdict:
         """Run the full gate on a mutation candidate."""
         reasons: list[str] = []
+
+        # 0. Single-file scope enforcement
+        if target_file and candidate_diff:
+            if not cls.check_single_file_scope(candidate_diff, target_file):
+                reasons.append(f"Scope violation: candidate diff touches files outside {target_file}")
+                fitness = MultiObjectiveFitness.evaluate(
+                    tasks_passed=0,
+                    total_tasks=len(eval_tasks),
+                    banned_patterns_found=1,
+                    tests_passed=False,
+                    candidate_tokens=1000,
+                    baseline_tokens=1000,
+                )
+                return GateVerdict(
+                    verdict="REJECTED",
+                    candidate_name=candidate.target_name,
+                    baseline_fitness=baseline_fitness,
+                    candidate_fitness=0.0,
+                    fitness_details=fitness,
+                    reasons=reasons,
+                )
 
         # 1. Check AST validity
         if not candidate.ast_valid:
@@ -125,6 +185,9 @@ class EvolutionGate:
             else:
                 tasks_passed = len(eval_tasks)
 
+        # Compute complexity delta from candidate diff
+        complexity_delta = cls.compute_complexity_delta(candidate_diff)
+
         # Compute candidate fitness
         fitness = MultiObjectiveFitness.evaluate(
             tasks_passed=tasks_passed,
@@ -133,15 +196,16 @@ class EvolutionGate:
             tests_passed=tests_passed,
             candidate_tokens=800,
             baseline_tokens=1000,
+            complexity_delta=complexity_delta,
         )
 
         # Decision rule: fitness must strictly beat or match baseline with 0 anti-cheat violations
         if fitness.anti_cheat_passed and fitness.composite >= baseline_fitness:
             verdict = "ACCEPTED"
-            reasons.append(f"Passed gate: composite fitness {fitness.composite:.3f} >= baseline {baseline_fitness:.3f}")
+            reasons.append(f"Passed gate: composite fitness {fitness.composite:.3f} >= baseline {baseline_fitness:.3f} (complexity: {complexity_delta:+d})")
         else:
             verdict = "REJECTED"
-            reasons.append(f"Failed gate: candidate fitness {fitness.composite:.3f} did not exceed baseline {baseline_fitness:.3f}")
+            reasons.append(f"Failed gate: candidate fitness {fitness.composite:.3f} did not exceed baseline {baseline_fitness:.3f} (complexity: {complexity_delta:+d})")
 
         return GateVerdict(
             verdict=verdict,

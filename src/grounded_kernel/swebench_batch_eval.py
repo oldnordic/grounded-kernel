@@ -223,7 +223,7 @@ def run_single_gkh_task(instance: dict, max_turns: int = 14) -> dict:
         task_id=instance["instance_id"],
         problem_statement=full_problem,
         max_generations=3,
-        turns_per_generation=4,
+        turns_per_generation=12,
         verify_fn=_run_verify,
     )
 

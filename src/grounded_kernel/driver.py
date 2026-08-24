@@ -194,7 +194,19 @@ class ContextPager:
                         ret = data.get("returncode", 0)
                         matches = data.get("match_count") or (len(data.get("matches", [])) if "matches" in data else None)
                         extra = f", matches: {matches}" if matches is not None else ""
-                        summary_items.append({"type": "text", "text": f"[Observation]: {cmd} -> exit {ret}{extra}"})
+                        obs_lines = [f"[Observation]: {cmd} -> exit {ret}{extra}"]
+
+                        stdout_str = str(data.get("stdout", "") or "").strip()
+                        stderr_str = str(data.get("stderr", "") or "").strip()
+                        raw_output = f"{stdout_str}\n{stderr_str}".strip() if stdout_str and stderr_str else (stdout_str or stderr_str)
+                        if raw_output:
+                            if len(raw_output) > 500:
+                                snippet = raw_output[:250] + " ... " + raw_output[-250:]
+                            else:
+                                snippet = raw_output
+                            obs_lines.append(f"Output: {snippet}")
+
+                        summary_items.append({"type": "text", "text": "\n".join(obs_lines)})
                 else:
                     summary_items.append({"type": "text", "text": f"[Observation]: {c[:140]}"})
 

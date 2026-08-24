@@ -93,6 +93,76 @@ class TestDriverContextPager(unittest.TestCase):
         self.assertIn("def _eval_is_zero(self)", compacted_card)
         self.assertIn("return self._mat == 0", compacted_card)
 
+    def test_page_messages_preserves_bounded_exec_output_across_compaction(self):
+        pager = ContextPager(self.k, max_prompt_tokens=4096)
+        exec_payload_short = {
+            "command": "python repro.py",
+            "returncode": 1,
+            "stdout": "AssertionError: Sum(x, (x, 1, n)) failed\n  File repro.py, line 10",
+            "stderr": "",
+        }
+        long_stdout = "START_EXEC_" + ("A" * 300) + ("B" * 300) + "_END_EXEC"
+        exec_payload_long = {
+            "command": "pytest tests/test_sum.py",
+            "returncode": 1,
+            "stdout": long_stdout,
+            "stderr": "",
+        }
+        messages = [
+            {"role": "system", "content": "System prompt"},
+            {"role": "user", "content": "Fix the bug"},
+            # Turn 1:
+            {"role": "assistant", "content": "```python\nk.exec('python repro.py')\n```"},
+            {"role": "user", "content": json.dumps(exec_payload_short)},
+            # Turn 2:
+            {"role": "assistant", "content": "```python\nk.exec('pytest tests/test_sum.py')\n```"},
+            {"role": "user", "content": json.dumps(exec_payload_long)},
+            # Turn 3:
+            {"role": "assistant", "content": "```python\nk.search('Sum')\n```"},
+            {"role": "user", "content": json.dumps({"pattern": "Sum", "match_count": 5})},
+            # Turn 4:
+            {"role": "assistant", "content": "Let's inspect the results."},
+            {"role": "user", "content": "Observation from turn 4"},
+        ]
+        paged = pager.page_messages(messages, current_turn=4)
+        compacted_card = paged[2]["content"]
+
+        # Short exec output should be preserved with Output: line
+        self.assertIn("python repro.py -> exit 1", compacted_card)
+        self.assertIn("Output: AssertionError: Sum(x, (x, 1, n)) failed", compacted_card)
+
+        # Long exec output (>500 chars) should be bounded: first 250 + " ... " + last 250
+        self.assertIn("pytest tests/test_sum.py -> exit 1", compacted_card)
+        self.assertIn("START_EXEC_", compacted_card)
+        self.assertIn(" ... ", compacted_card)
+        self.assertIn("_END_EXEC", compacted_card)
+        self.assertNotIn("A" * 300, compacted_card)
+
+    def test_exec_output_snippet_counts_toward_budget(self):
+        pager = ContextPager(self.k, max_prompt_tokens=200)
+        # 10 exec observations with 400-char outputs
+        messages = [{"role": "system", "content": "System prompt"}, {"role": "user", "content": "Start"}]
+        for i in range(10):
+            messages.append({"role": "assistant", "content": f"```python\nk.exec('cmd_{i}')\n```"})
+            messages.append({
+                "role": "user",
+                "content": json.dumps({
+                    "command": f"cmd_{i}",
+                    "returncode": 0,
+                    "stdout": f"OUTPUT_LINE_{i}_" + ("X" * 350),
+                }),
+            })
+        messages.append({"role": "assistant", "content": "Checking status"})
+        messages.append({"role": "user", "content": "Final observation"})
+
+        paged = pager.page_messages(messages, current_turn=11)
+        compacted_card = paged[2]["content"]
+        # Compacted card must exist and preserve observations
+        self.assertIn("[COMPACTED PREVIOUS TURNS CONTEXT GRAPH]", compacted_card)
+        self.assertIn("cmd_0 -> exit 0", compacted_card)
+        self.assertIn("Output: OUTPUT_LINE_0_", compacted_card)
+
 
 if __name__ == "__main__":
     unittest.main()
+

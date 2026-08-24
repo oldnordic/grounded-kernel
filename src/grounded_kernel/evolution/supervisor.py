@@ -149,6 +149,118 @@ def _extract_recipe_from_history(messages: list[dict[str, Any]], available_verbs
     return recipe
 
 
+def _extract_discoveries_from_worker(
+    messages: list[dict[str, Any]],
+    diff: str = "",
+) -> tuple[list[str], list[str]]:
+    """Extracts discovered file paths and successful search/context queries from worker run."""
+    paths: list[str] = []
+    queries: list[str] = []
+
+    # 1. Extract from git diff if any files were touched
+    if diff:
+        for line in diff.splitlines():
+            if line.startswith("--- a/") and not line.startswith("--- a//dev/null"):
+                p = line[6:].strip()
+                if p:
+                    paths.append(p)
+            elif line.startswith("+++ b/") and not line.startswith("+++ b//dev/null"):
+                p = line[6:].strip()
+                if p:
+                    paths.append(p)
+
+    # 2. Extract from messages
+    for msg in messages:
+        role = msg.get("role")
+        content = msg.get("content", "")
+        if role == "assistant":
+            code_blocks: list[str] = []
+            if "```python" in content:
+                parts = content.split("```python")
+                for p in parts[1:]:
+                    code = p.split("```")[0].strip()
+                    if code:
+                        code_blocks.append(code)
+            elif "```" in content:
+                parts = content.split("```")
+                for i in range(1, len(parts), 2):
+                    code = parts[i].strip()
+                    if code:
+                        code_blocks.append(code)
+
+            for code in code_blocks:
+                try:
+                    tree = ast.parse(code)
+                    for node in ast.walk(tree):
+                        if (
+                            isinstance(node, ast.Call)
+                            and isinstance(node.func, ast.Attribute)
+                            and isinstance(node.func.value, ast.Name)
+                            and node.func.value.id == "k"
+                        ):
+                            verb = node.func.attr
+                            if verb in ("read", "patch", "write") and node.args:
+                                try:
+                                    p = ast.literal_eval(node.args[0])
+                                    if isinstance(p, str) and p.strip():
+                                        paths.append(p.strip())
+                                except Exception:
+                                    pass
+                            elif verb in ("context", "investigate", "find") and node.args:
+                                try:
+                                    sym = ast.literal_eval(node.args[0])
+                                    if isinstance(sym, str) and sym.strip():
+                                        queries.append(f"`k.{verb}('{sym.strip()}')`")
+                                except Exception:
+                                    pass
+                            elif verb == "search" and node.args:
+                                try:
+                                    pat = ast.literal_eval(node.args[0])
+                                    if isinstance(pat, str) and pat.strip():
+                                        queries.append(f"`k.search('{pat.strip()}')`")
+                                except Exception:
+                                    pass
+                except Exception:
+                    pass
+        elif role == "user":
+            data = None
+            if isinstance(content, str):
+                c = content.strip()
+                if c.startswith("{") and c.endswith("}"):
+                    try:
+                        data = json.loads(c)
+                    except Exception:
+                        pass
+                else:
+                    start_idx = c.find("{")
+                    end_idx = c.rfind("}")
+                    if start_idx != -1 and end_idx > start_idx:
+                        try:
+                            data = json.loads(c[start_idx : end_idx + 1])
+                        except Exception:
+                            pass
+            if isinstance(data, dict):
+                p = data.get("path")
+                found = data.get("found", True)
+                if p and found and isinstance(p, str) and p.strip():
+                    paths.append(p.strip())
+
+                sym = data.get("symbol")
+                pat = data.get("pattern")
+                if sym:
+                    res_path = data.get("path")
+                    q_str = f"`k.context('{sym}')`" + (f" -> `{res_path}`" if res_path else "")
+                    queries.append(q_str)
+                elif pat:
+                    cnt = data.get("match_count") or (len(data.get("matches", [])) if "matches" in data else None)
+                    if cnt is not None and cnt > 0:
+                        queries.append(f"`k.search('{pat}')` -> {cnt} matches")
+
+    dedup_paths = list(dict.fromkeys(paths))
+    dedup_queries = list(dict.fromkeys(queries))
+    return dedup_paths, dedup_queries
+
+
 class SupervisorMetaAgent:
     """Evolutionary Supervisor orchestrating clean-context subagent worker episodes."""
 
@@ -178,6 +290,8 @@ class SupervisorMetaAgent:
         total_tokens = 0
         start_time = time.time()
         gen = -1  # generations_run reports 0 if max_generations=0 (loop body never runs)
+        accumulated_paths: list[str] = []
+        accumulated_queries: list[str] = []
 
         print(f"\n============================================================")
         print(f"=== [SUPERVISOR] Starting Evolutionary Run for {task_id} ===")
@@ -188,6 +302,22 @@ class SupervisorMetaAgent:
 
             # 1. Gather evolutionary context and past lineage
             lineage_context = self.log_view.render_context(task_id, current_parent_id)
+
+            # Accumulate discovered file paths + successful search/context queries from prior generations
+            extra_lineage = []
+            if accumulated_paths:
+                dedup_paths = list(dict.fromkeys(accumulated_paths))[:10]
+                extra_lineage.append(f"### [PRIOR DISCOVERED TARGET FILES]:\n" + "\n".join(f"- `{p}`" for p in dedup_paths))
+            if accumulated_queries:
+                dedup_queries = list(dict.fromkeys(accumulated_queries))[:10]
+                extra_lineage.append(f"### [PRIOR SUCCESSFUL QUERIES & CONTEXT]:\n" + "\n".join(f"- {q}" for q in dedup_queries))
+
+            if extra_lineage:
+                extra_str = "\n\n".join(extra_lineage)
+                if lineage_context:
+                    lineage_context = f"{lineage_context}\n\n{extra_str}"
+                else:
+                    lineage_context = extra_str
 
             # Retrieve available stored skills
             skills_context = ""
@@ -250,6 +380,13 @@ class SupervisorMetaAgent:
                         print(f"⚠️ [SUPERVISOR] reproduction script failed to run: {e}")
                     break
 
+            # Extract discoveries from worker run and accumulate for subsequent generations
+            gen_paths, gen_queries = _extract_discoveries_from_worker(
+                worker_result.get("messages", []), candidate_diff
+            )
+            accumulated_paths.extend(gen_paths)
+            accumulated_queries.extend(gen_queries)
+
             # 5. Run verification if provided
             resolved = False
             tests_passed = 0
@@ -274,6 +411,7 @@ class SupervisorMetaAgent:
                 strategy_summary=f"Generation {gen + 1} attempt",
                 reproduction_code=repro_code,
                 reproduction_passed=repro_passed,
+                target_files=list(dict.fromkeys(gen_paths))[:10],
                 patch_diff=candidate_diff,
                 test_output=test_output[:1000],
                 tokens_used=worker_result.get("usage", {}).get("total_tokens", 0),

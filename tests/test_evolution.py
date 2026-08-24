@@ -441,7 +441,89 @@ class TestEvolution(unittest.TestCase):
             import shutil
             shutil.rmtree(git_dir, ignore_errors=True)
 
+    def test_lineage_context_accumulates_discovered_paths_and_queries(self):
+        import json
+        import subprocess
+        from unittest.mock import patch
+        from grounded_kernel.evolution.supervisor import SupervisorMetaAgent
+
+        git_dir = tempfile.mkdtemp()
+        try:
+            subprocess.run(["git", "init"], cwd=git_dir, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.name", "Test User"], cwd=git_dir, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=git_dir, check=True, capture_output=True)
+
+            supervisor = SupervisorMetaAgent(self.evo_log, self.log_store, self.novelty)
+            mock_kernel = unittest.mock.MagicMock()
+            mock_kernel._cwd = git_dir
+            mock_kernel.verbs = {"patch": "patch", "exec": "exec", "search": "search", "read": "read", "context": "context"}
+
+            gen_prompts = []
+
+            def fake_agent_loop(**kwargs):
+                task_prompt = kwargs.get("task_statement", "")
+                gen_prompts.append(task_prompt)
+                if len(gen_prompts) == 1:
+                    # Generation 1 messages discovering files and running queries
+                    messages = [
+                        {"role": "system", "content": "System"},
+                        {"role": "user", "content": "Fix issue"},
+                        {
+                            "role": "assistant",
+                            "content": "```python\nk.context('Sum')\nk.read('sympy/concrete/summations.py', 1, 50)\n```",
+                        },
+                        {
+                            "role": "user",
+                            "content": json.dumps({
+                                "path": "sympy/concrete/summations.py",
+                                "found": True,
+                                "content": "class Sum:\n    pass",
+                            }),
+                        },
+                        {
+                            "role": "assistant",
+                            "content": "```python\nk.search('def _eval_is_zero')\n```",
+                        },
+                        {
+                            "role": "user",
+                            "content": json.dumps({"pattern": "def _eval_is_zero", "match_count": 3}),
+                        },
+                    ]
+                else:
+                    messages = []
+
+                return {
+                    "status": "max_turns_exhausted",
+                    "messages": messages,
+                    "receipts": [],
+                    "usage": {"total_tokens": 50},
+                }
+
+            with patch("grounded_kernel.evolution.supervisor.run_agent_loop", side_effect=fake_agent_loop):
+                supervisor.evolve_solution(
+                    k=mock_kernel,
+                    task_id="lineage-memory-test-task",
+                    problem_statement="Fix summation issue in sympy",
+                    max_generations=2,
+                    turns_per_generation=3,
+                    verify_fn=lambda: (False, 0, 1, "test failed"),
+                )
+
+            # Gen 1 prompt should NOT have prior discoveries
+            self.assertEqual(len(gen_prompts), 2)
+            self.assertNotIn("sympy/concrete/summations.py", gen_prompts[0])
+
+            # Gen 2 prompt MUST receive accumulated discovered files and queries in lineage context
+            gen_2_prompt = gen_prompts[1]
+            self.assertIn("sympy/concrete/summations.py", gen_2_prompt)
+            self.assertIn("Sum", gen_2_prompt)
+            self.assertIn("def _eval_is_zero", gen_2_prompt)
+        finally:
+            import shutil
+            shutil.rmtree(git_dir, ignore_errors=True)
+
 
 if __name__ == "__main__":
     unittest.main()
+
 

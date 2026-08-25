@@ -74,6 +74,10 @@ _PLUGIN_REGISTRY = {
         "module": "grounded_kernel.plugins.web",
         "purpose": "web online research: search HTML endpoint, fetch and extract readable page text",
     },
+    "repomap": {
+        "module": "grounded_kernel.plugins.repomap",
+        "purpose": "repomap codebase onboarding: detect languages, manifests, build/test layout, and verify command",
+    },
 }
 
 

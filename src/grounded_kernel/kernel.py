@@ -73,6 +73,7 @@ VERBS = {
     "get_skill": "k.get_skill(name, budget=400) — exact-name skill lookup; unaffected by list-budget truncation",
     "run_skill": "k.run_skill(name, budget=400) — runs verified skills step-by-step through the kernel",
     "audit_pair": "k.audit_pair(path, task_statement, claims=None, budget=1200) — LLM auditor pair (adversarial, evolving over floor)",
+    "map_repo": "k.map_repo(path='.', budget=800) — structured onboarding map (languages, manifests, build/test layout, verify command, git state, conductor tracks)",
     "adversarial_review": "k.adversarial_review(diff, task_statement, budget=800) — diff-only assume-wrong reviewer (Bun pattern)",
     "record_review": "k.record_review(audit_id, reviewer, verdict, reasoning, budget=400) — Records an LLM auditor review",
     "record_cheat": "k.record_cheat(description, signature, evidence_receipts, budget=400) — Adds a detection signature to the library",
@@ -888,6 +889,10 @@ def manifest():
         return make_response(
             "search", payload, receipts, self._dbs(), self._git_head, budget
         )
+
+    def map_repo(self, path: str = ".", budget: int = 800) -> Response:
+        """Codebase onboarding map: detects languages, manifests, build/test layout, and verify command."""
+        return self.plugin("repomap").map_repo(path, budget=budget)
 
     def context(self, symbol: str, budget: int = 1500, path: str | None = None, depth: int = 2) -> Response:
         """Priority-ranked context pack builder (AST/magellan-backed via investigate()).

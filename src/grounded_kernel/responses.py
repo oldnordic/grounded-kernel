@@ -69,10 +69,19 @@ class Response:
     estimate_method: str = ESTIMATE_METHOD
 
     def __getitem__(self, key):
+        if isinstance(key, slice):
+            return str(self)[key]
         return self.payload[key]
 
+    def get(self, key, default=None):
+        if isinstance(self.payload, dict):
+            return self.payload.get(key, default)
+        return default
+
     def __contains__(self, key):
-        return key in self.payload
+        if isinstance(self.payload, dict):
+            return key in self.payload
+        return False
 
     def to_dict(self) -> dict:
         return {

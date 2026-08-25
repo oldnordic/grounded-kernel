@@ -48,13 +48,14 @@ class PostVerifyEvent:
 
 @dataclass(frozen=True)
 class RecallEvent:
-    """Emitted when recall, recall_rules, or recall_thread executes."""
+    """Emitted when recall, recall_rules, recall_thread, or typed recall routes execute."""
     verb: str
     response: Response
     tokens_injected: int = 0
     topic_or_statement: str = ""
     origin: str = "model"     # "driver" or "model"
     status: str = "injected"  # "fired", "returned_nothing", "injected"
+    route: str = "search+thread"  # "tasks", "wiki", "recent", "fact", "navigate", "rules", "thread", "search+thread"
 
 
 class EventBus:

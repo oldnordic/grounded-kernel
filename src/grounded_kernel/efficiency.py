@@ -84,6 +84,9 @@ class EfficiencyReceipt:
     recall_empty_rate: float = 0.0
     mandates_injected_total: int = 0
     amnesia_steers_total: int = 0
+    route_calls: Dict[str, int] = field(default_factory=dict)
+    route_tokens: Dict[str, int] = field(default_factory=dict)
+    route_empty: Dict[str, int] = field(default_factory=dict)
     completion_share: float = 0.0
     cache_telemetry: Dict[str, Any] = field(default_factory=lambda: {"available": False, "reason": "No cache usage fields returned by endpoint"})
 
@@ -111,6 +114,9 @@ class EfficiencyReceipt:
             "recall_empty_rate": self.recall_empty_rate,
             "mandates_injected_total": self.mandates_injected_total,
             "amnesia_steers_total": self.amnesia_steers_total,
+            "route_calls": self.route_calls,
+            "route_tokens": self.route_tokens,
+            "route_empty": self.route_empty,
             "completion_share": self.completion_share,
             "cache_telemetry": self.cache_telemetry,
         }
@@ -183,6 +189,7 @@ def compute_efficiency_receipt(
                 idx_recall_empty = cols.index("recall_empty_calls") if "recall_empty_calls" in cols else -1
                 idx_mandates = cols.index("mandates_injected") if "mandates_injected" in cols else -1
                 idx_amnesia = cols.index("amnesia_steers") if "amnesia_steers" in cols else -1
+                idx_route_tel = cols.index("route_telemetry") if "route_telemetry" in cols else -1
 
                 if campaign_id:
                     rows = cur.execute(
@@ -205,6 +212,9 @@ def compute_efficiency_receipt(
                     effective_campaign_id = "ALL"
 
                 total_generations = len(rows)
+                route_calls_acc: Dict[str, int] = {}
+                route_tokens_acc: Dict[str, int] = {}
+                route_empty_acc: Dict[str, int] = {}
 
                 for r in rows:
                     t_used = int(r[idx_tokens] or 0) if idx_tokens < len(r) else 0
@@ -235,6 +245,17 @@ def compute_efficiency_receipt(
                         mandates_injected_total += int(r[idx_mandates] or 0)
                     if idx_amnesia >= 0 and idx_amnesia < len(r):
                         amnesia_steers_total += int(r[idx_amnesia] or 0)
+                    if idx_route_tel >= 0 and idx_route_tel < len(r) and r[idx_route_tel]:
+                        try:
+                            rt_data = json.loads(r[idx_route_tel])
+                            if isinstance(rt_data, dict):
+                                for r_name, r_stats in rt_data.items():
+                                    if isinstance(r_stats, dict):
+                                        route_calls_acc[r_name] = route_calls_acc.get(r_name, 0) + int(r_stats.get("calls", 0))
+                                        route_tokens_acc[r_name] = route_tokens_acc.get(r_name, 0) + int(r_stats.get("tokens", 0))
+                                        route_empty_acc[r_name] = route_empty_acc.get(r_name, 0) + int(r_stats.get("empty", 0))
+                        except Exception:
+                            pass
         except Exception:
             pass
 
@@ -278,6 +299,9 @@ def compute_efficiency_receipt(
         recall_empty_rate=rec_empty_rate,
         mandates_injected_total=mandates_injected_total,
         amnesia_steers_total=amnesia_steers_total,
+        route_calls=route_calls_acc if 'route_calls_acc' in locals() else {},
+        route_tokens=route_tokens_acc if 'route_tokens_acc' in locals() else {},
+        route_empty=route_empty_acc if 'route_empty_acc' in locals() else {},
         completion_share=completion_share,
         cache_telemetry=extract_cache_telemetry(None),
     )
@@ -311,7 +335,7 @@ def format_efficiency_report(receipt_or_cwd: Union[EfficiencyReceipt, Path, str]
     lines.append(f"• tokens_per_gate_pass:         {gate_str}")
     lines.append(f"• Mean Prompt Mass per Turn:    {receipt.prompt_mass_per_turn:,.1f} tokens")
     lines.append("------------------------------------------------------------")
-    lines.append("=== RECALL INJECTION TELEMETRY (FR1, FR2) ===")
+    lines.append("=== RECALL INJECTION TELEMETRY (FR1, FR2, FR3) ===")
     lines.append(f"• Total Recall Calls:           {receipt.recall_calls_total} (Driver: {receipt.driver_recall_calls} | Model: {receipt.model_recall_calls})")
     lines.append(f"• Recall Calls / Generation:    {receipt.recall_calls_per_generation:.2f}")
     lines.append(f"• Model Recall / Generation:    {receipt.model_recall_calls_per_generation:.2f}")
@@ -319,6 +343,13 @@ def format_efficiency_report(receipt_or_cwd: Union[EfficiencyReceipt, Path, str]
     lines.append(f"• Recall Empty Rate:            {receipt.recall_empty_rate * 100:.1f}% ({receipt.recall_empty_calls} empty)")
     lines.append(f"• Total Recall Tokens Injected: {receipt.recall_tokens_total:,}")
     lines.append(f"• Recall Tokens / Generation:   {receipt.recall_tokens_per_generation:.1f}")
+    if receipt.route_calls:
+        lines.append("• Per-Route Breakdown:")
+        for r_name in sorted(receipt.route_calls.keys()):
+            r_c = receipt.route_calls[r_name]
+            r_t = receipt.route_tokens.get(r_name, 0)
+            r_e = receipt.route_empty.get(r_name, 0)
+            lines.append(f"  - {r_name:<14}: {r_c} calls | {r_t:,} tokens | {r_e} empty")
     lines.append("------------------------------------------------------------")
     lines.append("=== COMPACTION & AMNESIA STEERS (FR4) ===")
     lines.append(f"• Mandates Injected Total:      {receipt.mandates_injected_total}")

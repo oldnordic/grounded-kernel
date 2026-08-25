@@ -44,6 +44,7 @@ class EpisodeOrganism:
     recall_empty_calls: int = 0
     mandates_injected: int = 0
     amnesia_steers: int = 0
+    route_telemetry: str = "{}"
 
     def compute_fitness(self, tests_passed: int = 0, total_tests: int = 1) -> float:
         """Computes fitness: 0.3 * repro + 0.3 * patch + 0.4 * (passed/total)."""
@@ -93,7 +94,8 @@ class EvolutionaryLog:
                     model_recall_calls INTEGER DEFAULT 0,
                     recall_empty_calls INTEGER DEFAULT 0,
                     mandates_injected INTEGER DEFAULT 0,
-                    amnesia_steers INTEGER DEFAULT 0
+                    amnesia_steers INTEGER DEFAULT 0,
+                    route_telemetry TEXT DEFAULT '{}'
                 )
             """)
             # Migration-safe column additions for existing databases
@@ -107,6 +109,7 @@ class EvolutionaryLog:
                 ("recall_empty_calls", "INTEGER DEFAULT 0"),
                 ("mandates_injected", "INTEGER DEFAULT 0"),
                 ("amnesia_steers", "INTEGER DEFAULT 0"),
+                ("route_telemetry", "TEXT DEFAULT '{}'"),
             ]:
                 try:
                     conn.execute(f"ALTER TABLE organisms ADD COLUMN {col_name} {col_def}")
@@ -149,9 +152,9 @@ class EvolutionaryLog:
                     fitness, status, reflection, tokens_used, created_at,
                     recall_calls, recall_tokens_injected, prompt_tokens, completion_tokens,
                     driver_recall_calls, model_recall_calls, recall_empty_calls,
-                    mandates_injected, amnesia_steers
+                    mandates_injected, amnesia_steers, route_telemetry
                 ) VALUES (
-                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
                 )
             """, (
                 org.id,
@@ -178,6 +181,7 @@ class EvolutionaryLog:
                 org.recall_empty_calls,
                 org.mandates_injected,
                 org.amnesia_steers,
+                org.route_telemetry or "{}",
             ))
 
             # 1. Organism node
@@ -357,6 +361,7 @@ class EvolutionaryLog:
             recall_empty_calls=row[21] if len(row) > 21 else 0,
             mandates_injected=row[22] if len(row) > 22 else 0,
             amnesia_steers=row[23] if len(row) > 23 else 0,
+            route_telemetry=row[24] if len(row) > 24 and row[24] else "{}",
         )
 
 

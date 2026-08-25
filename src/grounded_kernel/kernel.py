@@ -57,12 +57,16 @@ VERBS = {
     "investigate": "k.investigate(symbol, budget=400, path=None) — definition + callers + callees packet (AST or index-backed)",
     "search": "k.search(pattern, budget=400) — grep-style content search over the repo; use for features/flags/strings, NOT symbol names (use investigate for those). Zero matches means the thing is absent — answer UNKNOWN.",
     "impact": "k.impact(symbol, depth=3, budget=400) — blast radius: impact + affected records",
-    "navigate": "k.navigate(question, budget=400) — NL query over the call graph",
+    "navigate": "k.navigate(query, depth=2, k=8, budget=600) — looking for associative graph connections, mind-map neighborhoods and typed relation paths",
     "serve": "k.serve(prompt, system=None, max_tokens=1024, budget=400) — query the configured LLM endpoint (GKH_LLM_BASE_URL/GKH_LLM_API_KEY/GKH_LLM_MODEL env vars); honest error payload when unconfigured or unreachable",
     "guided_serve": "k.guided_serve(prompt, system=None, max_segments=8, budget=400) — query LLM with rule-guided completion (GCOT); intercepts banned reasoning patterns and steers back to compliance",
     "review_changes": "k.review_changes(repo=None, depth=2) — git diff -> changed symbols -> blast radius -> minimal read set",
     "verify": "k.verify(scope='narrow', repo=None) — run the repo's gate (cargo fmt/check/test); raw outputs in receipts",
-    "recall": "k.recall(topic, budget=300, project=None) — atheneum search + decision-thread walk, with provenance; project scopes results to one project's graph (e.g. 'grounded-kernel'), avoids cross-project noise",
+    "recall": "k.recall(topic, budget=300, project=None) — looking for fuzzy topic search over decisions, discoveries, and history",
+    "recall_tasks": "k.recall_tasks(status=None, project=None, limit=20, budget=400) — looking for pending tasks / kanban work items",
+    "recall_wiki": "k.recall_wiki(topic, project=None, limit=5, budget=400) — looking for wiki documentation or concepts",
+    "recall_recent": "k.recall_recent(kind='discoveries', since=None, limit=10, project=None, budget=400) — looking for recent events, discoveries, or sessions (since: '5m', '3h', '2d')",
+    "recall_fact": "k.recall_fact(key, project=None, budget=400) — looking for known key-value facts in memory",
     "rerun": "k.rerun(receipt) — re-execute a recorded command and diff the result (subagent-check protocol)",
     "audit_deliverables": "k.audit_deliverables(path, claims=None, budget=1200) — deterministic floor: banned-pattern scan + cargo test re-execution + claim re-execution; PASS/FAIL/INCONCLUSIVE with receipts",
     "audit_security": "k.audit_security(path, budget=1200) — deterministic floor of the security auditor: secret scan (masked, never raw values) + dangerous-call scan + dependency-manifest deltas; PASS/FAIL/INCONCLUSIVE with receipts",
@@ -951,52 +955,97 @@ def manifest():
             "impact", payload, receipts, self._dbs(), self._git_head, budget
         )
 
-    def navigate(self, question: str, budget: int = 400) -> Response:
-        """NL packet over the call graph via magellan navigate."""
+    def navigate(
+        self,
+        query: str,
+        depth: int = 2,
+        k: int = 8,
+        budget: int = 600,
+        project: str | None = None,
+        origin: str = "model",
+    ) -> Response:
+        """Associative mind-map recall via Atheneum graph-walk (entry points + BFS subgraphs with typed edges)."""
         receipts: list = []
-        if not self._db.exists():
+        atheneum_available = self._atheneum_db.exists()
+        if not atheneum_available:
             payload = {
-                "question": question,
-                "found": False,
-                "error": f"no database at {self._db}",
-                "guidance": f"no database found at {self._db}. Build one first using magellan watch.",
+                "available": False,
+                "query": query,
+                "entry_points": [],
+                "subgraphs": [],
+                "routes_suggested": ["recall_wiki", "recall_recent", "recall_tasks", "recall"],
+                "reason": f"no atheneum DB at {self._atheneum_db}; graph navigation is unavailable.",
             }
-            return make_response(
-                "navigate", payload, receipts, self._dbs(), self._git_head, budget
-            )
+            resp = make_response("navigate", payload, receipts, self._dbs(), self._git_head, budget)
+            self.event_bus.emit(RecallEvent(verb="navigate", route="navigate", response=resp, tokens_injected=0, topic_or_statement=query, origin=origin, status="returned_nothing"))
+            self.event_bus.emit(PostExecuteEvent(tool_name="navigate", response=resp))
+            return resp
 
-        receipt = self._run(
-            ["magellan", "navigate", question, "--db", str(self._db)],
-            receipts,
-        )
+        cmd = [
+            "atheneum", "navigate", str(self._atheneum_db), query,
+            "--k", str(k), "--depth", str(depth), "--max-tokens", str(budget)
+        ]
+        if project:
+            cmd += ["--project", project]
 
-        if receipt.returncode != 0:
+        res = self._run(cmd, receipts)
+        parsed = parse_tool_json(res.stdout) or {}
+
+        entry_points = parsed.get("entry_points", []) if isinstance(parsed, dict) else []
+        raw_subgraphs = parsed.get("subgraphs", []) if isinstance(parsed, dict) else []
+
+        formatted_subgraphs = []
+        for sg in raw_subgraphs:
+            nodes = []
+            for ent in sg.get("entities", []):
+                e_data = ent.get("data", {}) if isinstance(ent.get("data"), dict) else {}
+                nodes.append({
+                    "id": ent.get("id"),
+                    "kind": ent.get("kind"),
+                    "name": ent.get("name"),
+                    "body": e_data.get("body", "")[:300] if e_data.get("body") else "",
+                    "created_at": e_data.get("timestamp") or e_data.get("created_at") or "",
+                })
+            edges = []
+            for eg in sg.get("edges", []):
+                edges.append({
+                    "id": eg.get("id"),
+                    "type": eg.get("relation") or eg.get("edge_type", ""),
+                    "source": eg.get("source"),
+                    "target": eg.get("target"),
+                    "target_name": eg.get("target_name", ""),
+                })
+            formatted_subgraphs.append({
+                "entry": sg.get("entry", {}).get("name") if isinstance(sg.get("entry"), dict) else "",
+                "depth": sg.get("depth", depth),
+                "nodes": nodes,
+                "edges": edges,
+            })
+
+        has_hits = bool(entry_points and formatted_subgraphs)
+        if not has_hits:
             payload = {
-                "question": question,
-                "found": False,
-                "error": "magellan navigate command failed",
-                "stderr_tail": _tail(receipt.stderr, 400)[0],
-                "guidance": "magellan navigate failed. Check query format or database integrity.",
+                "available": False,
+                "query": query,
+                "entry_points": [],
+                "subgraphs": [],
+                "routes_suggested": ["recall_wiki", "recall_recent", "recall_tasks", "recall"],
+                "reason": f"No graph entry points matched query '{query}'.",
             }
         else:
-            out = receipt.stdout.strip()
-            if not out or "No results found" in out:
-                payload = {
-                    "question": question,
-                    "found": False,
-                    "output": out,
-                    "guidance": "no graph navigation results found for this question. Try rephrasing or k.investigate(symbol).",
-                }
-            else:
-                payload = {
-                    "question": question,
-                    "found": True,
-                    "output": out,
-                }
+            payload = {
+                "available": True,
+                "query": query,
+                "entry_points": entry_points,
+                "subgraphs": formatted_subgraphs,
+            }
 
-        return make_response(
-            "navigate", payload, receipts, self._dbs(), self._git_head, budget
-        )
+        resp = make_response("navigate", payload, receipts, self._dbs(), self._git_head, budget)
+        tokens_inj = len(json.dumps(resp.payload)) // 4 if has_hits else 0
+        status_str = "injected" if (has_hits and tokens_inj > 0) else "returned_nothing"
+        self.event_bus.emit(RecallEvent(verb="navigate", route="navigate", response=resp, tokens_injected=tokens_inj, topic_or_statement=query, origin=origin, status=status_str))
+        self.event_bus.emit(PostExecuteEvent(tool_name="navigate", response=resp))
+        return resp
 
     def _capture_llm_trace(
         self,
@@ -1365,8 +1414,258 @@ def manifest():
         has_hits = bool(cold_hits or results)
         tokens_inj = len(json.dumps(resp.payload)) // 4 if (resp.payload and has_hits) else 0
         status = "injected" if (has_hits and tokens_inj > 0) else "returned_nothing"
-        self.event_bus.emit(RecallEvent(verb="recall", response=resp, tokens_injected=tokens_inj, topic_or_statement=topic, origin=origin, status=status))
+        self.event_bus.emit(RecallEvent(verb="recall", route="search+thread", response=resp, tokens_injected=tokens_inj, topic_or_statement=topic, origin=origin, status=status))
         self.event_bus.emit(PostExecuteEvent(tool_name="recall", response=resp))
+        return resp
+
+    def recall_tasks(
+        self,
+        status: str | None = None,
+        project: str | None = None,
+        limit: int = 20,
+        budget: int = 400,
+        origin: str = "model",
+    ) -> Response:
+        """Recall pending or filtered tasks from Atheneum kanban task system."""
+        receipts: list = []
+        atheneum_available = self._atheneum_db.exists()
+        if not atheneum_available:
+            payload = {
+                "available": False,
+                "tasks": [],
+                "reason": f"no atheneum DB at {self._atheneum_db}; task recall is unavailable.",
+            }
+            resp = make_response("recall_tasks", payload, receipts, self._dbs(), self._git_head, budget)
+            self.event_bus.emit(RecallEvent(verb="recall_tasks", route="tasks", response=resp, tokens_injected=0, topic_or_statement=status or "", origin=origin, status="returned_nothing"))
+            self.event_bus.emit(PostExecuteEvent(tool_name="recall_tasks", response=resp))
+            return resp
+
+        cmd = ["atheneum", "task-list", str(self._atheneum_db)]
+        if status:
+            cmd += ["--status", status]
+        if project:
+            cmd += ["--project", project]
+
+        res = self._run(cmd, receipts)
+        parsed = parse_tool_json(res.stdout) or {}
+        raw_tasks = parsed.get("tasks", []) if isinstance(parsed, dict) else []
+        tasks = []
+        for t in raw_tasks[:limit]:
+            t_data = t.get("data", {}) if isinstance(t.get("data"), dict) else {}
+            tasks.append({
+                "id": t.get("id"),
+                "title": t.get("name") or t_data.get("title", ""),
+                "status": t_data.get("status", ""),
+                "project": t_data.get("project_id", ""),
+                "description": t_data.get("description", ""),
+                "created_at": t_data.get("created_at", ""),
+            })
+
+        has_hits = bool(tasks)
+        payload = {
+            "available": True,
+            "status_filter": status,
+            "project": project,
+            "count": len(tasks),
+            "tasks": tasks,
+        }
+        resp = make_response("recall_tasks", payload, receipts, self._dbs(), self._git_head, budget)
+        tokens_inj = len(json.dumps(resp.payload)) // 4 if has_hits else 0
+        status_str = "injected" if (has_hits and tokens_inj > 0) else "returned_nothing"
+        self.event_bus.emit(RecallEvent(verb="recall_tasks", route="tasks", response=resp, tokens_injected=tokens_inj, topic_or_statement=status or "", origin=origin, status=status_str))
+        self.event_bus.emit(PostExecuteEvent(tool_name="recall_tasks", response=resp))
+        return resp
+
+    def recall_wiki(
+        self,
+        topic: str,
+        project: str | None = None,
+        limit: int = 5,
+        budget: int = 400,
+        origin: str = "model",
+    ) -> Response:
+        """Recall documentation and concepts from Atheneum wiki pages via FTS5."""
+        receipts: list = []
+        atheneum_available = self._atheneum_db.exists()
+        if not atheneum_available:
+            payload = {
+                "available": False,
+                "topic": topic,
+                "content": "",
+                "results": [],
+                "reason": f"no atheneum DB at {self._atheneum_db}; wiki recall is unavailable.",
+            }
+            resp = make_response("recall_wiki", payload, receipts, self._dbs(), self._git_head, budget)
+            self.event_bus.emit(RecallEvent(verb="recall_wiki", route="wiki", response=resp, tokens_injected=0, topic_or_statement=topic, origin=origin, status="returned_nothing"))
+            self.event_bus.emit(PostExecuteEvent(tool_name="recall_wiki", response=resp))
+            return resp
+
+        cmd = ["atheneum", "wiki-search", str(self._atheneum_db), topic, "--limit", str(limit)]
+        if project:
+            cmd += ["--project", project]
+
+        res = self._run(cmd, receipts)
+        out_str = res.stdout.strip()
+        parsed = parse_tool_json(out_str)
+        has_hits = bool(out_str and "0 wiki page(s) matched" not in out_str and res.returncode == 0)
+
+        payload = {
+            "available": True,
+            "topic": topic,
+            "project": project,
+            "content": out_str[:budget * 4],
+            "results": parsed.get("results", []) if isinstance(parsed, dict) else [],
+        }
+        resp = make_response("recall_wiki", payload, receipts, self._dbs(), self._git_head, budget)
+        tokens_inj = len(json.dumps(resp.payload)) // 4 if has_hits else 0
+        status_str = "injected" if (has_hits and tokens_inj > 0) else "returned_nothing"
+        self.event_bus.emit(RecallEvent(verb="recall_wiki", route="wiki", response=resp, tokens_injected=tokens_inj, topic_or_statement=topic, origin=origin, status=status_str))
+        self.event_bus.emit(PostExecuteEvent(tool_name="recall_wiki", response=resp))
+        return resp
+
+    def _parse_since_window(self, since_str: str | None) -> float | None:
+        """Parse human relative duration ('5m', '3h', '2d', '1w', '30s') into timestamp cutoff."""
+        if not since_str:
+            return None
+        s = since_str.strip().lower()
+        units = {"s": 1, "m": 60, "h": 3600, "d": 86400, "w": 604800}
+        m = re.match(r"^(\d+)\s*([smhdw])$", s)
+        if m:
+            val, unit = int(m.group(1)), m.group(2)
+            seconds = val * units[unit]
+            return datetime.now(timezone.utc).timestamp() - seconds
+        try:
+            return float(since_str)
+        except ValueError:
+            return None
+
+    def recall_recent(
+        self,
+        kind: str = "discoveries",
+        since: str | None = None,
+        limit: int = 10,
+        project: str | None = None,
+        budget: int = 400,
+        origin: str = "model",
+    ) -> Response:
+        """Recall recent timeline items (discoveries, sessions, events, tasks) with optional since filter."""
+        receipts: list = []
+        atheneum_available = self._atheneum_db.exists()
+        if not atheneum_available:
+            payload = {
+                "available": False,
+                "kind": kind,
+                "items": [],
+                "reason": f"no atheneum DB at {self._atheneum_db}; recent recall is unavailable.",
+            }
+            resp = make_response("recall_recent", payload, receipts, self._dbs(), self._git_head, budget)
+            self.event_bus.emit(RecallEvent(verb="recall_recent", route="recent", response=resp, tokens_injected=0, topic_or_statement=f"{kind}:{since or 'all'}", origin=origin, status="returned_nothing"))
+            self.event_bus.emit(PostExecuteEvent(tool_name="recall_recent", response=resp))
+            return resp
+
+        kind_norm = kind.strip().lower()
+        if kind_norm in ("discoveries", "discovery"):
+            cmd = ["atheneum", "discoveries-recent", str(self._atheneum_db), "--limit", str(limit)]
+            if project:
+                cmd += ["--project", project]
+            item_key = "discoveries"
+        elif kind_norm in ("sessions", "session"):
+            cmd = ["atheneum", "sessions-recent", str(self._atheneum_db), "--limit", str(limit)]
+            if project:
+                cmd += ["--project", project]
+            item_key = "sessions"
+        elif kind_norm in ("events", "event"):
+            cmd = ["atheneum", "events-recent", str(self._atheneum_db), "--limit", str(limit)]
+            item_key = "events"
+        elif kind_norm in ("tasks", "task"):
+            cmd = ["atheneum", "task-list", str(self._atheneum_db)]
+            if project:
+                cmd += ["--project", project]
+            item_key = "tasks"
+        else:
+            raise ValueError(f"Unknown kind '{kind}' for recall_recent. Expected 'discoveries', 'sessions', 'events', or 'tasks'.")
+
+        res = self._run(cmd, receipts)
+        parsed = parse_tool_json(res.stdout) or {}
+        raw_items = parsed.get(item_key, []) if isinstance(parsed, dict) else []
+
+        cutoff_ts = self._parse_since_window(since)
+        filtered_items = []
+        for it in raw_items:
+            it_ts = None
+            for tf in ("timestamp", "created_at", "started_at"):
+                t_val = it.get(tf) or (it.get("data", {}) if isinstance(it.get("data"), dict) else {}).get(tf)
+                if t_val:
+                    try:
+                        dt = datetime.fromisoformat(str(t_val).replace("Z", "+00:00"))
+                        it_ts = dt.timestamp()
+                        break
+                    except Exception:
+                        pass
+            if cutoff_ts is not None and it_ts is not None and it_ts < cutoff_ts:
+                continue
+            filtered_items.append(it)
+            if len(filtered_items) >= limit:
+                break
+
+        has_hits = bool(filtered_items)
+        payload = {
+            "available": True,
+            "kind": kind_norm,
+            "since": since,
+            "count": len(filtered_items),
+            "items": filtered_items,
+        }
+        resp = make_response("recall_recent", payload, receipts, self._dbs(), self._git_head, budget)
+        tokens_inj = len(json.dumps(resp.payload)) // 4 if has_hits else 0
+        status_str = "injected" if (has_hits and tokens_inj > 0) else "returned_nothing"
+        self.event_bus.emit(RecallEvent(verb="recall_recent", route="recent", response=resp, tokens_injected=tokens_inj, topic_or_statement=f"{kind}:{since or 'all'}", origin=origin, status=status_str))
+        self.event_bus.emit(PostExecuteEvent(tool_name="recall_recent", response=resp))
+        return resp
+
+    def recall_fact(
+        self,
+        key: str,
+        project: str | None = None,
+        budget: int = 400,
+        origin: str = "model",
+    ) -> Response:
+        """Recall exact key-value facts from Atheneum memory-store."""
+        receipts: list = []
+        atheneum_available = self._atheneum_db.exists()
+        if not atheneum_available:
+            payload = {
+                "available": False,
+                "key": key,
+                "items": [],
+                "reason": f"no atheneum DB at {self._atheneum_db}; fact recall is unavailable.",
+            }
+            resp = make_response("recall_fact", payload, receipts, self._dbs(), self._git_head, budget)
+            self.event_bus.emit(RecallEvent(verb="recall_fact", route="fact", response=resp, tokens_injected=0, topic_or_statement=key, origin=origin, status="returned_nothing"))
+            self.event_bus.emit(PostExecuteEvent(tool_name="recall_fact", response=resp))
+            return resp
+
+        cmd = ["atheneum", "memory-get", str(self._atheneum_db), key]
+        if project:
+            cmd += ["--project", project]
+
+        res = self._run(cmd, receipts)
+        parsed = parse_tool_json(res.stdout) or {}
+        items = parsed.get("items", []) if isinstance(parsed, dict) else []
+
+        has_hits = bool(items)
+        payload = {
+            "available": True,
+            "key": key,
+            "project": project,
+            "count": len(items),
+            "items": items,
+        }
+        resp = make_response("recall_fact", payload, receipts, self._dbs(), self._git_head, budget)
+        tokens_inj = len(json.dumps(resp.payload)) // 4 if has_hits else 0
+        status_str = "injected" if (has_hits and tokens_inj > 0) else "returned_nothing"
+        self.event_bus.emit(RecallEvent(verb="recall_fact", route="fact", response=resp, tokens_injected=tokens_inj, topic_or_statement=key, origin=origin, status=status_str))
+        self.event_bus.emit(PostExecuteEvent(tool_name="recall_fact", response=resp))
         return resp
 
     def rerun(self, receipt, budget: int = 400) -> Response:
@@ -1642,7 +1941,7 @@ def manifest():
         rules = resp.payload.get("rules", []) if resp.payload else []
         tokens_inj = len(json.dumps(resp.payload)) // 4 if (resp.payload and rules) else 0
         status = "injected" if (rules and tokens_inj > 0) else "returned_nothing"
-        self.event_bus.emit(RecallEvent(verb="recall_rules", response=resp, tokens_injected=tokens_inj, topic_or_statement=task_statement, origin=origin, status=status))
+        self.event_bus.emit(RecallEvent(verb="recall_rules", route="rules", response=resp, tokens_injected=tokens_inj, topic_or_statement=task_statement, origin=origin, status=status))
         self.event_bus.emit(PostExecuteEvent(tool_name="recall_rules", response=resp))
         return resp
 
@@ -1962,7 +2261,7 @@ def manifest():
         is_avail = payload.get("available", False)
         tokens_inj = len(json.dumps(resp.payload)) // 4 if (resp.payload and is_avail) else 0
         status = "injected" if (is_avail and tokens_inj > 0) else "returned_nothing"
-        self.event_bus.emit(RecallEvent(verb="recall_thread", response=resp, tokens_injected=tokens_inj, topic_or_statement=thread_id, origin=origin, status=status))
+        self.event_bus.emit(RecallEvent(verb="recall_thread", route="thread", response=resp, tokens_injected=tokens_inj, topic_or_statement=thread_id, origin=origin, status=status))
         self.event_bus.emit(PostExecuteEvent(tool_name="recall_thread", response=resp))
         return resp
 

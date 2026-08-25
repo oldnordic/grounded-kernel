@@ -417,11 +417,13 @@ class SupervisorMetaAgent:
             gen_driver_recall_calls = 0
             gen_model_recall_calls = 0
             gen_recall_empty_calls = 0
+            gen_route_telemetry: dict[str, dict[str, int]] = {}
 
             def _on_recall(ev: RecallEvent):
-                nonlocal gen_recall_calls, gen_recall_tokens, gen_driver_recall_calls, gen_model_recall_calls, gen_recall_empty_calls
+                nonlocal gen_recall_calls, gen_recall_tokens, gen_driver_recall_calls, gen_model_recall_calls, gen_recall_empty_calls, gen_route_telemetry
                 gen_recall_calls += 1
-                gen_recall_tokens += getattr(ev, "tokens_injected", 0)
+                tokens = getattr(ev, "tokens_injected", 0)
+                gen_recall_tokens += tokens
                 origin = getattr(ev, "origin", "model")
                 if origin == "driver":
                     gen_driver_recall_calls += 1
@@ -430,6 +432,14 @@ class SupervisorMetaAgent:
                 status = getattr(ev, "status", "injected")
                 if status == "returned_nothing":
                     gen_recall_empty_calls += 1
+
+                route = getattr(ev, "route", "search+thread")
+                if route not in gen_route_telemetry:
+                    gen_route_telemetry[route] = {"calls": 0, "tokens": 0, "empty": 0}
+                gen_route_telemetry[route]["calls"] += 1
+                gen_route_telemetry[route]["tokens"] += tokens
+                if status == "returned_nothing":
+                    gen_route_telemetry[route]["empty"] += 1
 
             unsub_recall = None
             if hasattr(k, "event_bus") and k.event_bus is not None:
@@ -527,6 +537,7 @@ class SupervisorMetaAgent:
                 recall_empty_calls=gen_recall_empty_calls,
                 mandates_injected=worker_result.get("mandates_injected", 0),
                 amnesia_steers=worker_result.get("amnesia_steers", 0),
+                route_telemetry=json.dumps(gen_route_telemetry),
             )
             org.compute_fitness(tests_passed, total_tests)
             if test_output:

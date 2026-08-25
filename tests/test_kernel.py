@@ -300,7 +300,7 @@ class TestSearchVerb(unittest.TestCase):
 
 
 class TestNavigateVerb(unittest.TestCase):
-    """k.navigate: NL query over the call graph with provenance, budgets, errors teach."""
+    """k.navigate: associative graph-walk recall via atheneum navigate with provenance, budgets, errors teach."""
 
     @classmethod
     def setUpClass(cls):
@@ -309,15 +309,11 @@ class TestNavigateVerb(unittest.TestCase):
     def test_navigate_real_query_returns_packet_with_provenance(self):
         r = self.k.navigate("who calls main", budget=400)
         self.assertEqual(r.verb, "navigate")
-        self.assertTrue(r["found"])
-        self.assertIn("question", r.payload)
-        self.assertEqual(r["question"], "who calls main")
-        self.assertIn("output", r.payload)
-        self.assertIn("main", r["output"])
+        self.assertIn("query", r.payload)
+        self.assertEqual(r["query"], "who calls main")
         self.assertEqual(len(r.provenance.commands), 1)
-        self.assertEqual(r.provenance.commands[0].argv[0], "magellan")
+        self.assertIn("atheneum", r.provenance.commands[0].argv[0])
         self.assertIn("navigate", r.provenance.commands[0].argv)
-        self.assertEqual(r.provenance.dbs["magellan"], str(MAGELLAN_DB))
 
     def test_navigate_budget_truncation_fires_with_marker(self):
         full = self.k.navigate("who calls main", budget=1000)
@@ -330,13 +326,12 @@ class TestNavigateVerb(unittest.TestCase):
     def test_navigate_missing_db_errors_teach(self):
         with tempfile.TemporaryDirectory() as tmp:
             missing_db = Path(tmp) / "nonexistent.db"
-            k = connect(str(MAGELLAN_DB), cwd=MAGELLAN_REPO)
-            k._db = missing_db
+            k = connect(str(MAGELLAN_DB), cwd=MAGELLAN_REPO, atheneum_db=str(missing_db))
             r = k.navigate("who calls main")
-            self.assertFalse(r["found"])
-            self.assertIn("error", r.payload)
-            self.assertIn("no database", r["error"].lower())
-            self.assertIn("guidance", r.payload)
+            self.assertFalse(r["available"])
+            self.assertIn("reason", r.payload)
+            self.assertIn("no atheneum db", r.payload["reason"].lower())
+            self.assertIn("routes_suggested", r.payload)
 
 
 class TestServeVerb(unittest.TestCase):

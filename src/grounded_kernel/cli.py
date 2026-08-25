@@ -158,8 +158,13 @@ def format_status_report(cwd: Path) -> str:
 
 def print_receipt_footer(cwd: Path) -> None:
     """Prints standard receipt footer for auditable verification."""
-    supervisor = SupervisorMetaAgent()
-    entries = supervisor.load_results_tsv(cwd)
+    entries = []
+    tsv = cwd / "results.tsv"
+    if tsv.exists():
+        rows = [ln.split("\t") for ln in tsv.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        header = rows[0] if rows else []
+        for r in rows[1:]:
+            entries.append(dict(zip(header, r)))
     if entries:
         last = entries[-1]
         print("\n--- GKH AUDIT RECEIPT ---")
@@ -180,24 +185,18 @@ def run_agent_loop(
     verify_cmd: str | None = None,
 ) -> dict:
     """Executes single agent problem-solving episode."""
-    from .evolution.driver import TaskAwareAgentDriver
-    from .evolution.fitness import MultiObjectiveFitness
+    from . import driver as _driver_mod
 
-    driver = TaskAwareAgentDriver(k)
     start_time = time.time()
-    res = driver.run_episode(
+    res = _driver_mod.run_agent_loop(
+        k,
         task_statement=task_statement,
         max_turns=max_turns,
-        target_file=target_file,
+        verify_cmd=verify_cmd,
         wall_clock_budget=wall_clock_budget,
+        target_file=target_file,
     )
-
-    if verify_cmd:
-        v_resp = k.exec(verify_cmd, budget=1200)
-        rc = v_resp.payload.get("returncode", -1)
-        res["gate_passed"] = (rc == 0)
-        res["gate_returncode"] = rc
-
+    res["elapsed_seconds"] = time.time() - start_time
     return res
 
 
@@ -300,7 +299,38 @@ def main(argv: list[str] | None = None) -> int:
         reg = RepoRegistry()
         action = getattr(args, "reg_action", "list") or "list"
         if action == "add":
-            entry = reg.add(args.name, args.path, verify_cmd=args.verify_cmd)
+            target_p = Path(args.path).expanduser().resolve()
+            if not target_p.exists():
+                print(f"❌ [GKH REGISTRY ERROR] Cannot register repository '{args.name}': path '{target_p}' does not exist.", file=sys.stderr)
+                return 1
+
+            k = connect(cwd.name, cwd=str(cwd), timeout=10)
+            map_res = k.map_repo(str(target_p))
+            map_data = map_res.payload if hasattr(map_res, "payload") else {}
+
+            suggested = map_data.get("verify_cmd_suggested", "UNKNOWN")
+            langs = ", ".join(f"{l['lang']} ({int(l['share']*100)}%)" for l in map_data.get("languages", []))
+            manifests = ", ".join(f"{k}:{v}" for k, v in map_data.get("manifests", {}).items())
+
+            print(f"🗺️ [GKH REPOMAP] Target: {target_p}")
+            if langs:
+                print(f"   Languages:        {langs}")
+            if manifests:
+                print(f"   Manifests:        {manifests}")
+            print(f"   Detected Test:    {map_data.get('test_cmd', 'UNKNOWN')}")
+            print(f"   Suggested Verify: {suggested}")
+
+            verify_cmd = args.verify_cmd
+            if not verify_cmd:
+                if suggested != "UNKNOWN":
+                    print(f"💡 Auto-selected suggested verify command: `{suggested}`")
+                    verify_cmd = suggested
+                else:
+                    verify_cmd = "cargo test --lib"
+            else:
+                print(f"   Explicit Verify:  `{verify_cmd}`")
+
+            entry = reg.add(args.name, target_p, verify_cmd=verify_cmd)
             print(f"✅ Registered repository '{args.name}' -> {entry['path']} (verify: `{entry['verify_cmd']}`)")
             return 0
         elif action == "remove":

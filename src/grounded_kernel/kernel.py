@@ -101,6 +101,12 @@ VERBS = {
     "evolve_plugin": "k.evolve_plugin(name, eval_tasks=None, budget=400) — reflectively mutate and evolve a Python plugin against anti-cheat gates",
     "compose_plugin": "k.compose_plugin(name, workflow_spec, code=None, eval_tasks=None, budget=400) — synthesize, gate, and mount a multi-tool composite plugin",
     "dream": "k.dream(min_utility=0.20, dry_run=False, budget=400) — consolidate SQLite thread memory, prune rotted rules, and distill new invariants",
+    "scaffold": "k.scaffold(name, path, lang='python', verify_cmd=None, purpose=None, budget=600) — scaffold new project",
+    "git_status": "k.git_status(path='.', budget=400) — receipted git status with branch & porcelain diff state",
+    "git_diff": "k.git_diff(path='.', staged=False, budget=400) — receipted git diff (working tree or staged)",
+    "git_log": "k.git_log(path='.', limit=10, budget=400) — receipted git commit log (most recent N commits)",
+    "git_commit": "k.git_commit(path='.', message='', files=None, budget=400) — guarded commit (scans banned patterns, gkh: prefix)",
+    "ci": "k.ci(path='.', verify_cmd=None, budget=600) — runs repository gate, logs full output, returns compact digest",
 }
 
 
@@ -900,6 +906,49 @@ def manifest():
         """Codebase onboarding map: detects languages, manifests, build/test layout, and verify command."""
         return self.plugin("repomap").map_repo(path, budget=budget)
 
+    def scaffold(
+        self,
+        name: str,
+        path: str,
+        lang: str = "python",
+        verify_cmd: str | None = None,
+        purpose: str | None = None,
+        budget: int = 600,
+    ) -> Response:
+        """Scaffold new project with git, manifest, fail-first test, and register in GKH registry."""
+        return self.plugin("scaffold").scaffold(name, path, lang=lang, verify_cmd=verify_cmd, purpose=purpose, budget=budget)
+
+    def git_status(self, path: str = ".", budget: int = 400) -> Response:
+        """Read-only receipted git status with branch info."""
+        return self.plugin("gitops").git_status(path=path, budget=budget)
+
+    def git_diff(self, path: str = ".", staged: bool = False, budget: int = 400) -> Response:
+        """Read-only receipted git diff (working tree or staged)."""
+        return self.plugin("gitops").git_diff(path=path, staged=staged, budget=budget)
+
+    def git_log(self, path: str = ".", limit: int = 10, budget: int = 400) -> Response:
+        """Read-only receipted git log for last N commits."""
+        return self.plugin("gitops").git_log(path=path, limit=limit, budget=budget)
+
+    def git_commit(
+        self,
+        path: str = ".",
+        message: str = "",
+        files: list[str] | None = None,
+        budget: int = 400,
+    ) -> Response:
+        """Guarded git commit with registered-repo checks, banned pattern scan, and proof receipt."""
+        return self.plugin("gitops").git_commit(path=path, message=message, files=files, budget=budget)
+
+    def ci(
+        self,
+        path: str | None = None,
+        verify_cmd: str | None = None,
+        budget: int = 600,
+    ) -> Response:
+        """Execute repository CI gate, log full output to disk, and return compact digest."""
+        return self.plugin("ci").ci(path=path, verify_cmd=verify_cmd, budget=budget)
+
     def context(self, symbol: str, budget: int = 1500, path: str | None = None, depth: int = 2) -> Response:
         """Priority-ranked context pack builder (AST/magellan-backed via investigate()).
 
@@ -1022,7 +1071,71 @@ def manifest():
                 "edges": edges,
             })
 
+        payload = None
         has_hits = bool(entry_points and formatted_subgraphs)
+        if not has_hits:
+            # Part B fallback: when atheneum navigate returns 0 entry points, derive from atheneum search + neighbors
+            search_cmd = [
+                "atheneum", "search", str(self._atheneum_db), query,
+                "--k", str(k), "--max-tokens", str(budget)
+            ]
+            if project:
+                search_cmd += ["--project", project]
+            search_res = self._run(search_cmd, receipts)
+            parsed_search = parse_tool_json(search_res.stdout) or {}
+            search_hits = parsed_search.get("results", []) if isinstance(parsed_search, dict) else []
+
+            if search_hits:
+                fallback_entry_points = []
+                fallback_subgraphs = []
+                for hit in search_hits[:k]:
+                    h_id = hit.get("id")
+                    h_name = hit.get("name") or str(h_id)
+                    fallback_entry_points.append({
+                        "entity_id": h_id,
+                        "entity_name": h_name,
+                        "confidence": hit.get("score", 1.0),
+                    })
+                    neigh_cmd = ["atheneum", "neighbors", str(self._atheneum_db), str(h_id), "--depth", str(depth)]
+                    neigh_res = self._run(neigh_cmd, receipts)
+                    neigh_data = parse_tool_json(neigh_res.stdout) or {}
+                    if isinstance(neigh_data, dict):
+                        n_nodes = []
+                        for ent in neigh_data.get("entities", []):
+                            e_data = ent.get("data", {}) if isinstance(ent.get("data"), dict) else {}
+                            n_nodes.append({
+                                "id": ent.get("id"),
+                                "kind": ent.get("kind"),
+                                "name": ent.get("name"),
+                                "body": e_data.get("body", "")[:300] if e_data.get("body") else "",
+                                "created_at": e_data.get("timestamp") or e_data.get("created_at") or "",
+                            })
+                        n_edges = []
+                        for eg in neigh_data.get("edges", []):
+                            n_edges.append({
+                                "id": eg.get("id"),
+                                "type": eg.get("edge_type") or eg.get("relation", ""),
+                                "source": eg.get("from_id") or eg.get("source"),
+                                "target": eg.get("to_id") or eg.get("target"),
+                                "target_name": eg.get("target_name", ""),
+                            })
+                        fallback_subgraphs.append({
+                            "entry": h_name,
+                            "depth": depth,
+                            "nodes": n_nodes,
+                            "edges": n_edges,
+                        })
+
+                if fallback_entry_points and fallback_subgraphs:
+                    has_hits = True
+                    payload = {
+                        "available": True,
+                        "query": query,
+                        "entry_points": fallback_entry_points,
+                        "subgraphs": fallback_subgraphs,
+                        "entry_source": "search-fallback",
+                    }
+
         if not has_hits:
             payload = {
                 "available": False,
@@ -1032,7 +1145,7 @@ def manifest():
                 "routes_suggested": ["recall_wiki", "recall_recent", "recall_tasks", "recall"],
                 "reason": f"No graph entry points matched query '{query}'.",
             }
-        else:
+        elif payload is None:
             payload = {
                 "available": True,
                 "query": query,

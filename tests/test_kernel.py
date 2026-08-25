@@ -311,7 +311,7 @@ class TestNavigateVerb(unittest.TestCase):
         self.assertEqual(r.verb, "navigate")
         self.assertIn("query", r.payload)
         self.assertEqual(r["query"], "who calls main")
-        self.assertEqual(len(r.provenance.commands), 1)
+        self.assertGreaterEqual(len(r.provenance.commands), 1)
         self.assertIn("atheneum", r.provenance.commands[0].argv[0])
         self.assertIn("navigate", r.provenance.commands[0].argv)
 

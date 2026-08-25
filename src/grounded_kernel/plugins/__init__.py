@@ -78,6 +78,18 @@ _PLUGIN_REGISTRY = {
         "module": "grounded_kernel.plugins.repomap",
         "purpose": "repomap codebase onboarding: detect languages, manifests, build/test layout, and verify command",
     },
+    "scaffold": {
+        "module": "grounded_kernel.plugins.scaffold",
+        "purpose": "scaffold new codebase with manifest, git init, fail-first test, and registry entry",
+    },
+    "gitops": {
+        "module": "grounded_kernel.plugins.gitops",
+        "purpose": "gitops receipted repository inspection and guarded mutations",
+    },
+    "ci": {
+        "module": "grounded_kernel.plugins.ci",
+        "purpose": "ci gate runner with compact digest and failure signatures",
+    },
 }
 
 
@@ -98,9 +110,9 @@ class PluginContext:
     def kernel(self):
         return self._kernel
 
-    def run(self, argv: list[str], receipts: list, timeout: int | None = None):
+    def run(self, argv: list[str], receipts: list, timeout: int | None = None, cwd: str | None = None, env: dict | None = None):
         """Run argv with the kernel's cwd/timeout; appends a CommandReceipt."""
-        return self._kernel._run(argv, receipts, timeout=timeout)
+        return self._kernel._run(argv, receipts, timeout=timeout, cwd=cwd, env=env)
 
     def respond(self, payload: dict, receipts: list, budget: int) -> Response:
         """The only way a plugin should build its answer."""

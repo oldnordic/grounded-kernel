@@ -87,6 +87,7 @@ class EfficiencyReceipt:
     route_calls: Dict[str, int] = field(default_factory=dict)
     route_tokens: Dict[str, int] = field(default_factory=dict)
     route_empty: Dict[str, int] = field(default_factory=dict)
+    verb_calls: Dict[str, int] = field(default_factory=dict)
     completion_share: float = 0.0
     cache_telemetry: Dict[str, Any] = field(default_factory=lambda: {"available": False, "reason": "No cache usage fields returned by endpoint"})
 
@@ -117,6 +118,7 @@ class EfficiencyReceipt:
             "route_calls": self.route_calls,
             "route_tokens": self.route_tokens,
             "route_empty": self.route_empty,
+            "verb_calls": self.verb_calls,
             "completion_share": self.completion_share,
             "cache_telemetry": self.cache_telemetry,
         }
@@ -350,6 +352,11 @@ def format_efficiency_report(receipt_or_cwd: Union[EfficiencyReceipt, Path, str]
             r_t = receipt.route_tokens.get(r_name, 0)
             r_e = receipt.route_empty.get(r_name, 0)
             lines.append(f"  - {r_name:<14}: {r_c} calls | {r_t:,} tokens | {r_e} empty")
+    if receipt.verb_calls:
+        lines.append("------------------------------------------------------------")
+        lines.append("=== VERB USAGE TELEMETRY ===")
+        for v_name in sorted(receipt.verb_calls.keys()):
+            lines.append(f"• {v_name:<16}: {receipt.verb_calls[v_name]} calls")
     lines.append("------------------------------------------------------------")
     lines.append("=== COMPACTION & AMNESIA STEERS (FR4) ===")
     lines.append(f"• Mandates Injected Total:      {receipt.mandates_injected_total}")

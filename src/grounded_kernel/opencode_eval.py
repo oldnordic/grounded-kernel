@@ -238,6 +238,57 @@ def run_gkh_task(task: dict, k, max_tokens: int = 4096) -> dict:
     }
 
 
+def load_efficiency_battery(fixture_path: Path | str | None = None) -> list[dict]:
+    """Loads the frozen 5-task efficiency battery."""
+    if fixture_path:
+        p = Path(fixture_path)
+    else:
+        p = Path(__file__).parent.parent.parent / "tests" / "fixtures" / "efficiency_battery" / "tasks.json"
+    if not p.exists():
+        p = Path("tests/fixtures/efficiency_battery/tasks.json")
+    with open(p, "r", encoding="utf-8") as f:
+        return json.load(f)
+
+
+def evaluate_efficiency_battery(k=None, fixture_path: Path | str | None = None, limit: int = 5) -> dict:
+    """Executes the frozen efficiency battery and produces comparative tokens receipt."""
+    battery = load_efficiency_battery(fixture_path)[:limit]
+    results = []
+
+    # 1. Run OpenCode (if bin available)
+    for t in battery:
+        if Path(OPENCODE_BIN).exists():
+            res_oc = run_opencode_task(t)
+            results.append(res_oc)
+        else:
+            results.append({
+                "task_id": t["id"],
+                "condition": "opencode",
+                "success": False,
+                "abstained": False,
+                "wrong_claim": False,
+                "prompt_tokens": 0,
+                "completion_tokens": 0,
+                "tokens": 0,
+                "duration_sec": 0.0,
+                "tools_used": [],
+                "output": "",
+                "error": f"OpenCode binary not found at {OPENCODE_BIN}",
+            })
+
+    # 2. Run GKH
+    if k is None:
+        k = connect("grounded-kernel", cwd=str(Path(__file__).parent.parent.parent))
+    for t in battery:
+        res_gkh = run_gkh_task(t, k)
+        results.append(res_gkh)
+
+    return {
+        "tasks_evaluated": len(battery),
+        "results": results,
+    }
+
+
 def main():
     parser = argparse.ArgumentParser(description="OpenCode vs GKH Comparative Benchmark")
     parser.add_argument("--limit", type=int, default=5, help="Number of tasks to evaluate")

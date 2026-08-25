@@ -183,6 +183,8 @@ def guided_complete(
     kernel=None,
     session_id="default_session",
     task_id=None,
+    read_paths_prior=None,
+    has_compaction=False,
 ):
     """Rule-guided chain-of-thought completion channel (GCOT).
 
@@ -236,7 +238,7 @@ def guided_complete(
                 session_id=session_id,
             )
 
-        finding = run_detectors(content)
+        finding = run_detectors(content, read_paths_prior=read_paths_prior, has_compaction=has_compaction)
         if finding is not None:
             rule_id = finding["rule_id"]
             matched_text = finding["matched_text"]

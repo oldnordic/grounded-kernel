@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 from grounded_kernel.driver import run_agent_loop
+from grounded_kernel.events import RecallEvent
 from grounded_kernel.kernel import Kernel
 from grounded_kernel.evolution.learning_log import EpisodeOrganism, EvolutionaryLog, LearningLogView, append_results_tsv
 from grounded_kernel.evolution.log_store import LogStore
@@ -411,12 +412,53 @@ class SupervisorMetaAgent:
             )
 
             # 3. Dispatch worker subagent with clean context
-            worker_result = run_agent_loop(
-                k=k,
-                task_statement=gen_prompt,
-                max_turns=turns_per_generation,
-                guided=True,
-            )
+            gen_recall_calls = 0
+            gen_recall_tokens = 0
+            gen_driver_recall_calls = 0
+            gen_model_recall_calls = 0
+            gen_recall_empty_calls = 0
+
+            def _on_recall(ev: RecallEvent):
+                nonlocal gen_recall_calls, gen_recall_tokens, gen_driver_recall_calls, gen_model_recall_calls, gen_recall_empty_calls
+                gen_recall_calls += 1
+                gen_recall_tokens += getattr(ev, "tokens_injected", 0)
+                origin = getattr(ev, "origin", "model")
+                if origin == "driver":
+                    gen_driver_recall_calls += 1
+                else:
+                    gen_model_recall_calls += 1
+                status = getattr(ev, "status", "injected")
+                if status == "returned_nothing":
+                    gen_recall_empty_calls += 1
+
+            unsub_recall = None
+            if hasattr(k, "event_bus") and k.event_bus is not None:
+                unsub_recall = k.event_bus.subscribe(RecallEvent, _on_recall)
+
+            try:
+                worker_result = run_agent_loop(
+                    k=k,
+                    task_statement=gen_prompt,
+                    max_turns=turns_per_generation,
+                    guided=True,
+                )
+            finally:
+                if unsub_recall:
+                    unsub_recall()
+
+            # Persist per-generation transcript (FR1)
+            try:
+                from ..driver import persist_generation_transcript
+                persist_generation_transcript(
+                    workspace_root=k._cwd,
+                    campaign_id=task_id,
+                    generation=gen + 1,
+                    messages=worker_result.get("messages", []),
+                    compaction_events=worker_result.get("compaction_events", []),
+                )
+            except Exception as ex:
+                print(f"⚠️ [SUPERVISOR] Failed to persist generation transcript: {ex}")
+
             total_tokens += worker_result.get("usage", {}).get("total_tokens", 0)
 
             # 4. Extract diff and test results
@@ -476,6 +518,15 @@ class SupervisorMetaAgent:
                 patch_diff=candidate_diff,
                 test_output=test_output[:1000],
                 tokens_used=worker_result.get("usage", {}).get("total_tokens", 0),
+                prompt_tokens=worker_result.get("usage", {}).get("prompt_tokens", 0),
+                completion_tokens=worker_result.get("usage", {}).get("completion_tokens", 0),
+                recall_calls=gen_recall_calls,
+                recall_tokens_injected=gen_recall_tokens,
+                driver_recall_calls=gen_driver_recall_calls,
+                model_recall_calls=gen_model_recall_calls,
+                recall_empty_calls=gen_recall_empty_calls,
+                mandates_injected=worker_result.get("mandates_injected", 0),
+                amnesia_steers=worker_result.get("amnesia_steers", 0),
             )
             org.compute_fitness(tests_passed, total_tests)
             if test_output:

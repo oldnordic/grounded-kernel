@@ -7,6 +7,7 @@ import json
 import os
 import re
 import tempfile
+import time
 from datetime import datetime
 from pathlib import Path
 
@@ -110,6 +111,40 @@ def _strip_think(text: str) -> str:
     return cleaned.strip()
 
 
+def persist_generation_transcript(
+    workspace_root: str | Path,
+    campaign_id: str,
+    generation: int,
+    messages: list[dict],
+    compaction_events: list[dict] | None = None,
+) -> Path:
+    """Persist per-generation transcript and compaction events to transcripts/<campaign_id>/gen_NNN.jsonl."""
+    transcripts_dir = Path(workspace_root) / "transcripts" / str(campaign_id)
+    transcripts_dir.mkdir(parents=True, exist_ok=True)
+    out_path = transcripts_dir / f"gen_{generation:03d}.jsonl"
+
+    entries = []
+    for idx, m in enumerate(messages):
+        role = m.get("role", "unknown")
+        content = str(m.get("content", ""))
+        entries.append({
+            "role": role,
+            "content": content,
+            "turn": idx,
+            "estimated_tokens": max(1, len(content) // 4),
+        })
+
+    if compaction_events:
+        for ce in compaction_events:
+            entries.append(ce)
+
+    with open(out_path, "w", encoding="utf-8") as f:
+        for entry in entries:
+            f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+
+    return out_path
+
+
 class ContextPager:
     """Manages in-flight context budget, microcompaction, and topological carding for driver."""
 
@@ -119,6 +154,8 @@ class ContextPager:
             self.max_prompt_tokens = max_prompt_tokens
         else:
             self.max_prompt_tokens = int(os.environ.get("GKH_CTX_BUDGET_TOKENS", "48000"))
+        self.compaction_events: list[dict] = []
+        self.mandates_injected: int = 0
 
     def page_messages(self, messages: list[dict], current_turn: int) -> list[dict]:
         """Size-triggered compaction: full fidelity while prompt fits attention budget."""
@@ -235,6 +272,24 @@ class ContextPager:
                     summary_items.append({"type": "text", "text": f"[Observation]: {c[:140]}"})
 
         if summary_items:
+            turns_moved = max(1, len(intermediate_turns) // 2)
+            cold_refs = [f"turn_{1 + (i // 2)}" for i in range(0, len(intermediate_turns) - 1, 2)]
+            self.compaction_events.append({
+                "type": "compaction",
+                "turns_moved": turns_moved,
+                "cold_store_refs": cold_refs,
+            })
+
+            mandate_enabled = os.environ.get("GKH_COMPACTION_MANDATE", "1").strip().lower() not in ("0", "false", "no")
+            mandate_text = ""
+            if mandate_enabled:
+                self.mandates_injected += 1
+                mandate_text = (
+                    f"\n\n[CONTEXT COMPACTED]: {turns_moved} earlier turns were moved to cold store. "
+                    "If you do not have full understanding of earlier work, query past context via "
+                    "k.recall_thread / k.recall before proceeding. This is non-negotiable."
+                )
+
             # Card budget is a compaction-artifact cap, not the attention budget:
             # do not let it scale with GKH_CTX_BUDGET_TOKENS or the "compacted"
             # history card could grow to fill the whole window.
@@ -260,7 +315,7 @@ class ContextPager:
                 elif item["type"] == "read":
                     summary_blocks.append(f"{item['header']}\n{item['content']}")
 
-            compressed_card = "[COMPACTED PREVIOUS TURNS CONTEXT GRAPH]\n" + "\n".join(summary_blocks)
+            compressed_card = "[COMPACTED PREVIOUS TURNS CONTEXT GRAPH]\n" + "\n".join(summary_blocks) + mandate_text
             paged.append({"role": "user", "content": compressed_card})
 
         # Recent 2 turns (last assistant turn + last user observation): keep full fidelity
@@ -364,9 +419,7 @@ def run_agent_loop(
     target_file: str | None = None,
     event_bus: EventBus | None = None,
 ):
-    """Run the GKH agent loop: model writes Python against `k`, driver executes."""
-    import time
-    bus = event_bus or EventBus()
+    bus = getattr(k, "event_bus", None) or event_bus or EventBus()
     if max_tokens is None:
         max_tokens = int(os.environ.get("GKH_LLM_MAX_TOKENS", "2048"))
     pager = ContextPager(k)
@@ -394,7 +447,7 @@ def run_agent_loop(
     rule_section = ""
     if guided and hasattr(k, "recall_rules"):
         try:
-            r_resp = k.recall_rules(task_statement, top_k=3)
+            r_resp = k.recall_rules(task_statement, top_k=3, origin="driver")
             if r_resp.payload.get("ok"):
                 recalled_rules = r_resp.payload.get("rules", [])
         except Exception:
@@ -415,7 +468,7 @@ def run_agent_loop(
     atheneum_section = ""
     if hasattr(k, "recall"):
         try:
-            ath_resp = k.recall(task_statement, budget=300)
+            ath_resp = k.recall(task_statement, budget=300, origin="driver")
             payload = getattr(ath_resp, "payload", {}) if ath_resp else {}
             if payload.get("available") and payload.get("results"):
                 results = payload.get("results", [])
@@ -458,6 +511,8 @@ def run_agent_loop(
     status = "max_turns_exhausted"
     llm_error = None
     executed_code = {}  # code block -> turn number, for repetition detection
+    read_paths_prior: set[str] = set()
+    amnesia_steers = 0
     total_usage = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
     current_segment_tokens = max(1024, max_tokens or 1024)
 
@@ -473,7 +528,8 @@ def run_agent_loop(
         paged_messages = pager.page_messages(messages, current_turn=turn)
         bus.emit(PreStepEvent(turn=turn + 1, max_turns=max_turns, state={"paged_messages_count": len(paged_messages)}))
         if guided:
-            content, err, usage, _ = guided_complete(
+            has_comp = len(pager.compaction_events) > 0
+            content, err, usage, details = guided_complete(
                 paged_messages,
                 task=task_statement,
                 max_segments=4,
@@ -482,7 +538,11 @@ def run_agent_loop(
                 task_id=task_statement,
                 segment_tokens=current_segment_tokens,
                 temperature=temperature,
+                read_paths_prior=read_paths_prior,
+                has_compaction=has_comp,
             )
+            if details and details.get("interventions"):
+                amnesia_steers += sum(1 for it in details["interventions"] if it.get("rule_id") == "post-compaction-amnesia")
         else:
             content, err, usage = complete(
                 paged_messages,
@@ -662,12 +722,18 @@ def run_agent_loop(
             with contextlib.redirect_stdout(out):
                 exec(compile(tree, "<turn>", "exec"), {"__builtins__": {}}, namespace)
 
+            # Record read paths for amnesia detection
+            for rm in re.findall(r"k\.read\s*\(\s*['\"]([^'\"]+)['\"]", code):
+                read_paths_prior.add(rm)
+
             res_str = out.getvalue()
             if not res_str and auto_observe:
                 val = namespace.get("_gk_last")
                 if val is not None:
                     payload = getattr(val, "payload", val)
                     res_str = payload if isinstance(payload, str) else json.dumps(payload, indent=2, default=str)
+                    if isinstance(payload, dict) and payload.get("path"):
+                        read_paths_prior.add(payload["path"])
             if not res_str:
                 res_str = "Executed successfully, no output."
             repeat_notice = repeat_reminder.observe(tree)
@@ -743,6 +809,9 @@ def run_agent_loop(
             "messages": messages,
             "receipts": all_receipts,
             "usage": total_usage,
+            "compaction_events": list(pager.compaction_events),
+            "mandates_injected": pager.mandates_injected,
+            "amnesia_steers": amnesia_steers,
         }
     else:
         # Settle rule interventions as failed if loop terminated without DONE
@@ -771,5 +840,8 @@ def run_agent_loop(
             "messages": messages,
             "receipts": all_receipts,
             "usage": total_usage,
+            "compaction_events": list(pager.compaction_events),
+            "mandates_injected": pager.mandates_injected,
+            "amnesia_steers": amnesia_steers,
         }
 

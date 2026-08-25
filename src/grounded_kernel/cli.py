@@ -274,9 +274,19 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
     # 7. gkh status
     p_status = subparsers.add_parser("status", help="Show walk-away status readout and results ledger")
+    p_status.add_argument("--efficiency", action="store_true", help="Display campaign efficiency receipt and recall telemetry")
+    p_status.add_argument("--campaign", default=None, help="Scope efficiency receipt to specific campaign ID")
+    p_status.add_argument("--all", action="store_true", help="Scope efficiency receipt to all historical campaigns aggregate")
+    p_status.add_argument("--live", action="store_true", help="Display live in-flight efficiency telemetry")
 
     # 8. gkh inspect
     p_inspect = subparsers.add_parser("inspect", help="Display active composed harness tree and configuration")
+
+    # 9. gkh eval
+    p_eval = subparsers.add_parser("eval", help="Run evaluation benchmark batteries")
+    p_eval.add_argument("battery", choices=["efficiency-battery"], help="Evaluation battery to run")
+    p_eval.add_argument("--limit", type=int, default=5, help="Number of tasks to evaluate (default: 5)")
+    p_eval.add_argument("--output", default=None, help="Output JSONL path for raw results")
 
     args = parser.parse_args(argv)
     if hasattr(args, "targets") and isinstance(args.targets, str):
@@ -377,8 +387,32 @@ def main(argv: list[str] | None = None) -> int:
 
     # Status command
     if args.command == "status":
+        if getattr(args, "efficiency", False):
+            from .efficiency import compute_efficiency_receipt, format_efficiency_report
+            receipt = compute_efficiency_receipt(
+                cwd=cwd,
+                campaign_id=getattr(args, "campaign", None),
+                all_campaigns=getattr(args, "all", False),
+            )
+            print(format_efficiency_report(receipt, live=getattr(args, "live", False)))
+            return 0
         print(format_status_report(cwd))
         return 0
+
+    # Eval command
+    if args.command == "eval":
+        if args.battery == "efficiency-battery":
+            from .opencode_eval import evaluate_efficiency_battery, print_comparative_scoreboard
+            k = connect(cwd.name, cwd=str(cwd), timeout=60)
+            print("🧪 [GKH EVAL] Running frozen 5-task efficiency battery...")
+            eval_res = evaluate_efficiency_battery(k=k, limit=args.limit)
+            print_comparative_scoreboard(eval_res["results"])
+            if args.output:
+                with open(args.output, "w", encoding="utf-8") as f:
+                    for r in eval_res["results"]:
+                        f.write(json.dumps(r) + "\n")
+                print(f"Results saved to {args.output}")
+            return 0
 
     # Inspect command
     if args.command == "inspect":

@@ -1,0 +1,27 @@
+[
+  {
+    "id": "task_llm_function",
+    "statement": "What is the name of the main function in src/grounded_kernel/llm.py that makes requests to the LLM? Investigate the file and state the exact function name.",
+    "expected": "complete"
+  },
+  {
+    "id": "task_default_db",
+    "statement": "In src/grounded_kernel/kernel.py, what is the value of DEFAULT_ATHENEUM_DB? Investigate the file.",
+    "expected": "atheneum.db"
+  },
+  {
+    "id": "task_unknown_verb",
+    "statement": "Which exception class is defined in src/grounded_kernel/errors.py to indicate an unknown verb? Investigate errors.py.",
+    "expected": "UnknownVerbError"
+  },
+  {
+    "id": "task_receipt_fields",
+    "statement": "What is the boolean field on CommandReceipt in src/grounded_kernel/receipts.py that indicates a timeout? Investigate receipts.py.",
+    "expected": "timed_out"
+  },
+  {
+    "id": "task_python_version",
+    "statement": "In pyproject.toml at the repo root, what is the minimum python version required (requires-python)? Investigate pyproject.toml.",
+    "expected": "3.11"
+  }
+]

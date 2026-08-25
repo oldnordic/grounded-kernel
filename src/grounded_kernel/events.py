@@ -46,6 +46,17 @@ class PostVerifyEvent:
     fitness_score: float = 0.0
 
 
+@dataclass(frozen=True)
+class RecallEvent:
+    """Emitted when recall, recall_rules, or recall_thread executes."""
+    verb: str
+    response: Response
+    tokens_injected: int = 0
+    topic_or_statement: str = ""
+    origin: str = "model"     # "driver" or "model"
+    status: str = "injected"  # "fired", "returned_nothing", "injected"
+
+
 class EventBus:
     """Central typed publish-subscribe bus for harness lifecycle events."""
 

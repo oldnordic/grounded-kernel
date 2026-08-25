@@ -35,6 +35,7 @@ from .context_graph import ContextGraph, ContextNode, ContextEdge, Thread, Threa
 from .errors import KernelError, UnknownVerbError
 from .ledger import ledger_append, load_session_receipt
 from .plugins import PluginManager
+from .events import EventBus, PostExecuteEvent, RecallEvent
 from .receipts import CommandReceipt, parse_tool_json, run_command
 from .responses import Response, make_response
 
@@ -327,6 +328,7 @@ class Kernel:
         )
         self.context_graph = ContextGraph(session_id=self._session_id)
         self.plugins = PluginManager(self)
+        self.event_bus = EventBus()
         self._read_counts: dict[str, int] = {}
         self._search_counts: dict[str, int] = {}
         self._read_cache: dict[str, dict] = {}
@@ -1289,7 +1291,7 @@ def manifest():
             "verify", payload, receipts, self._dbs(), self._git_head, budget
         )
 
-    def recall(self, topic: str, budget: int = 300, project: str | None = None, limit: int = 8) -> Response:
+    def recall(self, topic: str, budget: int = 300, project: str | None = None, limit: int = 8, origin: str = "model") -> Response:
         """Recall prior discoveries from trajectory cold store graph and Atheneum memory.
 
         Node-first query over cold store returns matching nodes with their 1-hop
@@ -1338,9 +1340,12 @@ def manifest():
                 "results": [],
                 "reason": f"no atheneum DB at {self._atheneum_db} and no cold store hits; memory recall is unavailable. Nothing was recalled — do not treat this as 'no prior knowledge exists'.",
             }
-            return make_response(
+            resp = make_response(
                 "recall", payload, receipts, self._dbs(), self._git_head, budget
             )
+            self.event_bus.emit(RecallEvent(verb="recall", response=resp, tokens_injected=0, topic_or_statement=topic, origin=origin, status="returned_nothing"))
+            self.event_bus.emit(PostExecuteEvent(tool_name="recall", response=resp))
+            return resp
 
         payload = {
             "topic": topic,
@@ -1354,9 +1359,15 @@ def manifest():
             "thread": thread_stdout,
             "thread_note": thread_note,
         }
-        return make_response(
+        resp = make_response(
             "recall", payload, receipts, self._dbs(), self._git_head, budget
         )
+        has_hits = bool(cold_hits or results)
+        tokens_inj = len(json.dumps(resp.payload)) // 4 if (resp.payload and has_hits) else 0
+        status = "injected" if (has_hits and tokens_inj > 0) else "returned_nothing"
+        self.event_bus.emit(RecallEvent(verb="recall", response=resp, tokens_injected=tokens_inj, topic_or_statement=topic, origin=origin, status=status))
+        self.event_bus.emit(PostExecuteEvent(tool_name="recall", response=resp))
+        return resp
 
     def rerun(self, receipt, budget: int = 400) -> Response:
         """Re-execute a recorded command and diff against the original.
@@ -1623,10 +1634,17 @@ def manifest():
         task_statement: str,
         top_k: int = 5,
         budget: int = 400,
+        origin: str = "model",
     ) -> Response:
         """Retrieve relevant rule-graph nodes matching task statement from seed rules with current utility."""
         from .rules import recall_rules as _recall_rules
-        return _recall_rules(self, task_statement, top_k=top_k, budget=budget)
+        resp = _recall_rules(self, task_statement, top_k=top_k, budget=budget)
+        rules = resp.payload.get("rules", []) if resp.payload else []
+        tokens_inj = len(json.dumps(resp.payload)) // 4 if (resp.payload and rules) else 0
+        status = "injected" if (rules and tokens_inj > 0) else "returned_nothing"
+        self.event_bus.emit(RecallEvent(verb="recall_rules", response=resp, tokens_injected=tokens_inj, topic_or_statement=task_statement, origin=origin, status=status))
+        self.event_bus.emit(PostExecuteEvent(tool_name="recall_rules", response=resp))
+        return resp
 
     def rule_outcome(
         self,
@@ -1916,22 +1934,37 @@ def manifest():
         thread_id: str,
         archive_db_path: str | None = None,
         budget: int = 400,
+        origin: str = "model",
     ) -> Response:
         db_path = archive_db_path or str(self._atheneum_db)
-        thread = self.context_graph.recall_thread(
-            thread_id, archive_db_path=db_path
-        )
-        payload = {
-            "thread_id": thread.thread_id,
-            "title": thread.title,
-            "status": thread.status.value,
-            "summary": thread.summary,
-            "node_count": len(thread.node_ids),
-            "invariants": thread.invariants,
-        }
-        return make_response(
+        try:
+            thread = self.context_graph.recall_thread(
+                thread_id, archive_db_path=db_path
+            )
+            payload = {
+                "available": True,
+                "thread_id": thread.thread_id,
+                "title": thread.title,
+                "status": thread.status.value,
+                "summary": thread.summary,
+                "node_count": len(thread.node_ids),
+                "invariants": thread.invariants,
+            }
+        except Exception as ex:
+            payload = {
+                "available": False,
+                "thread_id": thread_id,
+                "reason": str(ex),
+            }
+        resp = make_response(
             "recall_thread", payload, [], self._dbs(), self._git_head, budget
         )
+        is_avail = payload.get("available", False)
+        tokens_inj = len(json.dumps(resp.payload)) // 4 if (resp.payload and is_avail) else 0
+        status = "injected" if (is_avail and tokens_inj > 0) else "returned_nothing"
+        self.event_bus.emit(RecallEvent(verb="recall_thread", response=resp, tokens_injected=tokens_inj, topic_or_statement=thread_id, origin=origin, status=status))
+        self.event_bus.emit(PostExecuteEvent(tool_name="recall_thread", response=resp))
+        return resp
 
     def inspect_node(
         self,

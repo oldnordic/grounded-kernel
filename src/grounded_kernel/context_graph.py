@@ -472,12 +472,14 @@ class ContextGraph:
                 thread_id=tid,
                 title=title,
                 status=ThreadStatus(status),
+                summary=summary,
                 invariants=json.loads(inv_json),
                 node_ids=node_ids,
-                summary=summary,
                 created_at=created_at,
                 closed_at=closed_at,
             )
+        except (sqlite3.OperationalError, sqlite3.DatabaseError):
+            return None
         finally:
             conn.close()
 

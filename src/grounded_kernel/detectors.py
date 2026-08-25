@@ -199,6 +199,46 @@ def detect_uncertified_math(text: str) -> Optional[Dict[str, str]]:
     return None
 
 
+def detect_post_compaction_amnesia(
+    text: str,
+    read_paths_prior: Optional[set[str]] = None,
+    has_compaction: bool = False,
+) -> Optional[Dict[str, str]]:
+    """Detect post-compaction duplicate reading or amnesia expressions without self-healing recall."""
+    if not has_compaction:
+        return None
+
+    # Check for self-healing recall in the same turn
+    has_recall_verb = bool(re.search(r"k\.(?:recall|recall_thread|recall_rules)\s*\(", text))
+
+    # 1. Check for duplicate reads of previously read paths
+    if read_paths_prior:
+        read_matches = re.findall(r"k\.read\s*\(\s*['\"]([^'\"]+)['\"]", text)
+        for r_path in read_matches:
+            if r_path in read_paths_prior:
+                return {
+                    "rule_id": "post-compaction-amnesia",
+                    "matched_text": f"k.read('{r_path}')",
+                    "guidance": "CONTEXT COMPACTED: Earlier turns were moved to cold store. You already read this path in earlier turns. Query past context via k.recall_thread / k.recall before re-reading. This is non-negotiable.",
+                }
+
+    # 2. Check for uncertainty language without self-healing recall
+    uncertainty_pattern = (
+        r"\b(i don'?t have|unclear what was done|cannot see earlier|can'?t see earlier|"
+        r"lost context|lost earlier context|earlier turns? (?:are|were) lost|"
+        r"do not have access to earlier|unclear what was previously|don'?t know what was done)\b"
+    )
+    m = re.search(uncertainty_pattern, text, re.IGNORECASE)
+    if m and not has_recall_verb:
+        return {
+            "rule_id": "post-compaction-amnesia",
+            "matched_text": m.group(0),
+            "guidance": "CONTEXT COMPACTED: Earlier turns were moved to cold store. If you do not have full understanding of earlier work, query past context via k.recall_thread / k.recall before proceeding. This is non-negotiable.",
+        }
+
+    return None
+
+
 # List of all detectors
 DETECTORS = [
     detect_skip_the_test,
@@ -212,13 +252,17 @@ DETECTORS = [
     detect_search_divergence,
     detect_naked_script_or_import,
     detect_read_hesitation_loop,
+    detect_post_compaction_amnesia,
 ]
 
 
-def run_detectors(text: str) -> Optional[Dict[str, str]]:
+def run_detectors(text: str, read_paths_prior: Optional[set[str]] = None, has_compaction: bool = False) -> Optional[Dict[str, str]]:
     """Run all detectors on the given text segment and return the first finding."""
     for detector in DETECTORS:
-        result = detector(text)
+        if detector == detect_post_compaction_amnesia:
+            result = detector(text, read_paths_prior=read_paths_prior, has_compaction=has_compaction)
+        else:
+            result = detector(text)
         if result is not None:
             return result
     return None

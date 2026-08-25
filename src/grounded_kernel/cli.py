@@ -226,11 +226,14 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     # 2. gkh evolve
     p_evolve = subparsers.add_parser("evolve", help="Run autonomous evolutionary loop")
     p_evolve.add_argument("--task", required=True, help="Problem statement / optimization goal")
-    p_evolve.add_argument("--target", required=True, help="Target file being evolved")
+    p_evolve.add_argument("--target", default=None, help="Single target file being evolved")
+    p_evolve.add_argument("--targets", default=None, help="Comma-separated list of candidate target files")
     p_evolve.add_argument("--verify-cmd", required=True, help="Frozen verification command")
     p_evolve.add_argument("--forever", action="store_true", help="Run in continuous forever mode")
     p_evolve.add_argument("--wall-clock", type=float, default=28800.0, help="Wall clock budget in seconds (default: 8h)")
     p_evolve.add_argument("--turns-per-gen", type=int, default=4, help="Turns per generation episode (default: 4)")
+    p_evolve.add_argument("--max-stagnation-per-target", type=int, default=3, help="Max stagnant attempts before rotating target (default: 3)")
+    p_evolve.add_argument("--max-iterations", type=int, default=None, help="Total iteration limit for campaign")
     p_evolve.add_argument("--force", action="store_true", help="Force execution ignoring existing pidfile")
 
     # 3. gkh status
@@ -239,7 +242,16 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     # 4. gkh inspect
     p_inspect = subparsers.add_parser("inspect", help="Display active composed harness tree and configuration")
 
-    return parser.parse_args(argv)
+    # Post-process targets in namespace
+    args = parser.parse_args(argv)
+    if args.command == "evolve":
+        if args.targets:
+            args.targets = [t.strip() for t in args.targets.split(",") if t.strip()]
+        elif args.target:
+            args.targets = [args.target.strip()]
+        else:
+            args.targets = []
+    return args
 
 
 def main(argv: Optional[list[str]] = None) -> int:
@@ -299,6 +311,9 @@ def main(argv: Optional[list[str]] = None) -> int:
                 out = stdout if stdout else stderr
                 return passed, 1 if passed else 0, 1, out
 
+            target_files = getattr(args, "targets", [])
+            primary_target = target_files[0] if target_files else None
+
             if args.forever:
                 print(f"🧬 [GKH EVOLVE] Starting FOREVER autonomous evolutionary campaign")
                 res = supervisor.evolve_solution_forever(
@@ -307,17 +322,24 @@ def main(argv: Optional[list[str]] = None) -> int:
                     problem_statement=args.task,
                     turns_per_generation=args.turns_per_gen,
                     verify_fn=verify_fn,
-                    target_file=args.target,
+                    target_file=primary_target,
+                    target_files=target_files,
+                    max_stagnation_per_target=args.max_stagnation_per_target,
+                    max_total_iterations=args.max_iterations,
+                    verify_cmd=args.verify_cmd,
                 )
             else:
-                print(f"🧬 [GKH EVOLVE] Starting bounded evolutionary campaign (Budget: {args.wall_clock:.1f}s)")
+                max_gens = args.max_iterations or int(args.wall_clock / (args.turns_per_gen * 15))
+                print(f"🧬 [GKH EVOLVE] Starting bounded evolutionary campaign (Iterations: {max_gens})")
                 res = supervisor.evolve_solution(
                     k=k,
                     task_id=f"gkh_{int(time.time())}",
                     problem_statement=args.task,
-                    max_generations=int(args.wall_clock / (args.turns_per_gen * 15)),
+                    max_generations=max_gens,
                     turns_per_generation=args.turns_per_gen,
                     verify_fn=verify_fn,
+                    target_file=primary_target,
+                    verify_cmd=args.verify_cmd,
                 )
 
             print(f"\n🏁 [GKH EVOLVE VERDICT] Generations: {res.get('generations_run')}, Best Fitness: {res.get('best_fitness'):.4f}")

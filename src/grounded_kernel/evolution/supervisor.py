@@ -340,6 +340,8 @@ class SupervisorMetaAgent:
         max_generations: int = 3,
         turns_per_generation: int = 4,
         verify_fn: Optional[Callable[[], tuple[bool, int, int, str]]] = None,
+        target_file: Optional[str] = None,
+        verify_cmd: Optional[str] = None,
     ) -> dict[str, Any]:
         """Runs iterative evolutionary generations to solve the problem statement."""
         current_parent_id: Optional[str] = None
@@ -404,6 +406,8 @@ class SupervisorMetaAgent:
                 lineage_context,
                 workspace_root=str(k._cwd),
                 skills_context=skills_context,
+                verify_cmd=verify_cmd,
+                target_file=target_file,
             )
 
             # 3. Dispatch worker subagent with clean context
@@ -474,6 +478,13 @@ class SupervisorMetaAgent:
                 tokens_used=worker_result.get("usage", {}).get("total_tokens", 0),
             )
             org.compute_fitness(tests_passed, total_tests)
+            if test_output:
+                m_fit = re.search(r"FITNESS(?:_TOK_S)?=([\d\.]+)", test_output)
+                if m_fit:
+                    try:
+                        org.fitness = float(m_fit.group(1))
+                    except ValueError:
+                        pass
 
             if resolved:
                 org.status = "resolved"
@@ -583,10 +594,14 @@ class SupervisorMetaAgent:
         stop_file: str = ".stop_evolution",
         max_stagnation_depth: int = 5,
         target_file: Optional[str] = None,
+        target_files: Optional[list[str]] = None,
+        max_stagnation_per_target: int = 3,
+        max_total_iterations: Optional[int] = None,
+        verify_cmd: Optional[str] = None,
         tsv_path: Optional[Path | str] = None,
     ) -> dict[str, Any]:
-        """Runs an open-ended, continuous evolution loop until interrupted or stop-file detected.
-        Implements Karpathy autoresearch mechanics with stagnation backoff and lineage backtracking.
+        """Runs an open-ended, continuous evolution loop with target rotation and iteration bounds.
+        Implements Karpathy autoresearch mechanics with stagnation backoff and multi-target rotation.
         NEVER pauses to ask the user whether to continue.
         """
         start_time = time.time()
@@ -598,8 +613,18 @@ class SupervisorMetaAgent:
         stopped_by_signal = False
         tsv_file = Path(tsv_path) if tsv_path else (Path(k._cwd) / "results.tsv")
 
+        # Multi-target setup
+        candidate_targets = target_files or ([target_file] if target_file else [])
+        target_idx = 0
+        target_stagnation_count = 0
+        target_history: list[str] = []
+
         print(f"\n============================================================")
         print(f"=== [SUPERVISOR] Starting FOREVER Evolution for {task_id} ===")
+        if candidate_targets:
+            print(f"=== Candidate Targets: {', '.join(candidate_targets)} (Stagnation threshold: {max_stagnation_per_target}) ===")
+        if max_total_iterations:
+            print(f"=== Campaign Iteration Ceiling: {max_total_iterations} iterations ===")
         print(f"=== Stop condition: touch {stop_file} or send SIGINT/SIGTERM ===")
         print(f"============================================================")
 
@@ -611,8 +636,17 @@ class SupervisorMetaAgent:
                     stopped_by_signal = True
                     break
 
+                if max_total_iterations is not None and gen >= max_total_iterations:
+                    print(f"🏁 [{_ts()}] [SUPERVISOR FOREVER] Reached maximum campaign iteration limit ({max_total_iterations}). Terminating.")
+                    break
+
                 gen += 1
-                print(f"\n--- [{_ts()}] [SUPERVISOR FOREVER] Iteration {gen} (Parent: {current_parent_id or 'ROOT'}, Stagnation Depth: {stagnation_depth}) ---")
+                current_target = candidate_targets[target_idx % len(candidate_targets)] if candidate_targets else None
+                if current_target:
+                    target_history.append(current_target)
+
+                target_info = f", Target: {current_target}" if current_target else ""
+                print(f"\n--- [{_ts()}] [SUPERVISOR FOREVER] Iteration {gen} (Parent: {current_parent_id or 'ROOT'}, Stagnation Depth: {stagnation_depth}{target_info}) ---")
 
                 baseline_commit = self.git_get_head_commit(k._cwd)
 
@@ -624,27 +658,39 @@ class SupervisorMetaAgent:
                     max_generations=1,
                     turns_per_generation=turns_per_generation,
                     verify_fn=verify_fn,
+                    target_file=current_target,
+                    verify_cmd=verify_cmd,
                 )
                 total_tokens += res.get("tokens", 0)
 
-                # Check if solved
+                # Check if solved or improved
+                pop = self.learning_log.get_task_population(f"{task_id}_iter_{gen}")
+                latest_org = pop[-1] if pop else None
+
                 if res.get("resolved"):
-                    print(f"🎉 [{_ts()}] [SUPERVISOR FOREVER] Task resolved on iteration {gen}!")
+                    print(f"🎉 [{_ts()}] [SUPERVISOR FOREVER] Iteration {gen} resolved/advanced successfully!")
+                    fit_score = latest_org.fitness if latest_org else res.get("best_fitness", 1.0)
                     append_results_tsv(
                         tsv_path=tsv_file,
                         commit=self.git_get_head_commit(k._cwd),
-                        score=res.get("best_fitness", 1.0),
+                        score=fit_score,
                         status="keep",
                         complexity_delta=0,
-                        description=f"Iteration {gen} resolved task",
+                        description=f"Iteration {gen} resolved task (fitness: {fit_score:.4f})",
                     )
-                    break
+                    if latest_org:
+                        best_organism = latest_org
+                        current_parent_id = latest_org.id
+                    stagnation_depth = 0
+                    target_stagnation_count = 0
+                    continue
 
                 # Stagnation tracking & Backtracking
                 pop = self.learning_log.get_task_population(f"{task_id}_iter_{gen}")
                 latest_org = pop[-1] if pop else None
                 if latest_org and latest_org.status == "stagnant":
                     stagnation_depth += 1
+                    target_stagnation_count += 1
                     append_results_tsv(
                         tsv_path=tsv_file,
                         commit=baseline_commit,
@@ -659,9 +705,10 @@ class SupervisorMetaAgent:
                         stagnation_depth = 0
                 else:
                     stagnation_depth = 0
-                    if latest_org and (best_organism is None or latest_org.fitness > best_organism.fitness):
+                    if latest_org and latest_org.fitness > 0.0 and (best_organism is None or latest_org.fitness > best_organism.fitness):
                         best_organism = latest_org
                         current_parent_id = latest_org.id
+                        target_stagnation_count = 0
                         append_results_tsv(
                             tsv_path=tsv_file,
                             commit=self.git_get_head_commit(k._cwd),
@@ -671,6 +718,7 @@ class SupervisorMetaAgent:
                             description=f"Iteration {gen} fitness improvement ({latest_org.fitness})",
                         )
                     elif latest_org:
+                        target_stagnation_count += 1
                         append_results_tsv(
                             tsv_path=tsv_file,
                             commit=baseline_commit,
@@ -679,6 +727,15 @@ class SupervisorMetaAgent:
                             complexity_delta=0,
                             description=f"Iteration {gen} discarded (no improvement)",
                         )
+
+                # Target file rotation check
+                if candidate_targets and target_stagnation_count >= max_stagnation_per_target:
+                    prev_target = current_target
+                    target_idx = (target_idx + 1) % len(candidate_targets)
+                    new_target = candidate_targets[target_idx % len(candidate_targets)]
+                    target_stagnation_count = 0
+                    print(f"🔄 [{_ts()}] [SUPERVISOR FOREVER] Target '{prev_target}' stagnant ({max_stagnation_per_target} attempts). Rotating focus to '{new_target}'.")
+
         except KeyboardInterrupt:
             print(f"\n⚠️ [{_ts()}] [SUPERVISOR FOREVER] Received KeyboardInterrupt. Gracefully halting.")
             stopped_by_signal = True
@@ -687,6 +744,8 @@ class SupervisorMetaAgent:
         return {
             "task_id": task_id,
             "generations_run": gen,
+            "iterations_run": gen,
+            "target_history": target_history,
             "best_fitness": best_organism.fitness if best_organism else 0.0,
             "duration": duration,
             "tokens": total_tokens,
@@ -704,6 +763,8 @@ class SupervisorMetaAgent:
         lineage_context: str,
         workspace_root: str | None = None,
         skills_context: str = "",
+        verify_cmd: str | None = None,
+        target_file: str | None = None,
     ) -> str:
         parts = [
             f"# EVOLUTIONARY EPISODE (Generation {generation}/{max_generations})",
@@ -715,19 +776,36 @@ class SupervisorMetaAgent:
                 f"## WORKSPACE: `k.exec()` already runs with cwd={workspace_root!r}. "
                 "Never prefix commands with `cd /home/user` or any other path from the "
                 "problem statement's own example text — that path does not exist here. "
-                "Run commands directly (e.g. `k.exec('uv run --python 3.9 python test_bug.py')`), "
-                "no `cd` needed.",
+                "Run commands directly, no `cd` needed.",
                 "",
             ])
-        parts.extend([
-            "## 3-PHASE EPISODE MANDATE:",
-            "1. Turn 0-1: Locate AST symbol via `k.context()` and confirm reproduction script via `k.exec('python3 test_bug.py')`.",
-            "2. Turn 2: Apply precise fix directly via `k.patch(path, target='...', replacement='...')`.",
-            "3. Turn 3: Verify tests via `k.exec('pytest ...')` and end with `DONE`.",
-            "",
-            "## PROBLEM STATEMENT:",
-            problem_statement,
-        ])
+        if target_file:
+            parts.extend([
+                f"## TARGET FOCUS FILE: `{target_file}`",
+                f"Your mutations for this generation should focus on `{target_file}`.",
+                "",
+            ])
+
+        if verify_cmd:
+            parts.extend([
+                "## EPISODE EXECUTION MANDATE:",
+                f"1. Turns 1-2: Read target lines in `{target_file or 'target file'}` via `k.read()` or search AST symbols.",
+                f"2. Turns 3-5: Formulate and apply AST patch via `k.patch('{target_file or 'file'}', target='...', replacement='...')`.",
+                f"3. Turns 6+: Execute verification via `k.exec('{verify_cmd}')`, confirm gate pass, and end with `DONE`.",
+                "",
+                "## PROBLEM STATEMENT:",
+                problem_statement,
+            ])
+        else:
+            parts.extend([
+                "## EPISODE EXECUTION MANDATE:",
+                "1. Turns 1-2: Inspect relevant symbols via `k.context()` or `k.read()`.",
+                "2. Turns 3-4: Apply precise fix directly via `k.patch()` or `k.write()`.",
+                "3. Turns 5+: Verify solution and finish with `DONE`.",
+                "",
+                "## PROBLEM STATEMENT:",
+                problem_statement,
+            ])
         if lineage_context:
             parts.extend(["", "## LINEAGE MEMORY & LESSONS LEARNED:", lineage_context])
         if skills_context:

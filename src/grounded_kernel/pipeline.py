@@ -1,0 +1,314 @@
+"""GKH Software Factory Pipeline Spine (P1).
+
+Implements the four-phase flow:
+  Director -> Investigator -> Mutator -> QA
+State passes strictly via HandoffManifest to guarantee context reset.
+Stage templates are loaded dynamically from pipeline_templates/<phase>.md.
+All phase refusal rules are strictly enforced in code.
+"""
+
+import json
+import os
+import re
+import shlex
+import sqlite3
+import subprocess
+import time
+from dataclasses import dataclass, field, asdict
+from pathlib import Path
+from typing import List, Optional, Dict, Any, Tuple
+
+
+@dataclass
+class HandoffManifest:
+    task_id: str
+    spec_path: str
+    verify_cmd: str
+    targets: List[str]
+    bars: Dict[str, Any] = field(default_factory=dict)
+    fail_first_receipt: Optional[str] = None
+    repo: Optional[str] = None
+    cwd: Optional[str] = None
+    status: str = "READY"  # READY, IN_PROGRESS, DONE, FAILED
+    mutations_count: int = 0
+    git_head: Optional[str] = None
+    qa_verdict: Optional[str] = None
+    receipt_path: Optional[str] = None
+
+    def to_json(self) -> str:
+        return json.dumps(asdict(self), indent=2)
+
+    @classmethod
+    def from_json(cls, data: str) -> "HandoffManifest":
+        obj = json.loads(data)
+        return cls(**obj)
+
+
+def load_phase_template(phase_name: str, custom_templates_dir: Optional[Path] = None) -> str:
+    """Loads the phase template from pipeline_templates/<phase_name>.md.
+    The file on disk is the source of truth.
+    """
+    candidates = []
+    if custom_templates_dir is not None:
+        candidates.append(custom_templates_dir / f"{phase_name}.md")
+    # Repo root
+    repo_root = Path(__file__).resolve().parent.parent.parent
+    candidates.append(repo_root / "pipeline_templates" / f"{phase_name}.md")
+    # Package root
+    pkg_root = Path(__file__).resolve().parent / "pipeline_templates"
+    candidates.append(pkg_root / f"{phase_name}.md")
+
+    for p in candidates:
+        if p.exists():
+            return p.read_text(encoding="utf-8")
+    raise FileNotFoundError(f"Pipeline phase template '{phase_name}.md' not found in: {candidates}")
+
+
+def run_director_phase(
+    manifest: HandoffManifest,
+    task_text: Optional[str] = None,
+    templates_dir: Optional[Path] = None,
+) -> HandoffManifest:
+    """Director phase: Validates or initializes the track spec using director.md template."""
+    _ = load_phase_template("director", custom_templates_dir=templates_dir)
+    cwd = Path(manifest.cwd) if manifest.cwd else Path.cwd()
+    spec_file = cwd / manifest.spec_path if not Path(manifest.spec_path).is_absolute() else Path(manifest.spec_path)
+
+    if not spec_file.exists():
+        if task_text:
+            spec_file.parent.mkdir(parents=True, exist_ok=True)
+            spec_content = f"# Spec — Task {manifest.task_id}\n\n## Goal\n{task_text}\n\n## Verification\n`{manifest.verify_cmd}`\n"
+            spec_file.write_text(spec_content, encoding="utf-8")
+        else:
+            raise FileNotFoundError(f"Spec file not found: {spec_file}")
+
+    manifest.status = "IN_PROGRESS"
+    return manifest
+
+
+def run_investigator_phase(
+    manifest: HandoffManifest,
+    auto_scaffold: bool = True,
+    templates_dir: Optional[Path] = None,
+) -> HandoffManifest:
+    """Investigator phase: Selects target files and proves the gate is failing BEFORE mutations.
+    
+    STAGE-CHECK REFUSAL:
+    1. Rejects spec without parseable verify_cmd.
+    2. MANDATORY INVARIANT: The verification gate MUST be seen failing first!
+    """
+    _ = load_phase_template("investigator", custom_templates_dir=templates_dir)
+    cwd = Path(manifest.cwd) if manifest.cwd else Path.cwd()
+
+    # 1. Refusal check: verify_cmd must be present and parseable
+    if not manifest.verify_cmd or not manifest.verify_cmd.strip():
+        raise ValueError("Investigator refusal: Director spec output missing verify_cmd")
+    try:
+        tokens = shlex.split(manifest.verify_cmd)
+        if not tokens:
+            raise ValueError("empty tokens")
+    except Exception as ex:
+        raise ValueError(f"Investigator refusal: Director verify_cmd is unparseable ({ex})")
+
+    # 2. Execute verify_cmd to capture fail-first evidence
+    proc = subprocess.run(
+        manifest.verify_cmd,
+        shell=True,
+        cwd=str(cwd),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        timeout=180,
+    )
+
+    if proc.returncode == 0:
+        raise ValueError(
+            f"Gate must be watched failing before work starts, but `{manifest.verify_cmd}` exited 0 immediately!\nOutput:\n{proc.stdout}"
+        )
+
+    # 3. Record fail-first evidence
+    manifest.fail_first_receipt = (
+        f"--- FAIL-FIRST VERIFICATION RECEIPT ---\n"
+        f"Command: {manifest.verify_cmd}\n"
+        f"Exit code: {proc.returncode}\n"
+        f"Timestamp: {time.strftime('%Y-%m-%d %H:%M:%S')}\n"
+        f"Output:\n{proc.stdout}\n"
+    )
+
+    return manifest
+
+
+def _is_gate_or_test_file(path_str: str, verify_cmd: str) -> bool:
+    """Returns True if the path targets the verification gate or test harness."""
+    p = Path(path_str)
+    # Check if verify_cmd explicitly mentions this file name or path
+    try:
+        cmd_tokens = shlex.split(verify_cmd)
+        for token in cmd_tokens:
+            if token in (str(p), p.name, str(p.as_posix())):
+                return True
+    except Exception:
+        pass
+
+    # Check common test directories and prefixes
+    parts = p.parts
+    if any(part in ("tests", "test", "gates") or part.startswith("test_") or part.endswith("_test.py") or part.endswith("_test.rs") for part in parts):
+        return True
+    return False
+
+
+def run_mutator_phase(
+    manifest: HandoffManifest,
+    max_iterations: int = 5,
+    max_stagnation_per_target: int = 2,
+    skip_mutations_for_mock: bool = False,
+    templates_dir: Optional[Path] = None,
+) -> HandoffManifest:
+    """Mutator phase: Invokes the core GKH supervisor evolution loop.
+    
+    STAGE-CHECK REFUSAL:
+    1. Rejects handoff if fail_first_receipt is missing/empty.
+    2. Rejects any mutation candidate that attempts to modify the gate or test files (frozen gate).
+    """
+    _ = load_phase_template("mutator", custom_templates_dir=templates_dir)
+
+    # 1. Refusal check: Handoff must include fail_first_receipt
+    if not manifest.fail_first_receipt or not manifest.fail_first_receipt.strip():
+        raise ValueError("Mutator refusal: Investigator handoff missing or empty fail_first_receipt (no fail-first proof)")
+
+    cwd = Path(manifest.cwd) if manifest.cwd else Path.cwd()
+    target_paths = [Path(t) if Path(t).is_absolute() else cwd / t for t in manifest.targets]
+
+    # 2. Refusal check: Frozen gate enforcement at pipeline level
+    for t in manifest.targets:
+        if _is_gate_or_test_file(t, manifest.verify_cmd):
+            raise ValueError(f"Mutator refusal: Target '{t}' touches the frozen verification gate. Modifying the gate is strictly forbidden.")
+
+    if skip_mutations_for_mock:
+        manifest.mutations_count = 1
+        # Record git head if in repo
+        try:
+            head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=str(cwd), text=True).strip()
+            manifest.git_head = head
+        except Exception:
+            manifest.git_head = "mock_head_sha"
+        return manifest
+
+    from grounded_kernel.kernel import connect
+    from grounded_kernel.evolution.supervisor import SupervisorMetaAgent
+
+    ath_db = Path.home() / ".atheneum" / "atheneum.db"
+
+    # Robust code-index DB resolution
+    db_path = None
+    if manifest.repo:
+        candidate_db = Path.home() / ".magellan" / manifest.repo / f"{manifest.repo}.db"
+        if candidate_db.exists():
+            db_path = candidate_db
+    if not db_path:
+        candidate_db = Path.home() / ".magellan" / cwd.name / f"{cwd.name}.db"
+        if candidate_db.exists():
+            db_path = candidate_db
+        else:
+            gkh_dir = cwd / ".gkh"
+            gkh_dir.mkdir(parents=True, exist_ok=True)
+            db_path = gkh_dir / "kernel.db"
+            if not db_path.exists() or db_path.stat().st_size == 0:
+                conn = sqlite3.connect(str(db_path))
+                conn.execute("CREATE TABLE IF NOT EXISTS meta (key TEXT, val TEXT)")
+                conn.commit()
+                conn.close()
+
+    k = connect(
+        str(db_path),
+        cwd=str(cwd),
+        atheneum_db=str(ath_db) if ath_db.exists() else None,
+        timeout=60,
+        gate_timeout=60,
+    )
+    supervisor = SupervisorMetaAgent()
+
+    def verify_fn() -> Tuple[bool, int, int, str]:
+        v_resp = k.exec(manifest.verify_cmd, budget=1200)
+        rc = v_resp.payload.get("returncode", -1)
+        stdout = v_resp.payload.get("stdout", "")
+        stderr = v_resp.payload.get("stderr", "")
+        passed = (rc == 0)
+        out = stdout if stdout else stderr
+        return passed, 1 if passed else 0, 1, out
+
+    primary_target = str(target_paths[0]) if target_paths else None
+    target_files_str = [str(t) for t in target_paths]
+
+    mutations = supervisor.evolve_solution_forever(
+        k=k,
+        task_id=manifest.task_id,
+        problem_statement=f"Implement changes according to spec {manifest.spec_path}",
+        verify_fn=verify_fn,
+        target_file=primary_target,
+        target_files=target_files_str,
+        max_stagnation_per_target=max_stagnation_per_target,
+        max_total_iterations=max_iterations,
+        verify_cmd=manifest.verify_cmd,
+    )
+    manifest.mutations_count = mutations.get("generations", 1) if isinstance(mutations, dict) else len(mutations)
+    try:
+        manifest.git_head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=str(cwd), text=True).strip()
+    except Exception:
+        manifest.git_head = "untracked_worktree"
+
+    return manifest
+
+
+def run_gkh_pipeline(
+    spec_path: str,
+    verify_cmd: str,
+    targets: List[str],
+    task_id: str = "pipeline_task",
+    task_text: Optional[str] = None,
+    cwd: Optional[str] = None,
+    max_iterations: int = 5,
+    skip_mutations_for_mock: bool = False,
+    cited_symbols: Optional[List[str]] = None,
+    templates_dir: Optional[Path] = None,
+) -> HandoffManifest:
+    """Executes the complete four-phase GKH pipeline."""
+    from grounded_kernel.qa import run_qa_phase, QAVerdict
+
+    manifest = HandoffManifest(
+        task_id=task_id,
+        spec_path=spec_path,
+        verify_cmd=verify_cmd,
+        targets=targets,
+        cwd=cwd or str(Path.cwd()),
+        receipt_path=str((Path(cwd) if cwd else Path.cwd()) / f"qa_receipt_{task_id}.md"),
+    )
+
+    # 1. Director Phase
+    manifest = run_director_phase(manifest, task_text=task_text, templates_dir=templates_dir)
+
+    # 2. Investigator Phase (Watch it fail first)
+    manifest = run_investigator_phase(manifest, templates_dir=templates_dir)
+
+    # 3. Mutator Phase (Evolve solution)
+    manifest = run_mutator_phase(
+        manifest,
+        max_iterations=max_iterations,
+        skip_mutations_for_mock=skip_mutations_for_mock,
+        templates_dir=templates_dir,
+    )
+
+    # 4. QA Phase (Independent gate + audits + receipts)
+    qa_res = run_qa_phase(manifest, cited_symbols=cited_symbols, templates_dir=templates_dir)
+    manifest.qa_verdict = qa_res.verdict.value
+
+    if qa_res.verdict == QAVerdict.PASS:
+        manifest.status = "DONE"
+    else:
+        manifest.status = "FAILED"
+
+    # Write final handoff manifest to disk
+    manifest_path = (Path(manifest.cwd) if manifest.cwd else Path.cwd()) / "handoff_manifest.json"
+    manifest_path.write_text(manifest.to_json(), encoding="utf-8")
+
+    return manifest

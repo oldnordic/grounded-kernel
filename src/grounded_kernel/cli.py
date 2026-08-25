@@ -239,6 +239,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     p_pipe.add_argument("--targets", default=None, help="Comma-separated list of candidate target files")
     p_pipe.add_argument("--verify-cmd", default=None, help="Verification command to evaluate solution")
     p_pipe.add_argument("--max-iterations", type=int, default=5, help="Max iterations for mutator phase (default: 5)")
+    p_pipe.add_argument("--mock", action="store_true", help="Run with mock mutations for fast dry-run testing")
     p_pipe.add_argument("--force", action="store_true", help="Force execution ignoring existing pidfile")
 
     # 4. gkh qa
@@ -307,12 +308,13 @@ def main(argv: Optional[list[str]] = None) -> int:
         if not acquire_pid_lock(pid_file, force=args.force):
             return 1
 
-        # Check LLM health
-        healthy, msg = check_llm_health()
-        if not healthy:
-            print(f"❌ [GKH HEALTH REFUSAL] LLM endpoint unreachable at http://127.0.0.1:8080 ({msg})", file=sys.stderr)
-            release_pid_lock(pid_file)
-            return 1
+        # Check LLM health unless mock is requested
+        if not getattr(args, "mock", False):
+            healthy, msg = check_llm_health()
+            if not healthy:
+                print(f"❌ [GKH HEALTH REFUSAL] LLM endpoint unreachable at http://127.0.0.1:8080 ({msg})", file=sys.stderr)
+                release_pid_lock(pid_file)
+                return 1
 
         try:
             from grounded_kernel.pipeline import run_gkh_pipeline
@@ -329,6 +331,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                 task_text=args.task,
                 cwd=str(cwd),
                 max_iterations=args.max_iterations,
+                skip_mutations_for_mock=getattr(args, "mock", False),
             )
             print(f"\n🏁 [GKH PIPELINE VERDICT] Status: {manifest.status} (QA Verdict: {manifest.qa_verdict})")
             print(f"📄 Final Manifest: {cwd / 'handoff_manifest.json'}")

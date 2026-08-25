@@ -2097,6 +2097,7 @@ def manifest():
         payload = {
             "plugin_name": name,
             "status": "registered",
+            "registered": True,
             "purpose": handle.manifest.get("purpose", f"Dynamic plugin {name}"),
             "verbs": list(handle.verbs.keys()) if handle.loaded else [],
         }
@@ -2179,6 +2180,38 @@ def manifest():
         )
 
         return make_response("dream", report.to_dict(), [], self._dbs(), self._git_head, budget)
+
+    @property
+    def plugin_manager(self) -> PluginManager:
+        """Alias to access the PluginManager instance."""
+        return self.plugins
+
+    def unregister_plugin(self, name: str, budget: int = 400) -> Response:
+        """Safely deregister a dynamically registered Python plugin."""
+        ok = self.plugins.unregister_plugin(name)
+        payload = {"plugin": name, "unregistered": ok}
+        return make_response("unregister_plugin", payload, [], self._dbs(), self._git_head, budget)
+
+    def inspect_tree(self, budget: int = 800) -> Response:
+        """Introspect the composed Grounded Kernel system tree."""
+        base_url = os.environ.get("GKH_LLM_BASE_URL", "http://127.0.0.1:8080/v1")
+        model = os.environ.get("GKH_LLM_MODEL", "local")
+        plugins_dict = self.plugins.listing()
+        core_verbs = sorted(list(VERBS.keys()))
+        payload = {
+            "project": self.project,
+            "cwd": self._cwd,
+            "git_head": self._git_head,
+            "llm_endpoint": {
+                "base_url": base_url,
+                "model": model,
+            },
+            "plugins": plugins_dict,
+            "verbs": core_verbs,
+            "dynamic_plugins": sorted(list(getattr(self.plugins, "_dynamic_registry", set()))),
+        }
+        return make_response("inspect_tree", payload, [], self._dbs(), self._git_head, budget)
+
 
 
 

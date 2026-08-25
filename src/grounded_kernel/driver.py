@@ -10,6 +10,7 @@ import tempfile
 from datetime import datetime
 from pathlib import Path
 
+from .events import EventBus, PreStepEvent, PreExecuteEvent, PostExecuteEvent, PostVerifyEvent
 from .kernel import VERBS
 from .llm import complete, guided_complete
 
@@ -361,9 +362,11 @@ def run_agent_loop(
     wall_clock_budget: float | None = None,
     warmup_seconds: float = 0.0,
     target_file: str | None = None,
+    event_bus: EventBus | None = None,
 ):
     """Run the GKH agent loop: model writes Python against `k`, driver executes."""
     import time
+    bus = event_bus or EventBus()
     if max_tokens is None:
         max_tokens = int(os.environ.get("GKH_LLM_MAX_TOKENS", "2048"))
     pager = ContextPager(k)
@@ -468,6 +471,7 @@ def run_agent_loop(
             break
 
         paged_messages = pager.page_messages(messages, current_turn=turn)
+        bus.emit(PreStepEvent(turn=turn + 1, max_turns=max_turns, state={"paged_messages_count": len(paged_messages)}))
         if guided:
             content, err, usage, _ = guided_complete(
                 paged_messages,

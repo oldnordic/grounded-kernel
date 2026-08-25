@@ -170,6 +170,43 @@ def print_receipt_footer(cwd: Path) -> None:
     print("------------------------------------------------------------")
 
 
+def format_inspect_report(k) -> str:
+    """Renders visual ASCII/Unicode tree of the composed Grounded Kernel."""
+    tree = k.inspect_tree().payload
+    lines = []
+    lines.append("============================================================")
+    lines.append("=== GKH COMPOSED SYSTEM TREE ===")
+    lines.append("============================================================")
+    lines.append(f"Project:       {tree.get('project')} (cwd: {tree.get('cwd')})")
+    lines.append(f"Git Head:      {tree.get('git_head') or '(none)'}")
+    llm = tree.get("llm_endpoint", {})
+    lines.append(f"LLM Endpoint:  {llm.get('base_url')} [Model: {llm.get('model')}]")
+    lines.append("")
+
+    plugins = tree.get("plugins", {})
+    lines.append(f"📦 Mounted Plugins ({len(plugins)}):")
+    plugin_items = list(plugins.items())
+    for i, (p_name, p_desc) in enumerate(plugin_items):
+        prefix = "└── " if i == len(plugin_items) - 1 else "├── "
+        lines.append(f"  {prefix}{p_name}: {p_desc}")
+    lines.append("")
+
+    verbs = tree.get("verbs", [])
+    lines.append(f"🛠️ Core Verbs ({len(verbs)}):")
+    lines.append(f"  {', '.join(verbs[:12])}...")
+    lines.append("")
+
+    dynamic = tree.get("dynamic_plugins", [])
+    lines.append(f"🧬 Dynamic Synthesized Plugins ({len(dynamic)}):")
+    if dynamic:
+        for d in dynamic:
+            lines.append(f"  ├── {d}")
+    else:
+        lines.append("  (none)")
+    lines.append("============================================================")
+    return "\n".join(lines)
+
+
 def parse_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         prog="gkh",
@@ -199,6 +236,9 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     # 3. gkh status
     p_status = subparsers.add_parser("status", help="Show walk-away status readout and results ledger")
 
+    # 4. gkh inspect
+    p_inspect = subparsers.add_parser("inspect", help="Display active composed harness tree and configuration")
+
     return parser.parse_args(argv)
 
 
@@ -209,6 +249,12 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     if args.command == "status":
         print(format_status_report(cwd))
+        return 0
+
+    if args.command == "inspect":
+        ath_db = Path.home() / ".atheneum" / "atheneum.db"
+        k = connect(cwd.name, cwd=str(cwd), atheneum_db=str(ath_db), timeout=10, gate_timeout=10)
+        print(format_inspect_report(k))
         return 0
 
     # For run and evolve: Health check LLM endpoint first
@@ -223,9 +269,8 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     try:
         # Initialize Kernel
-        db_path = cwd / ".magellan" / "kernel.db"
         ath_db = Path.home() / ".atheneum" / "atheneum.db"
-        k = connect(project=cwd.name, db=db_path, atheneum_db=ath_db, timeout=60, gate_timeout=60)
+        k = connect(cwd.name, cwd=str(cwd), atheneum_db=str(ath_db), timeout=60, gate_timeout=60)
 
         if args.command == "run":
             print(f"🚀 [GKH RUN] Starting single episode for task: {args.task}")

@@ -289,8 +289,37 @@ class PluginManager:
             name: dict(entry) for name, entry in _PLUGIN_REGISTRY.items()
         }
         self._handles: dict[str, PluginHandle] = {}
+        self._dynamic_registry: set[str] = set()
+        self._checkpoints: dict[int, set[str]] = {}
+        self._checkpoint_seq: int = 0
 
-    def register(self, name: str, module: str, purpose: str):
+    def checkpoint(self) -> int:
+        """Create a rollback checkpoint of currently registered dynamic plugins."""
+        self._checkpoint_seq += 1
+        self._checkpoints[self._checkpoint_seq] = set(self._dynamic_registry)
+        return self._checkpoint_seq
+
+    def rollback_to_checkpoint(self, checkpoint_id: int) -> list[str]:
+        """Unwind all plugins registered after the specified checkpoint was created."""
+        target_set = self._checkpoints.get(checkpoint_id, set())
+        current_plugins = list(self._dynamic_registry)
+        unwound = []
+        for name in current_plugins:
+            if name not in target_set:
+                if self.unregister_plugin(name):
+                    unwound.append(name)
+        return unwound
+
+    def unregister_plugin(self, name: str) -> bool:
+        """Safely deregister a plugin, removing its verbs and module reference."""
+        if name in self._registry:
+            self._registry.pop(name, None)
+            self._handles.pop(name, None)
+            self._dynamic_registry.discard(name)
+            return True
+        return False
+
+    def register(self, name: str, module: str, purpose: str, dynamic: bool = False):
         """Register (or re-register) a plugin module.
 
         Re-registering resets any prior handle — including a quarantine,
@@ -300,6 +329,8 @@ class PluginManager:
             raise KernelError("plugin name must be a non-empty string")
         self._registry[name] = {"module": module, "purpose": purpose}
         self._handles.pop(name, None)
+        if dynamic:
+            self._dynamic_registry.add(name)
 
     def register_code(
         self,
@@ -344,7 +375,7 @@ class PluginManager:
             extracted_purpose = f"Dynamic plugin {name}"
 
         # 4. Register and load
-        self.register(name, str(file_path), extracted_purpose)
+        self.register(name, str(file_path), extracted_purpose, dynamic=True)
         handle = self.plugin(name)
         handle._load()
         if handle.quarantined:

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "grounded-kernel"
-version = "0.3.0"
+version = "0.4.0"
 description = "Grounded Kernel Harness (GKH): a narrow-waist Python connector over the grounded CLI stack (magellan, atheneum) with kernel-enforced provenance, budgets, and verification receipts."
 readme = "README.md"
 requires-python = ">=3.11"

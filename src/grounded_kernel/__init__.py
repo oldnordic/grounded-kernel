@@ -11,8 +11,10 @@ from .receipts import CommandReceipt
 from .responses import Provenance, Response
 from .pipeline import HandoffManifest, run_gkh_pipeline
 from .qa import QAResult, QAVerdict, run_qa_phase
+from .registry import RepoRegistry, format_registry_report
+from .queue import TrackMetadata, run_work_order_queue, format_queue_board
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"
 __all__ = [
     "connect",
     "Kernel",
@@ -28,5 +30,10 @@ __all__ = [
     "run_qa_phase",
     "QAVerdict",
     "QAResult",
+    "RepoRegistry",
+    "format_registry_report",
+    "TrackMetadata",
+    "run_work_order_queue",
+    "format_queue_board",
     "__version__",
 ]

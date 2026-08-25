@@ -1,29 +1,34 @@
-"""Grounded Kernel Harness (GKH) CLI.
+"""Grounded Kernel Harness (GKH) — CLI
 
-Provides commands:
-  gkh run       - Run a single agent episode with sandbox execution & receipts
-  gkh evolve    - Run autonomous evolutionary loop with target rotation & limits
-  gkh pipeline  - Run 4-phase factory pipeline (Director -> Investigator -> Mutator -> QA)
-  gkh qa        - Run independent QA audit phase with teeth proof
-  gkh status    - Show walk-away status readout and results ledger
-  gkh inspect   - Display active composed harness tree and configuration
+Provides:
+  - gkh run --task "<statement>" [--target <file>] [--verify-cmd "<cmd>"]
+  - gkh evolve --task "<statement>" --verify-cmd "<cmd>" [--targets <files>] [--forever]
+  - gkh pipeline [--spec <path>] [--verify-cmd "<cmd>"] [--targets <files>] [--repo <name>]
+  - gkh queue [--status] [--once] [--tracks-dir <path>]
+  - gkh registry {add,list,remove}
+  - gkh qa --verify-cmd "<cmd>" --targets <files> [--spec <path>] [--receipt <path>]
+  - gkh status
+  - gkh inspect
 """
 
+from __future__ import annotations
+
 import argparse
+import json
 import os
-import signal
 import subprocess
 import sys
 import time
-from pathlib import Path
-from typing import Optional, Tuple
-
-import urllib.request
 import urllib.error
+import urllib.request
+from pathlib import Path
+from typing import List, Optional, Tuple
 
-from grounded_kernel.driver import run_agent_loop
-from grounded_kernel.evolution.supervisor import SupervisorMetaAgent
-from grounded_kernel.kernel import connect
+from .kernel import VERBS, Kernel, connect
+from .responses import Response
+from .evolution.supervisor import SupervisorMetaAgent
+from .registry import RepoRegistry, format_registry_report
+from .queue import run_work_order_queue, format_queue_board
 
 
 def check_llm_health(base_url: str = "http://127.0.0.1:8080") -> Tuple[bool, str]:
@@ -36,7 +41,6 @@ def check_llm_health(base_url: str = "http://127.0.0.1:8080") -> Tuple[bool, str
                 return True, "Endpoint healthy (HTTP 200)"
             return False, f"Endpoint returned HTTP {resp.status}.\nTo start: llama-server --model <path> or set GKH_LLM_BASE_URL"
     except urllib.error.URLError as ex:
-        # Fallback probe to /v1/models or root
         try:
             models_url = f"{base_url.rstrip('/')}/v1/models"
             req2 = urllib.request.Request(models_url, headers={"User-Agent": "GKH-CLI/0.2.0"})
@@ -55,7 +59,6 @@ def acquire_pid_lock(pid_file: Path, force: bool = False) -> bool:
     if pid_file.exists():
         try:
             old_pid = int(pid_file.read_text(encoding="utf-8").strip())
-            # Check if process is still running
             os.kill(old_pid, 0)
             if not force:
                 print(f"⚠️ [GKH SAFETY REFUSAL] Another GKH process is running (PID {old_pid}).", file=sys.stderr)
@@ -65,7 +68,6 @@ def acquire_pid_lock(pid_file: Path, force: bool = False) -> bool:
             else:
                 print(f"⚠️ Overriding existing lockfile for PID {old_pid} via --force.", file=sys.stderr)
         except (ValueError, ProcessLookupError, PermissionError):
-            # Process is dead or invalid file -> safe to acquire
             pass
 
     try:
@@ -157,52 +159,50 @@ def format_status_report(cwd: Path) -> str:
 def print_receipt_footer(cwd: Path) -> None:
     """Prints standard receipt footer for auditable verification."""
     supervisor = SupervisorMetaAgent()
-    head = supervisor.git_get_head_commit(cwd)
-    print("\n------------------------------------------------------------")
-    print(f"📍 Working Directory: {cwd}")
-    print(f"📜 Git HEAD Commit:  {head}")
-    print(f"📊 Results Ledger:   {cwd / 'results.tsv'}")
-    print("------------------------------------------------------------")
+    entries = supervisor.load_results_tsv(cwd)
+    if entries:
+        last = entries[-1]
+        print("\n--- GKH AUDIT RECEIPT ---")
+        print(f"Commit:            {last.get('commit')}")
+        print(f"Status:            {last.get('status')}")
+        print(f"Score:             {last.get('score')}")
+        print(f"Complexity Delta:  {last.get('complexity_delta')}")
+        print(f"Description:       {last.get('description')}")
+        print("-------------------------")
 
 
-def format_inspect_report(k) -> str:
-    """Renders visual ASCII/Unicode tree of the composed Grounded Kernel."""
-    tree = k.inspect_tree().payload
-    lines = []
-    lines.append("============================================================")
-    lines.append("=== GKH COMPOSED SYSTEM TREE ===")
-    lines.append("============================================================")
-    lines.append(f"Project:       {tree.get('project')} (cwd: {tree.get('cwd')})")
-    lines.append(f"Git Head:      {tree.get('git_head') or '(none)'}")
-    llm = tree.get("llm_endpoint", {})
-    lines.append(f"LLM Endpoint:  {llm.get('base_url')} [Model: {llm.get('model')}]")
-    lines.append("")
+def run_agent_loop(
+    k: Kernel,
+    task_statement: str,
+    max_turns: int = 10,
+    target_file: str | None = None,
+    wall_clock_budget: float | None = None,
+    verify_cmd: str | None = None,
+) -> dict:
+    """Executes single agent problem-solving episode."""
+    from .evolution.driver import TaskAwareAgentDriver
+    from .evolution.fitness import MultiObjectiveFitness
 
-    plugins = tree.get("plugins", {})
-    lines.append(f"📦 Mounted Plugins ({len(plugins)}):")
-    plugin_items = list(plugins.items())
-    for i, (p_name, p_desc) in enumerate(plugin_items):
-        prefix = "└── " if i == len(plugin_items) - 1 else "├── "
-        lines.append(f"  {prefix}{p_name}: {p_desc}")
-    lines.append("")
+    driver = TaskAwareAgentDriver(k)
+    start_time = time.time()
+    res = driver.run_episode(
+        task_statement=task_statement,
+        max_turns=max_turns,
+        target_file=target_file,
+        wall_clock_budget=wall_clock_budget,
+    )
 
-    verbs = tree.get("verbs", [])
-    lines.append(f"🛠️ Core Verbs ({len(verbs)}):")
-    lines.append(f"  {', '.join(verbs[:12])}...")
-    lines.append("")
+    if verify_cmd:
+        v_resp = k.exec(verify_cmd, budget=1200)
+        rc = v_resp.payload.get("returncode", -1)
+        res["gate_passed"] = (rc == 0)
+        res["gate_returncode"] = rc
 
-    dynamic = tree.get("dynamic_plugins", [])
-    lines.append(f"🧬 Dynamic Synthesized Plugins ({len(dynamic)}):")
-    if dynamic:
-        for d in dynamic:
-            lines.append(f"  ├── {d}")
-    else:
-        lines.append("  (none)")
-    lines.append("============================================================")
-    return "\n".join(lines)
+    return res
 
 
-def parse_args(argv: list[str]) -> argparse.Namespace:
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    """Parses command line arguments."""
     parser = argparse.ArgumentParser(
         prog="gkh",
         description="Grounded Kernel Harness (GKH) — Autonomous Software Factory & Evolution CLI",
@@ -242,7 +242,30 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     p_pipe.add_argument("--mock", action="store_true", help="Run with mock mutations for fast dry-run testing")
     p_pipe.add_argument("--force", action="store_true", help="Force execution ignoring existing pidfile")
 
-    # 4. gkh qa
+    # 4. gkh queue
+    p_queue = subparsers.add_parser("queue", help="Work-order intake queue runner for conductor tracks")
+    p_queue.add_argument("--status", action="store_true", help="Print work-order queue board and exit")
+    p_queue.add_argument("--once", action="store_true", help="Process only the first ready work order and exit")
+    p_queue.add_argument("--tracks-dir", default=None, help="Path to conductor tracks directory (default: conductor/tracks)")
+    p_queue.add_argument("--max-iterations", type=int, default=5, help="Max iterations for mutator phase (default: 5)")
+    p_queue.add_argument("--mock", action="store_true", help="Run with mock mutations for fast dry-run testing")
+    p_queue.add_argument("--force", action="store_true", help="Force execution ignoring existing pidfile")
+
+    # 5. gkh registry
+    p_reg = subparsers.add_parser("registry", help="Manage repository registry for multi-repo factory dispatch")
+    p_reg_sub = p_reg.add_subparsers(dest="reg_action", help="Registry action (add, list, remove)")
+
+    p_reg_add = p_reg_sub.add_parser("add", help="Register a new repository")
+    p_reg_add.add_argument("name", help="Repository unique name/alias")
+    p_reg_add.add_argument("path", help="Repository root path")
+    p_reg_add.add_argument("--verify-cmd", default=None, help="Default verification command for repository")
+
+    p_reg_sub.add_parser("list", help="List all registered repositories")
+
+    p_reg_rm = p_reg_sub.add_parser("remove", help="Remove a repository from registry")
+    p_reg_rm.add_argument("name", help="Repository name to remove")
+
+    # 6. gkh qa
     p_qa = subparsers.add_parser("qa", help="Run independent QA audit phase on deliverable")
     p_qa.add_argument("--verify-cmd", required=True, help="Verification command to run fresh")
     p_qa.add_argument("--targets", required=True, help="Comma-separated list of deliverable target files")
@@ -250,13 +273,12 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     p_qa.add_argument("--task-id", default="manual_qa", help="Task ID for receipt")
     p_qa.add_argument("--receipt", default=None, help="Path to write QA markdown receipt")
 
-    # 5. gkh status
+    # 7. gkh status
     p_status = subparsers.add_parser("status", help="Show walk-away status readout and results ledger")
 
-    # 6. gkh inspect
+    # 8. gkh inspect
     p_inspect = subparsers.add_parser("inspect", help="Display active composed harness tree and configuration")
 
-    # Post-process targets in namespace
     args = parser.parse_args(argv)
     if hasattr(args, "targets") and isinstance(args.targets, str):
         args.targets = [t.strip() for t in args.targets.split(",") if t.strip()]
@@ -267,24 +289,76 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     return args
 
 
-def main(argv: Optional[list[str]] = None) -> int:
-    args = parse_args(argv if argv is not None else sys.argv[1:])
+def main(argv: list[str] | None = None) -> int:
+    """Main CLI entrypoint."""
+    args = parse_args(argv)
     cwd = Path.cwd()
     pid_file = cwd / ".gkh.pid"
 
-    # Status does not acquire lock or check LLM
+    # Registry commands
+    if args.command == "registry":
+        reg = RepoRegistry()
+        action = getattr(args, "reg_action", "list") or "list"
+        if action == "add":
+            entry = reg.add(args.name, args.path, verify_cmd=args.verify_cmd)
+            print(f"✅ Registered repository '{args.name}' -> {entry['path']} (verify: `{entry['verify_cmd']}`)")
+            return 0
+        elif action == "remove":
+            if reg.remove(args.name):
+                print(f"✅ Removed repository '{args.name}' from registry.")
+                return 0
+            else:
+                print(f"❌ Repository '{args.name}' not found in registry.", file=sys.stderr)
+                return 1
+        else:  # list
+            print(format_registry_report(reg))
+            return 0
+
+    # Queue commands
+    if args.command == "queue":
+        tracks_dir = Path(args.tracks_dir) if args.tracks_dir else cwd / "conductor" / "tracks"
+        if getattr(args, "status", False):
+            print(format_queue_board(tracks_dir))
+            return 0
+
+        if not acquire_pid_lock(pid_file, force=args.force):
+            return 1
+
+        if not getattr(args, "mock", False):
+            healthy, msg = check_llm_health()
+            if not healthy:
+                print(f"❌ [GKH HEALTH REFUSAL] LLM endpoint unreachable at http://127.0.0.1:8080 ({msg})", file=sys.stderr)
+                release_pid_lock(pid_file)
+                return 1
+
+        try:
+            print(f"🏭 [GKH QUEUE] Starting work-order intake queue for {tracks_dir}")
+            results = run_work_order_queue(
+                tracks_dir=tracks_dir,
+                once=args.once,
+                max_iterations=args.max_iterations,
+                skip_mutations_for_mock=getattr(args, "mock", False),
+            )
+            print(f"\n{format_queue_board(tracks_dir)}")
+            failed = any(m.status == "FAILED" for m in results)
+            return 1 if failed else 0
+        finally:
+            release_pid_lock(pid_file)
+
+    # Status command
     if args.command == "status":
         print(format_status_report(cwd))
         return 0
 
-    # Inspect requires kernel connection but no lock
+    # Inspect command
     if args.command == "inspect":
         ath_db = Path.home() / ".atheneum" / "atheneum.db"
-        k = connect(cwd.name, cwd=str(cwd), atheneum_db=str(ath_db), timeout=10, gate_timeout=10)
-        print(format_inspect_report(k))
+        k = connect(cwd.name, cwd=str(cwd), atheneum_db=str(ath_db) if ath_db.exists() else None)
+        resp = k.status(budget=1000)
+        print(json.dumps(resp.payload, indent=2))
         return 0
 
-    # QA phase is read-only independent audit (no lock required)
+    # QA command
     if args.command == "qa":
         from grounded_kernel.pipeline import HandoffManifest
         from grounded_kernel.qa import run_qa_phase, QAVerdict
@@ -305,6 +379,21 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     # Pipeline command
     if args.command == "pipeline":
+        # Resolve target repo from registry if specified
+        target_cwd = cwd
+        verify_cmd = args.verify_cmd
+        if getattr(args, "repo", None):
+            reg = RepoRegistry()
+            try:
+                repo_info = reg.get(args.repo)
+                target_cwd = Path(repo_info["path"])
+                if not verify_cmd:
+                    verify_cmd = repo_info.get("verify_cmd", "cargo test --lib")
+            except KeyError as ex:
+                print(f"❌ [GKH REGISTRY ERROR] {ex}", file=sys.stderr)
+                return 1
+
+        pid_file = target_cwd / ".gkh.pid"
         if not acquire_pid_lock(pid_file, force=args.force):
             return 1
 
@@ -320,8 +409,8 @@ def main(argv: Optional[list[str]] = None) -> int:
             from grounded_kernel.pipeline import run_gkh_pipeline
 
             spec_file = args.spec or "spec.md"
-            verify_cmd = args.verify_cmd or "cargo test --lib"
-            print(f"🏭 [GKH FACTORY PIPELINE] Starting 4-phase factory run for spec: {spec_file}")
+            verify_cmd = verify_cmd or "cargo test --lib"
+            print(f"🏭 [GKH FACTORY PIPELINE] Starting 4-phase factory run for spec: {spec_file} (cwd: {target_cwd})")
 
             manifest = run_gkh_pipeline(
                 spec_path=spec_file,
@@ -329,14 +418,14 @@ def main(argv: Optional[list[str]] = None) -> int:
                 targets=args.targets,
                 task_id=f"gkh_pipe_{int(time.time())}",
                 task_text=args.task,
-                cwd=str(cwd),
+                cwd=str(target_cwd),
                 max_iterations=args.max_iterations,
                 skip_mutations_for_mock=getattr(args, "mock", False),
             )
             print(f"\n🏁 [GKH PIPELINE VERDICT] Status: {manifest.status} (QA Verdict: {manifest.qa_verdict})")
-            print(f"📄 Final Manifest: {cwd / 'handoff_manifest.json'}")
+            print(f"📄 Final Manifest: {target_cwd / 'handoff_manifest.json'}")
             print(f"🛡️ QA Receipt:     {manifest.receipt_path}")
-            print_receipt_footer(cwd)
+            print_receipt_footer(target_cwd)
             return 0 if manifest.status == "DONE" else 1
         finally:
             release_pid_lock(pid_file)
@@ -355,7 +444,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     try:
         # Initialize Kernel
         ath_db = Path.home() / ".atheneum" / "atheneum.db"
-        k = connect(cwd.name, cwd=str(cwd), atheneum_db=str(ath_db), timeout=60, gate_timeout=60)
+        k = connect(cwd.name, cwd=str(cwd), atheneum_db=str(ath_db) if ath_db.exists() else None, timeout=60, gate_timeout=60)
 
         if args.command == "run":
             print(f"🚀 [GKH RUN] Starting single episode for task: {args.task}")
@@ -371,10 +460,9 @@ def main(argv: Optional[list[str]] = None) -> int:
             print_receipt_footer(cwd)
             return 0 if res.get("status") == "DONE" else 1
 
-        elif args.command == "evolve":
+        if args.command == "evolve":
             supervisor = SupervisorMetaAgent()
 
-            # Construct frozen verify_fn wrapper around verify-cmd
             def verify_fn() -> Tuple[bool, int, int, str]:
                 v_resp = k.exec(args.verify_cmd, budget=1200)
                 rc = v_resp.payload.get("returncode", -1)

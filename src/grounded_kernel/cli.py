@@ -1,83 +1,83 @@
-"""Command-line interface for the Grounded Kernel Harness (GKH).
+"""Grounded Kernel Harness (GKH) CLI.
 
-Exposes:
-- gkh run: Single agent episode (directed fix / verification)
-- gkh evolve: Autonomous overnight evolutionary loop (Autoresearch mechanics)
-- gkh status: Walk-away status readout (results.tsv tail, git log, keep/discard counts)
+Provides commands:
+  gkh run       - Run a single agent episode with sandbox execution & receipts
+  gkh evolve    - Run autonomous evolutionary loop with target rotation & limits
+  gkh pipeline  - Run 4-phase factory pipeline (Director -> Investigator -> Mutator -> QA)
+  gkh qa        - Run independent QA audit phase with teeth proof
+  gkh status    - Show walk-away status readout and results ledger
+  gkh inspect   - Display active composed harness tree and configuration
 """
 
 import argparse
 import os
+import signal
 import subprocess
 import sys
 import time
-import urllib.error
-import urllib.request
 from pathlib import Path
 from typing import Optional, Tuple
 
+import urllib.request
+import urllib.error
+
 from grounded_kernel.driver import run_agent_loop
-from grounded_kernel.evolution.learning_log import append_results_tsv
 from grounded_kernel.evolution.supervisor import SupervisorMetaAgent
-from grounded_kernel.kernel import Kernel, connect
+from grounded_kernel.kernel import connect
 
 
-def check_llm_health(base_url: Optional[str] = None) -> Tuple[bool, str]:
-    """Health-checks the configured LLM endpoint.
-    Returns (is_healthy, message).
-    """
-    target_url = base_url or os.environ.get("GKH_LLM_BASE_URL", "http://127.0.0.1:8080/v1")
-    # Normalize url to probe health or models endpoint
-    probe_url = target_url.rstrip("/")
-    if probe_url.endswith("/v1"):
-        probe_url = f"{probe_url}/models"
-    else:
-        probe_url = f"{probe_url}/health"
-
+def check_llm_health(base_url: str = "http://127.0.0.1:8080") -> Tuple[bool, str]:
+    """Checks if the local LLM endpoint (e.g. llama-server) is responding."""
+    health_url = f"{base_url.rstrip('/')}/health"
     try:
-        req = urllib.request.Request(probe_url, headers={"User-Agent": "GKH-HealthCheck/1.0"})
+        req = urllib.request.Request(health_url, headers={"User-Agent": "GKH-CLI/0.2.0"})
         with urllib.request.urlopen(req, timeout=3) as resp:
-            if resp.status in (200, 204):
-                return True, f"LLM endpoint is healthy: {target_url}"
+            if resp.status == 200:
+                return True, "Endpoint healthy (HTTP 200)"
+            return False, f"Endpoint returned HTTP {resp.status}.\nTo start: llama-server --model <path> or set GKH_LLM_BASE_URL"
+    except urllib.error.URLError as ex:
+        # Fallback probe to /v1/models or root
+        try:
+            models_url = f"{base_url.rstrip('/')}/v1/models"
+            req2 = urllib.request.Request(models_url, headers={"User-Agent": "GKH-CLI/0.2.0"})
+            with urllib.request.urlopen(req2, timeout=3) as resp2:
+                if resp2.status == 200:
+                    return True, "Endpoint healthy via /v1/models (HTTP 200)"
+        except Exception:
+            pass
+        return False, f"LLM endpoint unreachable at {base_url} ({ex.reason if hasattr(ex, 'reason') else ex}).\nTo start: llama-server --model <path> or set GKH_LLM_BASE_URL"
     except Exception as ex:
-        pass
-
-    msg = (
-        f"❌ [GKH HEALTH ERROR] LLM endpoint unreachable at '{target_url}'.\n\n"
-        "To run GKH locally with zero cloud quota, start your local llama-server:\n"
-        "  llama-server -m <path-to-gguf> --port 8080 -ngl 99 -c 8192\n\n"
-        "Or configure GKH_LLM_BASE_URL to an active endpoint:\n"
-        "  export GKH_LLM_BASE_URL=\"http://127.0.0.1:8080/v1\"\n"
-    )
-    return False, msg
+        return False, f"LLM endpoint health check error ({ex}).\nTo start: llama-server --model <path> or set GKH_LLM_BASE_URL"
 
 
 def acquire_pid_lock(pid_file: Path, force: bool = False) -> bool:
-    """Acquires a process lockfile to prevent concurrent GPU/CPU execution collisions."""
+    """Acquires a single-instance PID lockfile."""
     if pid_file.exists():
         try:
             old_pid = int(pid_file.read_text(encoding="utf-8").strip())
-            # Check if process is still alive
+            # Check if process is still running
             os.kill(old_pid, 0)
             if not force:
-                print(f"⚠️ [GKH SAFETY REFUSAL] Another GKH process is running (PID {old_pid}).")
-                print(f"Lockfile: {pid_file}")
-                print("Pass --force to override if this is a stale lockfile.")
+                print(f"⚠️ [GKH SAFETY REFUSAL] Another GKH process is running (PID {old_pid}).", file=sys.stderr)
+                print(f"Lockfile: {pid_file}", file=sys.stderr)
+                print("Pass --force to override if this is a stale lockfile.", file=sys.stderr)
                 return False
-        except (OSError, ValueError):
-            # Process is not running or stale file
+            else:
+                print(f"⚠️ Overriding existing lockfile for PID {old_pid} via --force.", file=sys.stderr)
+        except (ValueError, ProcessLookupError, PermissionError):
+            # Process is dead or invalid file -> safe to acquire
             pass
 
     try:
         pid_file.write_text(str(os.getpid()), encoding="utf-8")
         return True
     except Exception as ex:
-        print(f"⚠️ Failed to write PID lockfile {pid_file}: {ex}")
+        print(f"❌ Failed to write PID lockfile: {ex}", file=sys.stderr)
         return False
 
 
 def release_pid_lock(pid_file: Path) -> None:
-    """Releases the process lockfile."""
+    """Releases the single-instance PID lockfile."""
     try:
         if pid_file.exists():
             pid_file.unlink()
@@ -86,67 +86,62 @@ def release_pid_lock(pid_file: Path) -> None:
 
 
 def format_status_report(cwd: Path) -> str:
-    """Generates the walk-away status readout from results.tsv, git log, and runtime signals."""
-    tsv_file = cwd / "results.tsv"
-    stop_file = cwd / ".stop_evolution"
-    pid_file = cwd / ".gkh.pid"
-
+    """Renders formatted walk-away status readout and results ledger."""
     lines = []
     lines.append("============================================================")
-    lines.append("=== GKH AUTORESEARCH STATUS ===")
+    lines.append("=== GKH AUTORESEARCH STATUS & EVOLUTION LEDGER ===")
     lines.append("============================================================")
 
-    # 1. Process & Signal status
+    # 1. Process & Lock status
+    pid_file = cwd / ".gkh.pid"
     if pid_file.exists():
         try:
             pid = int(pid_file.read_text(encoding="utf-8").strip())
-            os.kill(pid, 0)
-            lines.append(f"🟢 Active Execution: RUNNING (PID {pid})")
+            lines.append(f"🟢 Active GKH Process: PID {pid} (RUNNING)")
         except Exception:
-            lines.append("⚪ Active Execution: IDLE (Stale PID file detected)")
+            lines.append("🟡 GKH Lockfile: Present (Unreadable)")
     else:
-        lines.append("⚪ Active Execution: IDLE")
+        lines.append("⚪ Active GKH Process: None (IDLE)")
 
-    if stop_file.exists():
-        lines.append(f"🛑 Stop Condition: .stop_evolution PRESENT (loop halted)")
-    else:
-        lines.append(f"🟢 Stop Condition: READY (no stop file)")
-
-    lines.append("")
-
-    # 2. Results.tsv ledger
+    # 2. Results TSV Ledger
+    tsv_file = cwd / "results.tsv"
     if tsv_file.exists():
-        tsv_lines = [l.strip() for l in tsv_file.read_text(encoding="utf-8").splitlines() if l.strip()]
-        if len(tsv_lines) <= 1:
-            lines.append("📊 Results Ledger (results.tsv): Empty (Header only)")
-        else:
-            header = tsv_lines[0]
-            records = tsv_lines[1:]
-            
-            keep_count = sum(1 for r in records if "\tkeep\t" in r or "\tkeep" in r)
-            discard_count = sum(1 for r in records if "\tdiscard\t" in r or "\tdiscard" in r)
-            base_count = sum(1 for r in records if "\tbase\t" in r or "\tbase" in r)
-            
-            lines.append(f"📊 Results Ledger: {len(records)} total entries (Keep: {keep_count}, Discard: {discard_count}, Base: {base_count})")
-            lines.append("--- Last 20 Generations ---")
-            lines.append(f"{'COMMIT':<10} {'SCORE':<10} {'STATUS':<10} {'DELTA':<8} {'DESCRIPTION'}")
-            lines.append("-" * 65)
-            
-            for row in records[-20:]:
-                parts = row.split("\t")
-                if len(parts) >= 5:
-                    c, s, st, d, desc = parts[0], parts[1], parts[2], parts[3], parts[4]
-                    lines.append(f"{c:<10} {s:<10} {st:<10} {d:<8} {desc}")
-                else:
-                    lines.append(row)
+        try:
+            entries = tsv_file.read_text(encoding="utf-8").strip().splitlines()
+            header = entries[0] if entries else ""
+            data_rows = entries[1:] if len(entries) > 1 else []
+            keep_count = sum(1 for r in data_rows if "\tkeep\t" in r or r.endswith("\tkeep"))
+            discard_count = sum(1 for r in data_rows if "\tdiscard\t" in r or r.endswith("\tdiscard"))
+            base_count = sum(1 for r in data_rows if "\tbase\t" in r or r.endswith("\tbase"))
+            lines.append(f"\n📊 Results Ledger ({tsv_file.name}): {len(data_rows)} recorded generations")
+            lines.append(f"Summary: Keep: {keep_count} | Discard: {discard_count} | Base: {base_count}")
+            lines.append("------------------------------------------------------------")
+            lines.append(f"Header: {header}")
+            lines.append("Recent Generations (Last 5):")
+            for row in data_rows[-5:]:
+                lines.append(f"  {row}")
+        except Exception as ex:
+            lines.append(f"⚠️ Results Ledger: Error reading ({ex})")
     else:
-        lines.append("📊 Results Ledger (results.tsv): Not found (No runs executed yet)")
+        lines.append(f"\n📊 Results Ledger: No results.tsv found in {cwd}")
 
-    lines.append("")
+    # 3. Evolution State
+    state_file = cwd / ".evolution_state.json"
+    if state_file.exists():
+        try:
+            lines.append(f"\n🧬 Evolution Checkpoint: Present ({state_file.name})")
+        except Exception:
+            pass
 
-    # 3. Git status
+    # 4. Stop File
+    stop_file = cwd / ".stop_evolution"
+    if stop_file.exists():
+        lines.append("\n🛑 Stop Signal: ACTIVE (.stop_evolution detected)")
+
+    # 5. Git Status
+    lines.append("\n------------------------------------------------------------")
     try:
-        branch = subprocess.check_output(["git", "branch", "--show-current"], cwd=cwd, text=True).strip()
+        branch = subprocess.check_output(["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=cwd, text=True).strip()
         git_log = subprocess.check_output(["git", "log", "-n", "5", "--oneline"], cwd=cwd, text=True).strip()
         lines.append(f"🌿 Git Branch: {branch or 'DETACHED'}")
         lines.append("📜 Recent Git Commits (Last 5):")
@@ -210,7 +205,7 @@ def format_inspect_report(k) -> str:
 def parse_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         prog="gkh",
-        description="Grounded Kernel Harness (GKH) — Autonomous Self-Evolution CLI",
+        description="Grounded Kernel Harness (GKH) — Autonomous Software Factory & Evolution CLI",
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
 
@@ -236,21 +231,38 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     p_evolve.add_argument("--max-iterations", type=int, default=None, help="Total iteration limit for campaign")
     p_evolve.add_argument("--force", action="store_true", help="Force execution ignoring existing pidfile")
 
-    # 3. gkh status
+    # 3. gkh pipeline
+    p_pipe = subparsers.add_parser("pipeline", help="Run 4-phase factory pipeline (Director -> Investigator -> Mutator -> QA)")
+    p_pipe.add_argument("--spec", default=None, help="Path to conductor track spec.md")
+    p_pipe.add_argument("--task", default=None, help="Task description if spec does not exist")
+    p_pipe.add_argument("--repo", default=None, help="Target repository name in registry")
+    p_pipe.add_argument("--targets", default=None, help="Comma-separated list of candidate target files")
+    p_pipe.add_argument("--verify-cmd", default=None, help="Verification command to evaluate solution")
+    p_pipe.add_argument("--max-iterations", type=int, default=5, help="Max iterations for mutator phase (default: 5)")
+    p_pipe.add_argument("--force", action="store_true", help="Force execution ignoring existing pidfile")
+
+    # 4. gkh qa
+    p_qa = subparsers.add_parser("qa", help="Run independent QA audit phase on deliverable")
+    p_qa.add_argument("--verify-cmd", required=True, help="Verification command to run fresh")
+    p_qa.add_argument("--targets", required=True, help="Comma-separated list of deliverable target files")
+    p_qa.add_argument("--spec", default="spec.md", help="Spec path for receipt")
+    p_qa.add_argument("--task-id", default="manual_qa", help="Task ID for receipt")
+    p_qa.add_argument("--receipt", default=None, help="Path to write QA markdown receipt")
+
+    # 5. gkh status
     p_status = subparsers.add_parser("status", help="Show walk-away status readout and results ledger")
 
-    # 4. gkh inspect
+    # 6. gkh inspect
     p_inspect = subparsers.add_parser("inspect", help="Display active composed harness tree and configuration")
 
     # Post-process targets in namespace
     args = parser.parse_args(argv)
-    if args.command == "evolve":
-        if args.targets:
-            args.targets = [t.strip() for t in args.targets.split(",") if t.strip()]
-        elif args.target:
-            args.targets = [args.target.strip()]
-        else:
-            args.targets = []
+    if hasattr(args, "targets") and isinstance(args.targets, str):
+        args.targets = [t.strip() for t in args.targets.split(",") if t.strip()]
+    elif hasattr(args, "target") and args.target:
+        args.targets = [args.target.strip()]
+    elif hasattr(args, "targets") and args.targets is None:
+        args.targets = []
     return args
 
 
@@ -259,24 +271,82 @@ def main(argv: Optional[list[str]] = None) -> int:
     cwd = Path.cwd()
     pid_file = cwd / ".gkh.pid"
 
+    # Status does not acquire lock or check LLM
     if args.command == "status":
         print(format_status_report(cwd))
         return 0
 
+    # Inspect requires kernel connection but no lock
     if args.command == "inspect":
         ath_db = Path.home() / ".atheneum" / "atheneum.db"
         k = connect(cwd.name, cwd=str(cwd), atheneum_db=str(ath_db), timeout=10, gate_timeout=10)
         print(format_inspect_report(k))
         return 0
 
-    # For run and evolve: Health check LLM endpoint first
-    healthy, health_msg = check_llm_health()
-    if not healthy:
-        print(health_msg, file=sys.stderr)
+    # QA phase is read-only independent audit (no lock required)
+    if args.command == "qa":
+        from grounded_kernel.pipeline import HandoffManifest
+        from grounded_kernel.qa import run_qa_phase, QAVerdict
+
+        manifest = HandoffManifest(
+            task_id=args.task_id,
+            spec_path=args.spec,
+            verify_cmd=args.verify_cmd,
+            targets=args.targets,
+            cwd=str(cwd),
+            receipt_path=args.receipt or str(cwd / f"qa_receipt_{args.task_id}.md"),
+        )
+        print(f"🛡️ [GKH QA] Running independent audit for task: {args.task_id}")
+        qa_res = run_qa_phase(manifest)
+        print(f"🏁 [GKH QA VERDICT] Verdict: {qa_res.verdict.value} (Gate Exit: {qa_res.gate_exit_code})")
+        print(f"📄 QA Receipt: {qa_res.receipt_path}")
+        return 0 if qa_res.verdict == QAVerdict.PASS else 1
+
+    # Pipeline command
+    if args.command == "pipeline":
+        if not acquire_pid_lock(pid_file, force=args.force):
+            return 1
+
+        # Check LLM health
+        healthy, msg = check_llm_health()
+        if not healthy:
+            print(f"❌ [GKH HEALTH REFUSAL] LLM endpoint unreachable at http://127.0.0.1:8080 ({msg})", file=sys.stderr)
+            release_pid_lock(pid_file)
+            return 1
+
+        try:
+            from grounded_kernel.pipeline import run_gkh_pipeline
+
+            spec_file = args.spec or "spec.md"
+            verify_cmd = args.verify_cmd or "cargo test --lib"
+            print(f"🏭 [GKH FACTORY PIPELINE] Starting 4-phase factory run for spec: {spec_file}")
+
+            manifest = run_gkh_pipeline(
+                spec_path=spec_file,
+                verify_cmd=verify_cmd,
+                targets=args.targets,
+                task_id=f"gkh_pipe_{int(time.time())}",
+                task_text=args.task,
+                cwd=str(cwd),
+                max_iterations=args.max_iterations,
+            )
+            print(f"\n🏁 [GKH PIPELINE VERDICT] Status: {manifest.status} (QA Verdict: {manifest.qa_verdict})")
+            print(f"📄 Final Manifest: {cwd / 'handoff_manifest.json'}")
+            print(f"🛡️ QA Receipt:     {manifest.receipt_path}")
+            print_receipt_footer(cwd)
+            return 0 if manifest.status == "DONE" else 1
+        finally:
+            release_pid_lock(pid_file)
+
+    # Acquire PID Lock for run/evolve
+    if not acquire_pid_lock(pid_file, force=args.force):
         return 1
 
-    # Acquire PID lock
-    if not acquire_pid_lock(pid_file, force=getattr(args, "force", False)):
+    # Check LLM Health before initiating run/evolve
+    healthy, msg = check_llm_health()
+    if not healthy:
+        print(f"❌ [GKH HEALTH REFUSAL] LLM endpoint unreachable at http://127.0.0.1:8080 ({msg})", file=sys.stderr)
+        release_pid_lock(pid_file)
         return 1
 
     try:
@@ -339,12 +409,14 @@ def main(argv: Optional[list[str]] = None) -> int:
                     turns_per_generation=args.turns_per_gen,
                     verify_fn=verify_fn,
                     target_file=primary_target,
+                    target_files=target_files,
+                    max_stagnation_per_target=args.max_stagnation_per_target,
                     verify_cmd=args.verify_cmd,
                 )
 
-            print(f"\n🏁 [GKH EVOLVE VERDICT] Generations: {res.get('generations_run')}, Best Fitness: {res.get('best_fitness'):.4f}")
+            print(f"\n🏁 [GKH EVOLVE VERDICT] Status: {res.get('status', 'COMPLETED')}")
             print_receipt_footer(cwd)
-            return 0
+            return 0 if res.get("status") in ("ACCEPTED", "COMPLETED") else 1
 
     finally:
         release_pid_lock(pid_file)

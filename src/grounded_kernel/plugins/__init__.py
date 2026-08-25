@@ -70,6 +70,10 @@ _PLUGIN_REGISTRY = {
         "module": "grounded_kernel.plugins.memoria",
         "purpose": "memoria certified bridge: exact arithmetic, cortex-gated memory, floor-gated recall",
     },
+    "web": {
+        "module": "grounded_kernel.plugins.web",
+        "purpose": "web online research: search HTML endpoint, fetch and extract readable page text",
+    },
 }
 
 

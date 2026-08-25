@@ -9,8 +9,10 @@ from .kernel import VERBS, Kernel, connect
 from .plugins import PluginManager
 from .receipts import CommandReceipt
 from .responses import Provenance, Response
+from .pipeline import HandoffManifest, run_gkh_pipeline
+from .qa import QAResult, QAVerdict, run_qa_phase
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 __all__ = [
     "connect",
     "Kernel",
@@ -21,5 +23,10 @@ __all__ = [
     "CommandReceipt",
     "KernelError",
     "UnknownVerbError",
+    "HandoffManifest",
+    "run_gkh_pipeline",
+    "run_qa_phase",
+    "QAVerdict",
+    "QAResult",
     "__version__",
 ]

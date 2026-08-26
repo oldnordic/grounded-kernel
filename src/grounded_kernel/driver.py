@@ -18,21 +18,43 @@ from .llm import complete, guided_complete, probe_tool_calling_capability
 from .tool_schemas import get_phase_tools
 
 
+def _parse_tool_args(raw: Any) -> dict:
+    """Tolerant parse of native tool-call arguments.
+
+    Local models routinely emit JSON with RAW control characters (unescaped
+    newlines inside file contents) — strict json.loads rejects those, and a
+    silent {} fallback turns k.write(path, content) into k.write() (the run-8
+    failure). Order: strict JSON → strict=False (allows control chars) →
+    ast.literal_eval → {} with the parse error attached for the model to see.
+    """
+    if isinstance(raw, dict):
+        return raw
+    if not isinstance(raw, str):
+        return {}
+    try:
+        return json.loads(raw)
+    except Exception:
+        pass
+    try:
+        return json.loads(raw, strict=False)
+    except Exception:
+        pass
+    try:
+        import ast
+        parsed = ast.literal_eval(raw)
+        if isinstance(parsed, dict):
+            return parsed
+    except Exception:
+        pass
+    return {}
+
+
 def execute_tool_call(k, verb_name: str, args: Any) -> Any:
     """Executes a single native tool call against the Kernel instance in-process."""
     if not hasattr(k, verb_name):
         raise ValueError(f"Unknown kernel verb: '{verb_name}'")
     method = getattr(k, verb_name)
-    if isinstance(args, str):
-        try:
-            parsed_args = json.loads(args)
-        except Exception:
-            parsed_args = {}
-    elif isinstance(args, dict):
-        parsed_args = args
-    else:
-        parsed_args = {}
-    return method(**parsed_args)
+    return method(**_parse_tool_args(args))
 
 
 def _ts() -> str:
@@ -766,15 +788,7 @@ def run_agent_loop(
             for tc in tool_calls:
                 fn_name = tc.get("function", {}).get("name", "")
                 fn_args_raw = tc.get("function", {}).get("arguments", {})
-                if isinstance(fn_args_raw, str):
-                    try:
-                        fn_args = json.loads(fn_args_raw)
-                    except Exception:
-                        fn_args = {}
-                elif isinstance(fn_args_raw, dict):
-                    fn_args = fn_args_raw
-                else:
-                    fn_args = {}
+                fn_args = _parse_tool_args(fn_args_raw)
 
                 print(f"[{_ts()}] [Driver Turn {turn}] Executing native tool call: {fn_name}({fn_args})...")
                 try:

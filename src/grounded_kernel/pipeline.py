@@ -191,14 +191,34 @@ def run_investigator_phase(
 
 
 def _feature_mode_new_test_files(cwd) -> list:
-    """New/modified test files vs HEAD. Shared by the feature-mode keep gate
-    (pipeline verify_fn) and the QA TDD-teeth check."""
+    """New/modified test artifacts vs HEAD. Accepts both new test FILES and
+    in-module Rust tests (#[test]/#[cfg(test)] additions in src files — the
+    Rust idiom; phase2a evidence: model wrote in-module tests and the
+    file-only check refused a real deliverable)."""
     import subprocess as _sp
     try:
         diff_out = _sp.check_output(["git", "diff", "--name-only"], cwd=str(cwd), text=True, timeout=15)
         untracked_out = _sp.check_output(["git", "ls-files", "--others", "--exclude-standard"], cwd=str(cwd), text=True, timeout=15)
         changed = set(diff_out.split()) | set(untracked_out.split())
-        return [f for f in changed if f.startswith(("tests/", "test/", "gates/")) or f.split("/")[-1].startswith("test_")]
+        test_files = [f for f in changed if f.startswith(("tests/", "test/", "gates/")) or f.split("/")[-1].startswith("test_")]
+        if test_files:
+            return test_files
+        # In-module test artifacts: any changed .rs file with new #[test] / #[cfg(test)] content
+        diff_text = _sp.check_output(["git", "diff"], cwd=str(cwd), text=True, timeout=15)
+        for f in changed:
+            fp = Path(cwd) / f
+            if f.endswith(".rs") and fp.exists():
+                try:
+                    content = fp.read_text(encoding="utf-8", errors="replace")
+                except OSError:
+                    continue
+                if "#[test]" in content or "#[cfg(test)]" in content:
+                    test_files.append(f + " (in-module tests)")
+        if test_files:
+            return test_files
+        if "#[test]" in diff_text or "#[cfg(test)]" in diff_text:
+            return ["(in-module test additions in diff)"]
+        return []
     except Exception:
         return []
 

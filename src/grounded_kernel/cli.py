@@ -383,9 +383,10 @@ def main(argv: list[str] | None = None) -> int:
             return 1
 
         if not getattr(args, "mock", False):
-            healthy, msg = check_llm_health()
+            base_url = os.environ.get("GKH_LLM_BASE_URL", "http://127.0.0.1:8080")
+            healthy, msg = check_llm_health(base_url)
             if not healthy:
-                print(f"❌ [GKH HEALTH REFUSAL] LLM endpoint unreachable at http://127.0.0.1:8080 ({msg})", file=sys.stderr)
+                print(f"❌ [GKH HEALTH REFUSAL] LLM endpoint unreachable at {base_url} ({msg})", file=sys.stderr)
                 release_pid_lock(pid_file)
                 return 1
 
@@ -483,9 +484,10 @@ def main(argv: list[str] | None = None) -> int:
 
         # Check LLM health unless mock is requested
         if not getattr(args, "mock", False):
-            healthy, msg = check_llm_health()
+            base_url = os.environ.get("GKH_LLM_BASE_URL", "http://127.0.0.1:8080")
+            healthy, msg = check_llm_health(base_url)
             if not healthy:
-                print(f"❌ [GKH HEALTH REFUSAL] LLM endpoint unreachable at http://127.0.0.1:8080 ({msg})", file=sys.stderr)
+                print(f"❌ [GKH HEALTH REFUSAL] LLM endpoint unreachable at {base_url} ({msg})", file=sys.stderr)
                 release_pid_lock(pid_file)
                 return 1
 
@@ -520,9 +522,10 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     # Check LLM Health before initiating run/evolve
-    healthy, msg = check_llm_health()
+    base_url = os.environ.get("GKH_LLM_BASE_URL", "http://127.0.0.1:8080")
+    healthy, msg = check_llm_health(base_url)
     if not healthy:
-        print(f"❌ [GKH HEALTH REFUSAL] LLM endpoint unreachable at http://127.0.0.1:8080 ({msg})", file=sys.stderr)
+        print(f"❌ [GKH HEALTH REFUSAL] LLM endpoint unreachable at {base_url} ({msg})", file=sys.stderr)
         release_pid_lock(pid_file)
         return 1
 

@@ -99,6 +99,57 @@ class TestGkhCLI(unittest.TestCase):
         self.assertIn("llama-server", msg)
         self.assertIn("GKH_LLM_BASE_URL", msg)
 
+    @patch("grounded_kernel.cli.check_llm_health")
+    def test_queue_uses_configured_llm_base_url(self, mock_check_health):
+        mock_check_health.return_value = (False, "unreachable endpoint")
+        with patch.dict(os.environ, {"GKH_LLM_BASE_URL": "http://127.0.0.1:8081/v1"}):
+            stderr_buf = io.StringIO()
+            with patch("sys.stderr", stderr_buf):
+                rc = main(["queue", "--tracks-dir", str(self.test_dir), "--force"])
+            self.assertEqual(rc, 1)
+            mock_check_health.assert_called_once_with("http://127.0.0.1:8081/v1")
+            self.assertIn("http://127.0.0.1:8081/v1", stderr_buf.getvalue())
+            self.assertNotIn("http://127.0.0.1:8080", stderr_buf.getvalue())
+
+    @patch("grounded_kernel.cli.check_llm_health")
+    def test_pipeline_uses_configured_llm_base_url(self, mock_check_health):
+        mock_check_health.return_value = (False, "unreachable endpoint")
+        with patch.dict(os.environ, {"GKH_LLM_BASE_URL": "http://127.0.0.1:8081/v1"}):
+            stderr_buf = io.StringIO()
+            with patch("sys.stderr", stderr_buf), patch("pathlib.Path.cwd", return_value=self.test_dir):
+                rc = main(["pipeline", "--spec", "spec.md", "--targets", "target.py", "--verify-cmd", "true", "--force"])
+            self.assertEqual(rc, 1)
+            mock_check_health.assert_called_once_with("http://127.0.0.1:8081/v1")
+            self.assertIn("http://127.0.0.1:8081/v1", stderr_buf.getvalue())
+            self.assertNotIn("http://127.0.0.1:8080", stderr_buf.getvalue())
+
+    @patch("grounded_kernel.cli.check_llm_health")
+    def test_run_uses_configured_llm_base_url(self, mock_check_health):
+        mock_check_health.return_value = (False, "unreachable endpoint")
+        with patch.dict(os.environ, {"GKH_LLM_BASE_URL": "http://127.0.0.1:8081/v1"}):
+            stderr_buf = io.StringIO()
+            with patch("sys.stderr", stderr_buf), patch("pathlib.Path.cwd", return_value=self.test_dir):
+                rc = main(["run", "--task", "Fix bug", "--target", "target.py", "--force"])
+            self.assertEqual(rc, 1)
+            mock_check_health.assert_called_once_with("http://127.0.0.1:8081/v1")
+            self.assertIn("http://127.0.0.1:8081/v1", stderr_buf.getvalue())
+            self.assertNotIn("http://127.0.0.1:8080", stderr_buf.getvalue())
+
+    @patch("grounded_kernel.cli.check_llm_health")
+    def test_queue_defaults_to_8080_when_env_unset(self, mock_check_health):
+        mock_check_health.return_value = (False, "unreachable endpoint")
+        env = dict(os.environ)
+        env.pop("GKH_LLM_BASE_URL", None)
+        with patch.dict(os.environ, env, clear=True):
+            stderr_buf = io.StringIO()
+            with patch("sys.stderr", stderr_buf):
+                rc = main(["queue", "--tracks-dir", str(self.test_dir), "--force"])
+            self.assertEqual(rc, 1)
+            mock_check_health.assert_called_once_with("http://127.0.0.1:8080")
+            self.assertIn("http://127.0.0.1:8080", stderr_buf.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()
+
+

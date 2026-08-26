@@ -928,6 +928,7 @@ class SupervisorMetaAgent:
             f"You have a strict budget of {turns_per_gen} turns for this episode.",
             "The budget is a ceiling, not a quota: when the gate passes, end with DONE immediately.",
             "Batch independent `k.read()` calls into ONE code block — a single turn can read several files.",
+            "Files are created/modified ONLY via `k.write(path, content)` or `k.patch(...)` inside a ```python block — code written in ```rust/```toml/any other fenced block is PROSE and creates NOTHING on disk.",
             "",
         ]
         if workspace_root:

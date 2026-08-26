@@ -199,6 +199,28 @@ def detect_uncertified_math(text: str) -> Optional[Dict[str, str]]:
     return None
 
 
+def detect_prose_code_block(text: str) -> Optional[Dict[str, str]]:
+    """Detect substantial code emitted in a NON-python fenced block with no
+    k.write/k.patch call in the same message.
+
+    The harness only executes ```python blocks. Code written in ```rust,
+    ```toml or any other fenced block is prose — it creates NOTHING on disk.
+    (gkh-rust run-5 evidence: the worker 'wrote' src/receipt.rs as markdown
+    4+ times across iterations; the file never existed.)
+    """
+    if "k.write(" in text or "k.patch(" in text:
+        return None
+    for m in re.finditer(r"```(rust|toml|c|cpp|sh|bash|javascript|typescript|go|java|yaml|json)\s*\n([\s\S]*?)(?:```|$)", text, re.IGNORECASE):
+        body = m.group(2).strip()
+        if body.count("\n") >= 4:  # substantial content, not a one-liner
+            return {
+                "rule_id": "prose-code-block",
+                "matched_text": f"```{m.group(1)} block ({body.count(chr(10)) + 1} lines)",
+                "guidance": "Code in a non-python fenced block is PROSE — nothing was written to disk. Files are created/modified ONLY via k.write(path, content) or k.patch(path, target=..., replacement=...) inside a ```python block. Re-emit the file now via k.write.",
+            }
+    return None
+
+
 def detect_post_compaction_amnesia(
     text: str,
     read_paths_prior: Optional[set[str]] = None,
@@ -252,6 +274,7 @@ DETECTORS = [
     detect_search_divergence,
     detect_naked_script_or_import,
     detect_read_hesitation_loop,
+    detect_prose_code_block,
     detect_post_compaction_amnesia,
 ]
 

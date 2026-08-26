@@ -100,6 +100,77 @@ class TestQAPhase(unittest.TestCase):
         self.assertTrue(result.symbols_verified)
         self.assertTrue((self.root / "qa_receipt.md").exists())
 
+    def test_qa_fails_declared_targets_when_symbols_empty_and_not_in_code(self):
+        """Track with declared targets but zero cited symbols and missing code MUST FAIL."""
+        test_script = self.root / "verify.sh"
+        test_script.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        test_script.chmod(0o755)
+
+        # Codebase only has a dummy comment/file, does NOT contain required target symbols
+        dummy = self.root / "lib.rs"
+        dummy.write_text("// baseline without deliverable\n", encoding="utf-8")
+
+        manifest = HandoffManifest(
+            task_id="missing_deliverable_task",
+            spec_path="spec.md",
+            verify_cmd=str(test_script),
+            targets=["RequiredStruct", "required_verb_function"],
+            cwd=str(self.root),
+            receipt_path=str(self.root / "qa_receipt.md"),
+        )
+
+        # No cited_symbols passed (or cited_symbols=[]): QA must NOT auto-pass
+        result = run_qa_phase(manifest, cited_symbols=None)
+        self.assertEqual(result.verdict, QAVerdict.FAIL)
+        self.assertFalse(result.symbols_verified)
+        self.assertIn("RequiredStruct", result.missing_symbols)
+        self.assertIn("required_verb_function", result.missing_symbols)
+
+    def test_qa_passes_genuine_zero_target_track(self):
+        """Genuine zero-target track (no targets declared, no cited symbols) passes fine."""
+        test_script = self.root / "verify.sh"
+        test_script.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        test_script.chmod(0o755)
+
+        manifest = HandoffManifest(
+            task_id="zero_target_task",
+            spec_path="spec.md",
+            verify_cmd=str(test_script),
+            targets=[],
+            cwd=str(self.root),
+            receipt_path=str(self.root / "qa_receipt.md"),
+        )
+
+        result = run_qa_phase(manifest, cited_symbols=None)
+        self.assertEqual(result.verdict, QAVerdict.PASS)
+        self.assertTrue(result.symbols_verified)
+        self.assertEqual(len(result.missing_symbols), 0)
+
+    def test_qa_passes_declared_targets_when_symbols_empty_and_targets_exist(self):
+        """Track with declared targets and zero cited symbols passes when targets exist in code."""
+        test_script = self.root / "verify.sh"
+        test_script.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        test_script.chmod(0o755)
+
+        target = self.root / "module.rs"
+        target.write_text("pub struct ValidStruct;\npub fn calculate() -> i32 { 10 }\n", encoding="utf-8")
+
+        manifest = HandoffManifest(
+            task_id="clean_target_task",
+            spec_path="spec.md",
+            verify_cmd=str(test_script),
+            targets=["ValidStruct", "calculate"],
+            cwd=str(self.root),
+            receipt_path=str(self.root / "qa_receipt.md"),
+        )
+
+        result = run_qa_phase(manifest, cited_symbols=None)
+        self.assertEqual(result.verdict, QAVerdict.PASS)
+        self.assertTrue(result.gate_passed)
+        self.assertTrue(result.banned_patterns_clean)
+        self.assertTrue(result.symbols_verified)
+        self.assertEqual(len(result.missing_symbols), 0)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -48,6 +48,15 @@ class TestCLIPipeline(unittest.TestCase):
         self.assertEqual(args.targets, ["src/lib.rs"])
         self.assertEqual(args.task_id, "test_qa_task")
 
+    def test_parse_args_qa_with_cited_symbols(self):
+        args = parse_args([
+            "qa",
+            "--verify-cmd", "cargo test",
+            "--targets", "src/lib.rs",
+            "--cited-symbols", "ValidStruct,real_fn",
+        ])
+        self.assertEqual(args.cited_symbols, ["ValidStruct", "real_fn"])
+
     def test_qa_cli_execution_pass(self):
         clean_file = self.root / "clean.rs"
         clean_file.write_text("pub fn test() {}\n", encoding="utf-8")
@@ -65,6 +74,25 @@ class TestCLIPipeline(unittest.TestCase):
         ])
         self.assertEqual(rc, 0)
         self.assertTrue((self.root / "qa_receipt.md").exists())
+
+    def test_qa_cli_execution_fail_missing_cited_symbol(self):
+        clean_file = self.root / "clean.rs"
+        clean_file.write_text("pub fn test() {}\n", encoding="utf-8")
+        
+        verify_script = self.root / "verify.sh"
+        verify_script.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        verify_script.chmod(0o755)
+
+        with patch("grounded_kernel.cli.Path.cwd", return_value=self.root):
+            rc = main([
+                "qa",
+                "--verify-cmd", str(verify_script),
+                "--targets", str(clean_file),
+                "--cited-symbols", "NonExistentSymbol9999999",
+                "--task-id", "missing_sym_run",
+                "--receipt", str(self.root / "qa_receipt.md"),
+            ])
+            self.assertEqual(rc, 1)
 
     def test_qa_cli_execution_fail(self):
         dirty_file = self.root / "dirty.rs"

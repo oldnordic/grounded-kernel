@@ -240,6 +240,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p_pipe.add_argument("--max-iterations", type=int, default=5, help="Max iterations for mutator phase (default: 5)")
     p_pipe.add_argument("--turns-per-gen", type=int, default=4, help="Turns per generation episode (default: 4, adaptive escalation up to 40 on starvation)")
     p_pipe.add_argument("--mock", action="store_true", help="Run with mock mutations for fast dry-run testing")
+    p_pipe.add_argument("--cited-symbols", "--symbols", default=None, help="Comma-separated list of cited symbols to audit")
     p_pipe.add_argument("--force", action="store_true", help="Force execution ignoring existing pidfile")
 
     # 4. gkh queue
@@ -275,6 +276,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p_qa.add_argument("--spec", default="spec.md", help="Spec path for receipt")
     p_qa.add_argument("--task-id", default="manual_qa", help="Task ID for receipt")
     p_qa.add_argument("--receipt", default=None, help="Path to write QA markdown receipt")
+    p_qa.add_argument("--cited-symbols", "--symbols", default=None, help="Comma-separated list of cited symbols to audit")
 
     # 7. gkh status
     p_status = subparsers.add_parser("status", help="Show walk-away status readout and results ledger")
@@ -299,6 +301,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         args.targets = [args.target.strip()]
     elif hasattr(args, "targets") and args.targets is None:
         args.targets = []
+    if hasattr(args, "cited_symbols") and isinstance(args.cited_symbols, str):
+        args.cited_symbols = [s.strip() for s in args.cited_symbols.split(",") if s.strip()]
+    elif hasattr(args, "cited_symbols") and args.cited_symbols is None:
+        args.cited_symbols = None
     return args
 
 
@@ -457,7 +463,7 @@ def main(argv: list[str] | None = None) -> int:
             receipt_path=args.receipt or str(cwd / f"qa_receipt_{args.task_id}.md"),
         )
         print(f"🛡️ [GKH QA] Running independent audit for task: {args.task_id}")
-        qa_res = run_qa_phase(manifest)
+        qa_res = run_qa_phase(manifest, cited_symbols=getattr(args, "cited_symbols", None))
         print(f"🏁 [GKH QA VERDICT] Verdict: {qa_res.verdict.value} (Gate Exit: {qa_res.gate_exit_code})")
         print(f"📄 QA Receipt: {qa_res.receipt_path}")
         return 0 if qa_res.verdict == QAVerdict.PASS else 1
@@ -508,6 +514,7 @@ def main(argv: list[str] | None = None) -> int:
                 max_iterations=args.max_iterations,
                 turns_per_generation=args.turns_per_gen,
                 skip_mutations_for_mock=getattr(args, "mock", False),
+                cited_symbols=getattr(args, "cited_symbols", None),
             )
             print(f"\n🏁 [GKH PIPELINE VERDICT] Status: {manifest.status} (QA Verdict: {manifest.qa_verdict})")
             print(f"📄 Final Manifest: {target_cwd / 'handoff_manifest.json'}")

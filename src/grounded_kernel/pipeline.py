@@ -346,7 +346,7 @@ def run_mutator_phase(
         max_total_iterations=max_iterations,
         verify_cmd=manifest.verify_cmd,
     )
-    manifest.mutations_count = mutations.get("generations", 1) if isinstance(mutations, dict) else len(mutations)
+    manifest.mutations_count = mutations.get("generations_run", 1) if isinstance(mutations, dict) else len(mutations)
     try:
         manifest.git_head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=str(cwd), text=True).strip()
     except Exception:

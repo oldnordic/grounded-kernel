@@ -7,12 +7,94 @@ import json
 import os
 import urllib.request
 import urllib.error
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 class LLMError(Exception):
     """Honest error payloads."""
     pass
 
-def complete(messages, max_tokens=None, temperature=None):
+
+class LLMResult(tuple):
+    """3-tuple (content, err, usage) that preserves backward compatibility with
+    tuple unpacking while exposing the .tool_calls attribute for native function calling.
+    """
+    def __new__(cls, content: Optional[str], err: Optional[dict], usage: Optional[dict], tool_calls: Optional[list] = None):
+        instance = super().__new__(cls, (content, err, usage))
+        instance.content = content
+        instance.err = err
+        instance.usage = usage
+        instance.tool_calls = tool_calls
+        return instance
+
+
+_TOOL_CALLING_PROBE_CACHE: Dict[str, bool] = {}
+
+
+def probe_tool_calling_capability(
+    base_url: Optional[str] = None,
+    api_key: Optional[str] = None,
+    model: Optional[str] = None,
+    timeout: int = 10,
+) -> bool:
+    """Probes the configured endpoint once to check if native tool calling is supported."""
+    env_setting = os.environ.get("GKH_TOOL_CALLING", "auto").strip().lower()
+    if env_setting in ("0", "false", "no", "off"):
+        return False
+    if env_setting in ("1", "true", "yes", "on"):
+        return True
+
+    base_url = base_url or os.environ.get("GKH_LLM_BASE_URL")
+    api_key = api_key or os.environ.get("GKH_LLM_API_KEY", "none")
+    model = model or os.environ.get("GKH_LLM_MODEL", "")
+
+    if not base_url or not model:
+        return False
+
+    cache_key = f"{base_url.rstrip('/')}::{model}"
+    if cache_key in _TOOL_CALLING_PROBE_CACHE:
+        return _TOOL_CALLING_PROBE_CACHE[cache_key]
+
+    req_url = f"{base_url.rstrip('/')}/chat/completions"
+    headers = {
+        "Content-Type": "application/json",
+        "Authorization": f"Bearer {api_key}"
+    }
+    probe_payload = {
+        "model": model,
+        "messages": [{"role": "user", "content": "ping"}],
+        "max_tokens": 1,
+        "tools": [{
+            "type": "function",
+            "function": {
+                "name": "probe",
+                "description": "capability probe",
+                "parameters": {"type": "object", "properties": {}}
+            }
+        }],
+        "tool_choice": "auto",
+        "stream": False,
+    }
+    try:
+        req = urllib.request.Request(req_url, headers=headers, data=json.dumps(probe_payload).encode("utf-8"))
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            verdict = (resp.status == 200)
+            _TOOL_CALLING_PROBE_CACHE[cache_key] = verdict
+            return verdict
+    except urllib.error.HTTPError:
+        _TOOL_CALLING_PROBE_CACHE[cache_key] = False
+        return False
+    except Exception:
+        _TOOL_CALLING_PROBE_CACHE[cache_key] = False
+        return False
+
+
+def complete(
+    messages,
+    max_tokens=None,
+    temperature=None,
+    tools: Optional[list] = None,
+    tool_choice: Optional[Union[str, dict]] = None,
+):
     base_url = os.environ.get("GKH_LLM_BASE_URL")
     api_key = os.environ.get("GKH_LLM_API_KEY")
     model = os.environ.get("GKH_LLM_MODEL")
@@ -26,7 +108,7 @@ def complete(messages, max_tokens=None, temperature=None):
             temperature = 0.0
     
     if not base_url or not api_key or not model:
-        return None, {"error": "Missing required LLM environment variables (GKH_LLM_BASE_URL, GKH_LLM_API_KEY, GKH_LLM_MODEL)"}, None
+        return LLMResult(None, {"error": "Missing required LLM environment variables (GKH_LLM_BASE_URL, GKH_LLM_API_KEY, GKH_LLM_MODEL)"}, None)
 
     req_url = f"{base_url.rstrip('/')}/chat/completions"
     headers = {
@@ -42,6 +124,10 @@ def complete(messages, max_tokens=None, temperature=None):
             "temperature": temperature,
             "max_tokens": max_tokens,
         }
+        if tools:
+            data["tools"] = tools
+            data["tool_choice"] = tool_choice if tool_choice is not None else "auto"
+
         req = urllib.request.Request(req_url, headers=headers, data=json.dumps(data).encode("utf-8"))
         try:
             with urllib.request.urlopen(req, timeout=timeout) as response:
@@ -58,15 +144,16 @@ def complete(messages, max_tokens=None, temperature=None):
                     else:
                         content = raw_content
                     usage = resp_data.get("usage")
-                    return content, None, usage
+                    tool_calls = msg.get("tool_calls")
+                    return LLMResult(content, None, usage, tool_calls=tool_calls)
                 except (json.JSONDecodeError, KeyError, IndexError) as e:
-                    return None, {"error": "Malformed JSON response from LLM endpoint", "details": str(e), "body_snippet": body[:200]}, None
+                    return LLMResult(None, {"error": "Malformed JSON response from LLM endpoint", "details": str(e), "body_snippet": body[:200]}, None)
         except urllib.error.HTTPError as e:
-            return None, {"error": "HTTP error from LLM endpoint", "code": e.code, "reason": e.reason}, None
+            return LLMResult(None, {"error": "HTTP error from LLM endpoint", "code": e.code, "reason": e.reason}, None)
         except urllib.error.URLError as e:
-            return None, {"error": "Unreachable LLM endpoint", "reason": str(e.reason)}, None
+            return LLMResult(None, {"error": "Unreachable LLM endpoint", "reason": str(e.reason)}, None)
         except Exception as e:
-            return None, {"error": "Unexpected error communicating with LLM", "type": type(e).__name__}, None
+            return LLMResult(None, {"error": "Unexpected error communicating with LLM", "type": type(e).__name__}, None)
 
     # Streaming path
     data = {
@@ -77,9 +164,14 @@ def complete(messages, max_tokens=None, temperature=None):
         "stream": True,
         "stream_options": {"include_usage": True},
     }
+    if tools:
+        data["tools"] = tools
+        data["tool_choice"] = tool_choice if tool_choice is not None else "auto"
+
     req = urllib.request.Request(req_url, headers=headers, data=json.dumps(data).encode("utf-8"))
     accumulated_content = []
     accumulated_reasoning = []
+    accumulated_tool_calls: Dict[int, dict] = {}
     usage = None
     done_received = False
     stream_interrupted = False
@@ -101,9 +193,10 @@ def complete(messages, max_tokens=None, temperature=None):
                     else:
                         content = raw_content
                     usage = resp_data.get("usage")
-                    return content, None, usage
+                    tool_calls = msg.get("tool_calls")
+                    return LLMResult(content, None, usage, tool_calls=tool_calls)
                 except (json.JSONDecodeError, KeyError, IndexError) as e:
-                    return None, {"error": "Malformed JSON response from LLM endpoint", "details": str(e), "body_snippet": body[:200]}, None
+                    return LLMResult(None, {"error": "Malformed JSON response from LLM endpoint", "details": str(e), "body_snippet": body[:200]}, None)
 
             for raw_line in response:
                 line = raw_line.decode("utf-8", errors="replace").strip()
@@ -135,25 +228,45 @@ def complete(messages, max_tokens=None, temperature=None):
                     r = delta.get("reasoning_content")
                     if r:
                         accumulated_reasoning.append(r)
+                    for tc in delta.get("tool_calls") or []:
+                        idx = tc.get("index", 0)
+                        if idx not in accumulated_tool_calls:
+                            accumulated_tool_calls[idx] = {
+                                "id": tc.get("id") or f"call_{idx}",
+                                "type": tc.get("type") or "function",
+                                "function": {
+                                    "name": tc.get("function", {}).get("name", "") or "",
+                                    "arguments": tc.get("function", {}).get("arguments", "") or "",
+                                }
+                            }
+                        else:
+                            entry = accumulated_tool_calls[idx]
+                            if tc.get("id"):
+                                entry["id"] = tc["id"]
+                            f_delta = tc.get("function") or {}
+                            if f_delta.get("name"):
+                                entry["function"]["name"] += f_delta["name"]
+                            if f_delta.get("arguments"):
+                                entry["function"]["arguments"] += f_delta["arguments"]
     except urllib.error.HTTPError as e:
-        if not accumulated_content and not accumulated_reasoning:
-            return None, {"error": "HTTP error from LLM endpoint", "code": e.code, "reason": e.reason}, None
+        if not accumulated_content and not accumulated_reasoning and not accumulated_tool_calls:
+            return LLMResult(None, {"error": "HTTP error from LLM endpoint", "code": e.code, "reason": e.reason}, None)
         stream_interrupted = True
     except urllib.error.URLError as e:
-        if not accumulated_content and not accumulated_reasoning:
-            return None, {"error": "Unreachable LLM endpoint", "reason": str(e.reason)}, None
+        if not accumulated_content and not accumulated_reasoning and not accumulated_tool_calls:
+            return LLMResult(None, {"error": "Unreachable LLM endpoint", "reason": str(e.reason)}, None)
         stream_interrupted = True
     except Exception as e:
-        if not accumulated_content and not accumulated_reasoning:
-            return None, {"error": "Unexpected error communicating with LLM", "type": type(e).__name__, "details": str(e)}, None
+        if not accumulated_content and not accumulated_reasoning and not accumulated_tool_calls:
+            return LLMResult(None, {"error": "Unexpected error communicating with LLM", "type": type(e).__name__, "details": str(e)}, None)
         stream_interrupted = True
 
     if not done_received:
         stream_interrupted = True
 
-    if not accumulated_content and not accumulated_reasoning:
+    if not accumulated_content and not accumulated_reasoning and not accumulated_tool_calls:
         if not done_received:
-            return None, {"error": "LLM stream disconnected before any content was received"}, None
+            return LLMResult(None, {"error": "LLM stream disconnected before any content was received"}, None)
 
     raw_content = "".join(accumulated_content)
     reasoning = "".join(accumulated_reasoning)
@@ -171,7 +284,9 @@ def complete(messages, max_tokens=None, temperature=None):
             usage = dict(usage)
             usage["stream_interrupted"] = True
 
-    return content, None, usage
+    final_tool_calls = [accumulated_tool_calls[i] for i in sorted(accumulated_tool_calls.keys())] if accumulated_tool_calls else None
+    return LLMResult(content, None, usage, tool_calls=final_tool_calls)
+
 
 
 def guided_complete(
@@ -185,6 +300,8 @@ def guided_complete(
     task_id=None,
     read_paths_prior=None,
     has_compaction=False,
+    tools: Optional[list] = None,
+    tool_choice: Optional[Union[str, dict]] = None,
 ):
     """Rule-guided chain-of-thought completion channel (GCOT).
 
@@ -207,26 +324,42 @@ def guided_complete(
     segments = []
     interventions = []
     last_usage = None
+    captured_tool_calls = None
 
     for segment_idx in range(max_segments):
-        content, err, usage = complete(
-            current_messages, max_tokens=segment_tokens, temperature=temperature
+        res = complete(
+            current_messages,
+            max_tokens=segment_tokens,
+            temperature=temperature,
+            tools=tools,
+            tool_choice=tool_choice,
         )
+        content, err, usage = res[0], res[1], res[2]
+        if getattr(res, "tool_calls", None):
+            captured_tool_calls = res.tool_calls
+
         if err is not None:
             if not assembled_segments:
                 details = {
                     "segments": [],
                     "interventions": [],
                     "stats": {"segments": 0, "interventions": 0},
+                    "tool_calls": None,
                 }
                 return None, err, None, details
             break
 
-        if content is None:
+        if content is None and not captured_tool_calls:
             break
 
         last_usage = usage
-        segments.append(content)
+        if content:
+            segments.append(content)
+
+        # If tool calls were returned, break segment loop early to execute tools
+        if captured_tool_calls:
+            assembled_segments.append(content or "")
+            break
 
         # Trace capture per segment
         if kernel is not None and hasattr(kernel, "_capture_llm_trace"):
@@ -312,6 +445,7 @@ def guided_complete(
             "segments": len(segments),
             "interventions": len(interventions),
         },
+        "tool_calls": captured_tool_calls,
     }
 
     return full_content, None, last_usage, details

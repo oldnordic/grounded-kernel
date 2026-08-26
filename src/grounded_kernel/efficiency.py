@@ -97,6 +97,7 @@ class EfficiencyReceipt:
     verb_calls: Dict[str, int] = field(default_factory=dict)
     completion_share: float = 0.0
     cache_telemetry: Dict[str, Any] = field(default_factory=lambda: {"available": False, "reason": "No cache usage fields returned by endpoint"})
+    tool_mode: str = "codeblock"
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -135,6 +136,7 @@ class EfficiencyReceipt:
             "verb_calls": self.verb_calls,
             "completion_share": self.completion_share,
             "cache_telemetry": self.cache_telemetry,
+            "tool_mode": self.tool_mode,
         }
 
 
@@ -219,6 +221,7 @@ def compute_efficiency_receipt(
                 idx_amnesia = cols.index("amnesia_steers") if "amnesia_steers" in cols else -1
                 idx_gcot_iv = cols.index("gcot_interventions") if "gcot_interventions" in cols else -1
                 idx_route_tel = cols.index("route_telemetry") if "route_telemetry" in cols else -1
+                idx_tool_mode = cols.index("tool_mode") if "tool_mode" in cols else -1
 
                 if campaign_id:
                     rows = cur.execute(
@@ -328,6 +331,12 @@ def compute_efficiency_receipt(
     model_recall_per_gen = model_recall_calls / max(1, total_generations)
     rec_empty_rate = (recall_empty_calls / max(1, recall_calls_total)) if recall_calls_total > 0 else 0.0
 
+    dominant_tool_mode = "codeblock"
+    if idx_tool_mode >= 0 and rows:
+        last_val = rows[-1][idx_tool_mode]
+        if last_val:
+            dominant_tool_mode = str(last_val)
+
     return EfficiencyReceipt(
         campaign_id=effective_campaign_id,
         total_tokens=total_tokens,
@@ -364,6 +373,7 @@ def compute_efficiency_receipt(
         verb_calls={},
         completion_share=completion_share,
         cache_telemetry={"available": False, "reason": "No cache usage fields returned by endpoint"},
+        tool_mode=dominant_tool_mode,
     )
 
 def compute_efficiency_receipt_from_log_records(
@@ -473,6 +483,10 @@ def compute_efficiency_receipt_from_log_records(
     model_recall_per_gen = model_recall_calls / max(1, total_generations)
     rec_empty_rate = (recall_empty_calls / max(1, recall_calls_total)) if recall_calls_total > 0 else 0.0
 
+    dominant_tool_mode = "codeblock"
+    if records:
+        dominant_tool_mode = records[-1].get("tool_mode") or "codeblock"
+
     return EfficiencyReceipt(
         campaign_id=campaign_id,
         total_tokens=total_tokens,
@@ -508,6 +522,7 @@ def compute_efficiency_receipt_from_log_records(
         route_empty=route_empty_acc,
         completion_share=completion_share,
         cache_telemetry=extract_cache_telemetry(None),
+        tool_mode=dominant_tool_mode,
     )
 
 

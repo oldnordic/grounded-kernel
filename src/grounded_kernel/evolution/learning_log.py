@@ -48,6 +48,7 @@ class EpisodeOrganism:
     amnesia_steers: int = 0
     route_telemetry: str = "{}"
     gcot_interventions: str = "[]"
+    tool_mode: str = "codeblock"
 
     def compute_fitness(self, tests_passed: int = 0, total_tests: int = 1) -> float:
         """Computes fitness: 0.3 * repro + 0.3 * patch + 0.4 * (passed/total)."""
@@ -101,7 +102,8 @@ class EvolutionaryLog:
                     mandates_injected INTEGER DEFAULT 0,
                     amnesia_steers INTEGER DEFAULT 0,
                     route_telemetry TEXT DEFAULT '{}',
-                    gcot_interventions TEXT DEFAULT '[]'
+                    gcot_interventions TEXT DEFAULT '[]',
+                    tool_mode TEXT DEFAULT 'codeblock'
                 )
             """)
             # Migration-safe column additions for existing databases
@@ -119,6 +121,7 @@ class EvolutionaryLog:
                 ("amnesia_steers", "INTEGER DEFAULT 0"),
                 ("route_telemetry", "TEXT DEFAULT '{}'"),
                 ("gcot_interventions", "TEXT DEFAULT '[]'"),
+                ("tool_mode", "TEXT DEFAULT 'codeblock'"),
             ]:
                 try:
                     conn.execute(f"ALTER TABLE organisms ADD COLUMN {col_name} {col_def}")
@@ -162,9 +165,10 @@ class EvolutionaryLog:
                     recall_calls, recall_tokens_injected, prompt_tokens, completion_tokens,
                     driver_recall_calls, model_recall_calls, recall_empty_calls,
                     driver_recall_empty_calls, model_recall_empty_calls,
-                    mandates_injected, amnesia_steers, route_telemetry, gcot_interventions
+                    mandates_injected, amnesia_steers, route_telemetry, gcot_interventions,
+                    tool_mode
                 ) VALUES (
-                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
                 )
             """, (
                 org.id,
@@ -195,6 +199,7 @@ class EvolutionaryLog:
                 org.amnesia_steers,
                 org.route_telemetry or "{}",
                 org.gcot_interventions or "[]",
+                org.tool_mode or "codeblock",
             ))
 
             # 1. Organism node

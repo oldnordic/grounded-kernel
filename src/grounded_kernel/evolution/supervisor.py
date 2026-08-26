@@ -507,6 +507,7 @@ class SupervisorMetaAgent:
                     task_statement=gen_prompt,
                     max_turns=current_turns,
                     guided=True,
+                    phase="EVOLVE_WORKER",
                 )
             finally:
                 if unsub_recall:
@@ -604,6 +605,7 @@ class SupervisorMetaAgent:
                 amnesia_steers=worker_result.get("amnesia_steers", 0),
                 route_telemetry=json.dumps(gen_route_telemetry),
                 gcot_interventions=json.dumps(worker_result.get("gcot_interventions", [])),
+                tool_mode=worker_result.get("tool_mode", "codeblock"),
             )
             org.compute_fitness(tests_passed, total_tests)
             if test_output:

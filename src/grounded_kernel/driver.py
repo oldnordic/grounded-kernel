@@ -14,7 +14,25 @@ from typing import Any
 
 from .events import EventBus, PreStepEvent, PreExecuteEvent, PostExecuteEvent, PostVerifyEvent
 from .kernel import VERBS
-from .llm import complete, guided_complete
+from .llm import complete, guided_complete, probe_tool_calling_capability
+from .tool_schemas import get_phase_tools
+
+
+def execute_tool_call(k, verb_name: str, args: Any) -> Any:
+    """Executes a single native tool call against the Kernel instance in-process."""
+    if not hasattr(k, verb_name):
+        raise ValueError(f"Unknown kernel verb: '{verb_name}'")
+    method = getattr(k, verb_name)
+    if isinstance(args, str):
+        try:
+            parsed_args = json.loads(args)
+        except Exception:
+            parsed_args = {}
+    elif isinstance(args, dict):
+        parsed_args = args
+    else:
+        parsed_args = {}
+    return method(**parsed_args)
 
 
 def _ts() -> str:
@@ -560,6 +578,8 @@ def run_agent_loop(
     warmup_seconds: float = 0.0,
     target_file: str | None = None,
     event_bus: EventBus | None = None,
+    tool_mode: str = "auto",
+    phase: str = "MUTATOR",
 ):
     bus = getattr(k, "event_bus", None) or event_bus or EventBus()
     if max_tokens is None:
@@ -567,6 +587,17 @@ def run_agent_loop(
     pager = ContextPager(k)
     repeat_reminder = RepeatToolReminder()
     loop_start_time = time.time()
+
+    # Determine tool calling mode
+    if tool_mode == "auto":
+        effective_tool_mode = "native" if probe_tool_calling_capability() else "codeblock"
+    elif tool_mode == "native":
+        effective_tool_mode = "native"
+    else:
+        effective_tool_mode = "codeblock"
+
+    phase_tools = get_phase_tools(phase=phase, kernel=k) if effective_tool_mode == "native" else None
+    consecutive_silent_tool_turns = 0
 
     if temperature is None:
         driver_temp_env = os.environ.get("GKH_DRIVER_TEMPERATURE")
@@ -624,19 +655,16 @@ def run_agent_loop(
 
     system_prompt = (
         "You are an agent operating the Grounded Kernel Harness (GKH). "
-        "Write Python code blocks (enclosed in ```python ... ```) to execute verbs. A Kernel instance `k` is bound in your namespace. "
+        "Write Python code blocks (enclosed in ```python ... ```) or use available function tools to execute verbs. A Kernel instance `k` is bound in your namespace. "
         f"{rule_section}"
         f"{atheneum_section}"
-        "Your code will be executed in-process. Capture results in variables or use print(). "
+        "Your code/tool calls will be executed in-process. "
         "When you have found and verified the fix/answer in the codebase, output the answer and then the exact word DONE on the last line.\n"
         "If the entity, function, or answer does not exist or cannot be verified after searching, output UNKNOWN.\n"
         "Best Practices & Execution Guidelines:\n"
-        "1. Write multi-line Python scripts per turn. You can combine search, read, patch, and test commands in a single code block.\n"
-        "2. Read broad line spans (e.g. `k.read(path, start=100, end=250)`) to inspect entire methods or classes in one shot, rather than incrementally paging small 10-line chunks.\n"
-        "3. Use `k.search(pattern, path='sub/dir', context_lines=2)` to search files with surrounding context.\n"
-        "4. Always verify fixes with `k.exec(...)` before outputting DONE.\n"
-        "Constraints: only the verbs on `k`, print(), and standard Python builtins (len, range, str, int, list, dict, set, max, min, sum, zip) are available. "
-        "Write Python code immediately in ```python ... ``` without conversational preambles.\n"
+        "1. Combine search, read, patch, and test commands efficiently.\n"
+        "2. Read broad line spans (e.g. `k.read(path, start=100, end=250)`) to inspect entire methods or classes in one shot.\n"
+        "3. Always verify fixes with `k.exec(...)` before outputting DONE.\n"
     )
     if rule_section:
         system_prompt += rule_section
@@ -670,6 +698,10 @@ def run_agent_loop(
 
         paged_messages = pager.page_messages(messages, current_turn=turn)
         bus.emit(PreStepEvent(turn=turn + 1, max_turns=max_turns, state={"paged_messages_count": len(paged_messages)}))
+        
+        current_tools = phase_tools if effective_tool_mode == "native" else None
+        tool_calls = None
+
         if guided:
             has_comp = len(pager.compaction_events) > 0
             content, err, usage, details = guided_complete(
@@ -683,35 +715,134 @@ def run_agent_loop(
                 temperature=temperature,
                 read_paths_prior=read_paths_prior,
                 has_compaction=has_comp,
+                tools=current_tools,
+                tool_choice="auto" if current_tools else None,
             )
-            if details and details.get("interventions"):
-                for it in details["interventions"]:
-                    rid = it.get("rule_id", "detector")
-                    mt = it.get("matched_text", "")
-                    gcot_watcher.record_intervention(rid, turn=turn + 1, pattern=mt, steer=it.get("guidance", ""))
-                amnesia_steers += sum(1 for it in details["interventions"] if it.get("rule_id") == "post-compaction-amnesia")
+            if details:
+                tool_calls = details.get("tool_calls")
+                if details.get("interventions"):
+                    for it in details["interventions"]:
+                        rid = it.get("rule_id", "detector")
+                        mt = it.get("matched_text", "")
+                        gcot_watcher.record_intervention(rid, turn=turn + 1, pattern=mt, steer=it.get("guidance", ""))
+                    amnesia_steers += sum(1 for it in details["interventions"] if it.get("rule_id") == "post-compaction-amnesia")
         else:
-            content, err, usage = complete(
+            res = complete(
                 paged_messages,
                 max_tokens=max_tokens,
                 temperature=temperature,
+                tools=current_tools,
+                tool_choice="auto" if current_tools else None,
             )
+            content, err, usage = res[0], res[1], res[2]
+            tool_calls = getattr(res, "tool_calls", None)
+
         if usage:
             total_usage["prompt_tokens"] += usage.get("prompt_tokens", 0)
             total_usage["completion_tokens"] += usage.get("completion_tokens", 0)
             total_usage["total_tokens"] += usage.get("total_tokens", 0)
+
         if err:
+            # Fallback if endpoint rejected tools (e.g. HTTP 400)
+            if effective_tool_mode == "native" and (err.get("code") == 400 or "400" in str(err) or "tool" in str(err).lower()):
+                print(f"[{_ts()}] [Driver Turn {turn}] Endpoint rejected native tools ({err}). Falling back to code-block mode.")
+                effective_tool_mode = "fallback"
+                phase_tools = None
+                continue
             status = "llm_error"
             llm_error = err
             break
 
-        messages.append({"role": "assistant", "content": content})
+        assistant_msg = {"role": "assistant", "content": content or ""}
+        if tool_calls:
+            assistant_msg["tool_calls"] = tool_calls
+        messages.append(assistant_msg)
 
-        # DONE is terminal: check after stripping think blocks so thoughts do not hide DONE
-        cleaned = _strip_think(content)
+        # ---------------------------------------------------------------------
+        # Native Tool Calling Execution Bridge (FR3)
+        # ---------------------------------------------------------------------
+        if tool_calls:
+            consecutive_silent_tool_turns = 0
+            for tc in tool_calls:
+                fn_name = tc.get("function", {}).get("name", "")
+                fn_args_raw = tc.get("function", {}).get("arguments", {})
+                if isinstance(fn_args_raw, str):
+                    try:
+                        fn_args = json.loads(fn_args_raw)
+                    except Exception:
+                        fn_args = {}
+                elif isinstance(fn_args_raw, dict):
+                    fn_args = fn_args_raw
+                else:
+                    fn_args = {}
+
+                print(f"[{_ts()}] [Driver Turn {turn}] Executing native tool call: {fn_name}({fn_args})...")
+                try:
+                    res_obj = execute_tool_call(k, fn_name, fn_args)
+                    if hasattr(res_obj, "provenance") and hasattr(res_obj.provenance, "commands"):
+                        all_receipts.extend(res_obj.provenance.commands)
+                    bus.emit(PostExecuteEvent(turn=turn + 1, tool=fn_name, args=fn_args, response=res_obj))
+
+                    if hasattr(res_obj, "to_dict"):
+                        out_str = json.dumps(res_obj.to_dict())
+                    else:
+                        out_str = json.dumps(str(res_obj))
+
+                    messages.append({
+                        "role": "tool",
+                        "tool_call_id": tc.get("id", f"call_{fn_name}"),
+                        "name": fn_name,
+                        "content": out_str,
+                    })
+                    gcot_watcher.advance_turn(turn=turn + 1, assistant_code=f"k.{fn_name}(**{fn_args})", assistant_text=content or "")
+                except Exception as ex:
+                    messages.append({
+                        "role": "tool",
+                        "tool_call_id": tc.get("id", f"call_{fn_name}"),
+                        "name": fn_name,
+                        "content": json.dumps({"error": f"Execution failed: {ex}"}),
+                    })
+                    gcot_watcher.advance_turn(turn=turn + 1, assistant_code=f"k.{fn_name}(**{fn_args})", assistant_text=content or "")
+
+            directive = gcot_watcher.check_stage3_directive(turn=turn + 1)
+            if directive:
+                messages.append({"role": "user", "content": directive})
+
+            cleaned = _strip_think(content or "")
+            lines = [ln.strip() for ln in cleaned.splitlines() if ln.strip()]
+            last_line = lines[-1] if lines else ""
+            if last_line == "DONE" or "DONE" in lines:
+                if verify_cmd:
+                    v_resp = k.exec(verify_cmd, budget=1200)
+                    all_receipts.extend(v_resp.provenance.commands)
+                    rc = v_resp.payload.get("returncode", -1)
+                    if rc != 0:
+                        err_output = v_resp.payload.get("stderr") or v_resp.payload.get("stdout") or "Command failed with non-zero exit code."
+                        messages.append({"role": "user", "content": f"Cannot complete task: verification tests failed (exit code {rc}):\n{err_output}\nPlease investigate and fix the failures before marking DONE."})
+                        continue
+                status = "DONE"
+                break
+            if last_line == "UNKNOWN" or "UNKNOWN" in lines:
+                status = "UNKNOWN"
+                break
+            continue
+
+        # ---------------------------------------------------------------------
+        # Code-Block Fallback Execution
+        # ---------------------------------------------------------------------
+        cleaned = _strip_think(content or "")
         lines = [ln.strip() for ln in cleaned.splitlines() if ln.strip()]
         last_line = lines[-1] if lines else ""
-        code = _extract_code_block(cleaned) or _extract_code_block(content)
+        code = _extract_code_block(cleaned) or _extract_code_block(content or "")
+
+        if not code and effective_tool_mode == "native":
+            consecutive_silent_tool_turns += 1
+            if consecutive_silent_tool_turns >= 2:
+                print(f"[{_ts()}] [Driver Turn {turn}] Model produced no tool calls for 2 turns in native mode. Falling back to code-block mode.")
+                effective_tool_mode = "fallback"
+                phase_tools = None
+
+
 
         done_claimed = last_line == "DONE" or "DONE" in lines
         # A DONE claim riding on a message that also carries an executable code
@@ -970,6 +1101,7 @@ def run_agent_loop(
             "mandates_injected": pager.mandates_injected,
             "amnesia_steers": amnesia_steers,
             "gcot_interventions": gcot_interventions,
+            "tool_mode": effective_tool_mode,
         }
     else:
         # Settle rule interventions as failed if loop terminated without DONE
@@ -1002,5 +1134,6 @@ def run_agent_loop(
             "mandates_injected": pager.mandates_injected,
             "amnesia_steers": amnesia_steers,
             "gcot_interventions": gcot_interventions,
+            "tool_mode": effective_tool_mode,
         }
 

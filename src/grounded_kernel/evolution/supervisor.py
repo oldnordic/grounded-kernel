@@ -33,6 +33,34 @@ def _ts() -> str:
 TURN_ESCALATION_CAP = 40
 
 
+def diff_touches_gate_files(diff: str, verify_cmd: str) -> bool:
+    """True when a diff deletes or modifies any verification-gate or test file.
+
+    Gate protection must audit the ACTUAL diff, not just declared targets:
+    a worker that deletes a failing test makes the gate vacuously green —
+    a keep recorded on that gate is false (gkh-rust phase1a run-3 evidence).
+    """
+    if not diff.strip():
+        return False
+    import shlex
+    try:
+        cmd_tokens = set(shlex.split(verify_cmd or ""))
+    except ValueError:
+        cmd_tokens = set()
+    for line in diff.splitlines():
+        if not line.startswith("diff --git "):
+            continue
+        for raw in line.split()[2:]:  # a/<path> b/<path>
+            p = raw.lstrip("ab/")
+            name = p.rsplit("/", 1)[-1]
+            segs = p.split("/")
+            if any(s in ("tests", "test", "gates") or s.startswith("test_") or name.endswith("_test.py") or name.endswith("_test.rs") for s in segs):
+                return True
+            if p in cmd_tokens or name in cmd_tokens:
+                return True
+    return False
+
+
 def next_turn_budget(
     *, resolved: bool, had_diff: bool, turns_used: int, current: int, cap: int = TURN_ESCALATION_CAP
 ) -> tuple[int, bool]:
@@ -529,12 +557,18 @@ class SupervisorMetaAgent:
             accumulated_paths.extend(gen_paths)
             accumulated_queries.extend(gen_queries)
 
-            # 5. Run verification if provided
+            # 5. Run verification if provided — but NEVER trust a gate that the
+            # diff itself weakened. Gate-gaming check: if the candidate diff
+            # deletes/modifies any test/gate file, the keep is refused outright.
             resolved = False
             tests_passed = 0
             total_tests = 1
             test_output = ""
-            if verify_fn:
+            gate_violation = diff_touches_gate_files(candidate_diff, verify_cmd or "")
+            if gate_violation:
+                test_output = "GATE VIOLATION: candidate diff deletes or modifies test/gate files — keep refused (gate would be vacuous)."
+                print(f"🚫 [{_ts()}] [SUPERVISOR] Gate-gaming detected: diff touches test/gate files. Keep refused.")
+            elif verify_fn:
                 try:
                     resolved, tests_passed, total_tests, test_output = verify_fn()
                 except Exception as e:

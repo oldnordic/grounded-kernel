@@ -468,6 +468,16 @@ class SupervisorMetaAgent:
             except Exception:
                 pass
 
+            # Generation boundary: reset read-refusal counters. The kernel is
+            # shared across generations, so without this the counts accumulate
+            # and the refusal law starts lying ("already read 10 times THIS
+            # generation" — it was 10 across 5 generations), blocking every
+            # legitimate re-read from iteration 2 onward (run-5 evidence).
+            if hasattr(k, "_read_counts"):
+                k._read_counts.clear()
+            if hasattr(k, "_read_first_turn"):
+                k._read_first_turn.clear()
+
             # 2. Formulate generation prompt brief
             gen_prompt = self._build_generation_prompt(
                 problem_statement,

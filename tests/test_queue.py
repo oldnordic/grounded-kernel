@@ -100,9 +100,10 @@ class TestWorkOrderQueue(unittest.TestCase):
 
         gp.run_mutator_phase = mock_mutator_hook
         try:
-            results = run_work_order_queue(
+            results, _ = run_work_order_queue(
                 tracks_dir=self.tracks_dir,
                 skip_mutations_for_mock=True,
+                halt_on_failure=False,
             )
         finally:
             gp.run_mutator_phase = orig_run_mutator

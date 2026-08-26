@@ -180,20 +180,50 @@ def run_qa_phase(
         if p.is_file():
             deliverable_hashes[str(p)] = compute_file_sha256(p)
 
-    # 6. Overall Verdict (Requires gate passed, banned clean, symbols verified, AND summary requirements)
+    # 6. Typed Track Stage Checks
+    typed_check_ok = True
+    typed_violation_reason = None
+
+    if getattr(manifest, "track_type", "feature") == "port":
+        # 0 tests skipped invariant
+        m_skip = re.search(r"(\d+)\s+skipped", gate_output, re.IGNORECASE)
+        if m_skip and int(m_skip.group(1)) > 0:
+            typed_check_ok = False
+            typed_violation_reason = f"Port track invariant violated: {m_skip.group(1)} tests skipped"
+
+    elif getattr(manifest, "track_type", "feature") == "improvement":
+        # Frozen metric must beat baseline
+        if manifest.baseline_metric is not None:
+            m_cand = re.search(r"(?:FITNESS|TOK_S|METRIC|SCORE)[_A-Z]*=(?:[\"'])?([\d\.]+)", gate_output, re.IGNORECASE)
+            if m_cand:
+                cand_val = float(m_cand.group(1))
+                direction = getattr(manifest, "metric_direction", "higher")
+                if direction == "higher" and cand_val <= manifest.baseline_metric:
+                    typed_check_ok = False
+                    typed_violation_reason = f"Improvement track candidate metric ({cand_val}) failed to beat baseline ({manifest.baseline_metric})"
+                elif direction == "lower" and cand_val >= manifest.baseline_metric:
+                    typed_check_ok = False
+                    typed_violation_reason = f"Improvement track candidate metric ({cand_val}) failed to beat baseline ({manifest.baseline_metric})"
+            else:
+                typed_check_ok = False
+                typed_violation_reason = "Improvement track gate output missing metric (FITNESS/TOK_S/METRIC/SCORE)"
+
+    # 7. Overall Verdict (Requires gate passed, banned clean, symbols verified, typed check passed, AND summary requirements)
     summary_ok = has_tsv_lines or has_git_head or has_receipts
-    if gate_passed and banned_clean and symbols_ok and summary_ok:
+    if gate_passed and banned_clean and symbols_ok and summary_ok and typed_check_ok:
         verdict = QAVerdict.PASS
     else:
         verdict = QAVerdict.FAIL
 
-    # 7. Write Markdown Receipt
+    # 8. Write Markdown Receipt
     receipt_lines = [
         f"# QA AUDIT RECEIPT — {manifest.task_id}",
         f"- **Verdict**: **{verdict.value}**",
+        f"- **Track Type**: `{getattr(manifest, 'track_type', 'feature')}`",
         f"- **Gate Command**: `{manifest.verify_cmd}` (Exit Code: {exit_code})",
         f"- **Banned Patterns**: {'CLEAN (0 violations)' if banned_clean else f'FAILED ({len(violations)} violations)'}",
         f"- **Symbol Audit**: {'VERIFIED' if symbols_ok else f'MISSING ({len(missing_syms)} symbols)'}",
+        f"- **Stage Check Audit**: {'VERIFIED' if typed_check_ok else f'FAILED ({typed_violation_reason})'}",
         f"- **Summary Audit**: {'VERIFIED' if summary_ok else 'FAILED (Missing results.tsv / git head / receipts)'}",
         "",
         "## Deliverable Checksums",

@@ -34,6 +34,10 @@ class HandoffManifest:
     git_head: Optional[str] = None
     qa_verdict: Optional[str] = None
     receipt_path: Optional[str] = None
+    track_type: str = "feature"  # port, bug-hunt, improvement, refactor, feature
+    baseline_metric: Optional[float] = None
+    target_metric: Optional[float] = None
+    metric_direction: str = "higher"
 
     def to_json(self) -> str:
         return json.dumps(asdict(self), indent=2)
@@ -95,7 +99,7 @@ def run_investigator_phase(
     
     STAGE-CHECK REFUSAL:
     1. Rejects spec without parseable verify_cmd.
-    2. MANDATORY INVARIANT: The verification gate MUST be seen failing first!
+    2. MANDATORY INVARIANT: The verification gate MUST be seen failing first (or green before for refactor)!
     """
     _ = load_phase_template("investigator", custom_templates_dir=templates_dir)
     cwd = Path(manifest.cwd) if manifest.cwd else Path.cwd()
@@ -110,7 +114,7 @@ def run_investigator_phase(
     except Exception as ex:
         raise ValueError(f"Investigator refusal: Director verify_cmd is unparseable ({ex})")
 
-    # 2. Execute verify_cmd to capture fail-first evidence
+    # 2. Execute verify_cmd to capture evidence
     proc = subprocess.run(
         manifest.verify_cmd,
         shell=True,
@@ -121,19 +125,53 @@ def run_investigator_phase(
         timeout=180,
     )
 
-    if proc.returncode == 0:
-        raise ValueError(
-            f"Gate must be watched failing before work starts, but `{manifest.verify_cmd}` exited 0 immediately!\nOutput:\n{proc.stdout}"
+    if manifest.track_type == "refactor":
+        # Refactor tracks require the gate to be green BEFORE mutations (behavior-preserving)
+        if proc.returncode != 0:
+            raise ValueError(
+                f"Refactor refusal: Gate must be green BEFORE refactoring starts, but `{manifest.verify_cmd}` exited non-zero ({proc.returncode})!\nOutput:\n{proc.stdout}"
+            )
+        manifest.fail_first_receipt = (
+            f"--- REFACTOR BASELINE VERIFICATION (GREEN) ---\n"
+            f"Command: {manifest.verify_cmd}\n"
+            f"Exit code: 0\n"
+            f"Timestamp: {time.strftime('%Y-%m-%d %H:%M:%S')}\n"
+            f"Output:\n{proc.stdout}\n"
+        )
+    elif manifest.track_type == "improvement":
+        # Improvement tracks capture and freeze baseline metric
+        manifest.fail_first_receipt = (
+            f"--- IMPROVEMENT BASELINE RECORDING ---\n"
+            f"Command: {manifest.verify_cmd}\n"
+            f"Exit code: {proc.returncode}\n"
+            f"Timestamp: {time.strftime('%Y-%m-%d %H:%M:%S')}\n"
+            f"Output:\n{proc.stdout}\n"
+        )
+        if manifest.baseline_metric is None:
+            m_val = re.search(r"(?:FITNESS|TOK_S|METRIC|SCORE)[_A-Z]*=(?:[\"'])?([\d\.]+)", proc.stdout, re.IGNORECASE)
+            if m_val:
+                manifest.baseline_metric = float(m_val.group(1))
+    else:
+        # Standard fail-first invariant
+        if proc.returncode == 0:
+            raise ValueError(
+                f"Gate must be watched failing before work starts, but `{manifest.verify_cmd}` exited 0 immediately!\nOutput:\n{proc.stdout}"
+            )
+
+        # Record fail-first evidence
+        manifest.fail_first_receipt = (
+            f"--- FAIL-FIRST VERIFICATION RECEIPT ---\n"
+            f"Command: {manifest.verify_cmd}\n"
+            f"Exit code: {proc.returncode}\n"
+            f"Timestamp: {time.strftime('%Y-%m-%d %H:%M:%S')}\n"
+            f"Output:\n{proc.stdout}\n"
         )
 
-    # 3. Record fail-first evidence
-    manifest.fail_first_receipt = (
-        f"--- FAIL-FIRST VERIFICATION RECEIPT ---\n"
-        f"Command: {manifest.verify_cmd}\n"
-        f"Exit code: {proc.returncode}\n"
-        f"Timestamp: {time.strftime('%Y-%m-%d %H:%M:%S')}\n"
-        f"Output:\n{proc.stdout}\n"
-    )
+        # Port track invariant: check test output for 0 tests skipped
+        if manifest.track_type == "port":
+            m_skip = re.search(r"(\d+)\s+skipped", proc.stdout, re.IGNORECASE)
+            if m_skip and int(m_skip.group(1)) > 0:
+                raise ValueError(f"Port track refusal: 0-tests-skipped invariant violated ({m_skip.group(1)} tests skipped in baseline)")
 
     return manifest
 
@@ -274,6 +312,10 @@ def run_gkh_pipeline(
     cited_symbols: Optional[List[str]] = None,
     templates_dir: Optional[Path] = None,
     turns_per_generation: int = 4,
+    track_type: str = "feature",
+    baseline_metric: Optional[float] = None,
+    target_metric: Optional[float] = None,
+    metric_direction: str = "higher",
 ) -> HandoffManifest:
     """Executes the complete four-phase GKH pipeline."""
     from grounded_kernel.qa import run_qa_phase, QAVerdict
@@ -285,6 +327,10 @@ def run_gkh_pipeline(
         targets=targets,
         cwd=cwd or str(Path.cwd()),
         receipt_path=str((Path(cwd) if cwd else Path.cwd()) / f"qa_receipt_{task_id}.md"),
+        track_type=track_type,
+        baseline_metric=baseline_metric,
+        target_metric=target_metric,
+        metric_direction=metric_direction,
     )
 
     # 1. Director Phase

@@ -28,7 +28,7 @@ from .kernel import VERBS, Kernel, connect
 from .responses import Response
 from .evolution.supervisor import SupervisorMetaAgent
 from .registry import RepoRegistry, format_registry_report
-from .queue import run_work_order_queue, format_queue_board
+from .queue import run_work_order_queue, format_queue_board, scan_tracks, compute_execution_order
 
 
 def check_llm_health(base_url: str = "http://127.0.0.1:8080") -> Tuple[bool, str]:
@@ -247,6 +247,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p_queue.add_argument("--status", action="store_true", help="Print work-order queue board and exit")
     p_queue.add_argument("--once", action="store_true", help="Process only the first ready work order and exit")
     p_queue.add_argument("--tracks-dir", default=None, help="Path to conductor tracks directory (default: conductor/tracks)")
+    p_queue.add_argument("--plan", default=None, help="Path to a plan directory containing ordered tracks")
+    p_queue.add_argument("--dry-run", action="store_true", help="Print dependency execution order without executing")
     p_queue.add_argument("--max-iterations", type=int, default=5, help="Max iterations for mutator phase (default: 5)")
     p_queue.add_argument("--mock", action="store_true", help="Run with mock mutations for fast dry-run testing")
     p_queue.add_argument("--force", action="store_true", help="Force execution ignoring existing pidfile")
@@ -357,9 +359,23 @@ def main(argv: list[str] | None = None) -> int:
 
     # Queue commands
     if args.command == "queue":
-        tracks_dir = Path(args.tracks_dir) if args.tracks_dir else cwd / "conductor" / "tracks"
+        tracks_dir = Path(args.plan) if getattr(args, "plan", None) else (Path(args.tracks_dir) if args.tracks_dir else cwd / "conductor" / "tracks")
         if getattr(args, "status", False):
             print(format_queue_board(tracks_dir))
+            return 0
+
+        if getattr(args, "dry_run", False):
+            tracks = scan_tracks(tracks_dir)
+            ordered_metas, cycles = compute_execution_order([m for _, m in tracks])
+            print("============================================================")
+            print(f"=== GKH DRY-RUN EXECUTION ORDER: {tracks_dir.name} ===")
+            print("============================================================")
+            if cycles:
+                print(f"⚠️ Dependency cycles detected: {cycles}")
+            for idx, meta in enumerate(ordered_metas, 1):
+                deps_str = f" (depends on: {meta.depends_on})" if meta.depends_on else ""
+                print(f"{idx}. [{meta.track_type.upper()}] {meta.slug}{deps_str}")
+            print("============================================================")
             return 0
 
         if not acquire_pid_lock(pid_file, force=args.force):
@@ -374,15 +390,16 @@ def main(argv: list[str] | None = None) -> int:
 
         try:
             print(f"🏭 [GKH QUEUE] Starting work-order intake queue for {tracks_dir}")
-            results = run_work_order_queue(
+            results, plan_receipt = run_work_order_queue(
                 tracks_dir=tracks_dir,
                 once=args.once,
                 max_iterations=args.max_iterations,
                 skip_mutations_for_mock=getattr(args, "mock", False),
+                plan_name=Path(args.plan).name if getattr(args, "plan", None) else None,
             )
             print(f"\n{format_queue_board(tracks_dir)}")
-            failed = any(m.status == "FAILED" for m in results)
-            return 1 if failed else 0
+            print(f"\n{plan_receipt.format_markdown()}")
+            return 0 if plan_receipt.all_passed else 1
         finally:
             release_pid_lock(pid_file)
 

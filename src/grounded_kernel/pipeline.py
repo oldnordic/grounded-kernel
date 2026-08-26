@@ -190,6 +190,19 @@ def run_investigator_phase(
     return manifest
 
 
+def _feature_mode_new_test_files(cwd) -> list:
+    """New/modified test files vs HEAD. Shared by the feature-mode keep gate
+    (pipeline verify_fn) and the QA TDD-teeth check."""
+    import subprocess as _sp
+    try:
+        diff_out = _sp.check_output(["git", "diff", "--name-only"], cwd=str(cwd), text=True, timeout=15)
+        untracked_out = _sp.check_output(["git", "ls-files", "--others", "--exclude-standard"], cwd=str(cwd), text=True, timeout=15)
+        changed = set(diff_out.split()) | set(untracked_out.split())
+        return [f for f in changed if f.startswith(("tests/", "test/", "gates/")) or f.split("/")[-1].startswith("test_")]
+    except Exception:
+        return []
+
+
 def _is_gate_or_test_file(path_str: str, verify_cmd: str) -> bool:
     """Returns True if the path targets the verification gate or test harness."""
     p = Path(path_str)
@@ -288,6 +301,14 @@ def run_mutator_phase(
         stderr = v_resp.payload.get("stderr", "")
         passed = (rc == 0)
         out = stdout if stdout else stderr
+        # Feature-mode green-start: a green gate alone proves NOTHING — the
+        # generation must also have produced new test files (the TDD artifact).
+        # Without this, a do-nothing generation "resolves" on the pre-existing
+        # green baseline (plan run-2's vacuous-keep evidence).
+        if passed and getattr(manifest, "feature_green_start", False):
+            test_files = _feature_mode_new_test_files(cwd)
+            if not test_files:
+                return False, 0, 1, out + "\nFEATURE-MODE: green gate but no new test files — TDD artifact missing, keep refused."
         return passed, 1 if passed else 0, 1, out
 
     primary_target = str(target_paths[0]) if target_paths else None

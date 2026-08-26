@@ -33,6 +33,26 @@ def _ts() -> str:
 TURN_ESCALATION_CAP = 40
 
 
+def git_diff_including_untracked(cwd: Path | str) -> str:
+    """git diff that also covers NEW (untracked) files via intent-to-add.
+
+    Plain `git diff` is blind to untracked files — which are exactly the
+    deliverables of a generation (new source files, tests, fixtures). Without
+    them the candidate diff, novelty check, and patch restoration are all
+    blind to the actual work (phase1b run-3 evidence: response.rs written,
+    gate green, then wiped invisibly).
+    """
+    try:
+        subprocess.run(["git", "add", "-N", "."], cwd=str(cwd), capture_output=True, timeout=15)
+        out = subprocess.run(["git", "diff"], cwd=str(cwd), capture_output=True, text=True, timeout=15)
+        # Unstage the intent-to-add marks — they were only needed for the diff;
+        # leaving them in the index breaks later checkout/clean/apply cycles.
+        subprocess.run(["git", "reset"], cwd=str(cwd), capture_output=True, timeout=15)
+        return out.stdout
+    except Exception:
+        return ""
+
+
 def diff_touches_gate_files(diff: str, verify_cmd: str) -> bool:
     """True when a diff deletes or modifies any verification-gate or test file.
 
@@ -529,12 +549,12 @@ class SupervisorMetaAgent:
 
             total_tokens += worker_result.get("usage", {}).get("total_tokens", 0)
 
-            # 4. Extract diff and test results
+            # 4. Extract diff and test results (untracked files included —
+            # new deliverables ARE the candidate)
             candidate_diff = ""
             try:
-                diff_proc = subprocess.run(["git", "diff"], cwd=k._cwd, capture_output=True, text=True, timeout=15)
-                candidate_diff = diff_proc.stdout
-            except (subprocess.SubprocessError, FileNotFoundError, OSError) as e:
+                candidate_diff = git_diff_including_untracked(k._cwd)
+            except Exception as e:
                 print(f"⚠️ [SUPERVISOR] git diff failed: {e}")
 
             # Check for reproduction script in workspace
@@ -829,9 +849,14 @@ class SupervisorMetaAgent:
                 if res.get("resolved"):
                     print(f"🎉 [{_ts()}] [SUPERVISOR FOREVER] Iteration {gen} resolved/advanced successfully!")
                     fit_score = latest_org.fitness if latest_org else res.get("best_fitness", 1.0)
+                    # Persist the keep as a git commit — otherwise the next
+                    # iteration's baseline is still pre-keep HEAD and any later
+                    # discard wipes the kept work (phase1b run-3 evidence:
+                    # response.rs resolved twice, deleted by the next rollback).
+                    kept_head = self.git_commit_candidate(k._cwd, f"gkh: keep iteration {gen} (fitness {fit_score:.4f})")
                     append_results_tsv(
                         tsv_path=tsv_file,
-                        commit=self.git_get_head_commit(k._cwd),
+                        commit=kept_head or self.git_get_head_commit(k._cwd),
                         score=fit_score,
                         status="keep",
                         complexity_delta=0,

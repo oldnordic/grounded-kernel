@@ -352,7 +352,7 @@ def run_work_order_queue(
             manifest = run_gkh_pipeline(
                 spec_path=str(spec_file),
                 verify_cmd=verify_cmd,
-                targets=meta.targets or ["src/lib.rs"],
+                targets=meta.targets,
                 task_id=f"track_{meta.slug}",
                 cwd=str(work_cwd),
                 max_iterations=max_iterations,

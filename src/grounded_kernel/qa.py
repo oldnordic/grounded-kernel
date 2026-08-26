@@ -92,13 +92,26 @@ def scan_banned_patterns(target_files: List[Path]) -> List[BannedViolation]:
     return violations
 
 
-def audit_cited_symbols(root_dir: Path, symbols: List[str]) -> Tuple[bool, List[str]]:
-    """Verifies that every cited symbol exists in the repository."""
-    missing: List[str] = []
-    if not symbols:
+def audit_cited_symbols(
+    root_dir: Path,
+    symbols: List[str],
+    required_symbols: Optional[List[str]] = None,
+) -> Tuple[bool, List[str]]:
+    """Verifies that every cited symbol exists in the repository.
+
+    If symbols is empty, falls back to auditing against required_symbols if provided.
+    If both are empty, returns (True, []) for genuine zero-target tracks.
+    """
+    to_check = symbols if symbols else (required_symbols or [])
+    if not to_check:
         return True, []
 
-    for sym in symbols:
+    missing: List[str] = []
+    for sym in to_check:
+        # Check if sym is a target file path that exists on disk
+        if (root_dir / sym).is_file() or (root_dir / sym).exists() or Path(sym).is_file() or Path(sym).exists():
+            continue
+
         found = False
         for ext in ("*.rs", "*.py", "*.c", "*.h", "*.cpp", "*.toml", "*.md"):
             for path in root_dir.rglob(ext):
@@ -172,7 +185,12 @@ def run_qa_phase(
     banned_clean = len(violations) == 0
 
     # 4. Cited Symbol Existence Audit
-    symbols_ok, missing_syms = audit_cited_symbols(cwd, cited_symbols or [])
+    required_symbols = list(manifest.targets) if manifest.targets else []
+    symbols_ok, missing_syms = audit_cited_symbols(
+        cwd,
+        symbols=cited_symbols or [],
+        required_symbols=required_symbols,
+    )
 
     # 5. SHA-256 Hashes
     deliverable_hashes = {}

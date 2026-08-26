@@ -119,6 +119,54 @@ class TestWorkOrderQueue(unittest.TestCase):
         self.assertIsNotNone(results[1].receipts_path)
         self.assertTrue(Path(results[1].receipts_path).exists())
 
+    def test_no_fake_target_fallback_when_metadata_targets_empty(self):
+        """queue.py must never substitute a fake placeholder target (e.g. src/lib.rs)
+        when a track's own metadata.json declares no targets — that placeholder always
+        exists as a file and previously made the symbol audit vacuously pass regardless
+        of whether the track's real deliverable was ever implemented (2026-08-26 incident:
+        phase2c_read_write_patch marked DONE/PASS with zero read/write/patch code)."""
+        empty_targets_dir = self.tracks_dir / "03_empty_targets_track"
+        empty_targets_dir.mkdir(parents=True, exist_ok=True)
+        (empty_targets_dir / "spec.md").write_text("# Spec 3\n", encoding="utf-8")
+        gate_ok = empty_targets_dir / "gate_ok.sh"
+        gate_ok.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        gate_ok.chmod(0o755)
+        (empty_targets_dir / "metadata.json").write_text(
+            json.dumps({
+                "status": "READY",
+                "spec_path": "spec.md",
+                "verify_cmd": str(gate_ok),
+                "targets": [],
+            }),
+            encoding="utf-8",
+        )
+
+        import grounded_kernel.queue as gq
+        captured = {}
+        orig_run_gkh_pipeline = gq.run_gkh_pipeline
+
+        def capturing_pipeline(*args, **kwargs):
+            if "03_empty_targets_track" in kwargs.get("spec_path", ""):
+                captured["targets"] = kwargs.get("targets")
+            return orig_run_gkh_pipeline(*args, **kwargs)
+
+        gq.run_gkh_pipeline = capturing_pipeline
+        try:
+            run_work_order_queue(
+                tracks_dir=self.tracks_dir,
+                skip_mutations_for_mock=True,
+                halt_on_failure=False,
+            )
+        finally:
+            gq.run_gkh_pipeline = orig_run_gkh_pipeline
+
+        self.assertIn("targets", captured)
+        self.assertEqual(
+            captured["targets"], [],
+            "queue.py must pass the track's real (empty) targets through unchanged, "
+            "never fabricate a placeholder like ['src/lib.rs']",
+        )
+
     def test_format_queue_board(self):
         board = format_queue_board(self.tracks_dir)
         self.assertIn("GKH SOFTWARE FACTORY WORK-ORDER BOARD", board)

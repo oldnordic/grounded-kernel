@@ -37,14 +37,18 @@ def git_diff_including_untracked(cwd: Path | str) -> str:
     """git diff that also covers NEW (untracked) files via intent-to-add.
 
     Plain `git diff` is blind to untracked files — which are exactly the
-    deliverables of a generation (new source files, tests, fixtures). Without
-    them the candidate diff, novelty check, and patch restoration are all
-    blind to the actual work (phase1b run-3 evidence: response.rs written,
-    gate green, then wiped invisibly).
+    deliverables of a generation. Harness artifacts (conductor/ metadata,
+    results.tsv, transcripts/, qa receipts) are EXCLUDED: the queue's own
+    status writes would otherwise make every diff non-empty and defeat
+    starvation detection (run-7 evidence: escalation never fired).
     """
     try:
         subprocess.run(["git", "add", "-N", "."], cwd=str(cwd), capture_output=True, timeout=15)
-        out = subprocess.run(["git", "diff"], cwd=str(cwd), capture_output=True, text=True, timeout=15)
+        out = subprocess.run(
+            ["git", "diff", "--", ".",
+             ":(exclude)conductor/", ":(exclude)results.tsv", ":(exclude)transcripts/",
+             ":(exclude)handoff_manifest.json", ":(exclude)*qa_receipt*"],
+            cwd=str(cwd), capture_output=True, text=True, timeout=15)
         # Unstage the intent-to-add marks — they were only needed for the diff;
         # leaving them in the index breaks later checkout/clean/apply cycles.
         subprocess.run(["git", "reset"], cwd=str(cwd), capture_output=True, timeout=15)

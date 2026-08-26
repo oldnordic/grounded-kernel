@@ -248,6 +248,7 @@ def run_work_order_queue(
     registry: Optional[RepoRegistry] = None,
     halt_on_failure: bool = True,
     plan_name: Optional[str] = None,
+    turns_per_generation: int = 4,
 ) -> Tuple[List[TrackMetadata], PlanReceipt]:
     reg = registry or RepoRegistry()
     tracks = scan_tracks(tracks_dir)
@@ -360,6 +361,7 @@ def run_work_order_queue(
                 baseline_metric=meta.baseline_metric,
                 target_metric=meta.target_metric,
                 metric_direction=meta.metric_direction,
+                turns_per_generation=turns_per_generation,
             )
 
             phase_elapsed = time.time() - phase_start

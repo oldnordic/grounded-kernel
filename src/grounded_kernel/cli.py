@@ -250,6 +250,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p_queue.add_argument("--plan", default=None, help="Path to a plan directory containing ordered tracks")
     p_queue.add_argument("--dry-run", action="store_true", help="Print dependency execution order without executing")
     p_queue.add_argument("--max-iterations", type=int, default=5, help="Max iterations for mutator phase (default: 5)")
+    p_queue.add_argument("--turns-per-gen", type=int, default=4, help="Turns per generation episode (default: 4, adaptive escalation up to 40 on starvation)")
     p_queue.add_argument("--mock", action="store_true", help="Run with mock mutations for fast dry-run testing")
     p_queue.add_argument("--force", action="store_true", help="Force execution ignoring existing pidfile")
 
@@ -396,6 +397,7 @@ def main(argv: list[str] | None = None) -> int:
                 max_iterations=args.max_iterations,
                 skip_mutations_for_mock=getattr(args, "mock", False),
                 plan_name=Path(args.plan).name if getattr(args, "plan", None) else None,
+                turns_per_generation=args.turns_per_gen,
             )
             print(f"\n{format_queue_board(tracks_dir)}")
             print(f"\n{plan_receipt.format_markdown()}")

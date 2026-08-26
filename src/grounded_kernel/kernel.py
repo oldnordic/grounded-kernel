@@ -454,15 +454,25 @@ class Kernel:
         e = int(end) if end is not None else None
         cache_key = (norm_key, s, e)
 
+        # Task-definition files (track specs) are exempt: re-reading the spec is
+        # always legitimate — it is the work order, and compaction may drop it
+        # from context at any time (run-4 stranded-model evidence).
+        _spec_exempt = "conductor" in Path(norm_key).parts or Path(norm_key).name in ("spec.md", "plan.md")
+
         # Quantize span into 50-line buckets to allow reading different functions in large files
         bucket_start = (s // 50) * 50
         bucket_end = (((e or 1000) + 49) // 50) * 50
         span_bucket = f"{norm_key}:{bucket_start}-{bucket_end}"
         self._read_counts[span_bucket] = self._read_counts.get(span_bucket, 0) + 1
 
-        if self._read_counts[span_bucket] >= 3:
+        if not _spec_exempt and self._read_counts[span_bucket] >= 3:
             first_t = getattr(self, "_read_first_turn", {}).get(span_bucket, 1)
             cnt = self._read_counts[span_bucket]
+            excerpt = ""
+            try:
+                excerpt = target.read_text(encoding="utf-8", errors="replace")[:400]
+            except OSError:
+                pass
             payload = {
                 "available": False,
                 "reason": f"already read {cnt} times this generation — use the content you have (turn {first_t})",
@@ -472,6 +482,7 @@ class Kernel:
                 "lines": [s, e],
                 "read_count": cnt,
                 "first_read_turn": first_t,
+                "excerpt_head": excerpt,
                 "guidance": f"You have inspected {norm_key} lines {s}-{e} {cnt} times. Construct and apply your fix directly with k.patch('{norm_key}', target=..., replacement=...).",
             }
             return make_response("read", payload, receipts, self._dbs(), self._git_head, budget)

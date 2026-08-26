@@ -414,6 +414,14 @@ class ContextPager:
                 "cold_store_refs": cold_refs,
             })
 
+            # Compaction epoch reset: content was just dropped from context, so
+            # the read-refusal counter starts fresh — otherwise the law punishes
+            # the model for the harness's own compaction (run-4 stranded-model trap).
+            if hasattr(self.k, "_read_counts"):
+                self.k._read_counts.clear()
+            if hasattr(self.k, "_read_first_turn"):
+                self.k._read_first_turn.clear()
+
             mandate_enabled = os.environ.get("GKH_COMPACTION_MANDATE", "1").strip().lower() not in ("0", "false", "no")
             mandate_text = ""
             if mandate_enabled:

@@ -10,6 +10,7 @@ import tempfile
 import time
 from datetime import datetime
 from pathlib import Path
+from typing import Any
 
 from .events import EventBus, PreStepEvent, PreExecuteEvent, PostExecuteEvent, PostVerifyEvent
 from .kernel import VERBS
@@ -117,8 +118,9 @@ def persist_generation_transcript(
     generation: int,
     messages: list[dict],
     compaction_events: list[dict] | None = None,
+    gcot_interventions: list[dict] | None = None,
 ) -> Path:
-    """Persist per-generation transcript and compaction events to transcripts/<campaign_id>/gen_NNN.jsonl."""
+    """Persist per-generation transcript, compaction events, and GCOT intervention markers to transcripts/<campaign_id>/gen_NNN.jsonl."""
     transcripts_dir = Path(workspace_root) / "transcripts" / str(campaign_id)
     transcripts_dir.mkdir(parents=True, exist_ok=True)
     out_path = transcripts_dir / f"gen_{generation:03d}.jsonl"
@@ -138,11 +140,143 @@ def persist_generation_transcript(
         for ce in compaction_events:
             entries.append(ce)
 
+    if gcot_interventions:
+        for gi in gcot_interventions:
+            marker = dict(gi)
+            marker["type"] = "gcot_intervention"
+            entries.append(marker)
+
     with open(out_path, "w", encoding="utf-8") as f:
         for entry in entries:
             f.write(json.dumps(entry, ensure_ascii=False) + "\n")
 
     return out_path
+
+
+class GCOTPostSteerWatcher:
+    """Tracks GCOT interventions and watches the subsequent 3 turns to classify outcomes.
+
+    Outcome classifications:
+    - effective: The steered-against behavior stopped within the 3-turn watch window.
+    - ignored: The steered-against behavior persisted/reoccurred within 3 turns.
+    - exhausted: The episode ended before 3 turns elapsed while the intervention was still pending.
+    """
+
+    def __init__(self, campaign_id: str | None = None, generation: int | None = None, event_bus: Any | None = None) -> None:
+        self.campaign_id = campaign_id
+        self.generation = generation
+        self.event_bus = event_bus
+        self.interventions: list[dict[str, Any]] = []
+
+    def record_intervention(
+        self,
+        detector_name: str,
+        turn: int,
+        pattern: str = "",
+        steer: str = "",
+        target_path: str | None = None,
+    ) -> dict[str, Any]:
+        entry = {
+            "detector": detector_name,
+            "turn": turn,
+            "pattern": pattern[:200] if pattern else "",
+            "steer": steer[:300] if steer else "",
+            "target_path": target_path,
+            "outcome": "pending",
+            "turns_watched": 0,
+            "max_watch_turns": 3,
+        }
+        self.interventions.append(entry)
+
+        # Emit typed lifecycle event if bus available
+        if self.event_bus is not None:
+            try:
+                from .events import GCOTInterventionEvent
+                self.event_bus.emit(
+                    GCOTInterventionEvent(
+                        detector_name=detector_name,
+                        turn=turn,
+                        matched_pattern=pattern[:200] if pattern else "",
+                        steer_text=steer[:300] if steer else "",
+                        campaign_id=self.campaign_id,
+                        generation=self.generation,
+                        outcome="pending",
+                    )
+                )
+            except Exception:
+                pass
+        return entry
+
+    def advance_turn(
+        self,
+        turn: int,
+        assistant_code: str = "",
+        assistant_text: str = "",
+    ) -> None:
+        """Evaluates pending interventions against the actions taken in this turn."""
+        has_patch = "k.patch(" in assistant_code
+        for iv in self.interventions:
+            if iv["outcome"] != "pending":
+                continue
+
+            # Don't evaluate on the exact turn the intervention was injected
+            if turn <= iv["turn"]:
+                continue
+
+            iv["turns_watched"] += 1
+            det = iv["detector"]
+
+            # Evaluate behavioral resolution vs recurrence
+            if det in ("commit_mandate", "mandate"):
+                if has_patch:
+                    iv["outcome"] = "effective"
+                elif iv["turns_watched"] >= iv["max_watch_turns"]:
+                    iv["outcome"] = "ignored"
+
+            elif det in ("repeat_read", "read_hesitation", "post_compaction_amnesia", "amnesia"):
+                target_p = iv.get("target_path")
+                re_read = False
+                if target_p:
+                    if f"'{target_p}'" in assistant_code or f'"{target_p}"' in assistant_code:
+                        re_read = True
+                else:
+                    if "k.read(" in assistant_code and not has_patch:
+                        re_read = True
+
+                if re_read:
+                    iv["outcome"] = "ignored"
+                elif iv["turns_watched"] >= iv["max_watch_turns"]:
+                    iv["outcome"] = "effective"
+
+            elif det in ("defer_work", "skip_the_test", "moved_bar", "assumption_without_evidence", "loop_stall"):
+                pattern = iv.get("pattern", "")
+                if pattern and pattern.lower() in assistant_text.lower():
+                    iv["outcome"] = "ignored"
+                elif iv["turns_watched"] >= iv["max_watch_turns"]:
+                    iv["outcome"] = "effective"
+
+            else:
+                if iv["turns_watched"] >= iv["max_watch_turns"]:
+                    iv["outcome"] = "effective"
+
+    def finalize(self) -> list[dict[str, Any]]:
+        """Converts any remaining pending interventions to exhausted."""
+        for iv in self.interventions:
+            if iv["outcome"] == "pending":
+                iv["outcome"] = "exhausted"
+        return self.interventions
+
+    def get_ignored_count(self) -> int:
+        return sum(1 for iv in self.interventions if iv["outcome"] == "ignored")
+
+    def check_stage3_directive(self, turn: int) -> str | None:
+        if self.get_ignored_count() >= 2:
+            return (
+                f"\n\n[HARNESS HARD DIRECTIVE (Turn {turn})]: You have ignored 2 prior harness interventions. "
+                f"STOP investigating. Construct and apply the best patch possible with your current knowledge using `k.patch(...)`, "
+                f"or declare INCONCLUSIVE. (Do not issue further read/search queries)."
+            )
+        return None
 
 
 class ContextPager:
@@ -515,6 +649,7 @@ def run_agent_loop(
     amnesia_steers = 0
     total_usage = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
     current_segment_tokens = max(1024, max_tokens or 1024)
+    gcot_watcher = GCOTPostSteerWatcher(campaign_id=session_id, generation=None, event_bus=bus)
 
     for turn in range(max_turns):
         # Wall-clock dose check (excluding warmup)
@@ -542,6 +677,10 @@ def run_agent_loop(
                 has_compaction=has_comp,
             )
             if details and details.get("interventions"):
+                for it in details["interventions"]:
+                    rid = it.get("rule_id", "detector")
+                    mt = it.get("matched_text", "")
+                    gcot_watcher.record_intervention(rid, turn=turn + 1, pattern=mt, steer=it.get("guidance", ""))
                 amnesia_steers += sum(1 for it in details["interventions"] if it.get("rule_id") == "post-compaction-amnesia")
         else:
             content, err, usage = complete(
@@ -742,11 +881,19 @@ def run_agent_loop(
 
             has_patched = any("k.patch(" in m.get("content", "") for m in messages if m.get("role") == "assistant")
             if not has_patched and turn >= 3:
-                res_str += (
-                    f"\n\n[HARNESS COMMIT MANDATE (Turn {turn + 1}/{max_turns})]: "
+                steer_txt = (
                     f"Investigation phase is complete ({turn + 1} turns). Do NOT issue more k.read() or k.search() queries. "
                     f"Construct and apply your fix now using `k.patch(path, target=..., replacement=...)`."
                 )
+                res_str += (
+                    f"\n\n[HARNESS COMMIT MANDATE (Turn {turn + 1}/{max_turns})]: {steer_txt}"
+                )
+                gcot_watcher.record_intervention("commit_mandate", turn=turn + 1, pattern="turn_limit", steer=steer_txt)
+
+            gcot_watcher.advance_turn(turn=turn + 1, assistant_code=code, assistant_text=content)
+            stage3_dir = gcot_watcher.check_stage3_directive(turn=turn + 1)
+            if stage3_dir:
+                res_str += stage3_dir
 
             print(f"[{_ts()}] [Driver Turn {turn}] Sandbox result: {res_str[:160]}...")
             messages.append({"role": "user", "content": res_str})
@@ -766,6 +913,8 @@ def run_agent_loop(
                 "The code was executed and its result is above. Inspect the result, and claim DONE only after confirming it."})
 
     # Post-loop
+    gcot_interventions = gcot_watcher.finalize()
+
     if status == "DONE":
         # Accounting (verify/audit/ledger) must never destroy a completed run:
         # a failure here is recorded, not raised.
@@ -812,6 +961,7 @@ def run_agent_loop(
             "compaction_events": list(pager.compaction_events),
             "mandates_injected": pager.mandates_injected,
             "amnesia_steers": amnesia_steers,
+            "gcot_interventions": gcot_interventions,
         }
     else:
         # Settle rule interventions as failed if loop terminated without DONE
@@ -843,5 +993,6 @@ def run_agent_loop(
             "compaction_events": list(pager.compaction_events),
             "mandates_injected": pager.mandates_injected,
             "amnesia_steers": amnesia_steers,
+            "gcot_interventions": gcot_interventions,
         }
 

@@ -58,6 +58,18 @@ class RecallEvent:
     route: str = "search+thread"  # "tasks", "wiki", "recent", "fact", "navigate", "rules", "thread", "search+thread"
 
 
+@dataclass(frozen=True)
+class GCOTInterventionEvent:
+    """Emitted when any GCOT detector or harness intervention triggers."""
+    detector_name: str
+    turn: int
+    matched_pattern: str = ""
+    steer_text: str = ""
+    campaign_id: str | None = None
+    generation: int | None = None
+    outcome: str = "pending"  # "effective", "ignored", "exhausted", "pending"
+
+
 class EventBus:
     """Central typed publish-subscribe bus for harness lifecycle events."""
 

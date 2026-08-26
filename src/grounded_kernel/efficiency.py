@@ -79,11 +79,18 @@ class EfficiencyReceipt:
     driver_recall_calls: int = 0
     model_recall_calls: int = 0
     recall_empty_calls: int = 0
+    driver_recall_empty_calls: int = 0
+    model_recall_empty_calls: int = 0
     auto_recall_injection_rate: float = 0.0
     model_recall_calls_per_generation: float = 0.0
     recall_empty_rate: float = 0.0
     mandates_injected_total: int = 0
     amnesia_steers_total: int = 0
+    gcot_interventions_total: int = 0
+    gcot_effective_count: int = 0
+    gcot_ignored_count: int = 0
+    gcot_exhausted_count: int = 0
+    gcot_by_detector: Dict[str, Dict[str, int]] = field(default_factory=dict)
     route_calls: Dict[str, int] = field(default_factory=dict)
     route_tokens: Dict[str, int] = field(default_factory=dict)
     route_empty: Dict[str, int] = field(default_factory=dict)
@@ -110,11 +117,18 @@ class EfficiencyReceipt:
             "driver_recall_calls": self.driver_recall_calls,
             "model_recall_calls": self.model_recall_calls,
             "recall_empty_calls": self.recall_empty_calls,
+            "driver_recall_empty_calls": self.driver_recall_empty_calls,
+            "model_recall_empty_calls": self.model_recall_empty_calls,
             "auto_recall_injection_rate": self.auto_recall_injection_rate,
             "model_recall_calls_per_generation": self.model_recall_calls_per_generation,
             "recall_empty_rate": self.recall_empty_rate,
             "mandates_injected_total": self.mandates_injected_total,
             "amnesia_steers_total": self.amnesia_steers_total,
+            "gcot_interventions_total": self.gcot_interventions_total,
+            "gcot_effective_count": self.gcot_effective_count,
+            "gcot_ignored_count": self.gcot_ignored_count,
+            "gcot_exhausted_count": self.gcot_exhausted_count,
+            "gcot_by_detector": self.gcot_by_detector,
             "route_calls": self.route_calls,
             "route_tokens": self.route_tokens,
             "route_empty": self.route_empty,
@@ -166,8 +180,18 @@ def compute_efficiency_receipt(
     driver_recall_calls = 0
     model_recall_calls = 0
     recall_empty_calls = 0
+    driver_recall_empty_calls = 0
+    model_recall_empty_calls = 0
     mandates_injected_total = 0
     amnesia_steers_total = 0
+    gcot_interventions_total = 0
+    gcot_effective_count = 0
+    gcot_ignored_count = 0
+    gcot_exhausted_count = 0
+    gcot_by_detector: Dict[str, Dict[str, int]] = {}
+    route_calls_acc: Dict[str, int] = {}
+    route_tokens_acc: Dict[str, int] = {}
+    route_empty_acc: Dict[str, int] = {}
     effective_campaign_id = campaign_id
 
     if db_p.exists():
@@ -189,8 +213,11 @@ def compute_efficiency_receipt(
                 idx_driver_recall = cols.index("driver_recall_calls") if "driver_recall_calls" in cols else -1
                 idx_model_recall = cols.index("model_recall_calls") if "model_recall_calls" in cols else -1
                 idx_recall_empty = cols.index("recall_empty_calls") if "recall_empty_calls" in cols else -1
+                idx_driver_recall_empty = cols.index("driver_recall_empty_calls") if "driver_recall_empty_calls" in cols else -1
+                idx_model_recall_empty = cols.index("model_recall_empty_calls") if "model_recall_empty_calls" in cols else -1
                 idx_mandates = cols.index("mandates_injected") if "mandates_injected" in cols else -1
                 idx_amnesia = cols.index("amnesia_steers") if "amnesia_steers" in cols else -1
+                idx_gcot_iv = cols.index("gcot_interventions") if "gcot_interventions" in cols else -1
                 idx_route_tel = cols.index("route_telemetry") if "route_telemetry" in cols else -1
 
                 if campaign_id:
@@ -214,9 +241,6 @@ def compute_efficiency_receipt(
                     effective_campaign_id = "ALL"
 
                 total_generations = len(rows)
-                route_calls_acc: Dict[str, int] = {}
-                route_tokens_acc: Dict[str, int] = {}
-                route_empty_acc: Dict[str, int] = {}
 
                 for r in rows:
                     t_used = int(r[idx_tokens] or 0) if idx_tokens < len(r) else 0
@@ -243,10 +267,37 @@ def compute_efficiency_receipt(
                         model_recall_calls += int(r[idx_model_recall] or 0)
                     if idx_recall_empty >= 0 and idx_recall_empty < len(r):
                         recall_empty_calls += int(r[idx_recall_empty] or 0)
+                    if idx_driver_recall_empty >= 0 and idx_driver_recall_empty < len(r):
+                        driver_recall_empty_calls += int(r[idx_driver_recall_empty] or 0)
+                    if idx_model_recall_empty >= 0 and idx_model_recall_empty < len(r):
+                        model_recall_empty_calls += int(r[idx_model_recall_empty] or 0)
                     if idx_mandates >= 0 and idx_mandates < len(r):
                         mandates_injected_total += int(r[idx_mandates] or 0)
                     if idx_amnesia >= 0 and idx_amnesia < len(r):
                         amnesia_steers_total += int(r[idx_amnesia] or 0)
+                    if idx_gcot_iv >= 0 and idx_gcot_iv < len(r) and r[idx_gcot_iv]:
+                        try:
+                            gcot_data = json.loads(r[idx_gcot_iv]) if isinstance(r[idx_gcot_iv], str) else r[idx_gcot_iv]
+                            if isinstance(gcot_data, list):
+                                for iv in gcot_data:
+                                    if isinstance(iv, dict):
+                                        gcot_interventions_total += 1
+                                        outc = str(iv.get("outcome", "pending")).lower()
+                                        if outc == "effective":
+                                            gcot_effective_count += 1
+                                        elif outc == "ignored":
+                                            gcot_ignored_count += 1
+                                        elif outc == "exhausted":
+                                            gcot_exhausted_count += 1
+
+                                        det = str(iv.get("detector") or iv.get("detector_name") or "unknown")
+                                        if det not in gcot_by_detector:
+                                            gcot_by_detector[det] = {"total": 0, "effective": 0, "ignored": 0, "exhausted": 0}
+                                        gcot_by_detector[det]["total"] += 1
+                                        if outc in gcot_by_detector[det]:
+                                            gcot_by_detector[det][outc] += 1
+                        except Exception:
+                            pass
                     if idx_route_tel >= 0 and idx_route_tel < len(r) and r[idx_route_tel]:
                         try:
                             rt_data = json.loads(r[idx_route_tel])
@@ -266,7 +317,6 @@ def compute_efficiency_receipt(
         prompt_tokens = int(total_tokens * 0.8)
         completion_tokens = total_tokens - prompt_tokens
 
-    # Derived metrics
     tokens_per_kept = (total_tokens / keeps) if keeps > 0 else float("inf")
     tokens_per_gate = (total_tokens / gate_passes) if gate_passes > 0 else float("inf")
     completion_share = (completion_tokens / total_tokens) if total_tokens > 0 else 0.0
@@ -274,7 +324,7 @@ def compute_efficiency_receipt(
     recall_tokens_per_gen = (recall_tokens_total / max(1, total_generations))
     prompt_mass_per_turn = (prompt_tokens / max(1, total_generations * 5)) if total_generations > 0 else 0.0
 
-    auto_recall_inj_rate = ((driver_recall_calls - recall_empty_calls) / max(1, driver_recall_calls)) if driver_recall_calls > 0 else 0.0
+    auto_recall_inj_rate = ((driver_recall_calls - driver_recall_empty_calls) / max(1, driver_recall_calls)) if driver_recall_calls > 0 else 0.0
     model_recall_per_gen = model_recall_calls / max(1, total_generations)
     rec_empty_rate = (recall_empty_calls / max(1, recall_calls_total)) if recall_calls_total > 0 else 0.0
 
@@ -296,17 +346,171 @@ def compute_efficiency_receipt(
         driver_recall_calls=driver_recall_calls,
         model_recall_calls=model_recall_calls,
         recall_empty_calls=recall_empty_calls,
+        driver_recall_empty_calls=driver_recall_empty_calls,
+        model_recall_empty_calls=model_recall_empty_calls,
         auto_recall_injection_rate=auto_recall_inj_rate,
         model_recall_calls_per_generation=model_recall_per_gen,
         recall_empty_rate=rec_empty_rate,
         mandates_injected_total=mandates_injected_total,
         amnesia_steers_total=amnesia_steers_total,
-        route_calls=route_calls_acc if 'route_calls_acc' in locals() else {},
-        route_tokens=route_tokens_acc if 'route_tokens_acc' in locals() else {},
-        route_empty=route_empty_acc if 'route_empty_acc' in locals() else {},
+        gcot_interventions_total=gcot_interventions_total,
+        gcot_effective_count=gcot_effective_count,
+        gcot_ignored_count=gcot_ignored_count,
+        gcot_exhausted_count=gcot_exhausted_count,
+        gcot_by_detector=gcot_by_detector,
+        route_calls=route_calls_acc,
+        route_tokens=route_tokens_acc,
+        route_empty=route_empty_acc,
+        verb_calls={},
+        completion_share=completion_share,
+        cache_telemetry={"available": False, "reason": "No cache usage fields returned by endpoint"},
+    )
+
+def compute_efficiency_receipt_from_log_records(
+    records: list[dict[str, Any]],
+    campaign_id: Optional[str] = None,
+) -> EfficiencyReceipt:
+    """Computes an EfficiencyReceipt directly from a list of generation records/dictionaries."""
+    total_tokens = 0
+    prompt_tokens = 0
+    completion_tokens = 0
+    total_generations = len(records)
+    gate_passes = 0
+    keeps = 0
+    recall_calls_total = 0
+    recall_tokens_total = 0
+    driver_recall_calls = 0
+    model_recall_calls = 0
+    recall_empty_calls = 0
+    driver_recall_empty_calls = 0
+    model_recall_empty_calls = 0
+    mandates_injected_total = 0
+    amnesia_steers_total = 0
+    gcot_interventions_total = 0
+    gcot_effective_count = 0
+    gcot_ignored_count = 0
+    gcot_exhausted_count = 0
+    gcot_by_detector: Dict[str, Dict[str, int]] = {}
+    route_calls_acc: Dict[str, int] = {}
+    route_tokens_acc: Dict[str, int] = {}
+    route_empty_acc: Dict[str, int] = {}
+
+    for r in records:
+        t_used = int(r.get("tokens_used") or r.get("total_tokens") or 0)
+        total_tokens += t_used
+        prompt_tokens += int(r.get("prompt_tokens") or 0)
+        completion_tokens += int(r.get("completion_tokens") or 0)
+
+        status = str(r.get("status") or "").lower()
+        repro_p = bool(r.get("reproduction_passed", False))
+        gate_p = bool(r.get("gate_passed", False))
+        fit = float(r.get("fitness_score") or r.get("fitness") or 0.0)
+        if status == "resolved" or repro_p or gate_p or fit >= 1.0:
+            gate_passes += 1
+        if bool(r.get("keep", False)):
+            keeps += 1
+
+        recall_calls_total += int(r.get("recall_calls_total") or r.get("recall_calls") or 0)
+        recall_tokens_total += int(r.get("recall_tokens_total") or r.get("recall_tokens_injected") or 0)
+        driver_recall_calls += int(r.get("driver_recall_calls") or 0)
+        model_recall_calls += int(r.get("model_recall_calls") or 0)
+        recall_empty_calls += int(r.get("recall_empty_calls") or 0)
+        driver_recall_empty_calls += int(r.get("driver_recall_empty_calls") or 0)
+        model_recall_empty_calls += int(r.get("model_recall_empty_calls") or 0)
+        mandates_injected_total += int(r.get("mandates_injected") or 0)
+        amnesia_steers_total += int(r.get("amnesia_steers") or 0)
+
+        gcot_data = r.get("gcot_interventions", [])
+        if isinstance(gcot_data, str):
+            try:
+                gcot_data = json.loads(gcot_data)
+            except Exception:
+                gcot_data = []
+        if isinstance(gcot_data, list):
+            for iv in gcot_data:
+                if isinstance(iv, dict):
+                    gcot_interventions_total += 1
+                    det = iv.get("detector") or iv.get("detector_name") or "unknown"
+                    outc = iv.get("outcome") or "pending"
+                    if outc == "effective":
+                        gcot_effective_count += 1
+                    elif outc == "ignored":
+                        gcot_ignored_count += 1
+                    elif outc == "exhausted":
+                        gcot_exhausted_count += 1
+
+                    if det not in gcot_by_detector:
+                        gcot_by_detector[det] = {"total": 0, "effective": 0, "ignored": 0, "exhausted": 0}
+                    gcot_by_detector[det]["total"] += 1
+                    if outc in gcot_by_detector[det]:
+                        gcot_by_detector[det][outc] += 1
+
+        rt = r.get("route_telemetry", {})
+        if isinstance(rt, str):
+            try:
+                rt = json.loads(rt)
+            except Exception:
+                rt = {}
+        if isinstance(rt, dict):
+            for r_name, r_stats in rt.items():
+                if isinstance(r_stats, dict):
+                    route_calls_acc[r_name] = route_calls_acc.get(r_name, 0) + int(r_stats.get("calls", 0))
+                    route_tokens_acc[r_name] = route_tokens_acc.get(r_name, 0) + int(r_stats.get("tokens", 0))
+                    route_empty_acc[r_name] = route_empty_acc.get(r_name, 0) + int(r_stats.get("empty", 0))
+
+    if prompt_tokens == 0 and completion_tokens == 0 and total_tokens > 0:
+        prompt_tokens = int(total_tokens * 0.8)
+        completion_tokens = total_tokens - prompt_tokens
+
+    tokens_per_kept = (total_tokens / keeps) if keeps > 0 else float("inf")
+    tokens_per_gate = (total_tokens / gate_passes) if gate_passes > 0 else float("inf")
+    completion_share = (completion_tokens / total_tokens) if total_tokens > 0 else 0.0
+    recall_calls_per_gen = (recall_calls_total / max(1, total_generations))
+    recall_tokens_per_gen = (recall_tokens_total / max(1, total_generations))
+    prompt_mass_per_turn = (prompt_tokens / max(1, total_generations * 5)) if total_generations > 0 else 0.0
+
+    auto_recall_inj_rate = ((driver_recall_calls - driver_recall_empty_calls) / max(1, driver_recall_calls)) if driver_recall_calls > 0 else 0.0
+    model_recall_per_gen = model_recall_calls / max(1, total_generations)
+    rec_empty_rate = (recall_empty_calls / max(1, recall_calls_total)) if recall_calls_total > 0 else 0.0
+
+    return EfficiencyReceipt(
+        campaign_id=campaign_id,
+        total_tokens=total_tokens,
+        prompt_tokens=prompt_tokens,
+        completion_tokens=completion_tokens,
+        total_generations=total_generations,
+        gate_passes=gate_passes,
+        keeps=keeps,
+        tokens_per_kept_mutation=tokens_per_kept,
+        tokens_per_gate_pass=tokens_per_gate,
+        prompt_mass_per_turn=prompt_mass_per_turn,
+        recall_calls_total=recall_calls_total,
+        recall_calls_per_generation=recall_calls_per_gen,
+        recall_tokens_total=recall_tokens_total,
+        recall_tokens_per_generation=recall_tokens_per_gen,
+        driver_recall_calls=driver_recall_calls,
+        model_recall_calls=model_recall_calls,
+        recall_empty_calls=recall_empty_calls,
+        driver_recall_empty_calls=driver_recall_empty_calls,
+        model_recall_empty_calls=model_recall_empty_calls,
+        auto_recall_injection_rate=auto_recall_inj_rate,
+        model_recall_calls_per_generation=model_recall_per_gen,
+        recall_empty_rate=rec_empty_rate,
+        mandates_injected_total=mandates_injected_total,
+        amnesia_steers_total=amnesia_steers_total,
+        gcot_interventions_total=gcot_interventions_total,
+        gcot_effective_count=gcot_effective_count,
+        gcot_ignored_count=gcot_ignored_count,
+        gcot_exhausted_count=gcot_exhausted_count,
+        gcot_by_detector=gcot_by_detector,
+        route_calls=route_calls_acc,
+        route_tokens=route_tokens_acc,
+        route_empty=route_empty_acc,
         completion_share=completion_share,
         cache_telemetry=extract_cache_telemetry(None),
     )
+
+
 
 
 def format_efficiency_report(receipt_or_cwd: Union[EfficiencyReceipt, Path, str], live: bool = False) -> str:
@@ -357,6 +561,14 @@ def format_efficiency_report(receipt_or_cwd: Union[EfficiencyReceipt, Path, str]
         lines.append("=== VERB USAGE TELEMETRY ===")
         for v_name in sorted(receipt.verb_calls.keys()):
             lines.append(f"• {v_name:<16}: {receipt.verb_calls[v_name]} calls")
+    lines.append("------------------------------------------------------------")
+    lines.append("=== GCOT INTERVENTION TELEMETRY ===")
+    lines.append(f"• Total Interventions:          {receipt.gcot_interventions_total} (Effective: {receipt.gcot_effective_count} | Ignored: {receipt.gcot_ignored_count} | Exhausted: {receipt.gcot_exhausted_count})")
+    if receipt.gcot_by_detector:
+        lines.append("• Per-Detector Breakdown:")
+        for d_name in sorted(receipt.gcot_by_detector.keys()):
+            d_stats = receipt.gcot_by_detector[d_name]
+            lines.append(f"  - {d_name:<20}: {d_stats.get('total', 0)} total | {d_stats.get('effective', 0)} effective | {d_stats.get('ignored', 0)} ignored | {d_stats.get('exhausted', 0)} exhausted")
     lines.append("------------------------------------------------------------")
     lines.append("=== COMPACTION & AMNESIA STEERS (FR4) ===")
     lines.append(f"• Mandates Injected Total:      {receipt.mandates_injected_total}")

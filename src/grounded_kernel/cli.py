@@ -238,6 +238,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p_pipe.add_argument("--targets", default=None, help="Comma-separated list of candidate target files")
     p_pipe.add_argument("--verify-cmd", default=None, help="Verification command to evaluate solution")
     p_pipe.add_argument("--max-iterations", type=int, default=5, help="Max iterations for mutator phase (default: 5)")
+    p_pipe.add_argument("--turns-per-gen", type=int, default=4, help="Turns per generation episode (default: 4, adaptive escalation up to 40 on starvation)")
     p_pipe.add_argument("--mock", action="store_true", help="Run with mock mutations for fast dry-run testing")
     p_pipe.add_argument("--force", action="store_true", help="Force execution ignoring existing pidfile")
 
@@ -484,6 +485,7 @@ def main(argv: list[str] | None = None) -> int:
                 task_text=args.task,
                 cwd=str(target_cwd),
                 max_iterations=args.max_iterations,
+                turns_per_generation=args.turns_per_gen,
                 skip_mutations_for_mock=getattr(args, "mock", False),
             )
             print(f"\n🏁 [GKH PIPELINE VERDICT] Status: {manifest.status} (QA Verdict: {manifest.qa_verdict})")

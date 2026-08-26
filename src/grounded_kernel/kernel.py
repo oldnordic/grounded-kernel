@@ -450,15 +450,42 @@ class Kernel:
         receipts: list = []
         target = Path(self._cwd) / path if not Path(path).is_absolute() else Path(path)
         norm_key = str(path)
-
         s = max(1, start)
         e = int(end) if end is not None else None
         cache_key = (norm_key, s, e)
+
+        # Quantize span into 50-line buckets to allow reading different functions in large files
+        bucket_start = (s // 50) * 50
+        bucket_end = (((e or 1000) + 49) // 50) * 50
+        span_bucket = f"{norm_key}:{bucket_start}-{bucket_end}"
+        self._read_counts[span_bucket] = self._read_counts.get(span_bucket, 0) + 1
+
+        if self._read_counts[span_bucket] >= 3:
+            first_t = getattr(self, "_read_first_turn", {}).get(span_bucket, 1)
+            cnt = self._read_counts[span_bucket]
+            payload = {
+                "available": False,
+                "reason": f"already read {cnt} times this generation — use the content you have (turn {first_t})",
+                "refusal": True,
+                "warning": "HARNESS_READ_SATURATION_LIMIT",
+                "path": norm_key,
+                "lines": [s, e],
+                "read_count": cnt,
+                "first_read_turn": first_t,
+                "guidance": f"You have inspected {norm_key} lines {s}-{e} {cnt} times. Construct and apply your fix directly with k.patch('{norm_key}', target=..., replacement=...).",
+            }
+            return make_response("read", payload, receipts, self._dbs(), self._git_head, budget)
+
+        if not hasattr(self, "_read_first_turn"):
+            self._read_first_turn = {}
+        self._read_first_turn.setdefault(span_bucket, getattr(self, "_current_turn", 1))
 
         if cache_key in self._hot_cache:
             self._hot_cache.move_to_end(cache_key)
             cached_payload = dict(self._hot_cache[cache_key])
             cached_payload["cached"] = True
+            cached_payload["available"] = True
+            cached_payload["refusal"] = False
             return make_response("read", cached_payload, receipts, self._dbs(), self._git_head, budget)
 
         if not target.is_file():
@@ -488,13 +515,9 @@ class Kernel:
             self._hot_cache.move_to_end(cache_key)
             cached_payload = dict(self._hot_cache[cache_key])
             cached_payload["cached"] = True
+            cached_payload["available"] = True
+            cached_payload["refusal"] = False
             return make_response("read", cached_payload, receipts, self._dbs(), self._git_head, budget)
-
-        # Quantize span into 50-line buckets to allow reading different functions in large files
-        bucket_start = (s // 50) * 50
-        bucket_end = ((e + 49) // 50) * 50
-        span_bucket = f"{norm_key}:{bucket_start}-{bucket_end}"
-        self._read_counts[span_bucket] = self._read_counts.get(span_bucket, 0) + 1
 
         selected_lines = lines[s - 1:e]
         raw_text = "\n".join(selected_lines)
@@ -503,19 +526,6 @@ class Kernel:
             "end": e,
             "raw": raw_text,
         }
-
-        if self._read_counts[span_bucket] >= 3:
-            raw_snippet = raw_text
-            if len(raw_snippet) > 2000:
-                raw_snippet = raw_snippet[:2000] + "\n[...remaining lines cached...]"
-            payload = {
-                "warning": "HARNESS_READ_SATURATION_LIMIT",
-                "path": norm_key,
-                "cached_snippet_lines": f"{s}-{e}",
-                "cached_raw_source": raw_snippet,
-                "guidance": f"You have inspected {norm_key} lines {s}-{e} {self._read_counts[span_bucket]} times. Above is the exact cached source snippet you previously read. Construct and apply your fix directly with k.patch('{norm_key}', target=..., replacement=...) using this exact snippet.",
-            }
-            return make_response("read", payload, receipts, self._dbs(), self._git_head, budget)
 
         content_numbered = "\n".join(f"{i + s}: {ln}" for i, ln in enumerate(selected_lines))
 
@@ -534,6 +544,8 @@ class Kernel:
         payload = {
             "path": str(path),
             "found": True,
+            "available": True,
+            "refusal": False,
             "start_line": s,
             "end_line": e,
             "total_lines": total_lines,
@@ -584,6 +596,14 @@ class Kernel:
             timed_out=False,
         )
         receipts.append(receipt)
+
+        # Reset read counts and invalidate hot cache
+        for rk in list(self._read_counts.keys()):
+            if rk.startswith(str(path)) or rk.startswith(target.name):
+                self._read_counts[rk] = 0
+        keys_to_del = [k for k in self._hot_cache if k[0] == str(path) or k[0] == target.name]
+        for k in keys_to_del:
+            del self._hot_cache[k]
 
         payload = {
             "path": str(path),
@@ -648,8 +668,10 @@ class Kernel:
         new_text = text.replace(target, replacement, 1)
         try:
             file_path.write_text(new_text, encoding="utf-8")
-            # Reset read count on successful patch so user can inspect modified code if desired
-            self._read_counts[str(path)] = 0
+            # Reset read counts on successful patch so user can inspect modified code
+            for rk in list(self._read_counts.keys()):
+                if rk.startswith(str(path)) or rk.startswith(file_path.name):
+                    self._read_counts[rk] = 0
             # Invalidate hot cache entries for this file
             keys_to_del = [k for k in self._hot_cache if k[0] == str(path) or k[0] == file_path.name]
             for k in keys_to_del:

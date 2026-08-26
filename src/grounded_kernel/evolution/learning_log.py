@@ -42,9 +42,12 @@ class EpisodeOrganism:
     driver_recall_calls: int = 0
     model_recall_calls: int = 0
     recall_empty_calls: int = 0
+    driver_recall_empty_calls: int = 0
+    model_recall_empty_calls: int = 0
     mandates_injected: int = 0
     amnesia_steers: int = 0
     route_telemetry: str = "{}"
+    gcot_interventions: str = "[]"
 
     def compute_fitness(self, tests_passed: int = 0, total_tests: int = 1) -> float:
         """Computes fitness: 0.3 * repro + 0.3 * patch + 0.4 * (passed/total)."""
@@ -93,9 +96,12 @@ class EvolutionaryLog:
                     driver_recall_calls INTEGER DEFAULT 0,
                     model_recall_calls INTEGER DEFAULT 0,
                     recall_empty_calls INTEGER DEFAULT 0,
+                    driver_recall_empty_calls INTEGER DEFAULT 0,
+                    model_recall_empty_calls INTEGER DEFAULT 0,
                     mandates_injected INTEGER DEFAULT 0,
                     amnesia_steers INTEGER DEFAULT 0,
-                    route_telemetry TEXT DEFAULT '{}'
+                    route_telemetry TEXT DEFAULT '{}',
+                    gcot_interventions TEXT DEFAULT '[]'
                 )
             """)
             # Migration-safe column additions for existing databases
@@ -107,9 +113,12 @@ class EvolutionaryLog:
                 ("driver_recall_calls", "INTEGER DEFAULT 0"),
                 ("model_recall_calls", "INTEGER DEFAULT 0"),
                 ("recall_empty_calls", "INTEGER DEFAULT 0"),
+                ("driver_recall_empty_calls", "INTEGER DEFAULT 0"),
+                ("model_recall_empty_calls", "INTEGER DEFAULT 0"),
                 ("mandates_injected", "INTEGER DEFAULT 0"),
                 ("amnesia_steers", "INTEGER DEFAULT 0"),
                 ("route_telemetry", "TEXT DEFAULT '{}'"),
+                ("gcot_interventions", "TEXT DEFAULT '[]'"),
             ]:
                 try:
                     conn.execute(f"ALTER TABLE organisms ADD COLUMN {col_name} {col_def}")
@@ -152,9 +161,10 @@ class EvolutionaryLog:
                     fitness, status, reflection, tokens_used, created_at,
                     recall_calls, recall_tokens_injected, prompt_tokens, completion_tokens,
                     driver_recall_calls, model_recall_calls, recall_empty_calls,
-                    mandates_injected, amnesia_steers, route_telemetry
+                    driver_recall_empty_calls, model_recall_empty_calls,
+                    mandates_injected, amnesia_steers, route_telemetry, gcot_interventions
                 ) VALUES (
-                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
                 )
             """, (
                 org.id,
@@ -179,9 +189,12 @@ class EvolutionaryLog:
                 org.driver_recall_calls,
                 org.model_recall_calls,
                 org.recall_empty_calls,
+                org.driver_recall_empty_calls,
+                org.model_recall_empty_calls,
                 org.mandates_injected,
                 org.amnesia_steers,
                 org.route_telemetry or "{}",
+                org.gcot_interventions or "[]",
             ))
 
             # 1. Organism node
@@ -359,10 +372,74 @@ class EvolutionaryLog:
             driver_recall_calls=row[19] if len(row) > 19 else 0,
             model_recall_calls=row[20] if len(row) > 20 else 0,
             recall_empty_calls=row[21] if len(row) > 21 else 0,
-            mandates_injected=row[22] if len(row) > 22 else 0,
-            amnesia_steers=row[23] if len(row) > 23 else 0,
-            route_telemetry=row[24] if len(row) > 24 and row[24] else "{}",
+            driver_recall_empty_calls=row[22] if len(row) > 22 else 0,
+            model_recall_empty_calls=row[23] if len(row) > 23 else 0,
+            mandates_injected=row[24] if len(row) > 24 else 0,
+            amnesia_steers=row[25] if len(row) > 25 else 0,
+            route_telemetry=row[26] if len(row) > 26 and row[26] else "{}",
+            gcot_interventions=row[27] if len(row) > 27 and row[27] else "[]",
         )
+
+
+class LearningLog(EvolutionaryLog):
+    """Extended learning log supporting dictionary record appends and query operations."""
+
+    def append_generation(self, record: dict[str, Any]) -> None:
+        gcot_data = record.get("gcot_interventions", [])
+        if not isinstance(gcot_data, str):
+            gcot_data = json.dumps(gcot_data)
+
+        target_files = record.get("target_files", [])
+        if not target_files and record.get("target_file"):
+            target_files = [record["target_file"]]
+
+        org = EpisodeOrganism(
+            id=record.get("node_id") or str(uuid.uuid4()),
+            parent_id=record.get("parent_id"),
+            task_id=record.get("campaign_id") or record.get("task_id", ""),
+            iteration=record.get("generation", 0),
+            strategy_summary=record.get("strategy_summary", ""),
+            target_files=target_files,
+            reproduction_code=record.get("reproduction_code", ""),
+            reproduction_passed=bool(record.get("reproduction_passed", False)),
+            patch_diff=record.get("patch_diff", ""),
+            test_output=record.get("test_output", ""),
+            fitness=float(record.get("fitness_score", record.get("fitness", 0.0))),
+            status="resolved" if record.get("gate_passed") else "failed",
+            reflection=record.get("reflection", ""),
+            tokens_used=record.get("tokens_used", 0),
+            recall_calls=record.get("recall_calls", 0),
+            recall_tokens_injected=record.get("recall_tokens_injected", 0),
+            prompt_tokens=record.get("prompt_tokens", 0),
+            completion_tokens=record.get("completion_tokens", 0),
+            driver_recall_calls=record.get("driver_recall_calls", 0),
+            model_recall_calls=record.get("model_recall_calls", 0),
+            recall_empty_calls=record.get("recall_empty_calls", 0),
+            driver_recall_empty_calls=record.get("driver_recall_empty_calls", 0),
+            model_recall_empty_calls=record.get("model_recall_empty_calls", 0),
+            mandates_injected=record.get("mandates_injected", 0),
+            amnesia_steers=record.get("amnesia_steers", 0),
+            route_telemetry=json.dumps(record.get("route_telemetry", {})) if isinstance(record.get("route_telemetry"), dict) else str(record.get("route_telemetry", "{}")),
+            gcot_interventions=gcot_data,
+        )
+        self.add_organism(org)
+
+    def query_generations(self, campaign_id: str | None = None) -> list[dict[str, Any]]:
+        with sqlite3.connect(self.db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            if campaign_id:
+                cursor = conn.execute("SELECT * FROM organisms WHERE task_id = ? ORDER BY iteration ASC", (campaign_id,))
+            else:
+                cursor = conn.execute("SELECT * FROM organisms ORDER BY iteration ASC")
+            results = []
+            for row in cursor.fetchall():
+                d = dict(row)
+                d["campaign_id"] = d.get("task_id")
+                d["generation"] = d.get("iteration")
+                d["gate_passed"] = (d.get("status") == "resolved")
+                results.append(d)
+            return results
+
 
 
 class LearningLogView:

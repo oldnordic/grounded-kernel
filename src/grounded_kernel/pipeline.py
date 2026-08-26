@@ -163,6 +163,7 @@ def run_mutator_phase(
     max_stagnation_per_target: int = 2,
     skip_mutations_for_mock: bool = False,
     templates_dir: Optional[Path] = None,
+    turns_per_generation: int = 4,
 ) -> HandoffManifest:
     """Mutator phase: Invokes the core GKH supervisor evolution loop.
     
@@ -244,6 +245,7 @@ def run_mutator_phase(
         k=k,
         task_id=manifest.task_id,
         problem_statement=f"Implement changes according to spec {manifest.spec_path}",
+        turns_per_generation=turns_per_generation,
         verify_fn=verify_fn,
         target_file=primary_target,
         target_files=target_files_str,
@@ -271,6 +273,7 @@ def run_gkh_pipeline(
     skip_mutations_for_mock: bool = False,
     cited_symbols: Optional[List[str]] = None,
     templates_dir: Optional[Path] = None,
+    turns_per_generation: int = 4,
 ) -> HandoffManifest:
     """Executes the complete four-phase GKH pipeline."""
     from grounded_kernel.qa import run_qa_phase, QAVerdict
@@ -296,6 +299,7 @@ def run_gkh_pipeline(
         max_iterations=max_iterations,
         skip_mutations_for_mock=skip_mutations_for_mock,
         templates_dir=templates_dir,
+        turns_per_generation=turns_per_generation,
     )
 
     # 4. QA Phase (Independent gate + audits + receipts)

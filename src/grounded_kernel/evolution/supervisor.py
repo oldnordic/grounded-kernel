@@ -30,6 +30,25 @@ def _ts() -> str:
     return time.strftime("%H:%M:%S")
 
 
+TURN_ESCALATION_CAP = 40
+
+
+def next_turn_budget(
+    *, resolved: bool, had_diff: bool, turns_used: int, current: int, cap: int = TURN_ESCALATION_CAP
+) -> tuple[int, bool]:
+    """Adaptive turn budget: escalate (2x, capped) when a generation starves.
+
+    Starvation = not resolved AND produced no diff AND exhausted the full turn
+    budget — the budget itself was the blocker. Success, real work (any diff),
+    or an early exit (unused budget) must NOT escalate: the budget is a
+    ceiling, not a quota, and an early DONE costs nothing.
+    """
+    starved = (not resolved) and (not had_diff) and (turns_used >= current)
+    if starved and current < cap:
+        return min(current * 2, cap), True
+    return current, False
+
+
 def _extract_failure_reflection(test_output: str, tests_passed: int, total_tests: int) -> str:
     """Extract a concrete failure summary (failing test name, exception class, error message) from test output."""
     if not test_output or not test_output.strip():
@@ -352,6 +371,9 @@ class SupervisorMetaAgent:
         gen = -1  # generations_run reports 0 if max_generations=0 (loop body never runs)
         accumulated_paths: list[str] = []
         accumulated_queries: list[str] = []
+        current_turns = turns_per_generation
+        last_turns_used = 0
+        last_had_diff = False
 
         print(f"\n============================================================")
         print(f"=== [SUPERVISOR] Starting Evolutionary Run for {task_id} ===")
@@ -403,7 +425,7 @@ class SupervisorMetaAgent:
                 problem_statement,
                 gen + 1,
                 max_generations,
-                turns_per_generation,
+                current_turns,
                 lineage_context,
                 workspace_root=str(k._cwd),
                 skills_context=skills_context,
@@ -417,10 +439,12 @@ class SupervisorMetaAgent:
             gen_driver_recall_calls = 0
             gen_model_recall_calls = 0
             gen_recall_empty_calls = 0
+            gen_driver_recall_empty_calls = 0
+            gen_model_recall_empty_calls = 0
             gen_route_telemetry: dict[str, dict[str, int]] = {}
 
             def _on_recall(ev: RecallEvent):
-                nonlocal gen_recall_calls, gen_recall_tokens, gen_driver_recall_calls, gen_model_recall_calls, gen_recall_empty_calls, gen_route_telemetry
+                nonlocal gen_recall_calls, gen_recall_tokens, gen_driver_recall_calls, gen_model_recall_calls, gen_recall_empty_calls, gen_driver_recall_empty_calls, gen_model_recall_empty_calls, gen_route_telemetry
                 gen_recall_calls += 1
                 tokens = getattr(ev, "tokens_injected", 0)
                 gen_recall_tokens += tokens
@@ -432,6 +456,10 @@ class SupervisorMetaAgent:
                 status = getattr(ev, "status", "injected")
                 if status == "returned_nothing":
                     gen_recall_empty_calls += 1
+                    if origin == "driver":
+                        gen_driver_recall_empty_calls += 1
+                    else:
+                        gen_model_recall_empty_calls += 1
 
                 route = getattr(ev, "route", "search+thread")
                 if route not in gen_route_telemetry:
@@ -449,7 +477,7 @@ class SupervisorMetaAgent:
                 worker_result = run_agent_loop(
                     k=k,
                     task_statement=gen_prompt,
-                    max_turns=turns_per_generation,
+                    max_turns=current_turns,
                     guided=True,
                 )
             finally:
@@ -465,6 +493,7 @@ class SupervisorMetaAgent:
                     generation=gen + 1,
                     messages=worker_result.get("messages", []),
                     compaction_events=worker_result.get("compaction_events", []),
+                    gcot_interventions=worker_result.get("gcot_interventions", []),
                 )
             except Exception as ex:
                 print(f"⚠️ [SUPERVISOR] Failed to persist generation transcript: {ex}")
@@ -535,9 +564,12 @@ class SupervisorMetaAgent:
                 driver_recall_calls=gen_driver_recall_calls,
                 model_recall_calls=gen_model_recall_calls,
                 recall_empty_calls=gen_recall_empty_calls,
+                driver_recall_empty_calls=gen_driver_recall_empty_calls,
+                model_recall_empty_calls=gen_model_recall_empty_calls,
                 mandates_injected=worker_result.get("mandates_injected", 0),
                 amnesia_steers=worker_result.get("amnesia_steers", 0),
                 route_telemetry=json.dumps(gen_route_telemetry),
+                gcot_interventions=json.dumps(worker_result.get("gcot_interventions", [])),
             )
             org.compute_fitness(tests_passed, total_tests)
             if test_output:
@@ -605,6 +637,20 @@ class SupervisorMetaAgent:
                 best_organism = org
                 current_parent_id = org.id
 
+            # Adaptive turn budget: escalate when the generation starved
+            # (unresolved, no diff produced, full budget exhausted).
+            turns_used = sum(1 for m in worker_result.get("messages", []) if m.get("role") == "assistant")
+            last_turns_used = turns_used
+            last_had_diff = bool(candidate_diff.strip())
+            current_turns, escalated = next_turn_budget(
+                resolved=False,
+                had_diff=last_had_diff,
+                turns_used=turns_used,
+                current=current_turns,
+            )
+            if escalated:
+                print(f"📈 [{_ts()}] [SUPERVISOR] Turn-starvation detected (0 diffs in {turns_used} turns). Escalating turn budget to {current_turns}.")
+
             # Index traces in FTS
             for i, r in enumerate(worker_result.get("receipts", [])):
                 self.log_store.insert_trace(
@@ -636,14 +682,17 @@ class SupervisorMetaAgent:
                 print(f"⚠️ [SUPERVISOR] git apply failed: {e}")
 
         duration = time.time() - start_time
+        resolved_flag = best_organism.status == "resolved" if best_organism else False
         return {
             "task_id": task_id,
-            "resolved": best_organism.status == "resolved" if best_organism else False,
+            "resolved": resolved_flag,
             "generations_run": gen + 1,
             "best_fitness": best_organism.fitness if best_organism else 0.0,
             "duration": duration,
             "tokens": total_tokens,
             "patch_diff": best_organism.patch_diff if best_organism else "",
+            "turns_used": last_turns_used,
+            "starved": (not resolved_flag) and (not last_had_diff) and (last_turns_used >= current_turns),
         }
 
     def evolve_solution_forever(
@@ -680,6 +729,7 @@ class SupervisorMetaAgent:
         target_idx = 0
         target_stagnation_count = 0
         target_history: list[str] = []
+        current_turns = turns_per_generation
 
         print(f"\n============================================================")
         print(f"=== [SUPERVISOR] Starting FOREVER Evolution for {task_id} ===")
@@ -718,12 +768,23 @@ class SupervisorMetaAgent:
                     task_id=f"{task_id}_iter_{gen}",
                     problem_statement=problem_statement,
                     max_generations=1,
-                    turns_per_generation=turns_per_generation,
+                    turns_per_generation=current_turns,
                     verify_fn=verify_fn,
                     target_file=current_target,
                     verify_cmd=verify_cmd,
                 )
                 total_tokens += res.get("tokens", 0)
+
+                # Adaptive turn budget: escalate between iterations when the
+                # generation starved (unresolved, no diff, full budget used).
+                current_turns, escalated = next_turn_budget(
+                    resolved=bool(res.get("resolved")),
+                    had_diff=bool((res.get("patch_diff") or "").strip()),
+                    turns_used=res.get("turns_used", current_turns),
+                    current=current_turns,
+                )
+                if escalated:
+                    print(f"📈 [{_ts()}] [SUPERVISOR FOREVER] Turn-starvation in iteration {gen}. Escalating turn budget to {current_turns}.")
 
                 # Check if solved or improved
                 pop = self.learning_log.get_task_population(f"{task_id}_iter_{gen}")
@@ -831,6 +892,8 @@ class SupervisorMetaAgent:
         parts = [
             f"# EVOLUTIONARY EPISODE (Generation {generation}/{max_generations})",
             f"You have a strict budget of {turns_per_gen} turns for this episode.",
+            "The budget is a ceiling, not a quota: when the gate passes, end with DONE immediately.",
+            "Batch independent `k.read()` calls into ONE code block — a single turn can read several files.",
             "",
         ]
         if workspace_root:

@@ -252,6 +252,24 @@ def guided_complete(
             }
             interventions.append(intervention_entry)
 
+            # Emit GCOTInterventionEvent on event bus
+            if kernel is not None and hasattr(kernel, "event_bus") and kernel.event_bus is not None:
+                try:
+                    from .events import GCOTInterventionEvent
+                    kernel.event_bus.emit(
+                        GCOTInterventionEvent(
+                            detector_name=rule_id,
+                            turn=segment_idx,
+                            matched_pattern=matched_text,
+                            steer_text=guidance,
+                            campaign_id=session_id,
+                            generation=None,
+                            outcome="pending",
+                        )
+                    )
+                except Exception:
+                    pass
+
             # Interventions get their own ledger entries
             if kernel is not None and hasattr(kernel, "ledger_append"):
                 try:

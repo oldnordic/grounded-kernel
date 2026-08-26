@@ -781,7 +781,7 @@ def run_agent_loop(
                     res_obj = execute_tool_call(k, fn_name, fn_args)
                     if hasattr(res_obj, "provenance") and hasattr(res_obj.provenance, "commands"):
                         all_receipts.extend(res_obj.provenance.commands)
-                    bus.emit(PostExecuteEvent(turn=turn + 1, tool=fn_name, args=fn_args, response=res_obj))
+                    bus.emit(PostExecuteEvent(tool_name=fn_name, response=res_obj))
 
                     if hasattr(res_obj, "to_dict"):
                         out_str = json.dumps(res_obj.to_dict())

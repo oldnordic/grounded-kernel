@@ -49,7 +49,7 @@ class TestPipelineSpine(unittest.TestCase):
         self.assertEqual(restored.targets, ["src/lib.rs"])
 
     def test_investigator_rejects_already_passing_gate(self):
-        """MANDATORY: Gate must be watched failing before work starts. If it passes initially, raise ValueError!"""
+        """MANDATORY: Gate must be watched failing before work starts. If it passes initially, raise ValueError! (bug-hunt mode — feature/port allow green TDD starts per the track-types design)"""
         passing_cmd = "python3 -c 'import sys; sys.exit(0)'"
         manifest = HandoffManifest(
             task_id="premature_pass",
@@ -57,6 +57,7 @@ class TestPipelineSpine(unittest.TestCase):
             verify_cmd=passing_cmd,
             targets=["dummy.py"],
             cwd=str(self.root),
+            track_type="bug-hunt",
         )
         with self.assertRaises(ValueError) as ctx:
             run_investigator_phase(manifest, auto_scaffold=False)

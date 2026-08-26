@@ -38,6 +38,7 @@ class HandoffManifest:
     baseline_metric: Optional[float] = None
     target_metric: Optional[float] = None
     metric_direction: str = "higher"
+    feature_green_start: bool = False  # feature/port track that started on a green gate — QA must require new test files in the diff
 
     def to_json(self) -> str:
         return json.dumps(asdict(self), indent=2)
@@ -152,20 +153,33 @@ def run_investigator_phase(
             if m_val:
                 manifest.baseline_metric = float(m_val.group(1))
     else:
-        # Standard fail-first invariant
+        # Standard fail-first invariant — BUT feature/port tracks on a green
+        # repo are legitimate TDD: the failing artifact is the NEW test the
+        # worker writes first (user's track-type design, memory 943099).
         if proc.returncode == 0:
-            raise ValueError(
-                f"Gate must be watched failing before work starts, but `{manifest.verify_cmd}` exited 0 immediately!\nOutput:\n{proc.stdout}"
+            if manifest.track_type in ("feature", "port"):
+                manifest.feature_green_start = True
+                manifest.fail_first_receipt = (
+                    f"--- FEATURE-MODE BASELINE (GREEN — new work, TDD required) ---\n"
+                    f"Command: {manifest.verify_cmd}\n"
+                    f"Exit code: 0\n"
+                    f"Timestamp: {time.strftime('%Y-%m-%d %H:%M:%S')}\n"
+                    f"NOTE: gate green at baseline. The track's fail-first proof is the NEW failing test the mutator must add; QA requires new test files in the final diff.\n"
+                    f"Output:\n{proc.stdout}\n"
+                )
+            else:
+                raise ValueError(
+                    f"Gate must be watched failing before work starts, but `{manifest.verify_cmd}` exited 0 immediately!\nOutput:\n{proc.stdout}"
+                )
+        else:
+            # Record fail-first evidence
+            manifest.fail_first_receipt = (
+                f"--- FAIL-FIRST VERIFICATION RECEIPT ---\n"
+                f"Command: {manifest.verify_cmd}\n"
+                f"Exit code: {proc.returncode}\n"
+                f"Timestamp: {time.strftime('%Y-%m-%d %H:%M:%S')}\n"
+                f"Output:\n{proc.stdout}\n"
             )
-
-        # Record fail-first evidence
-        manifest.fail_first_receipt = (
-            f"--- FAIL-FIRST VERIFICATION RECEIPT ---\n"
-            f"Command: {manifest.verify_cmd}\n"
-            f"Exit code: {proc.returncode}\n"
-            f"Timestamp: {time.strftime('%Y-%m-%d %H:%M:%S')}\n"
-            f"Output:\n{proc.stdout}\n"
-        )
 
         # Port track invariant: check test output for 0 tests skipped
         if manifest.track_type == "port":

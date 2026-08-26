@@ -184,6 +184,21 @@ def run_qa_phase(
     typed_check_ok = True
     typed_violation_reason = None
 
+    if getattr(manifest, "feature_green_start", False):
+        # Feature-mode TDD proof: track started on a green gate, so the diff
+        # MUST add at least one new test file — otherwise nothing was TDD'd.
+        try:
+            diff_out = subprocess.check_output(["git", "diff", "--name-only"], cwd=str(cwd), text=True, timeout=15)
+            untracked_out = subprocess.check_output(["git", "ls-files", "--others", "--exclude-standard"], cwd=str(cwd), text=True, timeout=15)
+            changed = set(diff_out.split()) | set(untracked_out.split())
+            test_files = [f for f in changed if f.startswith(("tests/", "test/", "gates/")) or f.split("/")[-1].startswith("test_")]
+            if not test_files:
+                typed_check_ok = False
+                typed_violation_reason = "Feature-mode track (green start) produced no new test files — TDD fail-first artifact missing"
+        except Exception as ex:
+            typed_check_ok = False
+            typed_violation_reason = f"Feature-mode test-file audit failed: {ex}"
+
     if getattr(manifest, "track_type", "feature") == "port":
         # 0 tests skipped invariant
         m_skip = re.search(r"(\d+)\s+skipped", gate_output, re.IGNORECASE)

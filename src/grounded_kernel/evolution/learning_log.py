@@ -344,6 +344,28 @@ class EvolutionaryLog:
                 "reproductions": reproductions,
             }
 
+    def get_mistakes(self, task_id: Optional[str] = None, limit: int = 8) -> list[EpisodeOrganism]:
+        """Fetch organisms whose test_output records a policy violation (a hard
+        refusal — gate-gaming, banned patterns) rather than a legitimate failed
+        attempt. Distinct from a generic failed test: this is "the harness refused
+        the keep outright", not "the fix didn't work".
+        """
+        marker = "GATE VIOLATION"
+        with sqlite3.connect(self.db_path) as conn:
+            if task_id:
+                rows = conn.execute(
+                    "SELECT * FROM organisms WHERE task_id = ? AND test_output LIKE ? "
+                    "ORDER BY created_at DESC LIMIT ?",
+                    (task_id, f"%{marker}%", limit),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM organisms WHERE test_output LIKE ? "
+                    "ORDER BY created_at DESC LIMIT ?",
+                    (f"%{marker}%", limit),
+                ).fetchall()
+            return [self._row_to_org(r) for r in rows]
+
     def get_task_population(self, task_id: str, limit: int = 20) -> list[EpisodeOrganism]:
         """Fetch organisms for a specific task ordered by fitness descending."""
         with sqlite3.connect(self.db_path) as conn:

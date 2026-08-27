@@ -800,6 +800,7 @@ def run_agent_loop(
     status = "max_turns_exhausted"
     llm_error = None
     executed_code = {}  # code block -> turn number, for repetition detection
+    duplicate_code_strikes = 0
     read_paths_prior: set[str] = set()
     amnesia_steers = 0
     total_usage = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
@@ -1000,7 +1001,18 @@ def run_agent_loop(
             if hasattr(k, "is_hot_cache_hit") and k.is_hot_cache_hit(code):
                 print(f"[{_ts()}] [Driver Turn {turn}] Replaying cached read (hot cache hit, free replay): {code[:120]}...")
             else:
-                print(f"[{_ts()}] [Driver Turn {turn}] Duplicate of turn {executed_code[code]}'s code block, rejected:\n{code[:300]}...")
+                duplicate_code_strikes += 1
+                print(f"[{_ts()}] [Driver Turn {turn}] Duplicate of turn {executed_code[code]}'s code block, rejected "
+                      f"(strike {duplicate_code_strikes}/3):\n{code[:300]}...")
+                if duplicate_code_strikes >= 3:
+                    # Circuit breaker: the "do something different" nudge has already
+                    # fired twice and the model repeated anyway - it will not self-
+                    # correct with more of the same turns. Stop paying for a stall
+                    # instead of riding it out to max_turns exhaustion.
+                    status = "stalled_repetition"
+                    print(f"[{_ts()}] [Driver Turn {turn}] Circuit breaker: 3 exact-duplicate code blocks, "
+                          "aborting episode instead of exhausting the turn budget.")
+                    break
                 messages.append({"role": "user", "content":
                     f"You already executed this exact code block on turn {executed_code[code]} and it did not advance the task. "
                     "Do something different, or answer DONE / UNKNOWN if the entity does not exist."})

@@ -33,7 +33,7 @@ class DriverFixtureHandler(BaseHTTPRequestHandler):
             resp_content = "```python\nk.investigate(\"anything\")\n```"
         elif "test_naked_def" in last_msg:
             resp_content = "```python\ndef my_fix(x):\n    return x + 1\n```"
-        elif "test_exhaust" in last_msg or (len(messages) < 6 and "test_exhaust" in messages[1]["content"]):
+        elif "test_exhaust" in last_msg or (len(messages) > 1 and "test_exhaust" in messages[1]["content"]):
             resp_content = "```python\nprint('hello')\n```"
         elif "test_security" in last_msg:
             resp_content = "```python\nimport subprocess\nsubprocess.run('ls', shell=True)\n```"
@@ -143,6 +143,16 @@ class TestDriver(unittest.TestCase):
     def test_budget_exhaustion(self):
         res = run_agent_loop(self.k, "test_exhaust", max_turns=2)
         self.assertEqual(res["status"], "max_turns_exhausted")
+
+    def test_repeated_identical_code_block_aborts_early_instead_of_exhausting_turns(self):
+        # test_exhaust's mock always returns the identical print('hello') block.
+        # With a generous max_turns, the loop must not ride the stall out to the
+        # full budget - the circuit breaker should trip after 3 exact-duplicate
+        # strikes, well short of turn 10.
+        res = run_agent_loop(self.k, "test_exhaust", max_turns=10)
+        self.assertEqual(res["status"], "stalled_repetition")
+        assistant_turns = [m for m in res["messages"] if m["role"] == "assistant"]
+        self.assertLess(len(assistant_turns), 10, "circuit breaker did not stop the loop early")
 
     def test_security_rejection(self):
         res = run_agent_loop(self.k, "test_security", max_turns=1)

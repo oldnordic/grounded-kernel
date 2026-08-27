@@ -109,6 +109,20 @@ class TestEvolution(unittest.TestCase):
         self.assertLess(sim_lo, 0.90)
         self.assertGreaterEqual(sim_lo, 0.80)  # confirms it's genuinely in the near-duplicate band, not trivially different
 
+    def test_novelty_judge_truncates_pathologically_large_diffs(self):
+        # A real campaign has stored patch_diff values up to 3.8MB (a separate
+        # upstream bug - patch_diff should be a small unified diff, not full
+        # file content). difflib.SequenceMatcher on megabyte-scale near-duplicate
+        # text is pathologically slow; without a size guard this hung the live
+        # orchestrator for 15-30+ minutes with zero log output (found live via
+        # py-spy, 2026-08-27). Behavioral proof of truncation, not a timing
+        # assertion: two strings identical for the first 10 chars and wildly
+        # different after must compare as identical when max_chars=10.
+        a = "x" * 10 + "AAAA... very different tail" * 10_000
+        b = "x" * 10 + "ZZZZ... completely different tail" * 10_000
+        sim = self.novelty.calculate_similarity(a, b, max_chars=10)
+        self.assertEqual(sim, 1.0, "inputs must be truncated to max_chars before comparison")
+
     def test_learning_log_view_lineage_scoping(self):
         # Two independent lineages for the same task. Lineage B's only
         # organism has higher fitness than lineage A's, but render_context

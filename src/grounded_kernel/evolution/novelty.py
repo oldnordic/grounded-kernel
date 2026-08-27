@@ -17,14 +17,29 @@ class NoveltyJudge:
     def __init__(self, stagnation_threshold: float = 0.90) -> None:
         self.stagnation_threshold = stagnation_threshold
 
-    def calculate_similarity(self, diff_a: str, diff_b: str) -> float:
+    def calculate_similarity(self, diff_a: str, diff_b: str, max_chars: int = 50_000) -> float:
         """Normalized text similarity ratio [0.0, 1.0] between two diffs via
-        difflib.SequenceMatcher on raw diff text. Not AST-based."""
+        difflib.SequenceMatcher on raw diff text. Not AST-based.
+
+        Inputs are truncated to max_chars before comparison. A "patch_diff" is
+        meant to be a small unified diff, but a real campaign has stored ones up
+        to 3.8MB (something upstream is recording full file content instead of a
+        diff - a separate bug from this one). SequenceMatcher is genuinely
+        pathological on megabyte-scale near-duplicate text; without this guard a
+        single is_stagnant() call comparing against up to 20 stored diffs can
+        hang the orchestrator for 15-30+ minutes with zero log output, burning
+        CPU with no LLM call in flight (observed live via py-spy, 2026-08-27).
+        """
         if not diff_a and not diff_b:
             return 1.0
         if not diff_a or not diff_b:
             return 0.0
-        matcher = difflib.SequenceMatcher(None, diff_a.strip(), diff_b.strip())
+        a, b = diff_a.strip(), diff_b.strip()
+        if len(a) > max_chars:
+            a = a[:max_chars]
+        if len(b) > max_chars:
+            b = b[:max_chars]
+        matcher = difflib.SequenceMatcher(None, a, b)
         return matcher.ratio()
 
     def is_stagnant(self, candidate_diff: str, failed_diffs: Sequence[str]) -> tuple[bool, float, str]:

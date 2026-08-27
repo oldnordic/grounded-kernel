@@ -7,6 +7,7 @@ from pathlib import Path
 from grounded_kernel.evolution.learning_log import EpisodeOrganism, EvolutionaryLog, LearningLogView
 from grounded_kernel.evolution.log_store import LogStore
 from grounded_kernel.evolution.novelty import NoveltyJudge
+from grounded_kernel.evolution.supervisor import SupervisorMetaAgent
 
 
 class TestEvolution(unittest.TestCase):
@@ -521,6 +522,37 @@ class TestEvolution(unittest.TestCase):
         finally:
             import shutil
             shutil.rmtree(git_dir, ignore_errors=True)
+
+
+class TestGenerationPromptPluginDiscovery(unittest.TestCase):
+    """Episode prompt must point the model at k.status()/plugin verbs generically —
+    no per-plugin hardcoding, so a new plugin needs zero prompt-builder changes."""
+
+    def setUp(self):
+        self.tmp_dir = tempfile.TemporaryDirectory()
+        db_path = Path(self.tmp_dir.name) / "test_evo.db"
+        fts_path = Path(self.tmp_dir.name) / "test_fts.db"
+        self.supervisor = SupervisorMetaAgent(
+            learning_log=EvolutionaryLog(db_path),
+            log_store=LogStore(fts_path),
+        )
+
+    def tearDown(self):
+        self.tmp_dir.cleanup()
+
+    def test_prompt_directs_model_to_plugin_verbs_via_status(self):
+        prompt = self.supervisor._build_generation_prompt(
+            problem_statement="Fix the bug.",
+            generation=1,
+            max_generations=1,
+            turns_per_gen=10,
+            lineage_context="",
+        )
+        self.assertIn("k.status()", prompt)
+        self.assertIn("k.plugin(", prompt)
+        # No plugin name is hardcoded here — the instruction is generic so any
+        # future plugin (memoria, a new MCP router, ...) needs no prompt edit.
+        self.assertNotIn("memoria", prompt.lower())
 
 
 if __name__ == "__main__":

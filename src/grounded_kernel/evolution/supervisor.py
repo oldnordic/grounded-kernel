@@ -969,6 +969,9 @@ class SupervisorMetaAgent:
             "The budget is a ceiling, not a quota: when the gate passes, end with DONE immediately.",
             "Batch independent `k.read()` calls into ONE code block — a single turn can read several files.",
             "Files are created/modified ONLY via `k.write(path, content)` or `k.patch(...)` inside a ```python block — code written in ```rust/```toml/any other fenced block is PROSE and creates NOTHING on disk.",
+            "Call `k.status()` before reasoning through anything a plugin might already certify (e.g. arithmetic, "
+            "recall). It lists every loaded plugin and its verbs — invoke one via `k.plugin(NAME).VERB(...)`. "
+            "Never compute or assert something inline that a plugin verb already covers.",
             "",
         ]
         if workspace_root:

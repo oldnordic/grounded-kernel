@@ -15,6 +15,7 @@ from typing import Any
 from .events import EventBus, PreStepEvent, PreExecuteEvent, PostExecuteEvent, PostVerifyEvent
 from .kernel import VERBS
 from .llm import complete, guided_complete, probe_tool_calling_capability
+from .plugins.router_shadow import extract_verb, log_shadow_prediction
 from .tool_schemas import get_phase_tools
 
 
@@ -1002,6 +1003,15 @@ def run_agent_loop(
                 continue
         executed_code[code] = turn
         print(f"[{_ts()}] [Driver Turn {turn}] Executing code block:\n{code[:180]}...")
+
+        # Shadow-mode verb routing prediction (pure logging, non-blocking)
+        try:
+            actual_verb = extract_verb(code)
+            if actual_verb:
+                current_prompt = messages[-1]["content"] if messages and "content" in messages[-1] else task_statement
+                log_shadow_prediction(k, current_prompt, actual_verb)
+        except Exception:
+            pass
             
         # Security scan
         with tempfile.TemporaryDirectory() as td:

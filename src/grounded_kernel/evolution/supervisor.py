@@ -678,9 +678,13 @@ class SupervisorMetaAgent:
                 org.status = "stagnant"
                 org.reflection = f"Patch is {sim*100:.1f}% similar to failed previous attempt. Rejected."
                 print(f"⚠️ [SUPERVISOR] Stagnant patch detected ({sim*100:.1f}% similarity). Mutating strategy.")
+            elif worker_result.get("status") == "stalled_repetition":
+                org.status = "stalled_repetition"
+                org.reflection = worker_result.get("terminal_diagnostic") or "Stalled on 3 duplicate code executions (Circuit breaker)."
+                print(f"🛑 [{_ts()}] [SUPERVISOR] Generation {gen + 1} stalled (Circuit breaker). Terminal diagnostic: {org.reflection[:120]}...")
             else:
                 org.status = "failed"
-                org.reflection = _extract_failure_reflection(test_output, tests_passed, total_tests)
+                org.reflection = worker_result.get("terminal_diagnostic") or _extract_failure_reflection(test_output, tests_passed, total_tests)
                 print(f"❌ [{_ts()}] [SUPERVISOR] Generation {gen + 1} failed. (Fitness: {org.fitness})")
 
             # FIX 4: Wire mutator into failure / stagnation branch

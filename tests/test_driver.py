@@ -33,6 +33,8 @@ class DriverFixtureHandler(BaseHTTPRequestHandler):
             resp_content = "```python\nk.investigate(\"anything\")\n```"
         elif "test_naked_def" in last_msg:
             resp_content = "```python\ndef my_fix(x):\n    return x + 1\n```"
+        elif "CIRCUIT BREAKER TERMINAL DIAGNOSTIC" in last_msg:
+            resp_content = "1. ROOT CAUSE: Repeated print statement due to missing output parsing.\n2. FAILED HYPOTHESIS: Expected stdout to trigger state advancement.\n3. NEXT GENERATION ACTION: Use k.read instead."
         elif "test_exhaust" in last_msg or (len(messages) > 1 and "test_exhaust" in messages[1]["content"]):
             resp_content = "```python\nprint('hello')\n```"
         elif "test_security" in last_msg:
@@ -165,6 +167,8 @@ class TestDriver(unittest.TestCase):
         self.assertIn("STRIKE 2/3", nudges[1])
         self.assertIn("print('hello')", nudges[1], "strike 2 must name the exact duplicated code")
         self.assertIn("aborts", nudges[1], "strike 2 must warn of the impending hard abort")
+        self.assertIsNotNone(res.get("terminal_diagnostic"), "terminal diagnostic must be captured on hard stop")
+        self.assertIn("ROOT CAUSE", res["terminal_diagnostic"])
 
     def test_security_rejection(self):
         res = run_agent_loop(self.k, "test_security", max_turns=1)

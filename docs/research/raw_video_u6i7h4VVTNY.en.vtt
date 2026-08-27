@@ -1,0 +1,3336 @@
+WEBVTT
+Kind: captions
+Language: en
+
+00:00:01.520 --> 00:00:03.830 align:start position:0%
+ 
+Hey<00:00:01.560><c> guys,</c><00:00:01.800><c> how's</c><00:00:01.960><c> it</c><00:00:02.000><c> going?</c><00:00:02.480><c> So,</c><00:00:03.120><c> another</c>
+
+00:00:03.830 --> 00:00:03.840 align:start position:0%
+Hey guys, how's it going? So, another
+ 
+
+00:00:03.840 --> 00:00:08.510 align:start position:0%
+Hey guys, how's it going? So, another
+video<00:00:04.480><c> on</c><00:00:04.840><c> Guan</c><00:00:05.240><c> 3.827B</c><00:00:06.360><c> as</c><00:00:06.680><c> but</c><00:00:07.600><c> this</c><00:00:07.800><c> time</c><00:00:08.280><c> I</c>
+
+00:00:08.510 --> 00:00:08.520 align:start position:0%
+video on Guan 3.827B as but this time I
+ 
+
+00:00:08.520 --> 00:00:11.070 align:start position:0%
+video on Guan 3.827B as but this time I
+am<00:00:08.800><c> using</c><00:00:09.240><c> Ninfa</c><00:00:09.920><c> as</c><00:00:10.440><c> suggested</c><00:00:10.920><c> in</c><00:00:11.000><c> the</c>
+
+00:00:11.070 --> 00:00:11.080 align:start position:0%
+am using Ninfa as suggested in the
+ 
+
+00:00:11.080 --> 00:00:13.110 align:start position:0%
+am using Ninfa as suggested in the
+comments.<00:00:11.480><c> Thank</c><00:00:11.680><c> you</c><00:00:11.760><c> so</c><00:00:11.880><c> much.</c>
+
+00:00:13.110 --> 00:00:13.120 align:start position:0%
+comments. Thank you so much.
+ 
+
+00:00:13.120 --> 00:00:14.390 align:start position:0%
+comments. Thank you so much.
+And
+
+00:00:14.390 --> 00:00:14.400 align:start position:0%
+And
+ 
+
+00:00:14.400 --> 00:00:16.950 align:start position:0%
+And
+the<00:00:14.480><c> difference</c><00:00:14.880><c> here</c><00:00:15.360><c> is</c><00:00:16.240><c> instead</c><00:00:16.640><c> of</c>
+
+00:00:16.950 --> 00:00:16.960 align:start position:0%
+the difference here is instead of
+ 
+
+00:00:16.960 --> 00:00:18.950 align:start position:0%
+the difference here is instead of
+running<00:00:17.280><c> this</c><00:00:17.560><c> on</c><00:00:17.680><c> the</c><00:00:17.760><c> Mac</c><00:00:18.280><c> as</c><00:00:18.480><c> a</c><00:00:18.560><c> general</c>
+
+00:00:18.950 --> 00:00:18.960 align:start position:0%
+running this on the Mac as a general
+ 
+
+00:00:18.960 --> 00:00:22.750 align:start position:0%
+running this on the Mac as a general
+purpose<00:00:19.600><c> assistant,</c><00:00:20.840><c> I</c><00:00:21.600><c> am</c><00:00:21.960><c> opting</c><00:00:22.400><c> to</c>
+
+00:00:22.750 --> 00:00:22.760 align:start position:0%
+purpose assistant, I am opting to
+ 
+
+00:00:22.760 --> 00:00:26.070 align:start position:0%
+purpose assistant, I am opting to
+specify<00:00:23.840><c> to</c><00:00:24.200><c> run</c><00:00:24.440><c> it</c><00:00:24.520><c> specifically</c><00:00:25.320><c> on</c><00:00:25.600><c> Ninfa</c>
+
+00:00:26.070 --> 00:00:26.080 align:start position:0%
+specify to run it specifically on Ninfa
+ 
+
+00:00:26.080 --> 00:00:28.950 align:start position:0%
+specify to run it specifically on Ninfa
+which<00:00:26.320><c> is</c><00:00:26.600><c> like</c><00:00:26.880><c> an</c><00:00:27.040><c> inference</c><00:00:27.480><c> back</c><00:00:27.800><c> end</c>
+
+00:00:28.950 --> 00:00:28.960 align:start position:0%
+which is like an inference back end
+ 
+
+00:00:28.960 --> 00:00:30.510 align:start position:0%
+which is like an inference back end
+where
+
+00:00:30.510 --> 00:00:30.520 align:start position:0%
+where
+ 
+
+00:00:30.520 --> 00:00:33.110 align:start position:0%
+where
+you<00:00:30.800><c> load</c><00:00:31.040><c> a</c><00:00:31.120><c> model</c><00:00:31.920><c> and</c><00:00:32.360><c> it</c><00:00:32.520><c> uses</c><00:00:32.880><c> your</c>
+
+00:00:33.110 --> 00:00:33.120 align:start position:0%
+you load a model and it uses your
+ 
+
+00:00:33.120 --> 00:00:34.870 align:start position:0%
+you load a model and it uses your
+hardware<00:00:33.480><c> to</c><00:00:33.840><c> the</c><00:00:33.960><c> fullest</c><00:00:34.240><c> potential</c><00:00:34.720><c> that</c>
+
+00:00:34.870 --> 00:00:34.880 align:start position:0%
+hardware to the fullest potential that
+ 
+
+00:00:34.880 --> 00:00:37.150 align:start position:0%
+hardware to the fullest potential that
+it<00:00:34.960><c> can.</c>
+
+00:00:37.150 --> 00:00:37.160 align:start position:0%
+it can.
+ 
+
+00:00:37.160 --> 00:00:40.230 align:start position:0%
+it can.
+In<00:00:37.320><c> this</c><00:00:37.560><c> case,</c><00:00:38.080><c> it's</c><00:00:38.400><c> specialized</c><00:00:39.240><c> for</c><00:00:40.040><c> the</c>
+
+00:00:40.230 --> 00:00:40.240 align:start position:0%
+In this case, it's specialized for the
+ 
+
+00:00:40.240 --> 00:00:44.630 align:start position:0%
+In this case, it's specialized for the
+Guan<00:00:41.000><c> 27</c><00:00:41.760><c> billion</c><00:00:42.160><c> parameter</c><00:00:42.920><c> and</c>
+
+00:00:44.630 --> 00:00:44.640 align:start position:0%
+Guan 27 billion parameter and
+ 
+
+00:00:44.640 --> 00:00:48.150 align:start position:0%
+Guan 27 billion parameter and
+the<00:00:44.920><c> 35</c><00:00:45.600><c> billion</c><00:00:45.840><c> parameter</c><00:00:46.280><c> models.</c>
+
+00:00:48.150 --> 00:00:48.160 align:start position:0%
+the 35 billion parameter models.
+ 
+
+00:00:48.160 --> 00:00:49.550 align:start position:0%
+the 35 billion parameter models.
+Now,
+
+00:00:49.550 --> 00:00:49.560 align:start position:0%
+Now,
+ 
+
+00:00:49.560 --> 00:00:53.390 align:start position:0%
+Now,
+obviously<00:00:50.040><c> we</c><00:00:50.200><c> do</c><00:00:50.320><c> not</c><00:00:50.680><c> have</c><00:00:51.320><c> a</c><00:00:51.640><c> Guan</c><00:00:52.040><c> 3.835</c>
+
+00:00:53.390 --> 00:00:53.400 align:start position:0%
+obviously we do not have a Guan 3.835
+ 
+
+00:00:53.400 --> 00:00:54.550 align:start position:0%
+obviously we do not have a Guan 3.835
+billion.
+
+00:00:54.550 --> 00:00:54.560 align:start position:0%
+billion.
+ 
+
+00:00:54.560 --> 00:00:56.590 align:start position:0%
+billion.
+That<00:00:54.760><c> is</c><00:00:54.880><c> Guan</c><00:00:55.120><c> 3.6.</c>
+
+00:00:56.590 --> 00:00:56.600 align:start position:0%
+That is Guan 3.6.
+ 
+
+00:00:56.600 --> 00:01:00.990 align:start position:0%
+That is Guan 3.6.
+So,<00:00:57.520><c> I</c><00:00:57.800><c> opted</c><00:00:58.120><c> to</c><00:00:58.240><c> go</c><00:00:58.440><c> for</c><00:00:58.760><c> the</c><00:00:59.160><c> NF4</c>
+
+00:01:00.990 --> 00:01:01.000 align:start position:0%
+So, I opted to go for the NF4
+ 
+
+00:01:01.000 --> 00:01:04.390 align:start position:0%
+So, I opted to go for the NF4
+format<00:01:01.960><c> of</c><00:01:02.320><c> the</c><00:01:02.480><c> model</c><00:01:02.880><c> which</c><00:01:03.120><c> is</c><00:01:03.280><c> around</c>
+
+00:01:04.390 --> 00:01:04.400 align:start position:0%
+format of the model which is around
+ 
+
+00:01:04.400 --> 00:01:07.270 align:start position:0%
+format of the model which is around
+20<00:01:05.120><c> gibs.</c>
+
+00:01:07.270 --> 00:01:07.280 align:start position:0%
+20 gibs.
+ 
+
+00:01:07.280 --> 00:01:10.590 align:start position:0%
+20 gibs.
+Now,<00:01:07.560><c> if</c><00:01:07.720><c> you</c><00:01:07.880><c> have</c><00:01:08.400><c> a</c><00:01:08.680><c> smaller</c><00:01:09.360><c> video</c><00:01:09.680><c> card,</c>
+
+00:01:10.590 --> 00:01:10.600 align:start position:0%
+Now, if you have a smaller video card,
+ 
+
+00:01:10.600 --> 00:01:12.910 align:start position:0%
+Now, if you have a smaller video card,
+you<00:01:10.840><c> can</c><00:01:11.240><c> opt</c><00:01:11.600><c> to</c>
+
+00:01:12.910 --> 00:01:12.920 align:start position:0%
+you can opt to
+ 
+
+00:01:12.920 --> 00:01:17.470 align:start position:0%
+you can opt to
+get<00:01:13.600><c> lower</c><00:01:14.400><c> quantized</c><00:01:15.120><c> versions</c><00:01:15.600><c> such</c><00:01:16.000><c> as</c><00:01:16.400><c> the</c>
+
+00:01:17.470 --> 00:01:17.480 align:start position:0%
+get lower quantized versions such as the
+ 
+
+00:01:17.480 --> 00:01:20.550 align:start position:0%
+get lower quantized versions such as the
+17<00:01:18.480><c> gib</c><00:01:18.920><c> version.</c>
+
+00:01:20.550 --> 00:01:20.560 align:start position:0%
+17 gib version.
+ 
+
+00:01:20.560 --> 00:01:23.150 align:start position:0%
+17 gib version.
+But<00:01:20.840><c> I</c><00:01:20.960><c> am</c><00:01:21.080><c> assuming</c><00:01:21.560><c> that</c><00:01:21.880><c> it</c><00:01:22.040><c> will</c><00:01:22.200><c> just</c><00:01:22.440><c> be</c>
+
+00:01:23.150 --> 00:01:23.160 align:start position:0%
+But I am assuming that it will just be
+ 
+
+00:01:23.160 --> 00:01:26.470 align:start position:0%
+But I am assuming that it will just be
+slightly<00:01:24.040><c> lower</c><00:01:24.360><c> in</c><00:01:24.480><c> quality</c><00:01:25.640><c> and</c><00:01:25.800><c> maybe</c><00:01:26.120><c> for</c>
+
+00:01:26.470 --> 00:01:26.480 align:start position:0%
+slightly lower in quality and maybe for
+ 
+
+00:01:26.480 --> 00:01:28.950 align:start position:0%
+slightly lower in quality and maybe for
+different<00:01:26.880><c> hardware</c><00:01:27.360><c> since</c><00:01:28.000><c> NF4</c><00:01:28.920><c> is</c>
+
+00:01:28.950 --> 00:01:28.960 align:start position:0%
+different hardware since NF4 is
+ 
+
+00:01:28.960 --> 00:01:33.990 align:start position:0%
+different hardware since NF4 is
+specifically<00:01:29.600><c> for</c><00:01:29.920><c> the</c><00:01:30.760><c> Blackwell</c><00:01:31.480><c> family.</c>
+
+00:01:33.990 --> 00:01:34.000 align:start position:0%
+specifically for the Blackwell family.
+ 
+
+00:01:34.000 --> 00:01:37.030 align:start position:0%
+specifically for the Blackwell family.
+Okay,<00:01:34.680><c> let's</c><00:01:34.880><c> continue.</c><00:01:35.760><c> So,</c>
+
+00:01:37.030 --> 00:01:37.040 align:start position:0%
+Okay, let's continue. So,
+ 
+
+00:01:37.040 --> 00:01:39.750 align:start position:0%
+Okay, let's continue. So,
+this<00:01:37.360><c> is</c><00:01:38.080><c> Ninfa.</c><00:01:38.680><c> You</c><00:01:39.160><c> kind</c><00:01:39.440><c> of</c><00:01:39.480><c> have</c><00:01:39.680><c> to</c>
+
+00:01:39.750 --> 00:01:39.760 align:start position:0%
+this is Ninfa. You kind of have to
+ 
+
+00:01:39.760 --> 00:01:41.510 align:start position:0%
+this is Ninfa. You kind of have to
+install<00:01:40.320><c> it</c>
+
+00:01:41.510 --> 00:01:41.520 align:start position:0%
+install it
+ 
+
+00:01:41.520 --> 00:01:45.510 align:start position:0%
+install it
+on<00:01:42.360><c> Linux.</c><00:01:43.320><c> So,</c><00:01:43.480><c> if</c><00:01:43.600><c> you're</c><00:01:43.720><c> using</c><00:01:44.280><c> a</c><00:01:45.120><c> Windows</c>
+
+00:01:45.510 --> 00:01:45.520 align:start position:0%
+on Linux. So, if you're using a Windows
+ 
+
+00:01:45.520 --> 00:01:48.790 align:start position:0%
+on Linux. So, if you're using a Windows
+machine,<00:01:46.120><c> then</c><00:01:46.440><c> you</c><00:01:46.520><c> would</c><00:01:46.680><c> need</c><00:01:46.880><c> to</c><00:01:47.160><c> use</c>
+
+00:01:48.790 --> 00:01:48.800 align:start position:0%
+machine, then you would need to use
+ 
+
+00:01:48.800 --> 00:01:52.710 align:start position:0%
+machine, then you would need to use
+WSL<00:01:49.520><c> 2</c><00:01:49.880><c> which</c><00:01:50.160><c> is</c><00:01:50.720><c> a</c><00:01:51.120><c> virtualization</c><00:01:52.280><c> inside</c>
+
+00:01:52.710 --> 00:01:52.720 align:start position:0%
+WSL 2 which is a virtualization inside
+ 
+
+00:01:52.720 --> 00:01:54.030 align:start position:0%
+WSL 2 which is a virtualization inside
+of<00:01:52.840><c> Windows.</c>
+
+00:01:54.030 --> 00:01:54.040 align:start position:0%
+of Windows.
+ 
+
+00:01:54.040 --> 00:01:56.910 align:start position:0%
+of Windows.
+Or<00:01:54.520><c> you</c><00:01:54.640><c> can</c><00:01:54.800><c> use</c><00:01:55.040><c> Docker.</c><00:01:55.880><c> So,</c><00:01:56.200><c> I</c><00:01:56.360><c> opted</c><00:01:56.800><c> to</c>
+
+00:01:56.910 --> 00:01:56.920 align:start position:0%
+Or you can use Docker. So, I opted to
+ 
+
+00:01:56.920 --> 00:01:59.870 align:start position:0%
+Or you can use Docker. So, I opted to
+use<00:01:57.120><c> Docker</c><00:01:58.080><c> with</c><00:01:58.240><c> virtualization.</c>
+
+00:01:59.870 --> 00:01:59.880 align:start position:0%
+use Docker with virtualization.
+ 
+
+00:01:59.880 --> 00:02:01.430 align:start position:0%
+use Docker with virtualization.
+Um<00:02:00.040><c> so,</c><00:02:00.280><c> you</c><00:02:00.400><c> first</c><00:02:00.680><c> you</c><00:02:00.800><c> have</c><00:02:00.960><c> to</c><00:02:01.040><c> install</c><00:02:01.400><c> a</c>
+
+00:02:01.430 --> 00:02:01.440 align:start position:0%
+Um so, you first you have to install a
+ 
+
+00:02:01.440 --> 00:02:03.990 align:start position:0%
+Um so, you first you have to install a
+Linux<00:02:02.520><c> and</c><00:02:02.720><c> then</c>
+
+00:02:03.990 --> 00:02:04.000 align:start position:0%
+Linux and then
+ 
+
+00:02:04.000 --> 00:02:07.350 align:start position:0%
+Linux and then
+install<00:02:04.320><c> Docker</c><00:02:05.440><c> and</c><00:02:05.840><c> build</c><00:02:06.160><c> your</c><00:02:07.000><c> Docker</c>
+
+00:02:07.350 --> 00:02:07.360 align:start position:0%
+install Docker and build your Docker
+ 
+
+00:02:07.360 --> 00:02:10.310 align:start position:0%
+install Docker and build your Docker
+image.<00:02:08.280><c> These</c><00:02:08.520><c> days,</c><00:02:09.240><c> I</c><00:02:09.399><c> don't</c><00:02:09.759><c> think</c><00:02:10.000><c> anyone</c>
+
+00:02:10.310 --> 00:02:10.320 align:start position:0%
+image. These days, I don't think anyone
+ 
+
+00:02:10.320 --> 00:02:12.670 align:start position:0%
+image. These days, I don't think anyone
+really<00:02:10.560><c> needs</c><00:02:10.840><c> a</c><00:02:10.880><c> tutorial</c><00:02:11.320><c> for</c><00:02:11.520><c> this</c><00:02:11.800><c> because</c>
+
+00:02:12.670 --> 00:02:12.680 align:start position:0%
+really needs a tutorial for this because
+ 
+
+00:02:12.680 --> 00:02:16.110 align:start position:0%
+really needs a tutorial for this because
+you<00:02:12.880><c> can</c><00:02:13.560><c> just</c><00:02:14.120><c> even</c><00:02:15.040><c> get</c><00:02:15.360><c> the</c><00:02:15.480><c> free</c><00:02:15.680><c> version</c>
+
+00:02:16.110 --> 00:02:16.120 align:start position:0%
+you can just even get the free version
+ 
+
+00:02:16.120 --> 00:02:17.630 align:start position:0%
+you can just even get the free version
+of<00:02:16.400><c> Codex,</c>
+
+00:02:17.630 --> 00:02:17.640 align:start position:0%
+of Codex,
+ 
+
+00:02:17.640 --> 00:02:21.110 align:start position:0%
+of Codex,
+ask<00:02:18.000><c> it</c><00:02:18.240><c> to</c><00:02:18.520><c> do</c><00:02:18.720><c> that</c><00:02:18.959><c> for</c><00:02:19.200><c> you,</c><00:02:20.040><c> and</c><00:02:20.360><c> it</c><00:02:20.560><c> will</c>
+
+00:02:21.110 --> 00:02:21.120 align:start position:0%
+ask it to do that for you, and it will
+ 
+
+00:02:21.120 --> 00:02:23.310 align:start position:0%
+ask it to do that for you, and it will
+set<00:02:21.560><c> everything</c><00:02:21.959><c> up</c><00:02:22.120><c> for</c><00:02:22.320><c> you.</c><00:02:22.920><c> Or</c><00:02:23.120><c> if</c><00:02:23.240><c> you</c>
+
+00:02:23.310 --> 00:02:23.320 align:start position:0%
+set everything up for you. Or if you
+ 
+
+00:02:23.320 --> 00:02:25.750 align:start position:0%
+set everything up for you. Or if you
+have<00:02:23.440><c> a</c><00:02:23.480><c> local</c><00:02:24.080><c> agent,</c><00:02:24.480><c> you</c><00:02:24.560><c> can</c><00:02:24.720><c> also</c><00:02:25.440><c> ask</c>
+
+00:02:25.750 --> 00:02:25.760 align:start position:0%
+have a local agent, you can also ask
+ 
+
+00:02:25.760 --> 00:02:28.310 align:start position:0%
+have a local agent, you can also ask
+your<00:02:25.880><c> local</c><00:02:26.200><c> agent</c><00:02:27.040><c> to</c><00:02:27.440><c> set</c><00:02:27.680><c> up</c><00:02:28.200><c> the</c>
+
+00:02:28.310 --> 00:02:28.320 align:start position:0%
+your local agent to set up the
+ 
+
+00:02:28.320 --> 00:02:31.310 align:start position:0%
+your local agent to set up the
+environment<00:02:28.959><c> for</c><00:02:29.240><c> you.</c>
+
+00:02:31.310 --> 00:02:31.320 align:start position:0%
+environment for you.
+ 
+
+00:02:31.320 --> 00:02:34.310 align:start position:0%
+environment for you.
+Um<00:02:32.240><c> so,</c><00:02:32.400><c> Ninfar</c><00:02:33.040><c> specialized</c><00:02:33.600><c> specifically</c>
+
+00:02:34.310 --> 00:02:34.320 align:start position:0%
+Um so, Ninfar specialized specifically
+ 
+
+00:02:34.320 --> 00:02:36.510 align:start position:0%
+Um so, Ninfar specialized specifically
+for<00:02:34.560><c> the</c><00:02:34.680><c> 5090,</c><00:02:35.720><c> so</c><00:02:36.040><c> I'm</c><00:02:36.160><c> not</c><00:02:36.280><c> going</c><00:02:36.400><c> to</c><00:02:36.440><c> be</c>
+
+00:02:36.510 --> 00:02:36.520 align:start position:0%
+for the 5090, so I'm not going to be
+ 
+
+00:02:36.520 --> 00:02:38.630 align:start position:0%
+for the 5090, so I'm not going to be
+running<00:02:36.800><c> it</c><00:02:36.959><c> on</c><00:02:37.120><c> the</c><00:02:37.240><c> Mac,</c><00:02:38.080><c> but</c><00:02:38.240><c> I</c><00:02:38.320><c> am</c>
+
+00:02:38.630 --> 00:02:38.640 align:start position:0%
+running it on the Mac, but I am
+ 
+
+00:02:38.640 --> 00:02:40.830 align:start position:0%
+running it on the Mac, but I am
+streaming<00:02:39.040><c> off</c><00:02:39.160><c> the</c><00:02:39.280><c> Mac,</c><00:02:39.560><c> so</c><00:02:39.840><c> that</c><00:02:40.040><c> was</c><00:02:40.680><c> a</c><00:02:40.720><c> bit</c>
+
+00:02:40.830 --> 00:02:40.840 align:start position:0%
+streaming off the Mac, so that was a bit
+ 
+
+00:02:40.840 --> 00:02:42.270 align:start position:0%
+streaming off the Mac, so that was a bit
+of<00:02:40.920><c> a</c><00:02:40.959><c> challenge.</c>
+
+00:02:42.270 --> 00:02:42.280 align:start position:0%
+of a challenge.
+ 
+
+00:02:42.280 --> 00:02:44.110 align:start position:0%
+of a challenge.
+And
+
+00:02:44.110 --> 00:02:44.120 align:start position:0%
+And
+ 
+
+00:02:44.120 --> 00:02:46.270 align:start position:0%
+And
+the<00:02:44.520><c> second</c><00:02:44.840><c> thing</c><00:02:45.280><c> I</c><00:02:45.560><c> am</c><00:02:45.720><c> going</c><00:02:45.840><c> to</c><00:02:45.880><c> be</c><00:02:46.000><c> using</c>
+
+00:02:46.270 --> 00:02:46.280 align:start position:0%
+the second thing I am going to be using
+ 
+
+00:02:46.280 --> 00:02:48.550 align:start position:0%
+the second thing I am going to be using
+this<00:02:46.520><c> with</c><00:02:46.800><c> instead</c><00:02:47.240><c> of</c><00:02:47.360><c> just,</c>
+
+00:02:48.550 --> 00:02:48.560 align:start position:0%
+this with instead of just,
+ 
+
+00:02:48.560 --> 00:02:51.630 align:start position:0%
+this with instead of just,
+you<00:02:48.600><c> know,</c><00:02:49.480><c> um</c><00:02:50.160><c> some</c><00:02:50.440><c> random</c><00:02:50.760><c> harness,</c><00:02:51.320><c> I'm</c>
+
+00:02:51.630 --> 00:02:51.640 align:start position:0%
+you know, um some random harness, I'm
+ 
+
+00:02:51.640 --> 00:02:53.670 align:start position:0%
+you know, um some random harness, I'm
+opting<00:02:52.000><c> to</c><00:02:52.120><c> use</c><00:02:52.360><c> it</c><00:02:52.680><c> with</c><00:02:52.959><c> the</c><00:02:53.080><c> Deep</c><00:02:53.360><c> Seek</c>
+
+00:02:53.670 --> 00:02:53.680 align:start position:0%
+opting to use it with the Deep Seek
+ 
+
+00:02:53.680 --> 00:02:54.910 align:start position:0%
+opting to use it with the Deep Seek
+harness.
+
+00:02:54.910 --> 00:02:54.920 align:start position:0%
+harness.
+ 
+
+00:02:54.920 --> 00:02:57.270 align:start position:0%
+harness.
+So,<00:02:55.080><c> Deep</c><00:02:55.320><c> Seek</c><00:02:55.560><c> harness</c><00:02:56.120><c> is</c><00:02:56.560><c> very</c><00:02:56.959><c> new</c>
+
+00:02:57.270 --> 00:02:57.280 align:start position:0%
+So, Deep Seek harness is very new
+ 
+
+00:02:57.280 --> 00:03:01.190 align:start position:0%
+So, Deep Seek harness is very new
+harness<00:02:57.760><c> that</c><00:02:58.520><c> recently</c><00:02:59.000><c> came</c><00:02:59.239><c> out,</c><00:03:00.000><c> and</c><00:03:00.959><c> it</c>
+
+00:03:01.190 --> 00:03:01.200 align:start position:0%
+harness that recently came out, and it
+ 
+
+00:03:01.200 --> 00:03:05.229 align:start position:0%
+harness that recently came out, and it
+is<00:03:01.519><c> like</c><00:03:01.800><c> kind</c><00:03:02.080><c> of</c><00:03:02.200><c> beta</c><00:03:02.840><c> right</c><00:03:03.080><c> now.</c>
+
+00:03:05.229 --> 00:03:05.239 align:start position:0%
+is like kind of beta right now.
+ 
+
+00:03:05.239 --> 00:03:08.310 align:start position:0%
+is like kind of beta right now.
+But,<00:03:05.600><c> it</c><00:03:05.760><c> is</c><00:03:05.920><c> super</c><00:03:06.160><c> simple</c><00:03:06.519><c> to</c><00:03:07.440><c> hook</c><00:03:07.600><c> up</c><00:03:08.040><c> any</c>
+
+00:03:08.310 --> 00:03:08.320 align:start position:0%
+But, it is super simple to hook up any
+ 
+
+00:03:08.320 --> 00:03:11.150 align:start position:0%
+But, it is super simple to hook up any
+model<00:03:08.760><c> to</c><00:03:09.000><c> it.</c><00:03:09.800><c> So,</c><00:03:10.200><c> all</c><00:03:10.400><c> you</c><00:03:10.480><c> have</c><00:03:10.640><c> to</c><00:03:10.720><c> do</c><00:03:11.000><c> is</c>
+
+00:03:11.150 --> 00:03:11.160 align:start position:0%
+model to it. So, all you have to do is
+ 
+
+00:03:11.160 --> 00:03:15.390 align:start position:0%
+model to it. So, all you have to do is
+go<00:03:11.320><c> to</c><00:03:11.959><c> settings,</c><00:03:13.040><c> models,</c><00:03:13.800><c> and</c><00:03:14.160><c> add</c><00:03:14.440><c> your</c>
+
+00:03:15.390 --> 00:03:15.400 align:start position:0%
+go to settings, models, and add your
+ 
+
+00:03:15.400 --> 00:03:18.270 align:start position:0%
+go to settings, models, and add your
+uh<00:03:15.480><c> provider</c><00:03:16.640><c> or</c><00:03:16.920><c> custom</c><00:03:17.320><c> provider,</c><00:03:17.840><c> which</c><00:03:18.239><c> in</c>
+
+00:03:18.270 --> 00:03:18.280 align:start position:0%
+uh provider or custom provider, which in
+ 
+
+00:03:18.280 --> 00:03:20.190 align:start position:0%
+uh provider or custom provider, which in
+this<00:03:18.480><c> case</c><00:03:18.880><c> is</c><00:03:19.040><c> going</c><00:03:19.160><c> to</c><00:03:19.239><c> be</c>
+
+00:03:20.190 --> 00:03:20.200 align:start position:0%
+this case is going to be
+ 
+
+00:03:20.200 --> 00:03:22.430 align:start position:0%
+this case is going to be
+Ninfar,<00:03:20.640><c> which</c><00:03:20.840><c> is</c><00:03:21.000><c> on</c><00:03:21.200><c> the</c><00:03:21.320><c> local</c><00:03:21.600><c> network</c><00:03:22.280><c> on</c>
+
+00:03:22.430 --> 00:03:22.440 align:start position:0%
+Ninfar, which is on the local network on
+ 
+
+00:03:22.440 --> 00:03:24.990 align:start position:0%
+Ninfar, which is on the local network on
+the<00:03:22.519><c> 5090</c><00:03:23.120><c> over</c><00:03:23.320><c> there,</c><00:03:24.040><c> and</c><00:03:24.360><c> Deep</c><00:03:24.519><c> Seek</c><00:03:24.760><c> is</c>
+
+00:03:24.990 --> 00:03:25.000 align:start position:0%
+the 5090 over there, and Deep Seek is
+ 
+
+00:03:25.000 --> 00:03:26.750 align:start position:0%
+the 5090 over there, and Deep Seek is
+installed<00:03:25.519><c> on</c><00:03:25.640><c> the</c><00:03:25.720><c> Mac.</c>
+
+00:03:26.750 --> 00:03:26.760 align:start position:0%
+installed on the Mac.
+ 
+
+00:03:26.760 --> 00:03:29.870 align:start position:0%
+installed on the Mac.
+So,<00:03:27.720><c> they're</c><00:03:28.000><c> kind</c><00:03:28.320><c> of</c><00:03:28.880><c> hooked</c><00:03:29.160><c> up</c><00:03:29.640><c> through</c>
+
+00:03:29.870 --> 00:03:29.880 align:start position:0%
+So, they're kind of hooked up through
+ 
+
+00:03:29.880 --> 00:03:32.670 align:start position:0%
+So, they're kind of hooked up through
+Wi-Fi,<00:03:30.440><c> so</c><00:03:30.760><c> it's</c><00:03:31.280><c> going</c><00:03:31.440><c> to</c><00:03:31.519><c> be</c>
+
+00:03:32.670 --> 00:03:32.680 align:start position:0%
+Wi-Fi, so it's going to be
+ 
+
+00:03:32.680 --> 00:03:35.830 align:start position:0%
+Wi-Fi, so it's going to be
+relatively<00:03:33.400><c> snappy.</c>
+
+00:03:35.830 --> 00:03:35.840 align:start position:0%
+relatively snappy.
+ 
+
+00:03:35.840 --> 00:03:38.150 align:start position:0%
+relatively snappy.
+Now,<00:03:36.120><c> I</c><00:03:36.200><c> already</c><00:03:36.519><c> played</c><00:03:36.840><c> with</c><00:03:36.959><c> it</c><00:03:37.080><c> a</c><00:03:37.160><c> bit</c><00:03:37.880><c> just</c>
+
+00:03:38.150 --> 00:03:38.160 align:start position:0%
+Now, I already played with it a bit just
+ 
+
+00:03:38.160 --> 00:03:40.910 align:start position:0%
+Now, I already played with it a bit just
+to<00:03:38.280><c> see</c><00:03:39.040><c> how</c><00:03:39.239><c> well</c><00:03:39.440><c> it</c><00:03:39.560><c> goes.</c><00:03:40.400><c> As</c><00:03:40.600><c> you</c><00:03:40.680><c> can</c><00:03:40.800><c> see</c>
+
+00:03:40.910 --> 00:03:40.920 align:start position:0%
+to see how well it goes. As you can see
+ 
+
+00:03:40.920 --> 00:03:43.310 align:start position:0%
+to see how well it goes. As you can see
+at<00:03:41.040><c> the</c><00:03:41.080><c> bottom</c><00:03:41.400><c> here,</c><00:03:42.320><c> um</c><00:03:42.840><c> there</c><00:03:43.040><c> is</c><00:03:43.200><c> an</c>
+
+00:03:43.310 --> 00:03:43.320 align:start position:0%
+at the bottom here, um there is an
+ 
+
+00:03:43.320 --> 00:03:46.790 align:start position:0%
+at the bottom here, um there is an
+average<00:03:43.640><c> of</c><00:03:43.760><c> 140</c><00:03:44.680><c> tokens</c><00:03:45.040><c> per</c><00:03:45.200><c> second,</c><00:03:46.080><c> and</c>
+
+00:03:46.790 --> 00:03:46.800 align:start position:0%
+average of 140 tokens per second, and
+ 
+
+00:03:46.800 --> 00:03:48.949 align:start position:0%
+average of 140 tokens per second, and
+it's<00:03:47.040><c> not</c><00:03:47.600><c> I</c><00:03:47.720><c> saw</c><00:03:47.920><c> I</c><00:03:48.000><c> did</c><00:03:48.239><c> see</c><00:03:48.360><c> it</c><00:03:48.480><c> go</c><00:03:48.640><c> to</c><00:03:48.800><c> like</c>
+
+00:03:48.949 --> 00:03:48.959 align:start position:0%
+it's not I saw I did see it go to like
+ 
+
+00:03:48.959 --> 00:03:51.510 align:start position:0%
+it's not I saw I did see it go to like
+around<00:03:49.400><c> 200</c><00:03:49.920><c> tokens</c><00:03:50.280><c> per</c><00:03:50.400><c> second,</c><00:03:51.239><c> but</c>
+
+00:03:51.510 --> 00:03:51.520 align:start position:0%
+around 200 tokens per second, but
+ 
+
+00:03:51.520 --> 00:03:54.390 align:start position:0%
+around 200 tokens per second, but
+because<00:03:52.400><c> we</c><00:03:52.760><c> are</c>
+
+00:03:54.390 --> 00:03:54.400 align:start position:0%
+because we are
+ 
+
+00:03:54.400 --> 00:03:56.790 align:start position:0%
+because we are
+doing<00:03:54.680><c> a</c><00:03:54.760><c> lot</c><00:03:55.000><c> of</c><00:03:55.120><c> like</c><00:03:55.520><c> creative</c><00:03:55.960><c> stuff</c><00:03:56.360><c> and</c>
+
+00:03:56.790 --> 00:03:56.800 align:start position:0%
+doing a lot of like creative stuff and
+ 
+
+00:03:56.800 --> 00:03:59.430 align:start position:0%
+doing a lot of like creative stuff and
+my<00:03:57.680><c> temperature</c><00:03:58.240><c> is</c><00:03:58.440><c> pretty</c><00:03:58.760><c> high,</c><00:03:59.120><c> like</c><00:03:59.360><c> a</c>
+
+00:03:59.430 --> 00:03:59.440 align:start position:0%
+my temperature is pretty high, like a
+ 
+
+00:03:59.440 --> 00:04:00.590 align:start position:0%
+my temperature is pretty high, like a
+one,
+
+00:04:00.590 --> 00:04:00.600 align:start position:0%
+one,
+ 
+
+00:04:00.600 --> 00:04:04.430 align:start position:0%
+one,
+then<00:04:01.480><c> it's</c><00:04:01.720><c> not</c><00:04:01.960><c> going</c><00:04:02.160><c> to</c><00:04:02.400><c> be</c><00:04:02.560><c> hitting</c><00:04:02.920><c> MTP</c>
+
+00:04:04.430 --> 00:04:04.440 align:start position:0%
+then it's not going to be hitting MTP
+ 
+
+00:04:04.440 --> 00:04:06.710 align:start position:0%
+then it's not going to be hitting MTP
+all<00:04:04.560><c> the</c><00:04:04.680><c> time.</c><00:04:05.400><c> Also,</c><00:04:05.880><c> when</c><00:04:06.080><c> it's</c><00:04:06.360><c> writing</c>
+
+00:04:06.710 --> 00:04:06.720 align:start position:0%
+all the time. Also, when it's writing
+ 
+
+00:04:06.720 --> 00:04:09.550 align:start position:0%
+all the time. Also, when it's writing
+out<00:04:06.959><c> just</c><00:04:07.240><c> words,</c><00:04:08.040><c> as</c><00:04:08.200><c> you</c><00:04:08.280><c> can</c><00:04:08.400><c> see</c><00:04:08.560><c> here,</c>
+
+00:04:09.550 --> 00:04:09.560 align:start position:0%
+out just words, as you can see here,
+ 
+
+00:04:09.560 --> 00:04:13.270 align:start position:0%
+out just words, as you can see here,
+it's<00:04:09.880><c> definitely</c><00:04:10.360><c> not</c><00:04:10.600><c> hitting</c><00:04:10.880><c> MTP.</c>
+
+00:04:13.270 --> 00:04:13.280 align:start position:0%
+it's definitely not hitting MTP.
+ 
+
+00:04:13.280 --> 00:04:14.430 align:start position:0%
+it's definitely not hitting MTP.
+So,<00:04:13.480><c> you're</c><00:04:13.560><c> going</c><00:04:13.680><c> to</c><00:04:13.760><c> have</c><00:04:13.959><c> like</c><00:04:14.120><c> a</c><00:04:14.200><c> hit</c><00:04:14.320><c> or</c>
+
+00:04:14.430 --> 00:04:14.440 align:start position:0%
+So, you're going to have like a hit or
+ 
+
+00:04:14.440 --> 00:04:15.390 align:start position:0%
+So, you're going to have like a hit or
+miss
+
+00:04:15.390 --> 00:04:15.400 align:start position:0%
+miss
+ 
+
+00:04:15.400 --> 00:04:18.550 align:start position:0%
+miss
+uh<00:04:15.560><c> depending</c><00:04:16.200><c> on</c><00:04:17.000><c> if</c><00:04:17.200><c> you're</c><00:04:17.320><c> writing</c><00:04:17.720><c> code</c>
+
+00:04:18.550 --> 00:04:18.560 align:start position:0%
+uh depending on if you're writing code
+ 
+
+00:04:18.560 --> 00:04:20.789 align:start position:0%
+uh depending on if you're writing code
+or<00:04:18.880><c> you're</c><00:04:19.079><c> just</c><00:04:19.400><c> chatting</c><00:04:19.840><c> with</c><00:04:20.000><c> it.</c>
+
+00:04:20.789 --> 00:04:20.799 align:start position:0%
+or you're just chatting with it.
+ 
+
+00:04:20.799 --> 00:04:22.270 align:start position:0%
+or you're just chatting with it.
+Obviously,<00:04:21.200><c> if</c><00:04:21.400><c> you're</c><00:04:21.560><c> just</c><00:04:21.760><c> chatting</c><00:04:22.080><c> with</c>
+
+00:04:22.270 --> 00:04:22.280 align:start position:0%
+Obviously, if you're just chatting with
+ 
+
+00:04:22.280 --> 00:04:24.750 align:start position:0%
+Obviously, if you're just chatting with
+it,<00:04:22.600><c> you</c><00:04:22.800><c> probably</c><00:04:23.280><c> don't</c><00:04:23.520><c> want</c><00:04:23.680><c> to</c><00:04:23.800><c> use</c><00:04:24.480><c> or</c>
+
+00:04:24.750 --> 00:04:24.760 align:start position:0%
+it, you probably don't want to use or
+ 
+
+00:04:24.760 --> 00:04:26.630 align:start position:0%
+it, you probably don't want to use or
+like<00:04:25.040><c> it's</c><00:04:25.320><c> not</c><00:04:25.680><c> There's</c><00:04:25.880><c> no</c><00:04:26.000><c> benefit</c><00:04:26.480><c> in</c>
+
+00:04:26.630 --> 00:04:26.640 align:start position:0%
+like it's not There's no benefit in
+ 
+
+00:04:26.640 --> 00:04:30.150 align:start position:0%
+like it's not There's no benefit in
+using<00:04:27.560><c> such</c><00:04:27.880><c> high</c><00:04:28.160><c> throughput</c><00:04:29.080><c> because</c><00:04:30.000><c> it's</c>
+
+00:04:30.150 --> 00:04:30.160 align:start position:0%
+using such high throughput because it's
+ 
+
+00:04:30.160 --> 00:04:31.430 align:start position:0%
+using such high throughput because it's
+just<00:04:30.320><c> going</c><00:04:30.440><c> to</c><00:04:30.520><c> give</c><00:04:30.720><c> you</c><00:04:30.840><c> like</c><00:04:31.080><c> a</c><00:04:31.120><c> chat</c>
+
+00:04:31.430 --> 00:04:31.440 align:start position:0%
+just going to give you like a chat
+ 
+
+00:04:31.440 --> 00:04:32.630 align:start position:0%
+just going to give you like a chat
+response.
+
+00:04:32.630 --> 00:04:32.640 align:start position:0%
+response.
+ 
+
+00:04:32.640 --> 00:04:34.670 align:start position:0%
+response.
+And<00:04:32.800><c> honestly,</c><00:04:33.680><c> uh</c><00:04:33.880><c> in</c><00:04:34.080><c> this</c><00:04:34.200><c> last</c><00:04:34.320><c> studio,</c>
+
+00:04:34.670 --> 00:04:34.680 align:start position:0%
+And honestly, uh in this last studio,
+ 
+
+00:04:34.680 --> 00:04:36.830 align:start position:0%
+And honestly, uh in this last studio,
+anything<00:04:35.120><c> like</c><00:04:35.400><c> 30</c><00:04:35.720><c> tokens</c><00:04:36.080><c> per</c><00:04:36.200><c> second</c><00:04:36.600><c> is</c>
+
+00:04:36.830 --> 00:04:36.840 align:start position:0%
+anything like 30 tokens per second is
+ 
+
+00:04:36.840 --> 00:04:38.909 align:start position:0%
+anything like 30 tokens per second is
+fast<00:04:37.280><c> enough.</c><00:04:37.800><c> Like</c><00:04:37.960><c> you</c><00:04:38.040><c> can't</c><00:04:38.400><c> read</c><00:04:38.640><c> that</c>
+
+00:04:38.909 --> 00:04:38.919 align:start position:0%
+fast enough. Like you can't read that
+ 
+
+00:04:38.919 --> 00:04:40.030 align:start position:0%
+fast enough. Like you can't read that
+fast.
+
+00:04:40.030 --> 00:04:40.040 align:start position:0%
+fast.
+ 
+
+00:04:40.040 --> 00:04:42.030 align:start position:0%
+fast.
+Um<00:04:40.360><c> especially</c><00:04:40.880><c> for</c>
+
+00:04:42.030 --> 00:04:42.040 align:start position:0%
+Um especially for
+ 
+
+00:04:42.040 --> 00:04:43.750 align:start position:0%
+Um especially for
+this<00:04:42.160><c> kind</c><00:04:42.360><c> of</c><00:04:42.400><c> version.</c><00:04:43.120><c> I</c><00:04:43.240><c> will</c><00:04:43.480><c> show</c><00:04:43.640><c> you</c>
+
+00:04:43.750 --> 00:04:43.760 align:start position:0%
+this kind of version. I will show you
+ 
+
+00:04:43.760 --> 00:04:46.150 align:start position:0%
+this kind of version. I will show you
+the<00:04:43.840><c> speed</c><00:04:44.120><c> real</c><00:04:44.320><c> time</c><00:04:44.800><c> just</c><00:04:45.080><c> to</c><00:04:45.240><c> see</c><00:04:45.880><c> just</c><00:04:46.080><c> to</c>
+
+00:04:46.150 --> 00:04:46.160 align:start position:0%
+the speed real time just to see just to
+ 
+
+00:04:46.160 --> 00:04:50.230 align:start position:0%
+the speed real time just to see just to
+show<00:04:46.360><c> you</c><00:04:46.560><c> like</c><00:04:47.360><c> how</c><00:04:47.480><c> fast</c><00:04:47.800><c> it</c><00:04:47.880><c> goes.</c>
+
+00:04:50.230 --> 00:04:50.240 align:start position:0%
+show you like how fast it goes.
+ 
+
+00:04:50.240 --> 00:04:51.790 align:start position:0%
+show you like how fast it goes.
+And<00:04:50.440><c> in</c><00:04:50.520><c> this</c><00:04:50.680><c> case,</c>
+
+00:04:51.790 --> 00:04:51.800 align:start position:0%
+And in this case,
+ 
+
+00:04:51.800 --> 00:04:55.950 align:start position:0%
+And in this case,
+um<00:04:52.440><c> I</c><00:04:52.560><c> had</c><00:04:52.720><c> a</c><00:04:52.760><c> silly</c><00:04:53.120><c> request</c><00:04:53.760><c> to</c><00:04:54.040><c> go</c><00:04:54.240><c> ahead</c><00:04:54.840><c> and</c>
+
+00:04:55.950 --> 00:04:55.960 align:start position:0%
+um I had a silly request to go ahead and
+ 
+
+00:04:55.960 --> 00:04:57.550 align:start position:0%
+um I had a silly request to go ahead and
+generate<00:04:56.520><c> a</c>
+
+00:04:57.550 --> 00:04:57.560 align:start position:0%
+generate a
+ 
+
+00:04:57.560 --> 00:05:00.710 align:start position:0%
+generate a
+uh<00:04:57.840><c> quick</c><00:04:58.120><c> website</c><00:04:58.800><c> off</c><00:04:59.080><c> a</c><00:04:59.160><c> pelican.</c>
+
+00:05:00.710 --> 00:05:00.720 align:start position:0%
+uh quick website off a pelican.
+ 
+
+00:05:00.720 --> 00:05:02.790 align:start position:0%
+uh quick website off a pelican.
+So,<00:05:00.880><c> in</c><00:05:00.960><c> this</c><00:05:01.160><c> case,</c>
+
+00:05:02.790 --> 00:05:02.800 align:start position:0%
+So, in this case,
+ 
+
+00:05:02.800 --> 00:05:05.110 align:start position:0%
+So, in this case,
+it's<00:05:02.960><c> a</c><00:05:03.000><c> pelican.</c>
+
+00:05:05.110 --> 00:05:05.120 align:start position:0%
+it's a pelican.
+ 
+
+00:05:05.120 --> 00:05:08.310 align:start position:0%
+it's a pelican.
+And<00:05:05.800><c> um</c>
+
+00:05:08.310 --> 00:05:08.320 align:start position:0%
+ 
+ 
+
+00:05:08.320 --> 00:05:10.510 align:start position:0%
+ 
+have<00:05:08.480><c> it</c><00:05:08.640><c> iterated</c><00:05:09.120><c> on</c><00:05:09.400><c> on</c><00:05:09.600><c> it.</c><00:05:10.200><c> And</c><00:05:10.320><c> you</c><00:05:10.360><c> can</c>
+
+00:05:10.510 --> 00:05:10.520 align:start position:0%
+have it iterated on on it. And you can
+ 
+
+00:05:10.520 --> 00:05:12.350 align:start position:0%
+have it iterated on on it. And you can
+see<00:05:10.640><c> like</c><00:05:10.880><c> you</c><00:05:10.960><c> can</c><00:05:11.120><c> play</c><00:05:11.280><c> with</c><00:05:11.440><c> it</c><00:05:11.560><c> a</c><00:05:11.600><c> bit.</c>
+
+00:05:12.350 --> 00:05:12.360 align:start position:0%
+see like you can play with it a bit.
+ 
+
+00:05:12.360 --> 00:05:14.950 align:start position:0%
+see like you can play with it a bit.
+There's<00:05:12.560><c> some</c><00:05:12.720><c> stats</c><00:05:13.120><c> on</c><00:05:13.240><c> pelicans</c><00:05:13.800><c> here.</c>
+
+00:05:14.950 --> 00:05:14.960 align:start position:0%
+There's some stats on pelicans here.
+ 
+
+00:05:14.960 --> 00:05:22.830 align:start position:0%
+There's some stats on pelicans here.
+Um
+
+00:05:22.830 --> 00:05:22.840 align:start position:0%
+ 
+ 
+
+00:05:22.840 --> 00:05:24.350 align:start position:0%
+ 
+Yeah,<00:05:22.960><c> overall,</c><00:05:23.480><c> it's</c><00:05:23.760><c> it's</c><00:05:23.960><c> a</c><00:05:24.000><c> very</c><00:05:24.200><c> good</c>
+
+00:05:24.350 --> 00:05:24.360 align:start position:0%
+Yeah, overall, it's it's a very good
+ 
+
+00:05:24.360 --> 00:05:26.950 align:start position:0%
+Yeah, overall, it's it's a very good
+design<00:05:25.320><c> um</c><00:05:25.600><c> off</c><00:05:25.720><c> a</c><00:05:25.800><c> website.</c>
+
+00:05:26.950 --> 00:05:26.960 align:start position:0%
+design um off a website.
+ 
+
+00:05:26.960 --> 00:05:30.950 align:start position:0%
+design um off a website.
+Also,<00:05:27.280><c> I</c><00:05:27.440><c> had</c><00:05:27.760><c> it</c><00:05:27.960><c> run</c><00:05:28.280><c> a</c><00:05:28.400><c> goal.</c><00:05:29.040><c> So,</c><00:05:29.360><c> in</c><00:05:29.520><c> the</c>
+
+00:05:30.950 --> 00:05:30.960 align:start position:0%
+Also, I had it run a goal. So, in the
+ 
+
+00:05:30.960 --> 00:05:33.710 align:start position:0%
+Also, I had it run a goal. So, in the
+in<00:05:31.120><c> Claude</c><00:05:31.520><c> code</c><00:05:32.320><c> and</c><00:05:32.640><c> other</c>
+
+00:05:33.710 --> 00:05:33.720 align:start position:0%
+in Claude code and other
+ 
+
+00:05:33.720 --> 00:05:35.550 align:start position:0%
+in Claude code and other
+engines,<00:05:34.560><c> there's</c><00:05:34.880><c> something</c><00:05:35.200><c> called</c><00:05:35.480><c> the</c>
+
+00:05:35.550 --> 00:05:35.560 align:start position:0%
+engines, there's something called the
+ 
+
+00:05:35.560 --> 00:05:38.710 align:start position:0%
+engines, there's something called the
+goal<00:05:36.000><c> or</c><00:05:36.720><c> a</c><00:05:36.800><c> goal</c><00:05:37.080><c> seek</c><00:05:37.440><c> or</c><00:05:37.560><c> a</c><00:05:37.600><c> loop.</c><00:05:38.280><c> So,</c><00:05:38.560><c> what</c>
+
+00:05:38.710 --> 00:05:38.720 align:start position:0%
+goal or a goal seek or a loop. So, what
+ 
+
+00:05:38.720 --> 00:05:43.150 align:start position:0%
+goal or a goal seek or a loop. So, what
+that<00:05:38.960><c> is</c><00:05:39.800><c> is</c><00:05:40.200><c> you</c><00:05:41.160><c> have</c><00:05:41.440><c> an</c><00:05:41.560><c> initial</c><00:05:42.040><c> prompt</c>
+
+00:05:43.150 --> 00:05:43.160 align:start position:0%
+that is is you have an initial prompt
+ 
+
+00:05:43.160 --> 00:05:46.070 align:start position:0%
+that is is you have an initial prompt
+and<00:05:43.280><c> then</c><00:05:43.760><c> you</c><00:05:44.000><c> can</c><00:05:44.240><c> have</c><00:05:44.560><c> it</c><00:05:44.880><c> go</c><00:05:45.320><c> off</c><00:05:45.840><c> and</c>
+
+00:05:46.070 --> 00:05:46.080 align:start position:0%
+and then you can have it go off and
+ 
+
+00:05:46.080 --> 00:05:49.030 align:start position:0%
+and then you can have it go off and
+continue<00:05:46.680><c> iterating</c><00:05:47.360><c> on</c><00:05:47.680><c> that</c>
+
+00:05:49.030 --> 00:05:49.040 align:start position:0%
+continue iterating on that
+ 
+
+00:05:49.040 --> 00:05:52.750 align:start position:0%
+continue iterating on that
+you<00:05:49.120><c> know</c><00:05:49.920><c> prompt</c><00:05:50.360><c> until</c><00:05:51.400><c> a</c><00:05:51.480><c> certain</c><00:05:52.240><c> you</c><00:05:52.280><c> know</c>
+
+00:05:52.750 --> 00:05:52.760 align:start position:0%
+you know prompt until a certain you know
+ 
+
+00:05:52.760 --> 00:05:54.030 align:start position:0%
+you know prompt until a certain you know
+end<00:05:53.000><c> goal.</c>
+
+00:05:54.030 --> 00:05:54.040 align:start position:0%
+end goal.
+ 
+
+00:05:54.040 --> 00:05:57.630 align:start position:0%
+end goal.
+Well,<00:05:54.200><c> what</c><00:05:54.360><c> that</c><00:05:54.560><c> does</c><00:05:54.920><c> is</c>
+
+00:05:57.630 --> 00:05:57.640 align:start position:0%
+Well, what that does is
+ 
+
+00:05:57.640 --> 00:05:59.390 align:start position:0%
+Well, what that does is
+generally<00:05:58.200><c> increase</c><00:05:58.600><c> the</c><00:05:58.720><c> amount</c><00:05:58.960><c> of</c><00:05:59.040><c> token</c>
+
+00:05:59.390 --> 00:05:59.400 align:start position:0%
+generally increase the amount of token
+ 
+
+00:05:59.400 --> 00:06:01.750 align:start position:0%
+generally increase the amount of token
+usage<00:05:59.800><c> that</c><00:05:59.960><c> you're</c><00:06:00.080><c> doing.</c>
+
+00:06:01.750 --> 00:06:01.760 align:start position:0%
+usage that you're doing.
+ 
+
+00:06:01.760 --> 00:06:03.510 align:start position:0%
+usage that you're doing.
+And<00:06:01.880><c> normally</c><00:06:02.280><c> I've</c><00:06:02.440><c> never</c><00:06:02.680><c> used</c><00:06:02.920><c> that</c><00:06:03.120><c> before</c>
+
+00:06:03.510 --> 00:06:03.520 align:start position:0%
+And normally I've never used that before
+ 
+
+00:06:03.520 --> 00:06:06.510 align:start position:0%
+And normally I've never used that before
+because<00:06:04.280><c> I</c><00:06:04.400><c> don't</c>
+
+00:06:06.510 --> 00:06:06.520 align:start position:0%
+because I don't
+ 
+
+00:06:06.520 --> 00:06:08.870 align:start position:0%
+because I don't
+normally<00:06:06.960><c> want</c><00:06:07.160><c> to</c><00:06:07.280><c> wait</c><00:06:07.600><c> like</c><00:06:07.960><c> 2</c><00:06:08.240><c> hours</c><00:06:08.680><c> for</c>
+
+00:06:08.870 --> 00:06:08.880 align:start position:0%
+normally want to wait like 2 hours for
+ 
+
+00:06:08.880 --> 00:06:10.470 align:start position:0%
+normally want to wait like 2 hours for
+an<00:06:09.000><c> output.</c>
+
+00:06:10.470 --> 00:06:10.480 align:start position:0%
+an output.
+ 
+
+00:06:10.480 --> 00:06:13.150 align:start position:0%
+an output.
+Um<00:06:10.920><c> I</c><00:06:11.000><c> spent</c><00:06:11.280><c> or</c><00:06:11.560><c> if</c><00:06:11.960><c> it's</c><00:06:12.200><c> a</c><00:06:12.280><c> slower</c><00:06:12.720><c> model,</c>
+
+00:06:13.150 --> 00:06:13.160 align:start position:0%
+Um I spent or if it's a slower model,
+ 
+
+00:06:13.160 --> 00:06:15.230 align:start position:0%
+Um I spent or if it's a slower model,
+it's<00:06:13.400><c> definitely</c><00:06:13.760><c> going</c><00:06:13.880><c> to</c><00:06:13.960><c> be</c><00:06:14.520><c> a</c><00:06:14.600><c> lot</c><00:06:15.000><c> slower</c>
+
+00:06:15.230 --> 00:06:15.240 align:start position:0%
+it's definitely going to be a lot slower
+ 
+
+00:06:15.240 --> 00:06:17.230 align:start position:0%
+it's definitely going to be a lot slower
+than<00:06:15.400><c> that.</c><00:06:15.920><c> So,</c>
+
+00:06:17.230 --> 00:06:17.240 align:start position:0%
+than that. So,
+ 
+
+00:06:17.240 --> 00:06:20.630 align:start position:0%
+than that. So,
+I<00:06:17.400><c> never</c><00:06:17.640><c> really</c><00:06:17.880><c> had</c><00:06:18.760><c> any</c><00:06:18.960><c> use</c><00:06:19.200><c> for</c><00:06:19.400><c> a</c><00:06:19.440><c> goal.</c>
+
+00:06:20.630 --> 00:06:20.640 align:start position:0%
+I never really had any use for a goal.
+ 
+
+00:06:20.640 --> 00:06:24.310 align:start position:0%
+I never really had any use for a goal.
+Um
+
+00:06:24.310 --> 00:06:24.320 align:start position:0%
+ 
+ 
+
+00:06:24.320 --> 00:06:26.870 align:start position:0%
+ 
+but<00:06:24.480><c> because</c><00:06:24.919><c> this</c><00:06:25.680><c> model</c><00:06:26.000><c> is</c><00:06:26.080><c> so</c><00:06:26.240><c> fast,</c>
+
+00:06:26.870 --> 00:06:26.880 align:start position:0%
+but because this model is so fast,
+ 
+
+00:06:26.880 --> 00:06:29.070 align:start position:0%
+but because this model is so fast,
+honestly,<00:06:27.400><c> I</c><00:06:27.480><c> kind</c><00:06:27.720><c> of</c><00:06:27.800><c> just</c><00:06:28.520><c> had</c><00:06:28.640><c> it</c><00:06:28.840><c> loop</c>
+
+00:06:29.070 --> 00:06:29.080 align:start position:0%
+honestly, I kind of just had it loop
+ 
+
+00:06:29.080 --> 00:06:33.950 align:start position:0%
+honestly, I kind of just had it loop
+around,<00:06:30.120><c> see</c><00:06:30.320><c> what</c><00:06:30.480><c> it</c><00:06:30.560><c> does.</c>
+
+00:06:33.950 --> 00:06:33.960 align:start position:0%
+ 
+ 
+
+00:06:33.960 --> 00:06:37.590 align:start position:0%
+ 
+And<00:06:35.000><c> the</c><00:06:35.680><c> the</c><00:06:35.840><c> output</c><00:06:36.120><c> is</c><00:06:36.240><c> quite</c><00:06:36.520><c> shocking</c><00:06:37.360><c> and</c>
+
+00:06:37.590 --> 00:06:37.600 align:start position:0%
+And the the output is quite shocking and
+ 
+
+00:06:37.600 --> 00:06:42.950 align:start position:0%
+And the the output is quite shocking and
+I<00:06:37.680><c> will</c><00:06:37.880><c> show</c><00:06:38.080><c> you</c><00:06:38.200><c> the</c><00:06:38.280><c> difference.</c>
+
+00:06:42.950 --> 00:06:42.960 align:start position:0%
+ 
+ 
+
+00:06:42.960 --> 00:06:47.470 align:start position:0%
+ 
+Okay.<00:06:43.760><c> So,</c><00:06:44.240><c> there's</c><00:06:44.840><c> a</c><00:06:45.600><c> another</c><00:06:45.880><c> prompt</c><00:06:46.520><c> that</c>
+
+00:06:47.470 --> 00:06:47.480 align:start position:0%
+Okay. So, there's a another prompt that
+ 
+
+00:06:47.480 --> 00:06:49.790 align:start position:0%
+Okay. So, there's a another prompt that
+I<00:06:47.600><c> would</c><00:06:48.080><c> show</c><00:06:48.360><c> you</c><00:06:48.680><c> more</c><00:06:49.160><c> mostly</c><00:06:49.520><c> how</c>
+
+00:06:49.790 --> 00:06:49.800 align:start position:0%
+I would show you more mostly how
+ 
+
+00:06:49.800 --> 00:06:52.870 align:start position:0%
+I would show you more mostly how
+DeepSeek<00:06:50.360><c> works.</c><00:06:51.320><c> So,</c><00:06:51.560><c> the</c><00:06:51.720><c> reason</c><00:06:52.160><c> that</c>
+
+00:06:52.870 --> 00:06:52.880 align:start position:0%
+DeepSeek works. So, the reason that
+ 
+
+00:06:52.880 --> 00:06:54.909 align:start position:0%
+DeepSeek works. So, the reason that
+we're<00:06:53.160><c> using</c><00:06:53.680><c> DeepSeek</c><00:06:54.240><c> Harness</c><00:06:54.800><c> and</c>
+
+00:06:54.909 --> 00:06:54.919 align:start position:0%
+we're using DeepSeek Harness and
+ 
+
+00:06:54.919 --> 00:06:56.790 align:start position:0%
+we're using DeepSeek Harness and
+everybody<00:06:55.360><c> is</c><00:06:55.560><c> saying</c><00:06:55.919><c> that,</c><00:06:56.400><c> you</c><00:06:56.480><c> know,</c><00:06:56.680><c> it</c>
+
+00:06:56.790 --> 00:06:56.800 align:start position:0%
+everybody is saying that, you know, it
+ 
+
+00:06:56.800 --> 00:07:00.710 align:start position:0%
+everybody is saying that, you know, it
+is<00:06:56.960><c> so</c><00:06:57.120><c> good</c><00:06:58.120><c> is</c><00:06:58.400><c> because</c><00:06:59.400><c> of</c><00:06:59.760><c> its</c><00:07:00.040><c> context</c>
+
+00:07:00.710 --> 00:07:00.720 align:start position:0%
+is so good is because of its context
+ 
+
+00:07:00.720 --> 00:07:02.790 align:start position:0%
+is so good is because of its context
+management.<00:07:01.280><c> And</c><00:07:01.400><c> what</c><00:07:01.560><c> that</c><00:07:01.760><c> is</c><00:07:02.360><c> is</c><00:07:02.560><c> let's</c>
+
+00:07:02.790 --> 00:07:02.800 align:start position:0%
+management. And what that is is let's
+ 
+
+00:07:02.800 --> 00:07:06.350 align:start position:0%
+management. And what that is is let's
+say<00:07:03.680><c> you</c><00:07:03.800><c> can't</c><00:07:04.240><c> fit</c><00:07:05.000><c> a</c><00:07:05.080><c> million</c><00:07:05.440><c> tokens</c><00:07:06.120><c> on</c>
+
+00:07:06.350 --> 00:07:06.360 align:start position:0%
+say you can't fit a million tokens on
+ 
+
+00:07:06.360 --> 00:07:07.710 align:start position:0%
+say you can't fit a million tokens on
+your<00:07:06.480><c> device,</c>
+
+00:07:07.710 --> 00:07:07.720 align:start position:0%
+your device,
+ 
+
+00:07:07.720 --> 00:07:11.270 align:start position:0%
+your device,
+right?<00:07:08.320><c> You</c><00:07:08.480><c> have</c><00:07:08.680><c> limited</c><00:07:09.000><c> memory.</c>
+
+00:07:11.270 --> 00:07:11.280 align:start position:0%
+right? You have limited memory.
+ 
+
+00:07:11.280 --> 00:07:13.390 align:start position:0%
+right? You have limited memory.
+Then<00:07:11.640><c> you</c><00:07:11.800><c> have</c><00:07:12.120><c> to</c>
+
+00:07:13.390 --> 00:07:13.400 align:start position:0%
+Then you have to
+ 
+
+00:07:13.400 --> 00:07:15.990 align:start position:0%
+Then you have to
+um<00:07:13.840><c> let's</c><00:07:14.040><c> say</c><00:07:14.200><c> fit</c><00:07:14.840><c> 100</c>
+
+00:07:15.990 --> 00:07:16.000 align:start position:0%
+um let's say fit 100
+ 
+
+00:07:16.000 --> 00:07:19.590 align:start position:0%
+um let's say fit 100
+131<00:07:16.919><c> or</c><00:07:17.480><c> 65</c><00:07:18.080><c> key</c><00:07:18.240><c> context.</c>
+
+00:07:19.590 --> 00:07:19.600 align:start position:0%
+131 or 65 key context.
+ 
+
+00:07:19.600 --> 00:07:21.710 align:start position:0%
+131 or 65 key context.
+And<00:07:19.840><c> if</c><00:07:20.000><c> the</c><00:07:20.120><c> instruction</c><00:07:20.760><c> set</c><00:07:21.160><c> how</c><00:07:21.360><c> to</c><00:07:21.520><c> use</c>
+
+00:07:21.710 --> 00:07:21.720 align:start position:0%
+And if the instruction set how to use
+ 
+
+00:07:21.720 --> 00:07:23.909 align:start position:0%
+And if the instruction set how to use
+different<00:07:22.040><c> tools</c><00:07:22.640><c> takes</c><00:07:22.960><c> up</c><00:07:23.120><c> most</c><00:07:23.400><c> of</c><00:07:23.480><c> that</c>
+
+00:07:23.909 --> 00:07:23.919 align:start position:0%
+different tools takes up most of that
+ 
+
+00:07:23.919 --> 00:07:24.909 align:start position:0%
+different tools takes up most of that
+room,
+
+00:07:24.909 --> 00:07:24.919 align:start position:0%
+room,
+ 
+
+00:07:24.919 --> 00:07:27.950 align:start position:0%
+room,
+then<00:07:25.240><c> you're</c><00:07:25.400><c> not</c><00:07:25.760><c> able</c><00:07:26.080><c> to</c><00:07:27.080><c> iterate</c><00:07:27.680><c> or</c>
+
+00:07:27.950 --> 00:07:27.960 align:start position:0%
+then you're not able to iterate or
+ 
+
+00:07:27.960 --> 00:07:30.430 align:start position:0%
+then you're not able to iterate or
+generate<00:07:28.520><c> any</c><00:07:28.760><c> useful</c><00:07:29.640><c> information</c><00:07:30.240><c> in</c><00:07:30.320><c> the</c>
+
+00:07:30.430 --> 00:07:30.440 align:start position:0%
+generate any useful information in the
+ 
+
+00:07:30.440 --> 00:07:32.550 align:start position:0%
+generate any useful information in the
+raining<00:07:30.840><c> remaining</c><00:07:31.240><c> space.</c>
+
+00:07:32.550 --> 00:07:32.560 align:start position:0%
+raining remaining space.
+ 
+
+00:07:32.560 --> 00:07:35.630 align:start position:0%
+raining remaining space.
+So,<00:07:33.480><c> a</c><00:07:33.600><c> good</c><00:07:34.200><c> rule</c><00:07:34.400><c> of</c><00:07:34.480><c> thumb</c><00:07:34.760><c> is</c><00:07:35.160><c> you</c><00:07:35.280><c> need</c><00:07:35.520><c> at</c>
+
+00:07:35.630 --> 00:07:35.640 align:start position:0%
+So, a good rule of thumb is you need at
+ 
+
+00:07:35.640 --> 00:07:36.790 align:start position:0%
+So, a good rule of thumb is you need at
+least,
+
+00:07:36.790 --> 00:07:36.800 align:start position:0%
+least,
+ 
+
+00:07:36.800 --> 00:07:38.950 align:start position:0%
+least,
+you<00:07:36.840><c> know,</c><00:07:36.960><c> 131</c><00:07:38.120><c> key</c>
+
+00:07:38.950 --> 00:07:38.960 align:start position:0%
+you know, 131 key
+ 
+
+00:07:38.960 --> 00:07:41.350 align:start position:0%
+you know, 131 key
+to<00:07:39.560><c> tokens</c><00:07:40.120><c> limit</c>
+
+00:07:41.350 --> 00:07:41.360 align:start position:0%
+to tokens limit
+ 
+
+00:07:41.360 --> 00:07:45.150 align:start position:0%
+to tokens limit
+um<00:07:41.800><c> or</c><00:07:42.040><c> 65k</c><00:07:42.800><c> bare</c><00:07:43.040><c> minimum.</c>
+
+00:07:45.150 --> 00:07:45.160 align:start position:0%
+um or 65k bare minimum.
+ 
+
+00:07:45.160 --> 00:07:47.950 align:start position:0%
+um or 65k bare minimum.
+In<00:07:45.280><c> this</c><00:07:45.520><c> case,</c><00:07:45.800><c> I</c><00:07:45.880><c> have</c><00:07:46.080><c> 131.</c>
+
+00:07:47.950 --> 00:07:47.960 align:start position:0%
+In this case, I have 131.
+ 
+
+00:07:47.960 --> 00:07:49.510 align:start position:0%
+In this case, I have 131.
+But,
+
+00:07:49.510 --> 00:07:49.520 align:start position:0%
+But,
+ 
+
+00:07:49.520 --> 00:07:51.310 align:start position:0%
+But,
+I'm<00:07:49.840><c> going</c><00:07:50.000><c> to</c><00:07:50.080><c> just</c><00:07:50.280><c> show</c><00:07:50.440><c> you</c><00:07:50.560><c> quickly</c><00:07:51.040><c> on</c>
+
+00:07:51.310 --> 00:07:51.320 align:start position:0%
+I'm going to just show you quickly on
+ 
+
+00:07:51.320 --> 00:07:53.590 align:start position:0%
+I'm going to just show you quickly on
+what<00:07:51.480><c> it</c><00:07:51.560><c> does.</c><00:07:52.080><c> So,</c><00:07:52.240><c> in</c><00:07:52.320><c> this</c><00:07:52.560><c> case,</c><00:07:53.480><c> the</c>
+
+00:07:53.590 --> 00:07:53.600 align:start position:0%
+what it does. So, in this case, the
+ 
+
+00:07:53.600 --> 00:07:57.470 align:start position:0%
+what it does. So, in this case, the
+compaction<00:07:54.520><c> works</c><00:07:54.880><c> like</c><00:07:55.160><c> so.</c><00:07:55.920><c> Uh,</c><00:07:56.200><c> there</c><00:07:56.600><c> is</c><00:07:57.280><c> a</c>
+
+00:07:57.470 --> 00:07:57.480 align:start position:0%
+compaction works like so. Uh, there is a
+ 
+
+00:07:57.480 --> 00:08:01.150 align:start position:0%
+compaction works like so. Uh, there is a
+quick<00:07:57.880><c> breakdown</c><00:07:58.720><c> of</c><00:07:59.200><c> the</c><00:07:59.400><c> summary.</c>
+
+00:08:01.150 --> 00:08:01.160 align:start position:0%
+quick breakdown of the summary.
+ 
+
+00:08:01.160 --> 00:08:04.190 align:start position:0%
+quick breakdown of the summary.
+And<00:08:01.560><c> it</c><00:08:01.760><c> tells</c><00:08:02.360><c> the</c><00:08:02.680><c> next</c><00:08:03.480><c> iteration</c><00:08:04.000><c> of</c><00:08:04.120><c> the</c>
+
+00:08:04.190 --> 00:08:04.200 align:start position:0%
+And it tells the next iteration of the
+ 
+
+00:08:04.200 --> 00:08:07.470 align:start position:0%
+And it tells the next iteration of the
+model<00:08:05.040><c> of</c><00:08:05.320><c> what</c><00:08:05.520><c> to</c><00:08:05.640><c> do.</c><00:08:06.400><c> So,</c><00:08:06.600><c> in</c><00:08:06.680><c> this</c><00:08:06.920><c> case,</c>
+
+00:08:07.470 --> 00:08:07.480 align:start position:0%
+model of what to do. So, in this case,
+ 
+
+00:08:07.480 --> 00:08:11.270 align:start position:0%
+model of what to do. So, in this case,
+it<00:08:08.480><c> said,</c><00:08:08.880><c> "Okay,</c><00:08:09.240><c> in</c><00:08:09.440><c> the</c><00:08:09.520><c> V2</c><00:08:10.040><c> scene</c><00:08:10.520><c> of</c>
+
+00:08:11.270 --> 00:08:11.280 align:start position:0%
+it said, "Okay, in the V2 scene of
+ 
+
+00:08:11.280 --> 00:08:12.950 align:start position:0%
+it said, "Okay, in the V2 scene of
+whatever<00:08:11.640><c> panda,</c>
+
+00:08:12.950 --> 00:08:12.960 align:start position:0%
+whatever panda,
+ 
+
+00:08:12.960 --> 00:08:16.390 align:start position:0%
+whatever panda,
+um,
+
+00:08:16.390 --> 00:08:16.400 align:start position:0%
+ 
+ 
+
+00:08:16.400 --> 00:08:18.790 align:start position:0%
+ 
+I<00:08:16.560><c> I</c><00:08:17.000><c> I</c><00:08:17.120><c> think</c><00:08:17.400><c> it</c><00:08:17.880><c> it</c><00:08:18.000><c> was</c><00:08:18.200><c> in</c><00:08:18.320><c> the</c><00:08:18.600><c> in</c><00:08:18.720><c> the</c>
+
+00:08:18.790 --> 00:08:18.800 align:start position:0%
+I I I think it it was in the in the
+ 
+
+00:08:18.800 --> 00:08:21.470 align:start position:0%
+I I I think it it was in the in the
+process<00:08:19.200><c> and</c><00:08:19.320><c> I</c><00:08:19.400><c> stopped</c><00:08:19.720><c> it.</c><00:08:20.320><c> Either</c><00:08:20.480><c> way,</c>
+
+00:08:21.470 --> 00:08:21.480 align:start position:0%
+process and I stopped it. Either way,
+ 
+
+00:08:21.480 --> 00:08:23.590 align:start position:0%
+process and I stopped it. Either way,
+um,
+
+00:08:23.590 --> 00:08:23.600 align:start position:0%
+um,
+ 
+
+00:08:23.600 --> 00:08:25.430 align:start position:0%
+um,
+there<00:08:24.000><c> is</c>
+
+00:08:25.430 --> 00:08:25.440 align:start position:0%
+there is
+ 
+
+00:08:25.440 --> 00:08:26.750 align:start position:0%
+there is
+basically<00:08:26.160><c> uh,</c>
+
+00:08:26.750 --> 00:08:26.760 align:start position:0%
+basically uh,
+ 
+
+00:08:26.760 --> 00:08:31.350 align:start position:0%
+basically uh,
+explanation<00:08:27.600><c> of</c><00:08:28.480><c> what</c><00:08:28.640><c> to</c><00:08:28.760><c> do.</c>
+
+00:08:31.350 --> 00:08:31.360 align:start position:0%
+ 
+ 
+
+00:08:31.360 --> 00:08:34.670 align:start position:0%
+ 
+And<00:08:31.600><c> then</c><00:08:31.919><c> it</c><00:08:32.200><c> resets</c><00:08:32.760><c> the</c><00:08:33.080><c> context.</c>
+
+00:08:34.670 --> 00:08:34.680 align:start position:0%
+And then it resets the context.
+ 
+
+00:08:34.680 --> 00:08:36.990 align:start position:0%
+And then it resets the context.
+So,
+
+00:08:36.990 --> 00:08:37.000 align:start position:0%
+So,
+ 
+
+00:08:37.000 --> 00:08:43.670 align:start position:0%
+So,
+let<00:08:37.120><c> me</c><00:08:37.200><c> just</c><00:08:37.400><c> say</c><00:08:37.520><c> continue</c><00:08:37.880><c> here.</c>
+
+00:08:43.670 --> 00:08:43.680 align:start position:0%
+ 
+ 
+
+00:08:43.680 --> 00:08:48.070 align:start position:0%
+ 
+And<00:08:43.919><c> what</c><00:08:44.120><c> it</c><00:08:44.240><c> then</c><00:08:44.520><c> does</c><00:08:45.120><c> is</c><00:08:46.400><c> goes</c><00:08:46.640><c> ahead</c><00:08:47.839><c> and</c>
+
+00:08:48.070 --> 00:08:48.080 align:start position:0%
+And what it then does is goes ahead and
+ 
+
+00:08:48.080 --> 00:08:49.750 align:start position:0%
+And what it then does is goes ahead and
+generates<00:08:48.560><c> really</c><00:08:48.760><c> quickly</c><00:08:49.240><c> its</c><00:08:49.440><c> chain</c><00:08:49.680><c> of</c>
+
+00:08:49.750 --> 00:08:49.760 align:start position:0%
+generates really quickly its chain of
+ 
+
+00:08:49.760 --> 00:08:51.870 align:start position:0%
+generates really quickly its chain of
+thought.
+
+00:08:51.870 --> 00:08:51.880 align:start position:0%
+thought.
+ 
+
+00:08:51.880 --> 00:08:56.710 align:start position:0%
+thought.
+It<00:08:52.080><c> runs</c><00:08:52.400><c> its</c><00:08:52.600><c> commands</c><00:08:53.320><c> very</c><00:08:53.600><c> quickly.</c>
+
+00:08:56.710 --> 00:08:56.720 align:start position:0%
+ 
+ 
+
+00:08:56.720 --> 00:09:01.230 align:start position:0%
+ 
+It<00:08:56.880><c> then</c><00:08:57.040><c> continues</c><00:08:57.600><c> to</c><00:08:57.720><c> think.</c>
+
+00:09:01.230 --> 00:09:01.240 align:start position:0%
+ 
+ 
+
+00:09:01.240 --> 00:09:02.910 align:start position:0%
+ 
+And<00:09:01.400><c> then</c><00:09:01.720><c> at</c><00:09:01.839><c> this</c><00:09:02.040><c> point</c><00:09:02.320><c> it</c><00:09:02.400><c> says,</c><00:09:02.720><c> "Well,</c>
+
+00:09:02.910 --> 00:09:02.920 align:start position:0%
+And then at this point it says, "Well,
+ 
+
+00:09:02.920 --> 00:09:05.590 align:start position:0%
+And then at this point it says, "Well,
+we<00:09:03.080><c> have</c><00:09:03.280><c> a</c><00:09:03.360><c> tool</c><00:09:03.600><c> failure,</c><00:09:04.000><c> etc."</c><00:09:05.160><c> Um,</c><00:09:05.520><c> I</c>
+
+00:09:05.590 --> 00:09:05.600 align:start position:0%
+we have a tool failure, etc." Um, I
+ 
+
+00:09:05.600 --> 00:09:08.430 align:start position:0%
+we have a tool failure, etc." Um, I
+think<00:09:06.000><c> we</c><00:09:06.120><c> deleted</c><00:09:06.680><c> deleted</c><00:09:07.200><c> that,</c>
+
+00:09:08.430 --> 00:09:08.440 align:start position:0%
+think we deleted deleted that,
+ 
+
+00:09:08.440 --> 00:09:11.190 align:start position:0%
+think we deleted deleted that,
+um,
+
+00:09:11.190 --> 00:09:11.200 align:start position:0%
+ 
+ 
+
+00:09:11.200 --> 00:09:12.950 align:start position:0%
+ 
+PNG.<00:09:11.720><c> Either</c><00:09:12.040><c> way,</c>
+
+00:09:12.950 --> 00:09:12.960 align:start position:0%
+PNG. Either way,
+ 
+
+00:09:12.960 --> 00:09:15.870 align:start position:0%
+PNG. Either way,
+the<00:09:13.080><c> point</c><00:09:13.520><c> is</c><00:09:14.520><c> it</c><00:09:14.680><c> continues</c><00:09:15.160><c> to</c><00:09:15.320><c> iterate</c><00:09:15.760><c> on</c>
+
+00:09:15.870 --> 00:09:15.880 align:start position:0%
+the point is it continues to iterate on
+ 
+
+00:09:15.880 --> 00:09:17.910 align:start position:0%
+the point is it continues to iterate on
+the<00:09:15.960><c> process</c><00:09:16.400><c> pretty</c><00:09:16.640><c> quickly.</c>
+
+00:09:17.910 --> 00:09:17.920 align:start position:0%
+the process pretty quickly.
+ 
+
+00:09:17.920 --> 00:09:20.350 align:start position:0%
+the process pretty quickly.
+And<00:09:18.240><c> this</c><00:09:18.440><c> is</c><00:09:18.600><c> real</c><00:09:18.839><c> time</c><00:09:19.600><c> how</c><00:09:19.760><c> fast</c><00:09:20.240><c> it</c>
+
+00:09:20.350 --> 00:09:20.360 align:start position:0%
+And this is real time how fast it
+ 
+
+00:09:20.360 --> 00:09:25.350 align:start position:0%
+And this is real time how fast it
+generates<00:09:21.240><c> tokens</c><00:09:22.520><c> at</c><00:09:22.600><c> about</c><00:09:23.040><c> 164</c>
+
+00:09:25.350 --> 00:09:25.360 align:start position:0%
+generates tokens at about 164
+ 
+
+00:09:25.360 --> 00:09:27.750 align:start position:0%
+generates tokens at about 164
+tokens<00:09:25.720><c> per</c><00:09:25.839><c> second</c><00:09:26.280><c> in</c><00:09:26.520><c> in</c><00:09:26.600><c> this</c><00:09:26.760><c> case.</c><00:09:27.640><c> If</c>
+
+00:09:27.750 --> 00:09:27.760 align:start position:0%
+tokens per second in in this case. If
+ 
+
+00:09:27.760 --> 00:09:29.270 align:start position:0%
+tokens per second in in this case. If
+you<00:09:27.839><c> were</c><00:09:27.920><c> to</c><00:09:28.040><c> lower</c><00:09:28.240><c> the</c><00:09:28.360><c> temperature</c><00:09:28.920><c> to</c>
+
+00:09:29.270 --> 00:09:29.280 align:start position:0%
+you were to lower the temperature to
+ 
+
+00:09:29.280 --> 00:09:32.870 align:start position:0%
+you were to lower the temperature to
+about<00:09:29.640><c> 0.7,</c><00:09:30.320><c> it</c><00:09:30.680><c> does</c><00:09:31.000><c> go</c><00:09:31.120><c> up</c><00:09:31.240><c> to</c><00:09:31.360><c> 200</c><00:09:32.560><c> tokens</c>
+
+00:09:32.870 --> 00:09:32.880 align:start position:0%
+about 0.7, it does go up to 200 tokens
+ 
+
+00:09:32.880 --> 00:09:34.790 align:start position:0%
+about 0.7, it does go up to 200 tokens
+per<00:09:33.000><c> second,</c><00:09:33.440><c> but</c>
+
+00:09:34.790 --> 00:09:34.800 align:start position:0%
+per second, but
+ 
+
+00:09:34.800 --> 00:09:38.030 align:start position:0%
+per second, but
+I<00:09:34.920><c> really</c><00:09:35.200><c> power</c><00:09:35.520><c> capped</c><00:09:36.040><c> a</c><00:09:36.200><c> power</c><00:09:36.680><c> capped</c><00:09:37.640><c> my</c>
+
+00:09:38.030 --> 00:09:38.040 align:start position:0%
+I really power capped a power capped my
+ 
+
+00:09:38.040 --> 00:09:40.870 align:start position:0%
+I really power capped a power capped my
+GPU<00:09:38.520><c> anyway.</c><00:09:39.440><c> So,</c><00:09:39.880><c> I</c><00:09:40.000><c> don't</c><00:09:40.320><c> really</c><00:09:40.520><c> care</c><00:09:40.720><c> too</c>
+
+00:09:40.870 --> 00:09:40.880 align:start position:0%
+GPU anyway. So, I don't really care too
+ 
+
+00:09:40.880 --> 00:09:44.550 align:start position:0%
+GPU anyway. So, I don't really care too
+much<00:09:41.120><c> about</c><00:09:42.040><c> how</c><00:09:42.240><c> the</c><00:09:42.960><c> speed</c><00:09:43.360><c> past,</c>
+
+00:09:44.550 --> 00:09:44.560 align:start position:0%
+much about how the speed past,
+ 
+
+00:09:44.560 --> 00:09:47.390 align:start position:0%
+much about how the speed past,
+you<00:09:44.680><c> know,</c><00:09:44.840><c> 180</c><00:09:45.640><c> tokens</c><00:09:46.000><c> per</c><00:09:46.120><c> second.</c>
+
+00:09:47.390 --> 00:09:47.400 align:start position:0%
+you know, 180 tokens per second.
+ 
+
+00:09:47.400 --> 00:09:51.190 align:start position:0%
+you know, 180 tokens per second.
+Um<00:09:47.920><c> so,</c>
+
+00:09:51.190 --> 00:09:51.200 align:start position:0%
+ 
+ 
+
+00:09:51.200 --> 00:09:52.870 align:start position:0%
+ 
+in<00:09:51.400><c> this</c><00:09:51.640><c> case,</c><00:09:52.000><c> it</c><00:09:52.120><c> goes</c><00:09:52.360><c> ahead</c><00:09:52.720><c> and</c>
+
+00:09:52.870 --> 00:09:52.880 align:start position:0%
+in this case, it goes ahead and
+ 
+
+00:09:52.880 --> 00:09:54.870 align:start position:0%
+in this case, it goes ahead and
+continues<00:09:53.400><c> to</c>
+
+00:09:54.870 --> 00:09:54.880 align:start position:0%
+continues to
+ 
+
+00:09:54.880 --> 00:09:58.630 align:start position:0%
+continues to
+iterate<00:09:55.360><c> on</c><00:09:55.600><c> a</c><00:09:55.880><c> on</c><00:09:56.040><c> a</c><00:09:56.120><c> prompt.</c>
+
+00:09:58.630 --> 00:09:58.640 align:start position:0%
+ 
+ 
+
+00:09:58.640 --> 00:10:00.470 align:start position:0%
+ 
+All<00:09:58.720><c> right,</c><00:09:59.000><c> I've</c><00:09:59.120><c> been</c><00:09:59.240><c> chatting</c><00:09:59.560><c> about</c><00:09:59.800><c> this</c>
+
+00:10:00.470 --> 00:10:00.480 align:start position:0%
+All right, I've been chatting about this
+ 
+
+00:10:00.480 --> 00:10:02.390 align:start position:0%
+All right, I've been chatting about this
+quite<00:10:00.800><c> long.</c><00:10:01.400><c> Let</c><00:10:01.560><c> me</c><00:10:01.680><c> go</c><00:10:01.840><c> ahead</c><00:10:02.040><c> and</c><00:10:02.160><c> show</c><00:10:02.320><c> you</c>
+
+00:10:02.390 --> 00:10:02.400 align:start position:0%
+quite long. Let me go ahead and show you
+ 
+
+00:10:02.400 --> 00:10:07.230 align:start position:0%
+quite long. Let me go ahead and show you
+guys<00:10:03.080><c> while</c><00:10:03.400><c> it's</c><00:10:04.120><c> generating</c><00:10:04.600><c> here.</c>
+
+00:10:07.230 --> 00:10:07.240 align:start position:0%
+ 
+ 
+
+00:10:07.240 --> 00:10:09.710 align:start position:0%
+ 
+One<00:10:07.480><c> and</c><00:10:07.600><c> this</c><00:10:07.800><c> is</c><00:10:07.920><c> the</c><00:10:08.280><c> pelican</c>
+
+00:10:09.710 --> 00:10:09.720 align:start position:0%
+One and this is the pelican
+ 
+
+00:10:09.720 --> 00:10:13.710 align:start position:0%
+One and this is the pelican
+model<00:10:10.120><c> here.</c>
+
+00:10:13.710 --> 00:10:13.720 align:start position:0%
+ 
+ 
+
+00:10:13.720 --> 00:10:16.670 align:start position:0%
+ 
+So,<00:10:14.040><c> it's</c><00:10:14.200><c> just</c><00:10:14.440><c> a</c><00:10:15.000><c> pretty</c><00:10:15.240><c> fun</c><00:10:15.560><c> webpage</c><00:10:16.120><c> just</c>
+
+00:10:16.670 --> 00:10:16.680 align:start position:0%
+So, it's just a pretty fun webpage just
+ 
+
+00:10:16.680 --> 00:10:19.710 align:start position:0%
+So, it's just a pretty fun webpage just
+explaining<00:10:17.560><c> what</c><00:10:17.760><c> pelicans</c><00:10:18.280><c> are,</c><00:10:19.040><c> just</c><00:10:19.360><c> stats</c>
+
+00:10:19.710 --> 00:10:19.720 align:start position:0%
+explaining what pelicans are, just stats
+ 
+
+00:10:19.720 --> 00:10:22.470 align:start position:0%
+explaining what pelicans are, just stats
+on<00:10:19.880><c> it,</c><00:10:20.040><c> etc.</c>
+
+00:10:22.470 --> 00:10:22.480 align:start position:0%
+on it, etc.
+ 
+
+00:10:22.480 --> 00:10:25.430 align:start position:0%
+on it, etc.
+And<00:10:22.760><c> this</c><00:10:23.000><c> was</c><00:10:23.320><c> after,</c><00:10:24.320><c> I</c><00:10:24.400><c> think,</c><00:10:24.760><c> six</c>
+
+00:10:25.430 --> 00:10:25.440 align:start position:0%
+And this was after, I think, six
+ 
+
+00:10:25.440 --> 00:10:28.590 align:start position:0%
+And this was after, I think, six
+generations.
+
+00:10:28.590 --> 00:10:28.600 align:start position:0%
+ 
+ 
+
+00:10:28.600 --> 00:10:30.710 align:start position:0%
+ 
+All<00:10:28.640><c> right,</c><00:10:29.000><c> now</c><00:10:29.240><c> let's</c><00:10:29.560><c> go</c><00:10:29.720><c> ahead</c><00:10:30.120><c> and</c><00:10:30.400><c> look</c>
+
+00:10:30.710 --> 00:10:30.720 align:start position:0%
+All right, now let's go ahead and look
+ 
+
+00:10:30.720 --> 00:10:32.150 align:start position:0%
+All right, now let's go ahead and look
+at
+
+00:10:32.150 --> 00:10:32.160 align:start position:0%
+at
+ 
+
+00:10:32.160 --> 00:10:33.710 align:start position:0%
+at
+the
+
+00:10:33.710 --> 00:10:33.720 align:start position:0%
+the
+ 
+
+00:10:33.720 --> 00:10:36.630 align:start position:0%
+the
+same<00:10:34.040><c> as</c><00:10:34.400><c> our</c><00:10:34.640><c> last</c><00:10:35.040><c> video,</c><00:10:35.880><c> the</c><00:10:36.040><c> Croplus</c>
+
+00:10:36.630 --> 00:10:36.640 align:start position:0%
+same as our last video, the Croplus
+ 
+
+00:10:36.640 --> 00:10:37.990 align:start position:0%
+same as our last video, the Croplus
+Pantheon.
+
+00:10:37.990 --> 00:10:38.000 align:start position:0%
+Pantheon.
+ 
+
+00:10:38.000 --> 00:10:40.270 align:start position:0%
+Pantheon.
+And<00:10:38.120><c> in</c><00:10:38.200><c> this</c><00:10:38.400><c> case,</c><00:10:38.800><c> this</c><00:10:39.080><c> output</c><00:10:39.480><c> was</c><00:10:39.720><c> from</c><00:10:40.120><c> a</c>
+
+00:10:40.270 --> 00:10:40.280 align:start position:0%
+And in this case, this output was from a
+ 
+
+00:10:40.280 --> 00:10:42.390 align:start position:0%
+And in this case, this output was from a
+2.4<00:10:40.800><c> trillion</c><00:10:41.120><c> parameter</c><00:10:41.520><c> model</c><00:10:42.160><c> ran</c>
+
+00:10:42.390 --> 00:10:42.400 align:start position:0%
+2.4 trillion parameter model ran
+ 
+
+00:10:42.400 --> 00:10:43.670 align:start position:0%
+2.4 trillion parameter model ran
+locally.
+
+00:10:43.670 --> 00:10:43.680 align:start position:0%
+locally.
+ 
+
+00:10:43.680 --> 00:10:46.790 align:start position:0%
+locally.
+It<00:10:44.040><c> generated</c><00:10:44.560><c> about</c><00:10:44.920><c> 10</c><00:10:45.120><c> tokens</c><00:10:45.400><c> per</c><00:10:45.520><c> second.</c>
+
+00:10:46.790 --> 00:10:46.800 align:start position:0%
+It generated about 10 tokens per second.
+ 
+
+00:10:46.800 --> 00:10:48.870 align:start position:0%
+It generated about 10 tokens per second.
+Um<00:10:46.839><c> so,</c><00:10:47.080><c> 10</c><00:10:47.320><c> words</c><00:10:47.560><c> per</c><00:10:47.680><c> second</c><00:10:47.960><c> or</c><00:10:48.080><c> so.</c><00:10:48.800><c> It</c>
+
+00:10:48.870 --> 00:10:48.880 align:start position:0%
+Um so, 10 words per second or so. It
+ 
+
+00:10:48.880 --> 00:10:53.190 align:start position:0%
+Um so, 10 words per second or so. It
+took<00:10:49.040><c> about</c><00:10:49.320><c> an</c><00:10:49.480><c> hour</c><00:10:49.760><c> to</c><00:10:50.240><c> get</c><00:10:50.520><c> this</c><00:10:50.800><c> output.</c>
+
+00:10:53.190 --> 00:10:53.200 align:start position:0%
+took about an hour to get this output.
+ 
+
+00:10:53.200 --> 00:10:55.310 align:start position:0%
+took about an hour to get this output.
+But,<00:10:53.600><c> all</c><00:10:53.800><c> in</c><00:10:53.920><c> all,</c><00:10:54.120><c> this</c><00:10:54.360><c> is</c><00:10:54.480><c> pretty</c><00:10:54.720><c> good</c><00:10:55.040><c> for</c>
+
+00:10:55.310 --> 00:10:55.320 align:start position:0%
+But, all in all, this is pretty good for
+ 
+
+00:10:55.320 --> 00:10:56.710 align:start position:0%
+But, all in all, this is pretty good for
+one<00:10:55.560><c> shot.</c>
+
+00:10:56.710 --> 00:10:56.720 align:start position:0%
+one shot.
+ 
+
+00:10:56.720 --> 00:11:00.110 align:start position:0%
+one shot.
+Basically,<00:10:57.200><c> it's</c><00:10:57.720><c> generating</c><00:10:58.520><c> a</c><00:10:58.720><c> 3D</c><00:10:59.160><c> scene</c>
+
+00:11:00.110 --> 00:11:00.120 align:start position:0%
+Basically, it's generating a 3D scene
+ 
+
+00:11:00.120 --> 00:11:03.550 align:start position:0%
+Basically, it's generating a 3D scene
+all<00:11:00.480><c> in</c><00:11:00.880><c> JavaScript,</c><00:11:01.839><c> CSS,</c>
+
+00:11:03.550 --> 00:11:03.560 align:start position:0%
+all in JavaScript, CSS,
+ 
+
+00:11:03.560 --> 00:11:07.790 align:start position:0%
+all in JavaScript, CSS,
+um<00:11:04.280><c> and</c><00:11:04.480><c> wrapping</c><00:11:04.880><c> in</c><00:11:05.040><c> and</c><00:11:05.200><c> HTML.</c><00:11:06.240><c> So,</c>
+
+00:11:07.790 --> 00:11:07.800 align:start position:0%
+um and wrapping in and HTML. So,
+ 
+
+00:11:07.800 --> 00:11:10.430 align:start position:0%
+um and wrapping in and HTML. So,
+overall,<00:11:08.160><c> this</c><00:11:08.320><c> is</c><00:11:08.440><c> pretty</c><00:11:08.640><c> good.</c><00:11:09.480><c> I</c><00:11:09.640><c> also</c><00:11:10.000><c> had</c>
+
+00:11:10.430 --> 00:11:10.440 align:start position:0%
+overall, this is pretty good. I also had
+ 
+
+00:11:10.440 --> 00:11:13.510 align:start position:0%
+overall, this is pretty good. I also had
+this<00:11:10.680><c> kind</c><00:11:10.920><c> of</c><00:11:11.080><c> output</c><00:11:11.600><c> generated</c><00:11:12.200><c> from</c><00:11:13.280><c> um</c>
+
+00:11:13.510 --> 00:11:13.520 align:start position:0%
+this kind of output generated from um
+ 
+
+00:11:13.520 --> 00:11:15.990 align:start position:0%
+this kind of output generated from um
+the<00:11:13.839><c> Qwen</c><00:11:14.080><c> 3.8</c><00:11:14.720><c> 2.4</c><00:11:15.160><c> trillion</c><00:11:15.560><c> online</c>
+
+00:11:15.990 --> 00:11:16.000 align:start position:0%
+the Qwen 3.8 2.4 trillion online
+ 
+
+00:11:16.000 --> 00:11:18.390 align:start position:0%
+the Qwen 3.8 2.4 trillion online
+version.
+
+00:11:18.390 --> 00:11:18.400 align:start position:0%
+version.
+ 
+
+00:11:18.400 --> 00:11:20.430 align:start position:0%
+version.
+And<00:11:18.600><c> from</c><00:11:18.720><c> the</c><00:11:18.839><c> online</c><00:11:19.200><c> version,</c>
+
+00:11:20.430 --> 00:11:20.440 align:start position:0%
+And from the online version,
+ 
+
+00:11:20.440 --> 00:11:28.590 align:start position:0%
+And from the online version,
+this<00:11:20.680><c> was</c><00:11:20.880><c> the</c><00:11:21.040><c> output.</c>
+
+00:11:28.590 --> 00:11:28.600 align:start position:0%
+ 
+ 
+
+00:11:28.600 --> 00:11:30.150 align:start position:0%
+ 
+And<00:11:28.760><c> again,</c><00:11:28.960><c> this</c><00:11:29.120><c> is</c><00:11:29.280><c> one</c><00:11:29.480><c> shot</c><00:11:29.839><c> online</c>
+
+00:11:30.150 --> 00:11:30.160 align:start position:0%
+And again, this is one shot online
+ 
+
+00:11:30.160 --> 00:11:31.430 align:start position:0%
+And again, this is one shot online
+version.
+
+00:11:31.430 --> 00:11:31.440 align:start position:0%
+version.
+ 
+
+00:11:31.440 --> 00:11:35.710 align:start position:0%
+version.
+And<00:11:31.600><c> it</c><00:11:31.760><c> is,</c><00:11:32.240><c> you</c><00:11:32.360><c> know,</c><00:11:32.520><c> much</c><00:11:32.840><c> better</c><00:11:33.800><c> than</c>
+
+00:11:35.710 --> 00:11:35.720 align:start position:0%
+And it is, you know, much better than
+ 
+
+00:11:35.720 --> 00:11:39.590 align:start position:0%
+And it is, you know, much better than
+the<00:11:36.560><c> Q1</c><00:11:37.160><c> or</c><00:11:37.320><c> basically</c><00:11:37.840><c> the</c><00:11:38.000><c> quantized</c>
+
+00:11:39.590 --> 00:11:39.600 align:start position:0%
+the Q1 or basically the quantized
+ 
+
+00:11:39.600 --> 00:11:41.310 align:start position:0%
+the Q1 or basically the quantized
+compressed<00:11:40.040><c> version.</c>
+
+00:11:41.310 --> 00:11:41.320 align:start position:0%
+compressed version.
+ 
+
+00:11:41.320 --> 00:11:43.590 align:start position:0%
+compressed version.
+So,
+
+00:11:43.590 --> 00:11:43.600 align:start position:0%
+So,
+ 
+
+00:11:43.600 --> 00:11:45.110 align:start position:0%
+So,
+yeah,<00:11:43.760><c> it</c><00:11:43.880><c> is</c><00:11:44.120><c> it</c><00:11:44.240><c> is</c><00:11:44.360><c> better.</c><00:11:44.640><c> There's</c><00:11:44.920><c> more</c>
+
+00:11:45.110 --> 00:11:45.120 align:start position:0%
+yeah, it is it is better. There's more
+ 
+
+00:11:45.120 --> 00:11:46.870 align:start position:0%
+yeah, it is it is better. There's more
+buildings<00:11:45.560><c> around.</c>
+
+00:11:46.870 --> 00:11:46.880 align:start position:0%
+buildings around.
+ 
+
+00:11:46.880 --> 00:11:49.470 align:start position:0%
+buildings around.
+There<00:11:47.160><c> is</c><00:11:47.360><c> some</c>
+
+00:11:49.470 --> 00:11:49.480 align:start position:0%
+There is some
+ 
+
+00:11:49.480 --> 00:11:50.830 align:start position:0%
+There is some
+There<00:11:49.600><c> are</c><00:11:49.720><c> some</c><00:11:50.000><c> issues</c><00:11:50.400><c> here</c><00:11:50.600><c> with</c><00:11:50.760><c> the</c>
+
+00:11:50.830 --> 00:11:50.840 align:start position:0%
+There are some issues here with the
+ 
+
+00:11:50.840 --> 00:11:51.910 align:start position:0%
+There are some issues here with the
+floor,
+
+00:11:51.910 --> 00:11:51.920 align:start position:0%
+floor,
+ 
+
+00:11:51.920 --> 00:11:56.270 align:start position:0%
+floor,
+but<00:11:52.640><c> either</c><00:11:52.880><c> way,</c><00:11:53.360><c> this</c><00:11:53.600><c> is</c><00:11:53.760><c> pretty</c><00:11:54.000><c> good.</c>
+
+00:11:56.270 --> 00:11:56.280 align:start position:0%
+but either way, this is pretty good.
+ 
+
+00:11:56.280 --> 00:11:58.630 align:start position:0%
+but either way, this is pretty good.
+Now,<00:11:56.640><c> the</c><00:11:56.760><c> next</c><00:11:57.080><c> one</c><00:11:57.200><c> I'm</c><00:11:57.280><c> going</c><00:11:57.400><c> to</c><00:11:57.480><c> show</c><00:11:57.640><c> you</c>
+
+00:11:58.630 --> 00:11:58.640 align:start position:0%
+Now, the next one I'm going to show you
+ 
+
+00:11:58.640 --> 00:12:01.350 align:start position:0%
+Now, the next one I'm going to show you
+is<00:11:58.960><c> actually</c><00:11:59.600><c> the</c><00:12:00.160><c> Qwen</c><00:12:00.440><c> 27</c><00:12:01.080><c> billion</c>
+
+00:12:01.350 --> 00:12:01.360 align:start position:0%
+is actually the Qwen 27 billion
+ 
+
+00:12:01.360 --> 00:12:02.710 align:start position:0%
+is actually the Qwen 27 billion
+parameter<00:12:01.760><c> one,</c>
+
+00:12:02.710 --> 00:12:02.720 align:start position:0%
+parameter one,
+ 
+
+00:12:02.720 --> 00:12:05.870 align:start position:0%
+parameter one,
+but<00:12:03.280><c> it</c><00:12:03.440><c> did</c><00:12:03.680><c> run</c><00:12:03.880><c> in</c><00:12:03.960><c> a</c><00:12:04.000><c> little</c><00:12:04.200><c> loop.</c><00:12:04.720><c> So,</c>
+
+00:12:05.870 --> 00:12:05.880 align:start position:0%
+but it did run in a little loop. So,
+ 
+
+00:12:05.880 --> 00:12:08.070 align:start position:0%
+but it did run in a little loop. So,
+the<00:12:05.960><c> main</c><00:12:06.240><c> point</c><00:12:06.560><c> here</c><00:12:06.920><c> is</c>
+
+00:12:08.070 --> 00:12:08.080 align:start position:0%
+the main point here is
+ 
+
+00:12:08.080 --> 00:12:09.870 align:start position:0%
+the main point here is
+can<00:12:08.440><c> we</c><00:12:08.600><c> approach</c>
+
+00:12:09.870 --> 00:12:09.880 align:start position:0%
+can we approach
+ 
+
+00:12:09.880 --> 00:12:12.590 align:start position:0%
+can we approach
+the<00:12:10.040><c> level</c><00:12:10.600><c> of</c><00:12:11.000><c> like</c><00:12:11.240><c> the</c><00:12:11.360><c> one-shot</c><00:12:12.160><c> level</c>
+
+00:12:12.590 --> 00:12:12.600 align:start position:0%
+the level of like the one-shot level
+ 
+
+00:12:12.600 --> 00:12:15.750 align:start position:0%
+the level of like the one-shot level
+outputs<00:12:13.880><c> from</c><00:12:14.280><c> a</c><00:12:14.360><c> 27</c><00:12:15.080><c> billion</c><00:12:15.360><c> parameter</c>
+
+00:12:15.750 --> 00:12:15.760 align:start position:0%
+outputs from a 27 billion parameter
+ 
+
+00:12:15.760 --> 00:12:17.670 align:start position:0%
+outputs from a 27 billion parameter
+model<00:12:16.120><c> or</c><00:12:16.240><c> a</c><00:12:16.280><c> very</c><00:12:16.560><c> small</c><00:12:16.880><c> model</c><00:12:17.200><c> you</c><00:12:17.280><c> can</c><00:12:17.440><c> fit</c>
+
+00:12:17.670 --> 00:12:17.680 align:start position:0%
+model or a very small model you can fit
+ 
+
+00:12:17.680 --> 00:12:20.030 align:start position:0%
+model or a very small model you can fit
+on<00:12:18.240><c> any</c><00:12:18.480><c> graphics</c><00:12:18.880><c> card,</c>
+
+00:12:20.030 --> 00:12:20.040 align:start position:0%
+on any graphics card,
+ 
+
+00:12:20.040 --> 00:12:22.030 align:start position:0%
+on any graphics card,
+almost<00:12:20.360><c> any</c><00:12:20.560><c> graphics</c><00:12:20.920><c> card.</c><00:12:21.560><c> Like</c><00:12:21.800><c> I</c><00:12:21.840><c> have</c><00:12:22.000><c> a</c>
+
+00:12:22.030 --> 00:12:22.040 align:start position:0%
+almost any graphics card. Like I have a
+ 
+
+00:12:22.040 --> 00:12:23.910 align:start position:0%
+almost any graphics card. Like I have a
+laptop<00:12:22.440><c> you</c><00:12:22.520><c> can</c><00:12:22.680><c> fit</c><00:12:22.840><c> it</c><00:12:22.960><c> on.</c>
+
+00:12:23.910 --> 00:12:23.920 align:start position:0%
+laptop you can fit it on.
+ 
+
+00:12:23.920 --> 00:12:25.710 align:start position:0%
+laptop you can fit it on.
+Um
+
+00:12:25.710 --> 00:12:25.720 align:start position:0%
+Um
+ 
+
+00:12:25.720 --> 00:12:26.830 align:start position:0%
+Um
+and
+
+00:12:26.830 --> 00:12:26.840 align:start position:0%
+and
+ 
+
+00:12:26.840 --> 00:12:29.950 align:start position:0%
+and
+what<00:12:27.480><c> will</c><00:12:27.800><c> take</c><00:12:28.240><c> to</c><00:12:29.160><c> get</c><00:12:29.400><c> to</c><00:12:29.520><c> this</c><00:12:29.680><c> kind</c><00:12:29.880><c> of</c>
+
+00:12:29.950 --> 00:12:29.960 align:start position:0%
+what will take to get to this kind of
+ 
+
+00:12:29.960 --> 00:12:36.230 align:start position:0%
+what will take to get to this kind of
+level<00:12:30.200><c> of</c><00:12:30.560><c> performance?</c>
+
+00:12:36.230 --> 00:12:36.240 align:start position:0%
+ 
+ 
+
+00:12:36.240 --> 00:12:38.870 align:start position:0%
+ 
+All<00:12:36.320><c> right,</c><00:12:36.560><c> so</c><00:12:36.680><c> that's</c><00:12:36.920><c> the</c><00:12:37.040><c> output.</c>
+
+00:12:38.870 --> 00:12:38.880 align:start position:0%
+All right, so that's the output.
+ 
+
+00:12:38.880 --> 00:12:41.070 align:start position:0%
+All right, so that's the output.
+And<00:12:39.440><c> if</c><00:12:39.680><c> you</c><00:12:39.880><c> were</c><00:12:40.000><c> thinking</c><00:12:40.400><c> that</c><00:12:40.680><c> this</c><00:12:40.880><c> is</c>
+
+00:12:41.070 --> 00:12:41.080 align:start position:0%
+And if you were thinking that this is
+ 
+
+00:12:41.080 --> 00:12:44.630 align:start position:0%
+And if you were thinking that this is
+pretty<00:12:41.320><c> good,</c>
+
+00:12:44.630 --> 00:12:44.640 align:start position:0%
+ 
+ 
+
+00:12:44.640 --> 00:12:47.030 align:start position:0%
+ 
+yeah,<00:12:44.960><c> just</c><00:12:45.360><c> remember</c><00:12:45.800><c> though,</c><00:12:46.520><c> this</c><00:12:46.800><c> took</c>
+
+00:12:47.030 --> 00:12:47.040 align:start position:0%
+yeah, just remember though, this took
+ 
+
+00:12:47.040 --> 00:12:49.670 align:start position:0%
+yeah, just remember though, this took
+about<00:12:47.480><c> 300</c>
+
+00:12:49.670 --> 00:12:49.680 align:start position:0%
+about 300
+ 
+
+00:12:49.680 --> 00:12:51.350 align:start position:0%
+about 300
+300<00:12:50.200><c> attempts.</c>
+
+00:12:51.350 --> 00:12:51.360 align:start position:0%
+300 attempts.
+ 
+
+00:12:51.360 --> 00:12:54.350 align:start position:0%
+300 attempts.
+So,<00:12:51.560><c> it</c><00:12:51.880><c> it</c><00:12:52.160><c> kept</c><00:12:52.880><c> generating</c><00:12:53.560><c> and</c><00:12:53.760><c> fixing</c><00:12:54.200><c> the</c>
+
+00:12:54.350 --> 00:12:54.360 align:start position:0%
+So, it it kept generating and fixing the
+ 
+
+00:12:54.360 --> 00:12:55.750 align:start position:0%
+So, it it kept generating and fixing the
+stuff
+
+00:12:55.750 --> 00:12:55.760 align:start position:0%
+stuff
+ 
+
+00:12:55.760 --> 00:13:01.430 align:start position:0%
+stuff
+uh<00:12:56.240><c> probably</c><00:12:56.680><c> about</c><00:12:57.040><c> 300</c><00:12:58.160><c> 300</c><00:12:58.560><c> times.</c>
+
+00:13:01.430 --> 00:13:01.440 align:start position:0%
+ 
+ 
+
+00:13:01.440 --> 00:13:04.710 align:start position:0%
+ 
+And<00:13:01.600><c> I</c><00:13:01.680><c> do</c><00:13:01.880><c> want</c><00:13:02.080><c> to</c><00:13:02.160><c> show</c><00:13:02.360><c> you</c><00:13:02.440><c> guys,</c>
+
+00:13:04.710 --> 00:13:04.720 align:start position:0%
+And I do want to show you guys,
+ 
+
+00:13:04.720 --> 00:13:05.710 align:start position:0%
+And I do want to show you guys,
+you<00:13:04.800><c> know,</c>
+
+00:13:05.710 --> 00:13:05.720 align:start position:0%
+you know,
+ 
+
+00:13:05.720 --> 00:13:08.190 align:start position:0%
+you know,
+what<00:13:06.280><c> is</c><00:13:06.640><c> currently</c><00:13:07.000><c> in</c><00:13:07.120><c> this</c><00:13:07.320><c> file.</c>
+
+00:13:08.190 --> 00:13:08.200 align:start position:0%
+what is currently in this file.
+ 
+
+00:13:08.200 --> 00:13:12.910 align:start position:0%
+what is currently in this file.
+So,<00:13:08.240><c> this</c><00:13:08.520><c> file</c><00:13:08.920><c> is</c><00:13:09.080><c> about</c><00:13:09.440><c> 4,000</c><00:13:10.160><c> lines</c><00:13:10.560><c> long.</c>
+
+00:13:12.910 --> 00:13:12.920 align:start position:0%
+So, this file is about 4,000 lines long.
+ 
+
+00:13:12.920 --> 00:13:14.310 align:start position:0%
+So, this file is about 4,000 lines long.
+And
+
+00:13:14.310 --> 00:13:14.320 align:start position:0%
+And
+ 
+
+00:13:14.320 --> 00:13:15.870 align:start position:0%
+And
+what<00:13:14.400><c> else</c><00:13:14.560><c> is</c><00:13:14.720><c> it?</c><00:13:14.960><c> It's</c><00:13:15.120><c> about</c><00:13:15.440><c> 200</c>
+
+00:13:15.870 --> 00:13:15.880 align:start position:0%
+what else is it? It's about 200
+ 
+
+00:13:15.880 --> 00:13:19.110 align:start position:0%
+what else is it? It's about 200
+kilobytes<00:13:16.880><c> in</c><00:13:17.000><c> size</c><00:13:17.680><c> and</c><00:13:17.800><c> it's</c><00:13:18.000><c> all</c><00:13:18.520><c> rendering</c>
+
+00:13:19.110 --> 00:13:19.120 align:start position:0%
+kilobytes in size and it's all rendering
+ 
+
+00:13:19.120 --> 00:13:23.070 align:start position:0%
+kilobytes in size and it's all rendering
+in<00:13:20.080><c> HTML,</c><00:13:20.839><c> all</c><00:13:21.040><c> in</c><00:13:21.120><c> the</c><00:13:21.200><c> browser.</c>
+
+00:13:23.070 --> 00:13:23.080 align:start position:0%
+in HTML, all in the browser.
+ 
+
+00:13:23.080 --> 00:13:26.510 align:start position:0%
+in HTML, all in the browser.
+With<00:13:23.200><c> no</c><00:13:23.320><c> external</c><00:13:24.080><c> lib</c><00:13:24.760><c> libraries.</c>
+
+00:13:26.510 --> 00:13:26.520 align:start position:0%
+With no external lib libraries.
+ 
+
+00:13:26.520 --> 00:13:29.150 align:start position:0%
+With no external lib libraries.
+All<00:13:26.560><c> right,</c><00:13:26.800><c> so</c><00:13:26.920><c> we</c><00:13:27.040><c> can</c><00:13:27.360><c> we</c><00:13:27.560><c> can</c><00:13:28.080><c> quickly</c><00:13:29.040><c> go</c>
+
+00:13:29.150 --> 00:13:29.160 align:start position:0%
+All right, so we can we can quickly go
+ 
+
+00:13:29.160 --> 00:13:31.870 align:start position:0%
+All right, so we can we can quickly go
+around<00:13:29.520><c> this</c><00:13:29.840><c> Pantheon</c><00:13:30.760><c> here.</c>
+
+00:13:31.870 --> 00:13:31.880 align:start position:0%
+around this Pantheon here.
+ 
+
+00:13:31.880 --> 00:13:33.670 align:start position:0%
+around this Pantheon here.
+There<00:13:32.360><c> you</c><00:13:32.480><c> can</c><00:13:32.640><c> see</c><00:13:32.760><c> in</c><00:13:32.840><c> the</c><00:13:32.920><c> background,</c><00:13:33.560><c> we</c>
+
+00:13:33.670 --> 00:13:33.680 align:start position:0%
+There you can see in the background, we
+ 
+
+00:13:33.680 --> 00:13:35.830 align:start position:0%
+There you can see in the background, we
+do<00:13:33.920><c> have</c><00:13:34.320><c> buildings</c><00:13:34.800><c> as</c><00:13:34.960><c> well,</c><00:13:35.440><c> but</c><00:13:35.640><c> they're</c>
+
+00:13:35.830 --> 00:13:35.840 align:start position:0%
+do have buildings as well, but they're
+ 
+
+00:13:35.840 --> 00:13:37.590 align:start position:0%
+do have buildings as well, but they're
+kind<00:13:36.080><c> of</c><00:13:36.200><c> like</c>
+
+00:13:37.590 --> 00:13:37.600 align:start position:0%
+kind of like
+ 
+
+00:13:37.600 --> 00:13:43.110 align:start position:0%
+kind of like
+in<00:13:37.920><c> pretty</c><00:13:38.200><c> good</c><00:13:38.800><c> orientation.</c>
+
+00:13:43.110 --> 00:13:43.120 align:start position:0%
+ 
+ 
+
+00:13:43.120 --> 00:13:45.030 align:start position:0%
+ 
+You<00:13:43.200><c> can</c><00:13:43.360><c> see</c><00:13:43.480><c> that</c><00:13:43.680><c> there</c><00:13:43.920><c> are</c>
+
+00:13:45.030 --> 00:13:45.040 align:start position:0%
+You can see that there are
+ 
+
+00:13:45.040 --> 00:13:48.910 align:start position:0%
+You can see that there are
+roads<00:13:45.560><c> connecting</c><00:13:46.040><c> all</c><00:13:46.200><c> of</c><00:13:46.280><c> them.</c>
+
+00:13:48.910 --> 00:13:48.920 align:start position:0%
+ 
+ 
+
+00:13:48.920 --> 00:13:52.870 align:start position:0%
+ 
+You<00:13:49.000><c> can</c><00:13:49.160><c> see</c><00:13:49.280><c> that</c><00:13:49.720><c> we</c><00:13:49.880><c> do</c><00:13:50.120><c> have</c><00:13:50.400><c> hills.</c>
+
+00:13:52.870 --> 00:13:52.880 align:start position:0%
+You can see that we do have hills.
+ 
+
+00:13:52.880 --> 00:13:55.430 align:start position:0%
+You can see that we do have hills.
+We<00:13:52.960><c> also</c><00:13:53.240><c> do</c><00:13:53.480><c> have</c><00:13:53.720><c> water</c><00:13:54.480><c> behind</c><00:13:54.920><c> us</c><00:13:55.080><c> there.</c>
+
+00:13:55.430 --> 00:13:55.440 align:start position:0%
+We also do have water behind us there.
+ 
+
+00:13:55.440 --> 00:13:58.230 align:start position:0%
+We also do have water behind us there.
+So,<00:13:55.600><c> if</c><00:13:55.760><c> I</c><00:13:55.840><c> lower</c><00:13:56.080><c> the</c><00:13:56.200><c> haze,</c>
+
+00:13:58.230 --> 00:13:58.240 align:start position:0%
+So, if I lower the haze,
+ 
+
+00:13:58.240 --> 00:14:01.110 align:start position:0%
+So, if I lower the haze,
+you<00:13:58.320><c> will</c><00:13:58.480><c> see</c><00:13:58.720><c> that</c><00:13:59.080><c> we</c><00:13:59.200><c> do</c><00:13:59.440><c> have</c><00:14:00.160><c> water,</c><00:14:01.000><c> we</c>
+
+00:14:01.110 --> 00:14:01.120 align:start position:0%
+you will see that we do have water, we
+ 
+
+00:14:01.120 --> 00:14:02.710 align:start position:0%
+you will see that we do have water, we
+do<00:14:01.400><c> have</c>
+
+00:14:02.710 --> 00:14:02.720 align:start position:0%
+do have
+ 
+
+00:14:02.720 --> 00:14:05.310 align:start position:0%
+do have
+um
+
+00:14:05.310 --> 00:14:05.320 align:start position:0%
+ 
+ 
+
+00:14:05.320 --> 00:14:07.430 align:start position:0%
+ 
+this<00:14:05.520><c> lighthouse</c><00:14:06.000><c> there</c><00:14:06.840><c> and</c><00:14:07.120><c> some</c><00:14:07.280><c> other</c>
+
+00:14:07.430 --> 00:14:07.440 align:start position:0%
+this lighthouse there and some other
+ 
+
+00:14:07.440 --> 00:14:10.990 align:start position:0%
+this lighthouse there and some other
+mountains.
+
+00:14:10.990 --> 00:14:11.000 align:start position:0%
+ 
+ 
+
+00:14:11.000 --> 00:14:14.070 align:start position:0%
+ 
+We<00:14:11.080><c> also</c><00:14:11.360><c> have</c><00:14:11.800><c> wind.</c>
+
+00:14:14.070 --> 00:14:14.080 align:start position:0%
+We also have wind.
+ 
+
+00:14:14.080 --> 00:14:15.670 align:start position:0%
+We also have wind.
+So,<00:14:14.200><c> the</c><00:14:14.320><c> wind</c><00:14:14.600><c> will</c><00:14:14.760><c> affect,</c><00:14:15.160><c> I</c><00:14:15.200><c> believe,</c><00:14:15.560><c> the</c>
+
+00:14:15.670 --> 00:14:15.680 align:start position:0%
+So, the wind will affect, I believe, the
+ 
+
+00:14:15.680 --> 00:14:17.630 align:start position:0%
+So, the wind will affect, I believe, the
+trees.
+
+00:14:17.630 --> 00:14:17.640 align:start position:0%
+trees.
+ 
+
+00:14:17.640 --> 00:14:19.470 align:start position:0%
+trees.
+There<00:14:17.880><c> are</c><00:14:18.120><c> small</c><00:14:18.480><c> particle</c><00:14:18.920><c> effects.</c><00:14:19.400><c> I</c>
+
+00:14:19.470 --> 00:14:19.480 align:start position:0%
+There are small particle effects. I
+ 
+
+00:14:19.480 --> 00:14:21.750 align:start position:0%
+There are small particle effects. I
+don't<00:14:19.720><c> know</c><00:14:19.840><c> if</c><00:14:20.000><c> you</c><00:14:20.080><c> can</c><00:14:20.240><c> see</c><00:14:20.400><c> that,</c><00:14:20.720><c> but</c>
+
+00:14:21.750 --> 00:14:21.760 align:start position:0%
+don't know if you can see that, but
+ 
+
+00:14:21.760 --> 00:14:28.110 align:start position:0%
+don't know if you can see that, but
+there<00:14:21.880><c> are</c><00:14:22.040><c> tiny</c><00:14:22.560><c> particle</c><00:14:23.040><c> effects.</c>
+
+00:14:28.110 --> 00:14:28.120 align:start position:0%
+ 
+ 
+
+00:14:28.120 --> 00:14:30.310 align:start position:0%
+ 
+You<00:14:28.240><c> will</c><00:14:28.440><c> also</c><00:14:28.720><c> notice</c><00:14:29.040><c> that</c><00:14:29.600><c> we</c><00:14:29.760><c> do</c><00:14:30.000><c> have</c><00:14:30.280><c> a</c>
+
+00:14:30.310 --> 00:14:30.320 align:start position:0%
+You will also notice that we do have a
+ 
+
+00:14:30.320 --> 00:14:34.630 align:start position:0%
+You will also notice that we do have a
+bit<00:14:30.480><c> of</c><00:14:30.600><c> like</c><00:14:30.960><c> smoke</c><00:14:31.360><c> coming</c><00:14:31.680><c> off</c><00:14:31.960><c> here.</c>
+
+00:14:34.630 --> 00:14:34.640 align:start position:0%
+ 
+ 
+
+00:14:34.640 --> 00:14:36.350 align:start position:0%
+ 
+And<00:14:34.800><c> if</c><00:14:34.920><c> we</c><00:14:35.000><c> zoom</c><00:14:35.240><c> in,</c><00:14:35.640><c> you</c><00:14:35.800><c> can</c><00:14:36.000><c> see</c><00:14:36.160><c> that</c>
+
+00:14:36.350 --> 00:14:36.360 align:start position:0%
+And if we zoom in, you can see that
+ 
+
+00:14:36.360 --> 00:14:39.350 align:start position:0%
+And if we zoom in, you can see that
+there<00:14:36.560><c> are</c><00:14:37.240><c> like</c><00:14:37.640><c> people</c><00:14:38.240><c> or</c><00:14:38.440><c> triangles</c><00:14:39.120><c> with</c>
+
+00:14:39.350 --> 00:14:39.360 align:start position:0%
+there are like people or triangles with
+ 
+
+00:14:39.360 --> 00:14:40.670 align:start position:0%
+there are like people or triangles with
+a
+
+00:14:40.670 --> 00:14:40.680 align:start position:0%
+a
+ 
+
+00:14:40.680 --> 00:14:42.110 align:start position:0%
+a
+with<00:14:40.800><c> a</c><00:14:40.880><c> head</c><00:14:41.080><c> there</c><00:14:41.320><c> and</c><00:14:41.440><c> they're</c><00:14:41.640><c> all</c><00:14:41.800><c> moving</c>
+
+00:14:42.110 --> 00:14:42.120 align:start position:0%
+with a head there and they're all moving
+ 
+
+00:14:42.120 --> 00:14:48.430 align:start position:0%
+with a head there and they're all moving
+around.
+
+00:14:48.430 --> 00:14:48.440 align:start position:0%
+ 
+ 
+
+00:14:48.440 --> 00:14:49.270 align:start position:0%
+ 
+Now,
+
+00:14:49.270 --> 00:14:49.280 align:start position:0%
+Now,
+ 
+
+00:14:49.280 --> 00:14:52.270 align:start position:0%
+Now,
+we<00:14:49.440><c> also,</c><00:14:50.160><c> I</c><00:14:50.240><c> believe,</c><00:14:50.960><c> have</c><00:14:51.400><c> different</c>
+
+00:14:52.270 --> 00:14:52.280 align:start position:0%
+we also, I believe, have different
+ 
+
+00:14:52.280 --> 00:14:56.190 align:start position:0%
+we also, I believe, have different
+density<00:14:52.760><c> of</c><00:14:52.880><c> people</c><00:14:53.320><c> here.</c>
+
+00:14:56.190 --> 00:14:56.200 align:start position:0%
+ 
+ 
+
+00:14:56.200 --> 00:14:57.990 align:start position:0%
+ 
+We<00:14:56.280><c> also</c><00:14:56.560><c> have</c><00:14:56.839><c> rain.</c>
+
+00:14:57.990 --> 00:14:58.000 align:start position:0%
+We also have rain.
+ 
+
+00:14:58.000 --> 00:14:59.630 align:start position:0%
+We also have rain.
+So,<00:14:58.200><c> if</c><00:14:58.320><c> we</c><00:14:58.440><c> have</c><00:14:58.640><c> rain,</c>
+
+00:14:59.630 --> 00:14:59.640 align:start position:0%
+So, if we have rain,
+ 
+
+00:14:59.640 --> 00:15:01.710 align:start position:0%
+So, if we have rain,
+then<00:14:59.760><c> we</c><00:14:59.880><c> also</c><00:15:00.160><c> have</c><00:15:00.480><c> a</c><00:15:00.520><c> shader</c>
+
+00:15:01.710 --> 00:15:01.720 align:start position:0%
+then we also have a shader
+ 
+
+00:15:01.720 --> 00:15:06.790 align:start position:0%
+then we also have a shader
+that's<00:15:02.000><c> more</c><00:15:02.200><c> reflective.</c>
+
+00:15:06.790 --> 00:15:06.800 align:start position:0%
+ 
+ 
+
+00:15:06.800 --> 00:15:11.750 align:start position:0%
+ 
+So,<00:15:07.080><c> it</c><00:15:07.320><c> it</c><00:15:07.440><c> basically</c><00:15:07.880><c> makes</c><00:15:08.120><c> it</c><00:15:08.200><c> a</c><00:15:08.240><c> bit</c><00:15:08.440><c> wet.</c>
+
+00:15:11.750 --> 00:15:11.760 align:start position:0%
+ 
+ 
+
+00:15:11.760 --> 00:15:14.870 align:start position:0%
+ 
+And<00:15:11.880><c> we</c><00:15:12.040><c> also</c><00:15:12.440><c> have</c><00:15:13.040><c> a</c><00:15:13.480><c> time</c><00:15:13.720><c> of</c><00:15:13.839><c> day</c>
+
+00:15:14.870 --> 00:15:14.880 align:start position:0%
+And we also have a time of day
+ 
+
+00:15:14.880 --> 00:15:17.470 align:start position:0%
+And we also have a time of day
+cycle.<00:15:15.240><c> So,</c><00:15:15.400><c> if</c><00:15:15.560><c> I</c><00:15:15.680><c> if</c><00:15:15.920><c> I</c><00:15:16.000><c> were</c><00:15:16.120><c> just</c><00:15:16.360><c> going</c><00:15:16.480><c> to</c>
+
+00:15:17.470 --> 00:15:17.480 align:start position:0%
+cycle. So, if I if I were just going to
+ 
+
+00:15:17.480 --> 00:15:20.350 align:start position:0%
+cycle. So, if I if I were just going to
+put<00:15:17.560><c> it</c><00:15:17.640><c> back</c><00:15:17.880><c> to</c><00:15:18.000><c> where</c><00:15:18.160><c> it</c><00:15:18.320><c> was</c><00:15:18.600><c> here.</c>
+
+00:15:20.350 --> 00:15:20.360 align:start position:0%
+put it back to where it was here.
+ 
+
+00:15:20.360 --> 00:15:24.830 align:start position:0%
+put it back to where it was here.
+Now,<00:15:20.520><c> let's</c><00:15:20.839><c> look</c><00:15:21.000><c> at</c><00:15:21.160><c> the</c><00:15:21.240><c> time</c><00:15:21.480><c> of</c><00:15:21.600><c> day.</c>
+
+00:15:24.830 --> 00:15:24.840 align:start position:0%
+ 
+ 
+
+00:15:24.840 --> 00:15:28.230 align:start position:0%
+ 
+So,<00:15:24.920><c> you</c><00:15:25.000><c> can</c><00:15:25.120><c> see</c><00:15:25.280><c> we</c><00:15:25.400><c> do</c><00:15:25.600><c> have</c><00:15:25.800><c> shadows</c><00:15:26.280><c> here.</c>
+
+00:15:28.230 --> 00:15:28.240 align:start position:0%
+So, you can see we do have shadows here.
+ 
+
+00:15:28.240 --> 00:15:31.990 align:start position:0%
+So, you can see we do have shadows here.
+So,<00:15:28.440><c> we</c><00:15:28.560><c> got</c><00:15:28.760><c> the</c><00:15:28.840><c> sun</c><00:15:29.120><c> there.</c>
+
+00:15:31.990 --> 00:15:32.000 align:start position:0%
+ 
+ 
+
+00:15:32.000 --> 00:15:36.030 align:start position:0%
+ 
+Now,<00:15:32.120><c> we're</c><00:15:32.240><c> just</c><00:15:32.440><c> going</c><00:15:32.560><c> to</c><00:15:32.680><c> lower</c><00:15:33.040><c> it.</c>
+
+00:15:36.030 --> 00:15:36.040 align:start position:0%
+ 
+ 
+
+00:15:36.040 --> 00:15:37.870 align:start position:0%
+ 
+And<00:15:36.160><c> so,</c><00:15:36.280><c> the</c><00:15:36.400><c> sun</c><00:15:36.640><c> is</c><00:15:36.800><c> now</c><00:15:37.240><c> setting</c><00:15:37.640><c> there</c><00:15:37.800><c> in</c>
+
+00:15:37.870 --> 00:15:37.880 align:start position:0%
+And so, the sun is now setting there in
+ 
+
+00:15:37.880 --> 00:15:40.390 align:start position:0%
+And so, the sun is now setting there in
+the<00:15:37.960><c> background.</c><00:15:39.080><c> We</c><00:15:39.160><c> do</c><00:15:39.400><c> see</c><00:15:39.640><c> that</c><00:15:39.880><c> we</c><00:15:40.120><c> get</c>
+
+00:15:40.390 --> 00:15:40.400 align:start position:0%
+the background. We do see that we get
+ 
+
+00:15:40.400 --> 00:15:45.390 align:start position:0%
+the background. We do see that we get
+stars.
+
+00:15:45.390 --> 00:15:45.400 align:start position:0%
+ 
+ 
+
+00:15:45.400 --> 00:15:49.190 align:start position:0%
+ 
+And<00:15:45.720><c> on</c><00:15:45.880><c> the</c><00:15:46.000><c> other</c><00:15:46.200><c> side,</c>
+
+00:15:49.190 --> 00:15:49.200 align:start position:0%
+ 
+ 
+
+00:15:49.200 --> 00:15:55.390 align:start position:0%
+ 
+uh<00:15:49.480><c> I</c><00:15:49.560><c> believe</c><00:15:49.880><c> we</c><00:15:49.960><c> do</c><00:15:50.160><c> have</c><00:15:50.320><c> a</c><00:15:50.400><c> moon</c><00:15:50.800><c> as</c><00:15:51.000><c> well.</c>
+
+00:15:55.390 --> 00:15:55.400 align:start position:0%
+ 
+ 
+
+00:15:55.400 --> 00:15:57.230 align:start position:0%
+ 
+Yeah.
+
+00:15:57.230 --> 00:15:57.240 align:start position:0%
+Yeah.
+ 
+
+00:15:57.240 --> 00:16:07.270 align:start position:0%
+Yeah.
+So,<00:15:57.400><c> we</c><00:15:57.560><c> also</c><00:15:57.880><c> have</c><00:15:58.080><c> a</c><00:15:58.120><c> moon</c><00:15:58.480><c> here.</c>
+
+00:16:07.270 --> 00:16:07.280 align:start position:0%
+ 
+ 
+
+00:16:07.280 --> 00:16:09.670 align:start position:0%
+ 
+Now,<00:16:07.400><c> we</c><00:16:07.520><c> do</c><00:16:07.760><c> have</c><00:16:08.080><c> clouds</c><00:16:08.640><c> that,</c>
+
+00:16:09.670 --> 00:16:09.680 align:start position:0%
+Now, we do have clouds that,
+ 
+
+00:16:09.680 --> 00:16:11.430 align:start position:0%
+Now, we do have clouds that,
+you<00:16:09.720><c> know,</c><00:16:09.920><c> also</c><00:16:10.360><c> move.</c>
+
+00:16:11.430 --> 00:16:11.440 align:start position:0%
+you know, also move.
+ 
+
+00:16:11.440 --> 00:16:12.950 align:start position:0%
+you know, also move.
+I<00:16:11.520><c> think</c><00:16:11.880><c> that</c><00:16:12.000><c> yeah,</c><00:16:12.200><c> they</c><00:16:12.520><c> they</c><00:16:12.720><c> are</c>
+
+00:16:12.950 --> 00:16:12.960 align:start position:0%
+I think that yeah, they they are
+ 
+
+00:16:12.960 --> 00:16:20.390 align:start position:0%
+I think that yeah, they they are
+affected<00:16:13.480><c> by</c><00:16:13.640><c> the</c><00:16:13.760><c> wind.</c>
+
+00:16:20.390 --> 00:16:20.400 align:start position:0%
+ 
+ 
+
+00:16:20.400 --> 00:16:22.550 align:start position:0%
+ 
+And<00:16:20.840><c> what</c><00:16:21.000><c> else?</c>
+
+00:16:22.550 --> 00:16:22.560 align:start position:0%
+And what else?
+ 
+
+00:16:22.560 --> 00:16:24.030 align:start position:0%
+And what else?
+Oh,<00:16:22.640><c> yeah,</c><00:16:22.840><c> we</c><00:16:22.960><c> do</c><00:16:23.160><c> have</c><00:16:23.400><c> point</c><00:16:23.760><c> lights</c>
+
+00:16:24.030 --> 00:16:24.040 align:start position:0%
+Oh, yeah, we do have point lights
+ 
+
+00:16:24.040 --> 00:16:25.390 align:start position:0%
+Oh, yeah, we do have point lights
+around.
+
+00:16:25.390 --> 00:16:25.400 align:start position:0%
+around.
+ 
+
+00:16:25.400 --> 00:16:27.390 align:start position:0%
+around.
+So,<00:16:25.480><c> we</c><00:16:25.560><c> do</c><00:16:25.720><c> have</c><00:16:25.880><c> point</c><00:16:26.160><c> lights.</c><00:16:26.600><c> We</c><00:16:26.760><c> got</c><00:16:27.200><c> more</c>
+
+00:16:27.390 --> 00:16:27.400 align:start position:0%
+So, we do have point lights. We got more
+ 
+
+00:16:27.400 --> 00:16:32.350 align:start position:0%
+So, we do have point lights. We got more
+point<00:16:27.720><c> lights</c><00:16:28.080><c> in</c><00:16:28.160><c> the</c><00:16:28.200><c> background</c><00:16:28.680><c> there.</c>
+
+00:16:32.350 --> 00:16:32.360 align:start position:0%
+ 
+ 
+
+00:16:32.360 --> 00:16:37.470 align:start position:0%
+ 
+So,<00:16:32.560><c> if</c><00:16:32.720><c> I</c><00:16:32.800><c> were</c><00:16:32.920><c> to</c><00:16:33.080><c> go</c><00:16:33.320><c> to</c><00:16:33.560><c> one</c><00:16:33.720><c> of</c><00:16:33.800><c> these</c>
+
+00:16:37.470 --> 00:16:37.480 align:start position:0%
+ 
+ 
+
+00:16:37.480 --> 00:16:41.750 align:start position:0%
+ 
+cities,
+
+00:16:41.750 --> 00:16:41.760 align:start position:0%
+ 
+ 
+
+00:16:41.760 --> 00:16:43.230 align:start position:0%
+ 
+I<00:16:41.839><c> think</c><00:16:42.000><c> that's</c><00:16:42.200><c> the</c><00:16:42.280><c> maximum</c><00:16:42.760><c> I</c><00:16:42.839><c> can</c><00:16:43.000><c> zoom</c>
+
+00:16:43.230 --> 00:16:43.240 align:start position:0%
+I think that's the maximum I can zoom
+ 
+
+00:16:43.240 --> 00:16:47.150 align:start position:0%
+I think that's the maximum I can zoom
+in.
+
+00:16:47.150 --> 00:16:47.160 align:start position:0%
+ 
+ 
+
+00:16:47.160 --> 00:16:48.510 align:start position:0%
+ 
+But,<00:16:47.280><c> there's</c><00:16:47.520><c> a</c><00:16:47.600><c> bunch</c><00:16:47.839><c> of</c><00:16:47.960><c> like</c><00:16:48.160><c> point</c>
+
+00:16:48.510 --> 00:16:48.520 align:start position:0%
+But, there's a bunch of like point
+ 
+
+00:16:48.520 --> 00:16:51.190 align:start position:0%
+But, there's a bunch of like point
+clouds.
+
+00:16:51.190 --> 00:16:51.200 align:start position:0%
+clouds.
+ 
+
+00:16:51.200 --> 00:16:53.070 align:start position:0%
+clouds.
+I<00:16:51.240><c> think</c><00:16:51.520><c> that</c><00:16:51.760><c> is</c><00:16:51.920><c> like</c><00:16:52.120><c> a</c><00:16:52.160><c> sandstorm</c><00:16:52.960><c> or</c>
+
+00:16:53.070 --> 00:16:53.080 align:start position:0%
+I think that is like a sandstorm or
+ 
+
+00:16:53.080 --> 00:16:58.070 align:start position:0%
+I think that is like a sandstorm or
+something.
+
+00:16:58.070 --> 00:16:58.080 align:start position:0%
+ 
+ 
+
+00:16:58.080 --> 00:17:00.150 align:start position:0%
+ 
+And<00:16:58.200><c> we're</c><00:16:58.280><c> back</c><00:16:58.480><c> to</c><00:16:58.560><c> postcard.</c>
+
+00:17:00.150 --> 00:17:00.160 align:start position:0%
+And we're back to postcard.
+ 
+
+00:17:00.160 --> 00:17:12.189 align:start position:0%
+And we're back to postcard.
+I<00:17:00.360><c> I</c><00:17:00.400><c> think</c><00:17:00.839><c> that</c><00:17:01.240><c> is</c><00:17:01.480><c> it.</c><00:17:01.880><c> So,</c>
+
+00:17:12.189 --> 00:17:12.199 align:start position:0%
+ 
+ 
+
+00:17:12.199 --> 00:17:14.110 align:start position:0%
+ 
+So,<00:17:12.400><c> what</c><00:17:12.560><c> I'm</c><00:17:12.680><c> going</c><00:17:12.800><c> to</c><00:17:12.880><c> say</c><00:17:13.079><c> now</c><00:17:13.600><c> is</c>
+
+00:17:14.110 --> 00:17:14.120 align:start position:0%
+So, what I'm going to say now is
+ 
+
+00:17:14.120 --> 00:17:18.350 align:start position:0%
+So, what I'm going to say now is
+basically,<00:17:15.480><c> yes,</c>
+
+00:17:18.350 --> 00:17:18.360 align:start position:0%
+ 
+ 
+
+00:17:18.360 --> 00:17:20.990 align:start position:0%
+ 
+we<00:17:18.560><c> can</c><00:17:19.120><c> actually</c><00:17:19.800><c> get</c><00:17:20.079><c> to</c><00:17:20.280><c> a</c><00:17:20.319><c> level</c><00:17:20.760><c> of</c>
+
+00:17:20.990 --> 00:17:21.000 align:start position:0%
+we can actually get to a level of
+ 
+
+00:17:21.000 --> 00:17:22.510 align:start position:0%
+we can actually get to a level of
+performance
+
+00:17:22.510 --> 00:17:22.520 align:start position:0%
+performance
+ 
+
+00:17:22.520 --> 00:17:24.030 align:start position:0%
+performance
+close<00:17:22.839><c> to</c>
+
+00:17:24.030 --> 00:17:24.040 align:start position:0%
+close to
+ 
+
+00:17:24.040 --> 00:17:27.189 align:start position:0%
+close to
+if<00:17:24.280><c> not,</c><00:17:24.880><c> you</c><00:17:25.000><c> know,</c><00:17:25.160><c> beating</c><00:17:26.040><c> the</c><00:17:26.160><c> one-shot</c>
+
+00:17:27.189 --> 00:17:27.199 align:start position:0%
+if not, you know, beating the one-shot
+ 
+
+00:17:27.199 --> 00:17:29.910 align:start position:0%
+if not, you know, beating the one-shot
+prompts<00:17:27.720><c> from</c><00:17:28.040><c> these</c><00:17:28.280><c> massive</c>
+
+00:17:29.910 --> 00:17:29.920 align:start position:0%
+prompts from these massive
+ 
+
+00:17:29.920 --> 00:17:33.750 align:start position:0%
+prompts from these massive
+5<00:17:30.520><c> trillion</c><00:17:30.960><c> parameter</c><00:17:31.400><c> models</c><00:17:31.880><c> like</c><00:17:32.080><c> Fable</c>
+
+00:17:33.750 --> 00:17:33.760 align:start position:0%
+5 trillion parameter models like Fable
+ 
+
+00:17:33.760 --> 00:17:37.110 align:start position:0%
+5 trillion parameter models like Fable
+with<00:17:34.240><c> loops</c><00:17:34.960><c> from</c><00:17:35.440><c> a</c><00:17:35.760><c> 27</c><00:17:36.400><c> billion</c><00:17:36.720><c> parameter</c>
+
+00:17:37.110 --> 00:17:37.120 align:start position:0%
+with loops from a 27 billion parameter
+ 
+
+00:17:37.120 --> 00:17:38.230 align:start position:0%
+with loops from a 27 billion parameter
+model
+
+00:17:38.230 --> 00:17:38.240 align:start position:0%
+model
+ 
+
+00:17:38.240 --> 00:17:40.510 align:start position:0%
+model
+that<00:17:38.400><c> you</c><00:17:38.520><c> can</c><00:17:38.680><c> run</c><00:17:39.080><c> on</c><00:17:39.840><c> basically</c><00:17:40.360><c> any</c>
+
+00:17:40.510 --> 00:17:40.520 align:start position:0%
+that you can run on basically any
+ 
+
+00:17:40.520 --> 00:17:42.230 align:start position:0%
+that you can run on basically any
+graphics<00:17:40.880><c> card.</c>
+
+00:17:42.230 --> 00:17:42.240 align:start position:0%
+graphics card.
+ 
+
+00:17:42.240 --> 00:17:44.830 align:start position:0%
+graphics card.
+Now,<00:17:42.600><c> it</c><00:17:42.840><c> will</c><00:17:43.080><c> take</c><00:17:43.400><c> you</c><00:17:43.520><c> longer</c><00:17:44.240><c> to</c><00:17:44.480><c> get</c><00:17:44.680><c> this</c>
+
+00:17:44.830 --> 00:17:44.840 align:start position:0%
+Now, it will take you longer to get this
+ 
+
+00:17:44.840 --> 00:17:47.390 align:start position:0%
+Now, it will take you longer to get this
+kind<00:17:45.000><c> of</c><00:17:45.160><c> output</c><00:17:45.600><c> because</c><00:17:46.640><c> it</c><00:17:46.840><c> will</c><00:17:47.040><c> have</c><00:17:47.240><c> to</c>
+
+00:17:47.390 --> 00:17:47.400 align:start position:0%
+kind of output because it will have to
+ 
+
+00:17:47.400 --> 00:17:49.510 align:start position:0%
+kind of output because it will have to
+continue<00:17:47.840><c> to</c><00:17:48.000><c> iterate</c><00:17:48.880><c> and</c><00:17:49.000><c> improve</c><00:17:49.320><c> on</c><00:17:49.440><c> the</c>
+
+00:17:49.510 --> 00:17:49.520 align:start position:0%
+continue to iterate and improve on the
+ 
+
+00:17:49.520 --> 00:17:53.510 align:start position:0%
+continue to iterate and improve on the
+code.
+
+00:17:53.510 --> 00:17:53.520 align:start position:0%
+ 
+ 
+
+00:17:53.520 --> 00:17:56.110 align:start position:0%
+ 
+But<00:17:53.680><c> you're</c><00:17:53.800><c> basically</c><00:17:54.200><c> trading</c><00:17:54.720><c> your</c><00:17:55.680><c> time</c>
+
+00:17:56.110 --> 00:17:56.120 align:start position:0%
+But you're basically trading your time
+ 
+
+00:17:56.120 --> 00:18:03.590 align:start position:0%
+But you're basically trading your time
+for<00:17:56.400><c> money.</c>
+
+00:18:03.590 --> 00:18:03.600 align:start position:0%
+ 
+ 
+
+00:18:03.600 --> 00:18:04.750 align:start position:0%
+ 
+Now,<00:18:03.720><c> unfortunately,</c><00:18:04.240><c> I</c><00:18:04.320><c> didn't</c><00:18:04.560><c> get</c><00:18:04.720><c> a</c>
+
+00:18:04.750 --> 00:18:04.760 align:start position:0%
+Now, unfortunately, I didn't get a
+ 
+
+00:18:04.760 --> 00:18:06.670 align:start position:0%
+Now, unfortunately, I didn't get a
+chance<00:18:05.160><c> to</c>
+
+00:18:06.670 --> 00:18:06.680 align:start position:0%
+chance to
+ 
+
+00:18:06.680 --> 00:18:09.550 align:start position:0%
+chance to
+get<00:18:06.920><c> any</c><00:18:07.200><c> other</c><00:18:07.440><c> kind</c><00:18:07.680><c> of</c><00:18:08.120><c> examples</c>
+
+00:18:09.550 --> 00:18:09.560 align:start position:0%
+get any other kind of examples
+ 
+
+00:18:09.560 --> 00:18:11.030 align:start position:0%
+get any other kind of examples
+because
+
+00:18:11.030 --> 00:18:11.040 align:start position:0%
+because
+ 
+
+00:18:11.040 --> 00:18:12.910 align:start position:0%
+because
+I<00:18:11.160><c> was</c><00:18:11.320><c> just</c><00:18:11.640><c> basically</c><00:18:12.080><c> doing</c><00:18:12.320><c> this</c>
+
+00:18:12.910 --> 00:18:12.920 align:start position:0%
+I was just basically doing this
+ 
+
+00:18:12.920 --> 00:18:14.990 align:start position:0%
+I was just basically doing this
+yesterday<00:18:13.960><c> and</c><00:18:14.080><c> it</c><00:18:14.200><c> did</c><00:18:14.400><c> have</c><00:18:14.640><c> to</c><00:18:14.760><c> loop</c>
+
+00:18:14.990 --> 00:18:15.000 align:start position:0%
+yesterday and it did have to loop
+ 
+
+00:18:15.000 --> 00:18:17.390 align:start position:0%
+yesterday and it did have to loop
+around.
+
+00:18:17.390 --> 00:18:17.400 align:start position:0%
+around.
+ 
+
+00:18:17.400 --> 00:18:19.430 align:start position:0%
+around.
+But<00:18:17.680><c> I</c><00:18:17.800><c> will</c><00:18:18.120><c> be</c><00:18:18.360><c> doing</c><00:18:18.760><c> a</c><00:18:18.840><c> couple</c><00:18:19.120><c> of</c><00:18:19.240><c> other</c>
+
+00:18:19.430 --> 00:18:19.440 align:start position:0%
+But I will be doing a couple of other
+ 
+
+00:18:19.440 --> 00:18:21.430 align:start position:0%
+But I will be doing a couple of other
+examples<00:18:19.960><c> later,</c><00:18:20.240><c> hopefully,</c>
+
+00:18:21.430 --> 00:18:21.440 align:start position:0%
+examples later, hopefully,
+ 
+
+00:18:21.440 --> 00:18:24.230 align:start position:0%
+examples later, hopefully,
+uh<00:18:21.720><c> just</c><00:18:21.960><c> to</c><00:18:22.080><c> see</c><00:18:22.920><c> if</c><00:18:23.080><c> it</c><00:18:23.200><c> can</c>
+
+00:18:24.230 --> 00:18:24.240 align:start position:0%
+uh just to see if it can
+ 
+
+00:18:24.240 --> 00:18:26.830 align:start position:0%
+uh just to see if it can
+do<00:18:24.480><c> other</c><00:18:24.680><c> kinds</c><00:18:24.920><c> of</c><00:18:25.000><c> prompts</c><00:18:26.040><c> and</c><00:18:26.320><c> how</c><00:18:26.480><c> far</c><00:18:26.720><c> we</c>
+
+00:18:26.830 --> 00:18:26.840 align:start position:0%
+do other kinds of prompts and how far we
+ 
+
+00:18:26.840 --> 00:18:29.190 align:start position:0%
+do other kinds of prompts and how far we
+can<00:18:26.960><c> push</c><00:18:27.200><c> it</c><00:18:27.320><c> on</c><00:18:27.560><c> like</c><00:18:27.760><c> simple</c><00:18:28.080><c> stuff.</c>
+
+00:18:29.190 --> 00:18:29.200 align:start position:0%
+can push it on like simple stuff.
+ 
+
+00:18:29.200 --> 00:18:31.670 align:start position:0%
+can push it on like simple stuff.
+Um
+
+00:18:31.670 --> 00:18:31.680 align:start position:0%
+Um
+ 
+
+00:18:31.680 --> 00:18:33.590 align:start position:0%
+Um
+yeah,<00:18:32.080><c> let</c><00:18:32.240><c> me</c><00:18:32.320><c> know.</c><00:18:32.560><c> And</c><00:18:33.000><c> again,</c><00:18:33.320><c> thank</c><00:18:33.520><c> you</c>
+
+00:18:33.590 --> 00:18:33.600 align:start position:0%
+yeah, let me know. And again, thank you
+ 
+
+00:18:33.600 --> 00:18:36.390 align:start position:0%
+yeah, let me know. And again, thank you
+again<00:18:33.920><c> for</c><00:18:34.320><c> showing</c><00:18:34.680><c> me</c><00:18:35.280><c> Ninfa.</c>
+
+00:18:36.390 --> 00:18:36.400 align:start position:0%
+again for showing me Ninfa.
+ 
+
+00:18:36.400 --> 00:18:38.590 align:start position:0%
+again for showing me Ninfa.
+Uh<00:18:36.640><c> that</c><00:18:37.000><c> is</c><00:18:37.240><c> a</c><00:18:37.320><c> great</c><00:18:37.680><c> engine</c><00:18:38.320><c> that</c>
+
+00:18:38.590 --> 00:18:38.600 align:start position:0%
+Uh that is a great engine that
+ 
+
+00:18:38.600 --> 00:18:41.270 align:start position:0%
+Uh that is a great engine that
+specializes<00:18:39.280><c> specifically</c><00:18:40.000><c> for</c><00:18:40.360><c> quant</c><00:18:40.720><c> 3.8</c>
+
+00:18:41.270 --> 00:18:41.280 align:start position:0%
+specializes specifically for quant 3.8
+ 
+
+00:18:41.280 --> 00:18:42.950 align:start position:0%
+specializes specifically for quant 3.8
+27<00:18:41.800><c> billion</c>
+
+00:18:42.950 --> 00:18:42.960 align:start position:0%
+27 billion
+ 
+
+00:18:42.960 --> 00:18:45.550 align:start position:0%
+27 billion
+um<00:18:43.320><c> for</c><00:18:43.600><c> the</c><00:18:43.720><c> 5090.</c>
+
+00:18:45.550 --> 00:18:45.560 align:start position:0%
+um for the 5090.
+ 
+
+00:18:45.560 --> 00:18:48.590 align:start position:0%
+um for the 5090.
+And<00:18:46.800><c> yeah,</c><00:18:46.960><c> I'm</c><00:18:47.120><c> just</c><00:18:47.360><c> going</c><00:18:47.480><c> to</c><00:18:47.560><c> be</c><00:18:48.280><c> using</c>
+
+00:18:48.590 --> 00:18:48.600 align:start position:0%
+And yeah, I'm just going to be using
+ 
+
+00:18:48.600 --> 00:18:50.230 align:start position:0%
+And yeah, I'm just going to be using
+that<00:18:48.840><c> quite</c><00:18:49.080><c> a</c><00:18:49.120><c> bit</c><00:18:49.280><c> more.</c>
+
+00:18:50.230 --> 00:18:50.240 align:start position:0%
+that quite a bit more.
+ 
+
+00:18:50.240 --> 00:18:51.390 align:start position:0%
+that quite a bit more.
+Um
+
+00:18:51.390 --> 00:18:51.400 align:start position:0%
+Um
+ 
+
+00:18:51.400 --> 00:18:53.750 align:start position:0%
+Um
+hopefully
+
+00:18:53.750 --> 00:18:53.760 align:start position:0%
+hopefully
+ 
+
+00:18:53.760 --> 00:18:55.710 align:start position:0%
+hopefully
+hopefully<00:18:54.360><c> we</c><00:18:54.520><c> get</c><00:18:54.680><c> a</c><00:18:54.720><c> different</c><00:18:55.040><c> version,</c>
+
+00:18:55.710 --> 00:18:55.720 align:start position:0%
+hopefully we get a different version,
+ 
+
+00:18:55.720 --> 00:18:58.990 align:start position:0%
+hopefully we get a different version,
+the<00:18:56.320><c> 35</c><00:18:56.760><c> billion</c><00:18:57.120><c> parameter</c><00:18:57.680><c> version,</c>
+
+00:18:58.990 --> 00:18:59.000 align:start position:0%
+the 35 billion parameter version,
+ 
+
+00:18:59.000 --> 00:19:01.150 align:start position:0%
+the 35 billion parameter version,
+then<00:18:59.640><c> the</c><00:18:59.760><c> speed</c><00:19:00.080><c> will</c><00:19:00.240><c> be</c><00:19:00.880><c> kind</c><00:19:01.080><c> of</c>
+
+00:19:01.150 --> 00:19:01.160 align:start position:0%
+then the speed will be kind of
+ 
+
+00:19:01.160 --> 00:19:03.510 align:start position:0%
+then the speed will be kind of
+ridiculous.<00:19:01.720><c> I</c><00:19:01.800><c> think</c><00:19:02.040><c> it</c><00:19:02.120><c> would</c><00:19:02.280><c> be</c><00:19:02.440><c> like</c><00:19:02.680><c> 700</c>
+
+00:19:03.510 --> 00:19:03.520 align:start position:0%
+ridiculous. I think it would be like 700
+ 
+
+00:19:03.520 --> 00:19:06.350 align:start position:0%
+ridiculous. I think it would be like 700
+tokens<00:19:03.840><c> per</c><00:19:03.960><c> second.</c>
+
+00:19:06.350 --> 00:19:06.360 align:start position:0%
+tokens per second.
+ 
+
+00:19:06.360 --> 00:19:07.830 align:start position:0%
+tokens per second.
+All<00:19:06.440><c> right.</c><00:19:06.920><c> Well,</c>
+
+00:19:07.830 --> 00:19:07.840 align:start position:0%
+All right. Well,
+ 
+
+00:19:07.840 --> 00:19:10.630 align:start position:0%
+All right. Well,
+thanks<00:19:08.040><c> again.</c>
+
+00:19:10.630 --> 00:19:10.640 align:start position:0%
+ 
+ 
+
+00:19:10.640 --> 00:19:12.230 align:start position:0%
+ 
+And<00:19:11.520><c> uh</c>
+
+00:19:12.230 --> 00:19:12.240 align:start position:0%
+And uh
+ 
+
+00:19:12.240 --> 00:19:15.680 align:start position:0%
+And uh
+see<00:19:12.440><c> you</c><00:19:12.520><c> guys</c><00:19:13.120><c> uh</c><00:19:13.160><c> next</c><00:19:13.400><c> time.</c>
+

@@ -799,6 +799,7 @@ def run_agent_loop(
     all_receipts = []
     status = "max_turns_exhausted"
     llm_error = None
+    terminal_diagnostic = None
     executed_code = {}  # code block -> turn number, for repetition detection
     duplicate_code_strikes = 0
     read_paths_prior: set[str] = set()
@@ -1005,13 +1006,32 @@ def run_agent_loop(
                 print(f"[{_ts()}] [Driver Turn {turn}] Duplicate of turn {executed_code[code]}'s code block, rejected "
                       f"(strike {duplicate_code_strikes}/3):\n{code[:300]}...")
                 if duplicate_code_strikes >= 3:
-                    # Circuit breaker: two escalating nudges already fired and the
-                    # model repeated anyway - it will not self-correct with more of
-                    # the same turns. Stop paying for a stall instead of riding it
-                    # out to max_turns exhaustion.
+                    # Circuit breaker: freeze further tool/code execution, but perform
+                    # 1 forced diagnostic turn so the model produces a structured
+                    # post-mortem reflection explaining why it stalled and what hypothesis failed.
                     status = "stalled_repetition"
-                    print(f"[{_ts()}] [Driver Turn {turn}] Circuit breaker: 3 exact-duplicate code blocks, "
-                          "aborting episode instead of exhausting the turn budget.")
+                    print(f"[{_ts()}] [Driver Turn {turn}] Circuit breaker: 3 exact-duplicate code blocks. "
+                          "Freezing execution and requesting terminal diagnostic.")
+                    reassessment_prompt = (
+                        f"CIRCUIT BREAKER TERMINAL DIAGNOSTIC (Hard Stop):\n"
+                        f"You repeated this exact code block 3 times across turns (first run on turn {executed_code[code]}):\n"
+                        f"```python\n{code[:300]}{'...' if len(code) > 300 else ''}\n```\n"
+                        "Code execution is now FROZEN to prevent wasting turns. Before this episode terminates, provide a structured diagnostic:\n"
+                        "1. ROOT CAUSE: Why did you repeat this exact code block instead of advancing the task?\n"
+                        "2. FAILED HYPOTHESIS: What assumption or expectation proved incorrect?\n"
+                        "3. NEXT GENERATION ACTION: What specific alternative strategy or tool should the next attempt use instead?"
+                    )
+                    diag_messages = list(messages) + [{"role": "user", "content": reassessment_prompt}]
+                    try:
+                        diag_res = complete(diag_messages, max_tokens=512, temperature=0.3)
+                        diag_content = diag_res[0] if diag_res else None
+                        if diag_content:
+                            terminal_diagnostic = diag_content
+                            print(f"[{_ts()}] [Driver Turn {turn}] Terminal diagnostic captured:\n{diag_content[:200]}...")
+                            messages.append({"role": "user", "content": reassessment_prompt})
+                            messages.append({"role": "assistant", "content": diag_content})
+                    except Exception as e:
+                        print(f"[{_ts()}] [Driver Turn {turn}] Failed to capture terminal diagnostic: {e}")
                     break
                 if duplicate_code_strikes == 1:
                     # Strike 1: short generic nudge (matches
@@ -1250,6 +1270,7 @@ def run_agent_loop(
             "amnesia_steers": amnesia_steers,
             "gcot_interventions": gcot_interventions,
             "tool_mode": effective_tool_mode,
+            "terminal_diagnostic": terminal_diagnostic,
         }
     else:
         # Settle rule interventions as failed if loop terminated without DONE
@@ -1283,5 +1304,6 @@ def run_agent_loop(
             "amnesia_steers": amnesia_steers,
             "gcot_interventions": gcot_interventions,
             "tool_mode": effective_tool_mode,
+            "terminal_diagnostic": terminal_diagnostic,
         }
 

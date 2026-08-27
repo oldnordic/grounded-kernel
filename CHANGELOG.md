@@ -7,6 +7,16 @@ All notable changes to the Grounded Kernel Harness are documented in this file.
 ## [Unreleased]
 
 ### Added
+- **Circuit Breaker Terminal Diagnostic Reassessment** (`src/grounded_kernel/driver.py`, `src/grounded_kernel/evolution/supervisor.py`, `tests/test_driver.py`):
+  - Strike 1: Short generic repetition warning ("You already executed this exact code block...").
+  - Strike 2: Escalated notice displaying exact duplicated code preview, turn distance, and warning of impending hard abort.
+  - Strike 3: Hard execution freeze (disabling further wasteful tool/code turns) with a forced terminal diagnostic prompt (`CIRCUIT BREAKER TERMINAL DIAGNOSTIC`) that prompts the model for:
+    1. Root Cause: Why it repeated the exact code instead of advancing.
+    2. Failed Hypothesis: What assumption or expectation proved false.
+    3. Next Generation Action: What alternative strategy or tool should be pursued.
+  - Supervisor Integration: Terminal diagnostic is captured into `worker_result["terminal_diagnostic"]` and persisted to `EpisodeOrganism.reflection` and `TrajectoryMiner` in `EvolutionaryLog`, directly feeding `ReflectiveMutator` for generation $N+1$.
+
+### Added
 - **Supervisor Multi-Generation Lineage Memory** (`src/grounded_kernel/evolution/supervisor.py:19-140, 303-322, 383-390, 414`, `tests/test_evolution.py:444-526`, commit `a85f36cde4`):
   - `SupervisorMetaAgent` extracts and accumulates discovered target file paths (from `k.read`, `k.patch`, `k.write`, and git diffs) and successful search/context queries (from `k.search`, `k.context`, `k.investigate`, `k.find`) across worker generations.
   - Subsequent generation prompts receive accumulated deduplicated target files (`### [PRIOR DISCOVERED TARGET FILES]`, capped at 10) and query results (`### [PRIOR SUCCESSFUL QUERIES & CONTEXT]`, capped at 10), preventing loss of discovery context across evolutionary generations.

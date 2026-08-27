@@ -7,7 +7,7 @@ import tempfile
 from pathlib import Path
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from grounded_kernel.kernel import Kernel
-from grounded_kernel.driver import GateFileTouchReminder, RepeatToolReminder, _parse_tool_args, execute_tool_call, run_agent_loop
+from grounded_kernel.driver import ContextPager, GateFileTouchReminder, RepeatToolReminder, _parse_tool_args, execute_tool_call, run_agent_loop
 
 class DriverFixtureHandler(BaseHTTPRequestHandler):
     last_request = None
@@ -364,5 +364,51 @@ class TestParseToolArgsDiagnostic(unittest.TestCase):
         msg = str(ctx.exception)
         self.assertNotIn("missing", msg.lower(), "must not fall through to a generic missing-argument error")
         self.assertIn("failed to parse", msg.lower())
+
+
+class TestContextPagerPreservesReasoningUnderBudget(unittest.TestCase):
+    """Below the attention budget there is no reason to compact anything - stripping
+    <think> blocks unconditionally reduces the model to re-deriving its own prior
+    conclusions every turn. Matches the mechanism OpenAI credits for its own
+    13.3%->38.3% ARC-AGI-3 score jump when reasoning was retained across turns."""
+
+    def test_full_fidelity_branch_keeps_think_blocks(self):
+        class FakeKernel:
+            pass
+
+        pager = ContextPager(FakeKernel(), max_prompt_tokens=48000)
+        # Real model output uses <thought>...</thought> (confirmed against a live
+        # transcript, gen_001.jsonl: 5 hits for <thought>, 0 for <think>) - this is
+        # the tag _strip_thinking_blocks() actually targets.
+        messages = [
+            {"role": "system", "content": "you are an agent"},
+            {"role": "user", "content": "do the task"},
+            {"role": "assistant", "content": "<thought>plan: read file X first</thought>k.read('x')"},
+            {"role": "user", "content": "[tool result]"},
+            {"role": "assistant", "content": "<thought>now patch it</thought>k.patch(...)"},
+        ]
+        paged = pager.page_messages(messages, current_turn=3)
+        non_last_assistant = [m for i, m in enumerate(paged) if m["role"] == "assistant" and i != len(paged) - 1]
+        self.assertTrue(non_last_assistant, "fixture must contain a non-final assistant turn")
+        for m in non_last_assistant:
+            self.assertIn("<thought>", m["content"], "reasoning must survive when well under budget")
+
+    def test_compaction_summarizes_reasoning_instead_of_dropping_it(self):
+        class FakeKernel:
+            pass
+
+        pager = ContextPager(FakeKernel(), max_prompt_tokens=10)
+        messages = [
+            {"role": "system", "content": "sys"},
+            {"role": "user", "content": "task"},
+            {"role": "assistant", "content": "<thought>the fix must go in exec.rs, not receipt.rs</thought>```python\nk.patch('exec.rs')\n```"},
+            {"role": "user", "content": "ok"},
+            {"role": "assistant", "content": "final turn"},
+            {"role": "user", "content": "ok2"},
+        ]
+        paged = pager.page_messages(messages, current_turn=5)
+        card = next(m for m in paged if m["role"] == "user" and "[Plan]" not in m.get("content", "") and "exec.rs" in str(m.get("content", "")))
+        self.assertIn("[Why]:", str(card["content"]), "compacted card must keep a reasoning excerpt, not just the action")
+        self.assertIn("exec.rs, not receipt.rs", str(card["content"]))
 
 

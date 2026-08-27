@@ -18,7 +18,13 @@ class TestDriverContextPager(unittest.TestCase):
     def setUpClass(cls):
         cls.k = connect("magellan", cwd="/home/feanor/Projects/magellan")
 
-    def test_microcompact_strips_old_thinking_blocks(self):
+    def test_full_fidelity_under_budget_keeps_all_thinking_blocks(self):
+        """Renamed/corrected 2026-08-27: this used to assert older reasoning "must"
+        be stripped even when the fixture is ~50 tokens against a 2048 budget - the
+        exact anti-pattern OpenAI's own ARC-AGI-3 writeup credits for a 13.3%->38.3%
+        score jump when fixed (retaining reasoning across turns instead of discarding
+        it). Below budget there is no reason to compact anything; stripping unconditionally
+        just forces the model to re-derive its own prior conclusions every turn."""
         pager = ContextPager(self.k, max_prompt_tokens=2048)
 
         messages = [
@@ -38,11 +44,9 @@ class TestDriverContextPager(unittest.TestCase):
         # Page messages at Turn 2
         paged = pager.page_messages(messages, current_turn=2)
 
-        # Older assistant message (turn 1) must have <thought> stripped
-        self.assertNotIn("I am thinking about step 1 in detail", paged[2]["content"])
+        # Below budget: reasoning from every turn survives, including older turns.
+        self.assertIn("I am thinking about step 1 in detail", paged[2]["content"])
         self.assertIn("k.investigate(\"run_watcher\")", paged[2]["content"])
-
-        # Most recent assistant message (turn 2) keeps its context
         self.assertIn("Recent thinking for turn 2", paged[4]["content"])
 
     def test_topological_truncation_under_token_pressure(self):

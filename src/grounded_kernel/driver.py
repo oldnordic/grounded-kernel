@@ -354,15 +354,15 @@ class ContextPager:
         estimated_total_tokens = sum(len(str(m.get("content", ""))) // 4 for m in messages)
 
         if estimated_total_tokens <= self.max_prompt_tokens:
-            # Below attention budget: keep full fidelity history, zero compaction
-            paged: list[dict] = []
-            for idx, msg in enumerate(messages):
-                content = msg["content"]
-                is_very_last = (idx == len(messages) - 1)
-                if msg["role"] == "assistant" and not is_very_last:
-                    content = self._strip_thinking_blocks(content)
-                paged.append({"role": msg["role"], "content": content})
-            return paged
+            # Below attention budget: true full fidelity, including the model's own
+            # <think> reasoning from prior turns. Stripping it here (as this branch
+            # used to, unconditionally) reduces the model to re-deriving its own
+            # conclusions every turn even when there is no budget pressure at all -
+            # the same mechanism OpenAI's own ARC-AGI-3 writeup credits for a
+            # 13.3%->38.3% score jump when reasoning was retained across turns
+            # instead of discarded. Only compact (strip/summarize) once actually
+            # over budget, below.
+            return [{"role": m["role"], "content": m["content"]} for m in messages]
 
         if len(messages) <= 4:
             paged = []
@@ -396,12 +396,17 @@ class ContextPager:
             r = m["role"]
             c = m["content"]
             if r == "assistant":
+                # Compact the reasoning instead of discarding it outright - same
+                # tactic as summarizing the action below. A card with only the
+                # action and none of the "why" forces the model to re-derive its
+                # own rationale from scratch on every later turn.
+                thought_m = re.search(r"<thought>([\s\S]*?)</thought>", c)
+                why = thought_m.group(1).strip()[:120] if thought_m else ""
                 c_clean = self._strip_thinking_blocks(c)
                 code_m = re.findall(r"```python\s*([\s\S]*?)\s*```", c_clean)
-                if code_m:
-                    summary_items.append({"type": "text", "text": f"[Executed Code]:\n{code_m[0].strip()}"})
-                else:
-                    summary_items.append({"type": "text", "text": f"[Plan]: {c_clean[:180]}"})
+                action = f"[Executed Code]:\n{code_m[0].strip()}" if code_m else f"[Plan]: {c_clean[:180]}"
+                text = f"[Why]: {why}\n{action}" if why else action
+                summary_items.append({"type": "text", "text": text})
             elif r == "user":
                 data = None
                 try:

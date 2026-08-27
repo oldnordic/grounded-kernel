@@ -7,7 +7,7 @@ import tempfile
 from pathlib import Path
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from grounded_kernel.kernel import Kernel
-from grounded_kernel.driver import GateFileTouchReminder, RepeatToolReminder, run_agent_loop
+from grounded_kernel.driver import GateFileTouchReminder, RepeatToolReminder, _parse_tool_args, execute_tool_call, run_agent_loop
 
 class DriverFixtureHandler(BaseHTTPRequestHandler):
     last_request = None
@@ -309,5 +309,60 @@ class TestGateFileTouchReminder(unittest.TestCase):
         notice = reminder.observe(tree)
         self.assertIsNotNone(notice, "k.patch after k.read in multi-call block did not trigger warning")
         self.assertIn("tests/test_foo.rs", notice)
+
+
+class TestParseToolArgsDiagnostic(unittest.TestCase):
+    """A parse failure must surface a real diagnostic to the model, not a
+    misleading generic 'missing required argument' TypeError (the run-8
+    failure: k.write(path, content) silently became k.write())."""
+
+    def test_clean_json_parses_with_no_diagnostic(self):
+        parsed, diag = _parse_tool_args('{"path": "src/lib.rs", "content": "pub fn hello() {}"}')
+        self.assertEqual(parsed, {"path": "src/lib.rs", "content": "pub fn hello() {}"})
+        self.assertIsNone(diag)
+
+    def test_dict_input_passes_through_with_no_diagnostic(self):
+        parsed, diag = _parse_tool_args({"path": "src/lib.rs"})
+        self.assertEqual(parsed, {"path": "src/lib.rs"})
+        self.assertIsNone(diag)
+
+    def test_control_chars_recovered_by_lenient_json(self):
+        raw = '{"path": "x", "content": "line1\nline2"}'
+        parsed, diag = _parse_tool_args(raw)
+        self.assertEqual(parsed.get("path"), "x")
+        self.assertIsNone(diag)
+
+    def test_python_dict_literal_recovered_by_ast(self):
+        parsed, diag = _parse_tool_args("{'path': 'x', 'content': 'y'}")
+        self.assertEqual(parsed, {"path": "x", "content": "y"})
+        self.assertIsNone(diag)
+
+    def test_truncated_json_returns_empty_dict_with_truncation_diagnostic(self):
+        # Simulates a completion cut off mid-argument by the token limit.
+        raw = '{"path": "src/exec.rs", "content": "pub fn run_command(argv: Vec<String'
+        parsed, diag = _parse_tool_args(raw)
+        self.assertEqual(parsed, {})
+        self.assertIsNotNone(diag, "malformed/truncated JSON must not silently become {}")
+        self.assertIn("truncated", diag.lower())
+        self.assertIn("token limit", diag.lower())
+
+    def test_garbage_string_returns_diagnostic_not_silent_empty(self):
+        parsed, diag = _parse_tool_args("not json at all, just prose")
+        self.assertEqual(parsed, {})
+        self.assertIsNotNone(diag)
+        self.assertIn("failed to parse", diag.lower())
+
+    def test_execute_tool_call_raises_diagnostic_not_generic_missing_arg_error(self):
+        class FakeKernel:
+            def write(self, path, content):
+                return {"written": True}
+
+        k = FakeKernel()
+        truncated_raw = '{"path": "src/exec.rs", "content": "unterminated'
+        with self.assertRaises(ValueError) as ctx:
+            execute_tool_call(k, "write", truncated_raw)
+        msg = str(ctx.exception)
+        self.assertNotIn("missing", msg.lower(), "must not fall through to a generic missing-argument error")
+        self.assertIn("failed to parse", msg.lower())
 
 

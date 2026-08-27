@@ -154,6 +154,18 @@ class TestDriver(unittest.TestCase):
         assistant_turns = [m for m in res["messages"] if m["role"] == "assistant"]
         self.assertLess(len(assistant_turns), 10, "circuit breaker did not stop the loop early")
 
+        # Escalating nudge detail (matches @deepseek-ai/dsh-repeat-tool-reminder's
+        # short-then-detailed pattern): strike 1 is the short generic nudge,
+        # strike 2 names the exact duplicated code and warns of the next
+        # consequence before the strike-3 hard abort.
+        user_msgs = [m["content"] for m in res["messages"] if m["role"] == "user"]
+        nudges = [m for m in user_msgs if "did not advance the task" in m or "STRIKE" in m]
+        self.assertEqual(len(nudges), 2, f"expected exactly 2 nudges before abort, got: {nudges}")
+        self.assertNotIn("STRIKE", nudges[0], "strike 1 must stay the short generic nudge")
+        self.assertIn("STRIKE 2/3", nudges[1])
+        self.assertIn("print('hello')", nudges[1], "strike 2 must name the exact duplicated code")
+        self.assertIn("aborts", nudges[1], "strike 2 must warn of the impending hard abort")
+
     def test_security_rejection(self):
         res = run_agent_loop(self.k, "test_security", max_turns=1)
         self.assertEqual(res["status"], "max_turns_exhausted")

@@ -1005,17 +1005,37 @@ def run_agent_loop(
                 print(f"[{_ts()}] [Driver Turn {turn}] Duplicate of turn {executed_code[code]}'s code block, rejected "
                       f"(strike {duplicate_code_strikes}/3):\n{code[:300]}...")
                 if duplicate_code_strikes >= 3:
-                    # Circuit breaker: the "do something different" nudge has already
-                    # fired twice and the model repeated anyway - it will not self-
-                    # correct with more of the same turns. Stop paying for a stall
-                    # instead of riding it out to max_turns exhaustion.
+                    # Circuit breaker: two escalating nudges already fired and the
+                    # model repeated anyway - it will not self-correct with more of
+                    # the same turns. Stop paying for a stall instead of riding it
+                    # out to max_turns exhaustion.
                     status = "stalled_repetition"
                     print(f"[{_ts()}] [Driver Turn {turn}] Circuit breaker: 3 exact-duplicate code blocks, "
                           "aborting episode instead of exhausting the turn budget.")
                     break
-                messages.append({"role": "user", "content":
-                    f"You already executed this exact code block on turn {executed_code[code]} and it did not advance the task. "
-                    "Do something different, or answer DONE / UNKNOWN if the entity does not exist."})
+                if duplicate_code_strikes == 1:
+                    # Strike 1: short generic nudge (matches
+                    # @deepseek-ai/dsh-repeat-tool-reminder's first-threshold form).
+                    nudge = (
+                        f"You already executed this exact code block on turn {executed_code[code]} and it did not advance the task. "
+                        "Do something different, or answer DONE / UNKNOWN if the entity does not exist."
+                    )
+                else:
+                    # Strike 2: escalate with specifics - which exact code, how many
+                    # turns wasted, and an explicit warning of the next consequence.
+                    # Matches deepseek-harness's escalating-detail pattern; unlike
+                    # theirs, GKH's episode has a hard turn budget, so strike 3
+                    # aborts rather than escalating indefinitely (see the "unattended
+                    # vs interactive" distinction - user's call, 2026-08-27).
+                    nudge = (
+                        f"STRIKE {duplicate_code_strikes}/3: this exact code block "
+                        f"(first run on turn {executed_code[code]}, {turn - executed_code[code]} turns ago) has "
+                        "STILL not advanced the task:\n"
+                        f"```python\n{code[:300]}{'...' if len(code) > 300 else ''}\n```\n"
+                        "Re-read the last real result before trying again. One more exact repeat of this "
+                        "code and the episode aborts as a stall - it will not reach DONE/UNKNOWN either way."
+                    )
+                messages.append({"role": "user", "content": nudge})
                 continue
         executed_code[code] = turn
         print(f"[{_ts()}] [Driver Turn {turn}] Executing code block:\n{code[:180]}...")

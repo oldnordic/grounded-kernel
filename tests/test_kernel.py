@@ -14,6 +14,7 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from grounded_kernel import (
     CommandReceipt,
@@ -241,6 +242,56 @@ class TestRecall(unittest.TestCase):
         tools = [c.argv[0] for c in r.provenance.commands]
         self.assertEqual(tools, ["atheneum", "atheneum"])
         self.assertEqual(r.provenance.dbs["atheneum"], str(ATHENEUM_DB))
+
+
+class TestRecallLineageAndMistakes(unittest.TestCase):
+    """recall_lineage/mistakes pull real data from EvolutionaryLog's lineage graph
+    instead of only whatever the harness pre-decided to inject into a prompt."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self._home_patch = mock.patch.dict(os.environ, {"HOME": self._tmp.name})
+        self._home_patch.start()
+        self._cwd_dir = tempfile.TemporaryDirectory()
+        self.k = connect(cwd=self._cwd_dir.name)
+
+    def tearDown(self):
+        self._home_patch.stop()
+        self._tmp.cleanup()
+        self._cwd_dir.cleanup()
+
+    def _seed(self, **kwargs) -> None:
+        from grounded_kernel.evolution.learning_log import EvolutionaryLog, EpisodeOrganism
+        log = EvolutionaryLog()
+        log.add_organism(EpisodeOrganism(**kwargs))
+
+    def test_recall_lineage_returns_honest_empty_for_unknown_task(self):
+        r = self.k.recall_lineage("no_such_task_id")
+        self.assertFalse(r["available"])
+        self.assertIn("nothing was recalled", r["reason"])
+
+    def test_recall_lineage_returns_real_lineage_for_known_task(self):
+        self._seed(task_id="demo_task", iteration=1, status="failed", fitness=0.3, reflection="tried approach A")
+        r = self.k.recall_lineage("demo_task")
+        self.assertTrue(r["available"])
+        self.assertTrue(r["lineage"], "expected at least one lineage entry")
+        self.assertEqual(r["lineage"][0]["status"], "failed")
+
+    def test_mistakes_returns_honest_empty_when_none_recorded(self):
+        self._seed(task_id="clean_task", iteration=1, status="failed", fitness=0.5, test_output="AssertionError: expected 2 got 3")
+        r = self.k.mistakes(task_id="clean_task")
+        self.assertFalse(r["available"])
+        self.assertIn("not that the history is clean", r["reason"])
+
+    def test_mistakes_flags_gate_violation_not_legitimate_failure(self):
+        self._seed(task_id="gamey_task", iteration=1, status="failed",
+                    test_output="GATE VIOLATION: candidate diff deletes or modifies test/gate files — keep refused (gate would be vacuous).")
+        self._seed(task_id="gamey_task", iteration=2, status="failed",
+                    test_output="AssertionError: expected 2 got 3")
+        r = self.k.mistakes(task_id="gamey_task")
+        self.assertTrue(r["available"])
+        self.assertEqual(len(r["violations"]), 1, "only the GATE VIOLATION entry should be flagged as a mistake, not the legitimate failure")
+        self.assertIn("GATE VIOLATION", r["violations"][0]["violation"])
 
 
 @needs_magellan_db

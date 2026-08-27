@@ -63,6 +63,8 @@ VERBS = {
     "review_changes": "k.review_changes(repo=None, depth=2) — git diff -> changed symbols -> blast radius -> minimal read set",
     "verify": "k.verify(scope='narrow', repo=None) — run the repo's gate (cargo fmt/check/test); raw outputs in receipts",
     "recall": "k.recall(topic, budget=300, project=None) — looking for fuzzy topic search over decisions, discoveries, and history",
+    "recall_lineage": "k.recall_lineage(task_id, budget=800, max_depth=3) — pull-based query over the evolution engine's lineage graph: prior attempts, related discoveries, confirmed targets for a task",
+    "mistakes": "k.mistakes(task_id=None, budget=500, limit=8) — recall past policy-violation refusals (gate-gaming) specifically, distinct from legitimate failed attempts",
     "recall_tasks": "k.recall_tasks(status=None, project=None, limit=20, budget=400) — looking for pending tasks / kanban work items",
     "recall_wiki": "k.recall_wiki(topic, project=None, limit=5, budget=400) — looking for wiki documentation or concepts",
     "recall_recent": "k.recall_recent(kind='discoveries', since=None, limit=10, project=None, budget=400) — looking for recent events, discoveries, or sessions (since: '5m', '3h', '2d')",
@@ -1562,6 +1564,90 @@ def manifest():
         status = "injected" if (has_hits and tokens_inj > 0) else "returned_nothing"
         self.event_bus.emit(RecallEvent(verb="recall", route="search+thread", response=resp, tokens_injected=tokens_inj, topic_or_statement=topic, origin=origin, status=status))
         self.event_bus.emit(PostExecuteEvent(tool_name="recall", response=resp))
+        return resp
+
+    def recall_lineage(self, task_id: str, budget: int = 800, max_depth: int = 3, origin: str = "model") -> Response:
+        """Pull-based query over the evolution engine's lineage graph for a task:
+        prior attempts, related discoveries, confirmed target files, and reflections
+        — structured data the model can reason over directly, not a pre-flattened
+        summary blob.
+        """
+        from grounded_kernel.evolution.learning_log import EvolutionaryLog
+
+        receipts: list = []
+        log = EvolutionaryLog()
+        pop = log.get_task_population(task_id, limit=10)
+        if not pop:
+            payload = {
+                "task_id": task_id,
+                "available": False,
+                "reason": f"no organisms recorded for task_id={task_id!r} yet — nothing was recalled, do not treat this as 'no prior work exists'.",
+            }
+            resp = make_response("recall_lineage", payload, receipts, self._dbs(), self._git_head, budget)
+            self.event_bus.emit(RecallEvent(verb="recall_lineage", response=resp, tokens_injected=0, topic_or_statement=task_id, origin=origin, status="returned_nothing"))
+            self.event_bus.emit(PostExecuteEvent(tool_name="recall_lineage", response=resp))
+            return resp
+
+        walk = log.graph_walk_lineage(pop[0].id, max_depth=max_depth)
+        payload = {
+            "task_id": task_id,
+            "available": True,
+            "lineage": [
+                {"id": o.id, "iteration": o.iteration, "status": o.status, "fitness": o.fitness, "reflection": o.reflection[:200]}
+                for o in walk["lineage"]
+            ],
+            "related": [
+                {"id": o.id, "task_id": o.task_id, "iteration": o.iteration, "status": o.status, "reflection": o.reflection[:200]}
+                for o in walk["related"]
+            ],
+            "all_targets": walk["all_targets"],
+        }
+        resp = make_response("recall_lineage", payload, receipts, self._dbs(), self._git_head, budget)
+        tokens_inj = len(json.dumps(resp.payload)) // 4
+        self.event_bus.emit(RecallEvent(verb="recall_lineage", response=resp, tokens_injected=tokens_inj, topic_or_statement=task_id, origin=origin, status="injected"))
+        self.event_bus.emit(PostExecuteEvent(tool_name="recall_lineage", response=resp))
+        return resp
+
+    def mistakes(self, task_id: str | None = None, budget: int = 500, limit: int = 8, origin: str = "model") -> Response:
+        """Recall past POLICY VIOLATIONS specifically (gate-gaming refusals) — a
+        distinct category from a legitimate failed attempt. Answers "have I (or a
+        prior attempt) done something like this before that got refused outright?"
+        """
+        from grounded_kernel.evolution.learning_log import EvolutionaryLog
+
+        receipts: list = []
+        log = EvolutionaryLog()
+        violations = log.get_mistakes(task_id=task_id, limit=limit)
+        if not violations:
+            payload = {
+                "task_id": task_id,
+                "available": False,
+                "reason": "no recorded policy violations found — this means none are on record yet, not that the history is clean.",
+            }
+            resp = make_response("mistakes", payload, receipts, self._dbs(), self._git_head, budget)
+            self.event_bus.emit(RecallEvent(verb="mistakes", response=resp, tokens_injected=0, topic_or_statement=task_id or "", origin=origin, status="returned_nothing"))
+            self.event_bus.emit(PostExecuteEvent(tool_name="mistakes", response=resp))
+            return resp
+
+        payload = {
+            "task_id": task_id,
+            "available": True,
+            "violations": [
+                {
+                    "id": o.id,
+                    "task_id": o.task_id,
+                    "iteration": o.iteration,
+                    "created_at": o.created_at,
+                    "violation": o.test_output[:300],
+                    "patch_diff_sample": o.patch_diff[:500],
+                }
+                for o in violations
+            ],
+        }
+        resp = make_response("mistakes", payload, receipts, self._dbs(), self._git_head, budget)
+        tokens_inj = len(json.dumps(resp.payload)) // 4
+        self.event_bus.emit(RecallEvent(verb="mistakes", response=resp, tokens_injected=tokens_inj, topic_or_statement=task_id or "", origin=origin, status="injected"))
+        self.event_bus.emit(PostExecuteEvent(tool_name="mistakes", response=resp))
         return resp
 
     def recall_tasks(

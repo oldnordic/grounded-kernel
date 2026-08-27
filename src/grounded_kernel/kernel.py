@@ -569,10 +569,37 @@ class Kernel:
             self._hot_cache.popitem(last=False)
         return make_response("read", payload, receipts, self._dbs(), self._git_head, budget)
 
+    def _resolve_write_target(self, path: str) -> Path | None:
+        """Resolve a write/patch target, refusing anything outside the episode's
+        own workspace (self._cwd). Real 2026-08-27 incident: a model call with
+        an ABSOLUTE path (`k.write('/home/feanor/Projects/grounded-kernel/...
+        kernel.py', ...)`) during a cross-repo port task silently overwrote a
+        different repo's real source file - write()/patch() took the absolute
+        path verbatim with zero boundary check, and write()'s default
+        overwrite=True is a full-file replace, not an append. Returns None if
+        the resolved path escapes the workspace (symlinks and `..` included -
+        resolve() before the containment check, not the raw path)."""
+        target = Path(self._cwd) / path if not Path(path).is_absolute() else Path(path)
+        workspace_root = Path(self._cwd).resolve()
+        resolved = target.resolve(strict=False)
+        if not (resolved == workspace_root or workspace_root in resolved.parents):
+            return None
+        return target
+
     def write(self, path: str, content: str, overwrite: bool = True, budget: int = 400) -> Response:
         """Create or overwrite a file in workspace producing CommandReceipt."""
         receipts: list = []
-        target = Path(self._cwd) / path if not Path(path).is_absolute() else Path(path)
+        target = self._resolve_write_target(path)
+        if target is None:
+            payload = {
+                "path": str(path),
+                "written": False,
+                "error": (
+                    f"refused: '{path}' resolves outside the workspace ({self._cwd}). "
+                    "write() only creates/modifies files inside the current workspace."
+                ),
+            }
+            return make_response("write", payload, receipts, self._dbs(), self._git_head, budget)
         if target.exists() and not overwrite:
             payload = {
                 "path": str(path),
@@ -641,7 +668,17 @@ class Kernel:
             }
             return make_response("patch", payload, receipts, self._dbs(), self._git_head, budget)
 
-        file_path = Path(self._cwd) / path if not Path(path).is_absolute() else Path(path)
+        file_path = self._resolve_write_target(path)
+        if file_path is None:
+            payload = {
+                "path": str(path),
+                "patched": False,
+                "error": (
+                    f"refused: '{path}' resolves outside the workspace ({self._cwd}). "
+                    "patch() only modifies files inside the current workspace."
+                ),
+            }
+            return make_response("patch", payload, receipts, self._dbs(), self._git_head, budget)
         if not file_path.is_file():
             payload = {
                 "path": str(path),

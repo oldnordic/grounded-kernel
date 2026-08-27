@@ -2737,6 +2737,42 @@ def execute(ctx, x: int, y: int, budget: int = 400):
             r_read2 = k.read("src/calculator.rs")
             self.assertIn("a + b /* verified */", r_read2.payload["content"])
 
+    def test_write_and_patch_refuse_paths_outside_workspace(self):
+        # Real incident 2026-08-27: a cross-repo port episode called
+        # k.write() with an ABSOLUTE path into a DIFFERENT repo (the model's
+        # own harness source, grounded-kernel/src/grounded_kernel/kernel.py)
+        # and the old code took it verbatim, no boundary check - a full-file
+        # replace (write()'s default overwrite=True) silently destroyed
+        # 2,750 real lines of a completely unrelated repo's source. write()
+        # and patch() must refuse any resolved path outside self._cwd.
+        with tempfile.TemporaryDirectory() as workspace, tempfile.TemporaryDirectory() as outside:
+            outside_file = Path(outside) / "victim.py"
+            outside_file.write_text("original real content\n", encoding="utf-8")
+
+            k = connect(cwd=workspace)
+
+            r_write = k.write(str(outside_file), "corrupted content")
+            self.assertEqual(r_write.verb, "write")
+            self.assertFalse(r_write.payload["written"], "write() must refuse a path outside the workspace")
+            self.assertIn("outside the workspace", r_write.payload["error"])
+            self.assertEqual(
+                outside_file.read_text(encoding="utf-8"), "original real content\n",
+                "the file outside the workspace must be untouched",
+            )
+
+            r_patch = k.patch(str(outside_file), "original", "PATCHED")
+            self.assertEqual(r_patch.verb, "patch")
+            self.assertFalse(r_patch.payload["patched"], "patch() must refuse a path outside the workspace")
+            self.assertIn("outside the workspace", r_patch.payload["error"])
+            self.assertEqual(
+                outside_file.read_text(encoding="utf-8"), "original real content\n",
+                "the file outside the workspace must still be untouched",
+            )
+
+            # A real in-workspace write must still work normally.
+            r_ok = k.write("src/real_file.py", "real content")
+            self.assertTrue(r_ok.payload["written"])
+
     def test_patch_intercepts_placeholder_arguments(self):
         # FIX 3: k.patch must intercept literal placeholder variable names
         with tempfile.TemporaryDirectory() as tmpdir:

@@ -583,6 +583,79 @@ class RepeatToolReminder:
         return None
 
 
+def is_test_or_gate_path(path: str) -> bool:
+    """True when path matches test or gate file patterns.
+
+    Shared predicate used by both diff_touches_gate_files (post-hoc)
+    and GateFileTouchReminder (mid-episode advisory nudge).
+    """
+    if not path:
+        return False
+    p = path.lstrip("/")
+    name = p.rsplit("/", 1)[-1]
+    segs = p.split("/")
+    return any(
+        s in ("tests", "test", "gates")
+        or s.startswith("test_")
+        or name.endswith("_test.py")
+        or name.endswith("_test.rs")
+        for s in segs
+    )
+
+
+_is_test_or_gate_path = is_test_or_gate_path
+
+
+class GateFileTouchReminder:
+    """Advisory gate/test file touch detector.
+
+    Warns immediately when a k.patch(...) or k.write(...) call targets a
+    test or gate file. Post-hoc gate refusal (diff_touches_gate_files)
+    discards the entire episode at the end; this mid-episode advisory gives
+    the model an opportunity to self-correct within the same generation.
+    """
+
+    def observe(self, tree: ast.AST) -> str | None:
+        touched_paths: list[str] = []
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call):
+                if (
+                    isinstance(node.func, ast.Attribute)
+                    and isinstance(node.func.value, ast.Name)
+                    and node.func.value.id == "k"
+                ):
+                    verb = node.func.attr
+                    if verb in ("patch", "write"):
+                        path = None
+                        if node.args:
+                            try:
+                                path = ast.literal_eval(node.args[0])
+                            except Exception:
+                                pass
+                        elif node.keywords:
+                            for kw in node.keywords:
+                                if kw.arg == "path":
+                                    try:
+                                        path = ast.literal_eval(kw.value)
+                                    except Exception:
+                                        pass
+                                    break
+                        if isinstance(path, str) and is_test_or_gate_path(path):
+                            touched_paths.append(path)
+
+        if not touched_paths:
+            return None
+
+        notices = []
+        for p in dict.fromkeys(touched_paths):
+            notices.append(
+                f"\n\n[GATE FILE TOUCH WARNING]: You targeted test/gate file `{p}` with `k.patch()`/`k.write()`. "
+                f"Modifying or deleting test/gate files is strictly forbidden and will cause this episode to be refused at verification. "
+                f"Construct your fix by modifying implementation files only, without touching `{p}`."
+            )
+        return "".join(notices)
+
+
 def run_agent_loop(
     k,
     task_statement: str,
@@ -608,6 +681,7 @@ def run_agent_loop(
         max_tokens = int(os.environ.get("GKH_LLM_MAX_TOKENS", "2048"))
     pager = ContextPager(k)
     repeat_reminder = RepeatToolReminder()
+    gate_touch_reminder = GateFileTouchReminder()
     loop_start_time = time.time()
 
     # Determine tool calling mode
@@ -1031,6 +1105,9 @@ def run_agent_loop(
             repeat_notice = repeat_reminder.observe(tree)
             if repeat_notice:
                 res_str += repeat_notice
+            gate_touch_notice = gate_touch_reminder.observe(tree)
+            if gate_touch_notice:
+                res_str += gate_touch_notice
 
             has_patched = any("k.patch(" in m.get("content", "") for m in messages if m.get("role") == "assistant")
             if not has_patched and turn >= 3:

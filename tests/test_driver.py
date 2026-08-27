@@ -7,7 +7,7 @@ import tempfile
 from pathlib import Path
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from grounded_kernel.kernel import Kernel
-from grounded_kernel.driver import RepeatToolReminder, run_agent_loop
+from grounded_kernel.driver import GateFileTouchReminder, RepeatToolReminder, run_agent_loop
 
 class DriverFixtureHandler(BaseHTTPRequestHandler):
     last_request = None
@@ -270,4 +270,44 @@ class TestRepeatToolReminder(unittest.TestCase):
         reminder = RepeatToolReminder()
         notice = reminder.observe(ast.parse('k.read("a")\nk.investigate("sym")\nk.verify()'))
         self.assertIsNone(notice)
+
+
+class TestGateFileTouchReminder(unittest.TestCase):
+    """Advisory gate/test file touch detector must warn on k.patch/k.write to test/gate files."""
+
+    def test_patch_test_file_triggers_warning(self):
+        reminder = GateFileTouchReminder()
+        tree = ast.parse('k.patch("tests/foo_test.py", target="foo", replacement="bar")')
+        notice = reminder.observe(tree)
+        self.assertIsNotNone(notice, "k.patch touching tests/foo_test.py did not trigger gate touch warning")
+        self.assertIn("GATE FILE TOUCH WARNING", notice)
+        self.assertIn("tests/foo_test.py", notice)
+
+    def test_write_source_file_does_not_trigger_warning(self):
+        reminder = GateFileTouchReminder()
+        tree = ast.parse('k.write("src/lib.rs", "pub fn hello() {}")')
+        notice = reminder.observe(tree)
+        self.assertIsNone(notice, "k.write to src/lib.rs falsely triggered gate touch warning")
+
+    def test_write_test_file_with_keyword_arg_triggers_warning(self):
+        reminder = GateFileTouchReminder()
+        tree = ast.parse('k.write(path="tests/test_pipeline.py", content="# new test")')
+        notice = reminder.observe(tree)
+        self.assertIsNotNone(notice, "k.write with path keyword touching test file did not trigger warning")
+        self.assertIn("GATE FILE TOUCH WARNING", notice)
+        self.assertIn("tests/test_pipeline.py", notice)
+
+    def test_gate_command_script_name_without_test_patterns_is_out_of_scope(self):
+        reminder = GateFileTouchReminder()
+        tree = ast.parse('k.patch("scripts/fitness_gate.sh", target="old", replacement="new")')
+        notice = reminder.observe(tree)
+        self.assertIsNone(notice, "mid-episode observer without verify_cmd should not match non-test path")
+
+    def test_multiple_calls_with_gate_file_triggers_warning(self):
+        reminder = GateFileTouchReminder()
+        tree = ast.parse('k.read("src/lib.rs")\nk.patch("tests/test_foo.rs", target="x", replacement="y")')
+        notice = reminder.observe(tree)
+        self.assertIsNotNone(notice, "k.patch after k.read in multi-call block did not trigger warning")
+        self.assertIn("tests/test_foo.rs", notice)
+
 

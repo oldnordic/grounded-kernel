@@ -14,7 +14,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Optional
 
-from grounded_kernel.driver import run_agent_loop
+from grounded_kernel.driver import is_test_or_gate_path, run_agent_loop
 from grounded_kernel.events import RecallEvent
 from grounded_kernel.kernel import Kernel
 from grounded_kernel.evolution.learning_log import EpisodeOrganism, EvolutionaryLog, LearningLogView, append_results_tsv
@@ -77,8 +77,7 @@ def diff_touches_gate_files(diff: str, verify_cmd: str) -> bool:
         for raw in line.split()[2:]:  # a/<path> b/<path>
             p = raw.lstrip("ab/")
             name = p.rsplit("/", 1)[-1]
-            segs = p.split("/")
-            if any(s in ("tests", "test", "gates") or s.startswith("test_") or name.endswith("_test.py") or name.endswith("_test.rs") for s in segs):
+            if is_test_or_gate_path(p):
                 return True
             if p in cmd_tokens or name in cmd_tokens:
                 return True

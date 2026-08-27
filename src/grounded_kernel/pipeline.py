@@ -11,6 +11,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import sqlite3
 import subprocess
 import time
@@ -242,6 +243,44 @@ def _is_gate_or_test_file(path_str: str, verify_cmd: str) -> bool:
     return False
 
 
+def _provision_magellan_db(repo_root: Path, target_db: Path, timeout_seconds: int = 15) -> bool:
+    """Self-provision a magellan code-graph index for a target repo instead of
+    silently falling back to an empty placeholder DB.
+
+    Found live 2026-08-27: gkh-rust ran an entire campaign with k.investigate()
+    silently degraded to a weaker native AST scan, because no magellan index
+    existed at the canonical path this function now provisions - the harness had
+    real graph-backed lookup available and never used it, purely from a missing
+    one-time setup step. Fails open (returns False) on any error: a missing
+    magellan binary, a slow/large repo, or an unexpected daemon response must
+    never block a campaign from starting - the existing empty-placeholder path
+    remains the fallback exactly as before this fix.
+    """
+    magellan_bin = shutil.which("magellan")
+    if not magellan_bin:
+        return False
+    try:
+        if not (repo_root / ".magellan.toml").exists():
+            subprocess.run(
+                [magellan_bin, "init", "--path", str(repo_root)],
+                capture_output=True, timeout=10, check=False,
+            )
+        subprocess.run(
+            [magellan_bin, "watch", "--root", str(repo_root), "--db", str(target_db)],
+            capture_output=True, timeout=10, check=False,
+        )
+        # watch dispatches to a background daemon and returns immediately - poll
+        # briefly for the file to actually land rather than assume success.
+        deadline = time.time() + timeout_seconds
+        while time.time() < deadline:
+            if target_db.exists() and target_db.stat().st_size > 0:
+                return True
+            time.sleep(1)
+        return False
+    except Exception:
+        return False
+
+
 def run_mutator_phase(
     manifest: HandoffManifest,
     max_iterations: int = 5,
@@ -294,6 +333,8 @@ def run_mutator_phase(
     if not db_path:
         candidate_db = Path.home() / ".magellan" / cwd.name / f"{cwd.name}.db"
         if candidate_db.exists():
+            db_path = candidate_db
+        elif _provision_magellan_db(cwd, candidate_db):
             db_path = candidate_db
         else:
             gkh_dir = cwd / ".gkh"

@@ -20,6 +20,7 @@ from grounded_kernel.pipeline import (
     run_investigator_phase,
     run_mutator_phase,
     run_gkh_pipeline,
+    _provision_magellan_db,
 )
 from grounded_kernel.qa import QAVerdict
 
@@ -114,6 +115,52 @@ class TestPipelineSpine(unittest.TestCase):
         self.assertIsNotNone(manifest.fail_first_receipt)
         self.assertTrue(Path(manifest.receipt_path).exists())
         self.assertTrue((self.root / "handoff_manifest.json").exists())
+
+
+class TestProvisionMagellanDb(unittest.TestCase):
+    """gkh-rust ran an entire campaign with k.investigate() silently degraded to
+    a native AST scan because no magellan index was ever provisioned - real
+    graph-backed lookup was available and unused purely from a missing setup
+    step (found live, 2026-08-27). This must self-provision instead of only
+    ever falling back to an empty placeholder."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.repo_root = Path(self.tmp.name) / "repo"
+        self.repo_root.mkdir()
+        self.target_db = Path(self.tmp.name) / "target.db"
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_no_magellan_binary_fails_open_without_touching_subprocess(self):
+        with patch("shutil.which", return_value=None), \
+             patch("grounded_kernel.pipeline.subprocess.run") as mock_run:
+            ok = _provision_magellan_db(self.repo_root, self.target_db, timeout_seconds=1)
+        self.assertFalse(ok)
+        mock_run.assert_not_called()
+        self.assertFalse(self.target_db.exists())
+
+    def test_daemon_never_produces_the_file_fails_open_within_bound(self):
+        with patch("shutil.which", return_value="/usr/bin/magellan"), \
+             patch("grounded_kernel.pipeline.subprocess.run") as mock_run:
+            mock_run.return_value = None  # daemon dispatch "succeeds" but never writes the file
+            ok = _provision_magellan_db(self.repo_root, self.target_db, timeout_seconds=1)
+        self.assertFalse(ok)
+        self.assertFalse(self.target_db.exists())
+
+    def test_successful_provision_returns_true_once_db_appears(self):
+        def fake_run(argv, **kwargs):
+            if argv[1] == "watch":
+                self.target_db.parent.mkdir(parents=True, exist_ok=True)
+                self.target_db.write_text("fake sqlite content")
+            return None
+
+        with patch("shutil.which", return_value="/usr/bin/magellan"), \
+             patch("grounded_kernel.pipeline.subprocess.run", side_effect=fake_run):
+            ok = _provision_magellan_db(self.repo_root, self.target_db, timeout_seconds=5)
+        self.assertTrue(ok)
+        self.assertTrue(self.target_db.exists())
 
 
 if __name__ == "__main__":

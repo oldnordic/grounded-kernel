@@ -9,17 +9,18 @@ from __future__ import annotations
 import ast
 import json
 import re
-import subprocess
 import time
 from pathlib import Path
 from typing import Any, Callable, Optional
 
 from grounded_kernel.driver import is_test_or_gate_path, run_agent_loop
+from grounded_kernel.errors import KernelError
 from grounded_kernel.events import RecallEvent
 from grounded_kernel.kernel import Kernel
 from grounded_kernel.evolution.learning_log import EpisodeOrganism, EvolutionaryLog, LearningLogView, append_results_tsv
 from grounded_kernel.evolution.log_store import LogStore
 from grounded_kernel.evolution.novelty import NoveltyJudge
+from grounded_kernel.receipts import run_command
 
 
 def _ts() -> str:
@@ -44,17 +45,17 @@ def git_diff_including_untracked(cwd: Path | str) -> str:
     (phase38-test evidence: atheneum.db embedded in candidate diffs).
     """
     try:
-        subprocess.run(["git", "add", "-N", "."], cwd=str(cwd), capture_output=True, timeout=15)
-        out = subprocess.run(
+        run_command(["git", "add", "-N", "."], cwd=str(cwd), timeout=15)
+        out = run_command(
             ["git", "diff", "--", ".",
              ":(exclude)conductor/", ":(exclude)results.tsv", ":(exclude)transcripts/",
              ":(exclude)handoff_manifest.json", ":(exclude)*qa_receipt*",
              ":(exclude)*.db", ":(exclude)*.db-shm", ":(exclude)*.db-wal",
              ":(exclude).gkh/"],
-            cwd=str(cwd), capture_output=True, text=True, timeout=15)
+            cwd=str(cwd), timeout=15)
         # Unstage the intent-to-add marks — they were only needed for the diff;
         # leaving them in the index breaks later checkout/clean/apply cycles.
-        subprocess.run(["git", "reset"], cwd=str(cwd), capture_output=True, timeout=15)
+        run_command(["git", "reset"], cwd=str(cwd), timeout=15)
         return out.stdout
     except Exception:
         return ""
@@ -357,13 +358,7 @@ class SupervisorMetaAgent:
         a fabricated sentinel hash is not acceptable provenance.
         """
         try:
-            res = subprocess.run(
-                ["git", "rev-parse", "HEAD"],
-                cwd=str(cwd),
-                capture_output=True,
-                text=True,
-                timeout=10,
-            )
+            res = run_command(["git", "rev-parse", "HEAD"], cwd=str(cwd), timeout=10)
             if res.returncode == 0 and res.stdout.strip():
                 return res.stdout.strip()
         except Exception:
@@ -374,14 +369,8 @@ class SupervisorMetaAgent:
     def git_commit_candidate(cwd: Path | str, message: str) -> Optional[str]:
         """Stages all working directory changes and creates a git commit for the candidate."""
         try:
-            subprocess.run(["git", "add", "-A"], cwd=str(cwd), capture_output=True, timeout=10)
-            res = subprocess.run(
-                ["git", "commit", "-m", message],
-                cwd=str(cwd),
-                capture_output=True,
-                text=True,
-                timeout=10,
-            )
+            run_command(["git", "add", "-A"], cwd=str(cwd), timeout=10)
+            res = run_command(["git", "commit", "-m", message], cwd=str(cwd), timeout=10)
             if res.returncode == 0:
                 return SupervisorMetaAgent.git_get_head_commit(cwd)
         except Exception:
@@ -392,20 +381,8 @@ class SupervisorMetaAgent:
     def git_rollback_candidate(cwd: Path | str, baseline_commit: str) -> bool:
         """Executes git reset --hard to baseline commit and git clean -fd to remove scratch files."""
         try:
-            res_reset = subprocess.run(
-                ["git", "reset", "--hard", baseline_commit],
-                cwd=str(cwd),
-                capture_output=True,
-                text=True,
-                timeout=15,
-            )
-            res_clean = subprocess.run(
-                ["git", "clean", "-fd"],
-                cwd=str(cwd),
-                capture_output=True,
-                text=True,
-                timeout=15,
-            )
+            res_reset = run_command(["git", "reset", "--hard", baseline_commit], cwd=str(cwd), timeout=15)
+            res_clean = run_command(["git", "clean", "-fd"], cwd=str(cwd), timeout=15)
             return res_reset.returncode == 0 and res_clean.returncode == 0
         except Exception:
             return False
@@ -585,9 +562,11 @@ class SupervisorMetaAgent:
                 if rp.exists():
                     repro_code = rp.read_text(encoding="utf-8", errors="replace")
                     try:
-                        repro_run = subprocess.run(["python3", str(rp)], cwd=k._cwd, capture_output=True, text=True, timeout=15)
-                        repro_passed = (repro_run.returncode == 0)
-                    except (subprocess.SubprocessError, FileNotFoundError, OSError) as e:
+                        repro_receipt = run_command(["python3", str(rp)], cwd=k._cwd, timeout=15)
+                        repro_passed = (repro_receipt.returncode == 0)
+                        if repro_receipt.timed_out:
+                            print(f"⚠️ [SUPERVISOR] reproduction script timed out after 15s")
+                    except KernelError as e:
                         print(f"⚠️ [SUPERVISOR] reproduction script failed to run: {e}")
                     break
 
@@ -744,19 +723,17 @@ class SupervisorMetaAgent:
         if best_organism is not None and best_organism.patch_diff:
             restore_error: Optional[str] = None
             try:
-                subprocess.run(["git", "checkout", "."], cwd=k._cwd, capture_output=True, text=True, timeout=15)
-                subprocess.run(["git", "clean", "-fd"], cwd=k._cwd, capture_output=True, text=True, timeout=15)
-                apply_proc = subprocess.run(
+                run_command(["git", "checkout", "."], cwd=k._cwd, timeout=15)
+                run_command(["git", "clean", "-fd"], cwd=k._cwd, timeout=15)
+                apply_receipt = run_command(
                     ["git", "apply", "-"],
-                    input=best_organism.patch_diff,
                     cwd=k._cwd,
-                    capture_output=True,
-                    text=True,
                     timeout=15,
+                    input_text=best_organism.patch_diff,
                 )
-                if apply_proc.returncode != 0:
-                    restore_error = apply_proc.stderr
-            except (subprocess.SubprocessError, FileNotFoundError, OSError) as e:
+                if apply_receipt.returncode != 0:
+                    restore_error = apply_receipt.stderr
+            except KernelError as e:
                 restore_error = str(e)
             if restore_error is not None:
                 # The workspace was just reset and the best patch did not

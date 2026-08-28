@@ -16,7 +16,6 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import subprocess
 import sys
 import time
 import urllib.error
@@ -24,7 +23,9 @@ import urllib.request
 from pathlib import Path
 from typing import List, Optional, Tuple
 
+from .errors import KernelError
 from .kernel import VERBS, Kernel, connect
+from .receipts import run_command
 from .responses import Response
 from .evolution.supervisor import SupervisorMetaAgent
 from .registry import RepoRegistry, format_registry_report
@@ -143,8 +144,14 @@ def format_status_report(cwd: Path) -> str:
     # 5. Git Status
     lines.append("\n------------------------------------------------------------")
     try:
-        branch = subprocess.check_output(["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=cwd, text=True).strip()
-        git_log = subprocess.check_output(["git", "log", "-n", "5", "--oneline"], cwd=cwd, text=True).strip()
+        branch_r = run_command(["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=str(cwd), timeout=10)
+        log_r = run_command(["git", "log", "-n", "5", "--oneline"], cwd=str(cwd), timeout=10)
+        if branch_r.returncode != 0 or log_r.returncode != 0:
+            raise KernelError(
+                f"git exited non-zero (rev-parse rc={branch_r.returncode}, log rc={log_r.returncode})"
+            )
+        branch = branch_r.stdout.strip()
+        git_log = log_r.stdout.strip()
         lines.append(f"🌿 Git Branch: {branch or 'DETACHED'}")
         lines.append("📜 Recent Git Commits (Last 5):")
         for gl in git_log.splitlines():

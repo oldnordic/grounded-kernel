@@ -29,6 +29,7 @@ class CommandReceipt:
     started_at: str  # ISO-8601 UTC
     duration_ms: int
     timed_out: bool = False
+    stdin: str = ""  # exact text piped to the process's stdin ("" = nothing piped)
 
     def to_dict(self) -> dict:
         return {
@@ -40,6 +41,7 @@ class CommandReceipt:
             "started_at": self.started_at,
             "duration_ms": self.duration_ms,
             "timed_out": self.timed_out,
+            "stdin": self.stdin,
         }
 
 
@@ -52,9 +54,17 @@ def _as_text(value) -> str:
 
 
 def run_command(
-    argv: list[str], cwd: str, timeout: int, env: dict | None = None
+    argv: list[str],
+    cwd: str,
+    timeout: int,
+    env: dict | None = None,
+    input_text: str | None = None,
 ) -> CommandReceipt:
     """Run argv with a hard timeout. Never raises for a non-zero exit.
+
+    When input_text is given it is piped to the process's stdin and recorded
+    verbatim on the receipt's stdin field, so provenance captures what went
+    in, not just what came out.
 
     Raises KernelError only when the executable itself is missing, because
     that is a harness/environment bug the caller must fix, not a result.
@@ -64,7 +74,8 @@ def run_command(
     t0 = time.monotonic()
     try:
         proc = subprocess.run(
-            argv, cwd=cwd, env=env, capture_output=True, text=True, timeout=timeout
+            argv, cwd=cwd, env=env, capture_output=True, text=True,
+            timeout=timeout, input=input_text,
         )
         return CommandReceipt(
             argv=tuple(argv),
@@ -74,6 +85,7 @@ def run_command(
             stderr=proc.stderr,
             started_at=started.isoformat(),
             duration_ms=int((time.monotonic() - t0) * 1000),
+            stdin=input_text or "",
         )
     except subprocess.TimeoutExpired as exc:
         return CommandReceipt(
@@ -86,6 +98,7 @@ def run_command(
             started_at=started.isoformat(),
             duration_ms=int((time.monotonic() - t0) * 1000),
             timed_out=True,
+            stdin=input_text or "",
         )
     except FileNotFoundError as exc:
         hint = ""
@@ -108,6 +121,7 @@ def run_command(
             started_at=started.isoformat(),
             duration_ms=int((time.monotonic() - t0) * 1000),
             timed_out=False,
+            stdin=input_text or "",
         )
 
 

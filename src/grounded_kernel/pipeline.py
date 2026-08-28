@@ -19,6 +19,9 @@ from dataclasses import dataclass, field, asdict
 from pathlib import Path
 from typing import List, Optional, Dict, Any, Tuple
 
+from .errors import KernelError
+from .receipts import run_command
+
 
 @dataclass
 class HandoffManifest:
@@ -117,48 +120,45 @@ def run_investigator_phase(
     except Exception as ex:
         raise ValueError(f"Investigator refusal: Director verify_cmd is unparseable ({ex})")
 
-    # 2. Execute verify_cmd to capture evidence
-    proc = subprocess.run(
-        manifest.verify_cmd,
-        shell=True,
-        cwd=str(cwd),
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        timeout=180,
-    )
+    # 2. Execute verify_cmd to capture evidence (argv form via sh -c so the
+    # receipt records exactly what ran)
+    gate_receipt = run_command(["sh", "-c", manifest.verify_cmd], cwd=str(cwd), timeout=180)
+    if gate_receipt.timed_out:
+        raise subprocess.TimeoutExpired(manifest.verify_cmd, 180)
+    proc_rc = gate_receipt.returncode
+    proc_out = gate_receipt.stdout + gate_receipt.stderr
 
     if manifest.track_type == "refactor":
         # Refactor tracks require the gate to be green BEFORE mutations (behavior-preserving)
-        if proc.returncode != 0:
+        if proc_rc != 0:
             raise ValueError(
-                f"Refactor refusal: Gate must be green BEFORE refactoring starts, but `{manifest.verify_cmd}` exited non-zero ({proc.returncode})!\nOutput:\n{proc.stdout}"
+                f"Refactor refusal: Gate must be green BEFORE refactoring starts, but `{manifest.verify_cmd}` exited non-zero ({proc_rc})!\nOutput:\n{proc_out}"
             )
         manifest.fail_first_receipt = (
             f"--- REFACTOR BASELINE VERIFICATION (GREEN) ---\n"
             f"Command: {manifest.verify_cmd}\n"
             f"Exit code: 0\n"
             f"Timestamp: {time.strftime('%Y-%m-%d %H:%M:%S')}\n"
-            f"Output:\n{proc.stdout}\n"
+            f"Output:\n{proc_out}\n"
         )
     elif manifest.track_type == "improvement":
         # Improvement tracks capture and freeze baseline metric
         manifest.fail_first_receipt = (
             f"--- IMPROVEMENT BASELINE RECORDING ---\n"
             f"Command: {manifest.verify_cmd}\n"
-            f"Exit code: {proc.returncode}\n"
+            f"Exit code: {proc_rc}\n"
             f"Timestamp: {time.strftime('%Y-%m-%d %H:%M:%S')}\n"
-            f"Output:\n{proc.stdout}\n"
+            f"Output:\n{proc_out}\n"
         )
         if manifest.baseline_metric is None:
-            m_val = re.search(r"(?:FITNESS|TOK_S|METRIC|SCORE)[_A-Z]*=(?:[\"'])?([\d\.]+)", proc.stdout, re.IGNORECASE)
+            m_val = re.search(r"(?:FITNESS|TOK_S|METRIC|SCORE)[_A-Z]*=(?:[\"'])?([\d\.]+)", proc_out, re.IGNORECASE)
             if m_val:
                 manifest.baseline_metric = float(m_val.group(1))
     else:
         # Standard fail-first invariant — BUT feature/port tracks on a green
         # repo are legitimate TDD: the failing artifact is the NEW test the
         # worker writes first (user's track-type design, memory 943099).
-        if proc.returncode == 0:
+        if proc_rc == 0:
             if manifest.track_type in ("feature", "port"):
                 manifest.feature_green_start = True
                 manifest.fail_first_receipt = (
@@ -167,25 +167,25 @@ def run_investigator_phase(
                     f"Exit code: 0\n"
                     f"Timestamp: {time.strftime('%Y-%m-%d %H:%M:%S')}\n"
                     f"NOTE: gate green at baseline. The track's fail-first proof is the NEW failing test the mutator must add; QA requires new test files in the final diff.\n"
-                    f"Output:\n{proc.stdout}\n"
+                    f"Output:\n{proc_out}\n"
                 )
             else:
                 raise ValueError(
-                    f"Gate must be watched failing before work starts, but `{manifest.verify_cmd}` exited 0 immediately!\nOutput:\n{proc.stdout}"
+                    f"Gate must be watched failing before work starts, but `{manifest.verify_cmd}` exited 0 immediately!\nOutput:\n{proc_out}"
                 )
         else:
             # Record fail-first evidence
             manifest.fail_first_receipt = (
                 f"--- FAIL-FIRST VERIFICATION RECEIPT ---\n"
                 f"Command: {manifest.verify_cmd}\n"
-                f"Exit code: {proc.returncode}\n"
+                f"Exit code: {proc_rc}\n"
                 f"Timestamp: {time.strftime('%Y-%m-%d %H:%M:%S')}\n"
-                f"Output:\n{proc.stdout}\n"
+                f"Output:\n{proc_out}\n"
             )
 
         # Port track invariant: check test output for 0 tests skipped
         if manifest.track_type == "port":
-            m_skip = re.search(r"(\d+)\s+skipped", proc.stdout, re.IGNORECASE)
+            m_skip = re.search(r"(\d+)\s+skipped", proc_out, re.IGNORECASE)
             if m_skip and int(m_skip.group(1)) > 0:
                 raise ValueError(f"Port track refusal: 0-tests-skipped invariant violated ({m_skip.group(1)} tests skipped in baseline)")
 
@@ -197,16 +197,22 @@ def _feature_mode_new_test_files(cwd) -> list:
     in-module Rust tests (#[test]/#[cfg(test)] additions in src files — the
     Rust idiom; phase2a evidence: model wrote in-module tests and the
     file-only check refused a real deliverable)."""
-    import subprocess as _sp
     try:
-        diff_out = _sp.check_output(["git", "diff", "--name-only"], cwd=str(cwd), text=True, timeout=15)
-        untracked_out = _sp.check_output(["git", "ls-files", "--others", "--exclude-standard"], cwd=str(cwd), text=True, timeout=15)
-        changed = set(diff_out.split()) | set(untracked_out.split())
+        r_diff_names = run_command(["git", "diff", "--name-only"], cwd=str(cwd), timeout=15)
+        if r_diff_names.returncode != 0:
+            raise KernelError(f"git diff --name-only failed (rc={r_diff_names.returncode}): {r_diff_names.stderr.strip()}")
+        r_untracked = run_command(["git", "ls-files", "--others", "--exclude-standard"], cwd=str(cwd), timeout=15)
+        if r_untracked.returncode != 0:
+            raise KernelError(f"git ls-files failed (rc={r_untracked.returncode}): {r_untracked.stderr.strip()}")
+        changed = set(r_diff_names.stdout.split()) | set(r_untracked.stdout.split())
         test_files = [f for f in changed if f.startswith(("tests/", "test/", "gates/")) or f.split("/")[-1].startswith("test_")]
         if test_files:
             return test_files
         # In-module test artifacts: any changed .rs file with new #[test] / #[cfg(test)] content
-        diff_text = _sp.check_output(["git", "diff"], cwd=str(cwd), text=True, timeout=15)
+        r_diff = run_command(["git", "diff"], cwd=str(cwd), timeout=15)
+        if r_diff.returncode != 0:
+            raise KernelError(f"git diff failed (rc={r_diff.returncode}): {r_diff.stderr.strip()}")
+        diff_text = r_diff.stdout
         for f in changed:
             fp = Path(cwd) / f
             if f.endswith(".rs") and fp.exists():
@@ -262,13 +268,13 @@ def _provision_magellan_db(repo_root: Path, target_db: Path, timeout_seconds: in
         return False
     try:
         if not (repo_root / ".magellan.toml").exists():
-            subprocess.run(
+            run_command(
                 [magellan_bin, "init", "--path", str(repo_root)],
-                capture_output=True, timeout=10, check=False,
+                cwd=os.getcwd(), timeout=10,
             )
-        subprocess.run(
+        run_command(
             [magellan_bin, "watch", "--root", str(repo_root), "--db", str(target_db)],
-            capture_output=True, timeout=10, check=False,
+            cwd=os.getcwd(), timeout=10,
         )
         # watch dispatches to a background daemon and returns immediately - poll
         # briefly for the file to actually land rather than assume success.
@@ -316,8 +322,8 @@ def run_mutator_phase(
         # Record git head if in repo; a mock run outside a repo has no head
         # and the manifest says so (None) rather than carrying a fake one.
         try:
-            head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=str(cwd), text=True).strip()
-            manifest.git_head = head
+            head_receipt = run_command(["git", "rev-parse", "HEAD"], cwd=str(cwd), timeout=10)
+            manifest.git_head = head_receipt.stdout.strip() if head_receipt.returncode == 0 else None
         except Exception:
             manifest.git_head = None
         return manifest
@@ -392,7 +398,8 @@ def run_mutator_phase(
     )
     manifest.mutations_count = mutations.get("generations_run", 1) if isinstance(mutations, dict) else len(mutations)
     try:
-        manifest.git_head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=str(cwd), text=True).strip()
+        head_receipt = run_command(["git", "rev-parse", "HEAD"], cwd=str(cwd), timeout=10)
+        manifest.git_head = head_receipt.stdout.strip() if head_receipt.returncode == 0 else None
     except Exception:
         manifest.git_head = None  # honest: no HEAD readable — never a placeholder string
 

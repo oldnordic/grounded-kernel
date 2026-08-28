@@ -22,7 +22,6 @@ import hashlib
 import json
 import os
 import re
-import subprocess
 import sys
 import tempfile
 import uuid
@@ -2385,21 +2384,18 @@ def manifest():
         env["GKH_SESSION_ID"] = child_session_id
 
         try:
-            proc = subprocess.run(
-                full_cmd,
-                cwd=self._cwd,
-                timeout=timeout_s,
-                capture_output=True,
-                text=True,
-                env=env,
-            )
-        except subprocess.TimeoutExpired:
-            accepted = False
-            reason = "budget-exhausted: timeout"
-        else:
-            if not manifest_path.exists():
+            # run_command raises KernelError when the worker executable is
+            # missing — a harness bug, propagated exactly as the old raw
+            # subprocess's FileNotFoundError was. A timeout is a result:
+            # the receipt lands in `receipts` and the spawn is rejected.
+            spawn_receipt = run_command(full_cmd, cwd=self._cwd, timeout=timeout_s, env=env)
+            receipts.append(spawn_receipt)
+            if spawn_receipt.timed_out:
                 accepted = False
-                reason = f"worker failed to produce manifest (exit code {proc.returncode})"
+                reason = "budget-exhausted: timeout"
+            elif not manifest_path.exists():
+                accepted = False
+                reason = f"worker failed to produce manifest (exit code {spawn_receipt.returncode})"
             else:
                 try:
                     manifest_content = manifest_path.read_text(encoding="utf-8")

@@ -9,13 +9,13 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import subprocess
 import time
 from pathlib import Path
 from typing import Any
 
 from grounded_kernel import connect
 from grounded_kernel.driver import run_agent_loop
+from grounded_kernel.receipts import run_command
 from grounded_kernel.swebench_runner import (
     EVAL_RUNS_DIR,
     REPOS_DIR,
@@ -94,7 +94,7 @@ def evaluate_patch_against_swebench(workspace_dir: Path, instance: dict, test_cm
     """Evaluates whether the workspace patch resolves FAIL_TO_PASS without breaking PASS_TO_PASS."""
     # Run tests in workspace
     cmd_parts = test_cmd_base.split()
-    res = subprocess.run(cmd_parts, cwd=str(workspace_dir), capture_output=True, text=True)
+    res = run_command(cmd_parts, cwd=str(workspace_dir), timeout=3600)
     
     stdout = res.stdout or ""
     stderr = res.stderr or ""
@@ -119,8 +119,8 @@ def evaluate_patch_against_swebench(workspace_dir: Path, instance: dict, test_cm
             p2p_passed += 1
 
     # An empty patch cannot resolve an issue
-    diff_proc = subprocess.run(["git", "diff"], cwd=str(workspace_dir), capture_output=True, text=True)
-    patch_text = (diff_proc.stdout or "").strip()
+    diff_receipt = run_command(["git", "diff"], cwd=str(workspace_dir), timeout=60)
+    patch_text = (diff_receipt.stdout or "").strip()
     if not patch_text:
         return {
             "resolved": False,
@@ -228,8 +228,8 @@ def run_single_gkh_task(instance: dict, max_turns: int = 14) -> dict:
     )
 
     # Capture final git diff
-    diff_proc = subprocess.run(["git", "diff"], cwd=str(workspace_dir), capture_output=True, text=True)
-    generated_patch = diff_proc.stdout or ""
+    diff_receipt = run_command(["git", "diff"], cwd=str(workspace_dir), timeout=60)
+    generated_patch = diff_receipt.stdout or ""
 
     # Formal SWE-bench test evaluation
     eval_result = evaluate_patch_against_swebench(workspace_dir, instance, test_cmd)

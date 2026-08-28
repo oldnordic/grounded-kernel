@@ -18,6 +18,7 @@ from grounded_kernel.evolution.learning_log import EvolutionaryLog
 from grounded_kernel.evolution.log_store import LogStore
 from grounded_kernel.evolution.novelty import NoveltyJudge
 from grounded_kernel.evolution.supervisor import SupervisorMetaAgent, git_diff_including_untracked
+from grounded_kernel.receipts import run_command
 
 
 def _git(repo: Path, *args: str) -> None:
@@ -91,12 +92,12 @@ class TestElitismRestoreFailure(unittest.TestCase):
                 "usage": {"total_tokens": 10},
             }
 
-        real_run = subprocess.run
+        real_run_command = run_command
 
-        def apply_fails(cmd, *args, **kwargs):
-            if list(cmd)[:2] == ["git", "apply"]:
+        def apply_fails(argv, *args, **kwargs):
+            if list(argv)[:2] == ["git", "apply"]:
                 return MagicMock(returncode=1, stderr="error: patch does not apply")
-            return real_run(cmd, *args, **kwargs)
+            return real_run_command(argv, *args, **kwargs)
 
         with (
             patch(
@@ -104,7 +105,7 @@ class TestElitismRestoreFailure(unittest.TestCase):
                 side_effect=worker_writes_file,
             ),
             patch(
-                "grounded_kernel.evolution.supervisor.subprocess.run",
+                "grounded_kernel.evolution.supervisor.run_command",
                 side_effect=apply_fails,
             ),
         ):

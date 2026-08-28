@@ -21,6 +21,7 @@ from grounded_kernel.queue import (
     read_track_metadata,
     scan_tracks,
 )
+from grounded_kernel.errors import KernelError
 from grounded_kernel.rules import seed_rule_graph
 
 
@@ -75,10 +76,12 @@ class TestRuleSeedHonesty(unittest.TestCase):
     def test_failed_seeding_is_distinguishable_from_empty_kb(self):
         # The atheneum binary missing is a real seeding failure; the result
         # must carry it instead of looking like an empty knowledge base.
+        # run_command raises KernelError (not FileNotFoundError) for a missing
+        # executable — the same harness-bug signal at the receipts-layer seam.
         with tempfile.TemporaryDirectory() as tmp:
             with patch(
-                "grounded_kernel.rules.subprocess.run",
-                side_effect=FileNotFoundError("atheneum binary not on PATH"),
+                "grounded_kernel.rules.run_command",
+                side_effect=KernelError("required CLI not found on PATH: 'atheneum'"),
             ):
                 result = seed_rule_graph(db_path=Path(tmp) / "x.db")
             self.assertEqual(list(result), [])

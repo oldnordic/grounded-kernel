@@ -23,11 +23,11 @@ from __future__ import annotations
 
 import os
 import re
-import subprocess
 from pathlib import Path
 
 from .errors import KernelError
 from .kernel import _tail
+from .receipts import run_command
 from .responses import Response, make_response
 
 _AUDITOR_PATTERN_MODULES = frozenset({"audit.py", "detectors.py", "audit_security.py"})
@@ -131,31 +131,34 @@ def _scan_file(path: Path, root: Path, language: str) -> list[dict]:
     return hits
 
 
-def _git_changed_files(root: Path) -> list[Path] | None:
-    """Return list of changed/untracked files vs HEAD if in a git repo, else None."""
+def _git_changed_files(root: Path, receipts: list) -> list[Path] | None:
+    """Return list of changed/untracked files vs HEAD if in a git repo, else None.
+
+    Every git invocation goes through run_command and its CommandReceipt is
+    appended to `receipts`, landing in the audit response's
+    provenance.commands — the module docstring's claim made structural.
+    """
     try:
-        r_check = subprocess.run(
+        r_check = run_command(
             ["git", "rev-parse", "--is-inside-work-tree"],
             cwd=str(root),
-            capture_output=True,
-            text=True,
-            check=False,
+            timeout=30,
         )
-    except OSError:
+    except KernelError:
         return None
+    receipts.append(r_check)
     if r_check.returncode != 0 or r_check.stdout.strip() != "true":
         return None
 
     paths: set[Path] = set()
 
     # Diff vs HEAD (staged + unstaged modifications/additions/deletions vs HEAD)
-    r_diff = subprocess.run(
+    r_diff = run_command(
         ["git", "diff", "--name-only", "HEAD"],
         cwd=str(root),
-        capture_output=True,
-        text=True,
-        check=False,
+        timeout=30,
     )
+    receipts.append(r_diff)
     if r_diff.returncode == 0:
         for line in r_diff.stdout.splitlines():
             line = line.strip()
@@ -163,13 +166,12 @@ def _git_changed_files(root: Path) -> list[Path] | None:
                 paths.add((root / line).resolve())
     else:
         # If HEAD does not exist (new repo with no commits), check staged files
-        r_cached = subprocess.run(
+        r_cached = run_command(
             ["git", "diff", "--name-only", "--cached"],
             cwd=str(root),
-            capture_output=True,
-            text=True,
-            check=False,
+            timeout=30,
         )
+        receipts.append(r_cached)
         if r_cached.returncode == 0:
             for line in r_cached.stdout.splitlines():
                 line = line.strip()
@@ -177,13 +179,12 @@ def _git_changed_files(root: Path) -> list[Path] | None:
                     paths.add((root / line).resolve())
 
     # Untracked files (excluding gitignored)
-    r_untracked = subprocess.run(
+    r_untracked = run_command(
         ["git", "ls-files", "--others", "--exclude-standard"],
         cwd=str(root),
-        capture_output=True,
-        text=True,
-        check=False,
+        timeout=30,
     )
+    receipts.append(r_untracked)
     if r_untracked.returncode == 0:
         for line in r_untracked.stdout.splitlines():
             line = line.strip()
@@ -236,7 +237,7 @@ def audit_deliverables(
             "found; the banned-pattern scan covered nothing.",
         }
     elif scan_scope == "diff":
-        changed = _git_changed_files(root)
+        changed = _git_changed_files(root, receipts)
         if changed is None:
             # Not a git repo — scan all discovered source files
             files = all_files

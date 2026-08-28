@@ -5,10 +5,11 @@ from __future__ import annotations
 import json
 import os
 import re
-import subprocess
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
+from .errors import KernelError
+from .receipts import run_command
 from .responses import Response, make_response
 
 if TYPE_CHECKING:
@@ -317,8 +318,10 @@ def seed_rule_graph(
         "300",
     ]
     try:
-        proc = subprocess.run(search_cmd, capture_output=True, text=True, check=True)
-        search_data = json.loads(proc.stdout)
+        receipt = run_command(search_cmd, cwd=os.getcwd(), timeout=60)
+        if receipt.returncode != 0:
+            raise KernelError(f"atheneum search exited {receipt.returncode}: {receipt.stderr.strip()}")
+        search_data = json.loads(receipt.stdout)
         for item in search_data.get("results", []):
             iid = item.get("id")
             if iid is not None:
@@ -335,8 +338,10 @@ def seed_rule_graph(
         "1000",
     ]
     try:
-        proc_disc = subprocess.run(disc_cmd, capture_output=True, text=True, check=True)
-        disc_data = json.loads(proc_disc.stdout)
+        receipt_disc = run_command(disc_cmd, cwd=os.getcwd(), timeout=60)
+        if receipt_disc.returncode != 0:
+            raise KernelError(f"atheneum discoveries-recent exited {receipt_disc.returncode}: {receipt_disc.stderr.strip()}")
+        disc_data = json.loads(receipt_disc.stdout)
         for item in disc_data.get("discoveries", []):
             iid = item.get("id")
             if iid is not None and iid not in candidates:

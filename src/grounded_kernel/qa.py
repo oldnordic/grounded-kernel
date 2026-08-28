@@ -9,8 +9,7 @@ git head, or receipts paths.
 import hashlib
 import os
 import re
-import subprocess
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
 from typing import List, Dict, Tuple, Optional, TYPE_CHECKING
@@ -19,6 +18,7 @@ if TYPE_CHECKING:
     from .pipeline import HandoffManifest
 
 from .pipeline import load_phase_template
+from .receipts import run_command
 
 
 class QAVerdict(Enum):
@@ -49,6 +49,7 @@ class QAResult:
     receipt_path: str
     committed_clean: bool
     uncommitted_paths: List[str]
+    command_receipts: List[dict] = field(default_factory=list)
 
 
 BANNED_REGEXES = [
@@ -229,6 +230,7 @@ def run_qa_phase(
     target_paths = [cwd / t if not Path(t).is_absolute() else Path(t) for t in manifest.targets]
 
     receipt_path = manifest.receipt_path or str(cwd / f"qa_receipt_{manifest.task_id}.md")
+    command_receipts: List[dict] = []
 
     # 1. Stage-Check Refusal: Verify mutation summary prerequisites (results.tsv, git_head, receipts)
     tsv_path = cwd / "results.tsv"
@@ -240,8 +242,9 @@ def run_qa_phase(
     has_git_head = bool(manifest.git_head and manifest.git_head.strip())
     if not has_git_head:
         try:
-            head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=str(cwd), text=True).strip()
-            has_git_head = bool(head)
+            head_receipt = run_command(["git", "rev-parse", "HEAD"], cwd=str(cwd), timeout=10)
+            command_receipts.append(head_receipt.to_dict())
+            has_git_head = head_receipt.returncode == 0 and bool(head_receipt.stdout.strip())
         except Exception:
             has_git_head = False
 
@@ -253,18 +256,14 @@ def run_qa_phase(
     gate_output = ""
     exit_code = -1
     try:
-        proc = subprocess.run(
-            manifest.verify_cmd,
-            shell=True,
-            cwd=str(cwd),
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            timeout=300,
-        )
-        exit_code = proc.returncode
-        gate_passed = (exit_code == 0)
-        gate_output = proc.stdout
+        gate_receipt = run_command(["sh", "-c", manifest.verify_cmd], cwd=str(cwd), timeout=300)
+        command_receipts.append(gate_receipt.to_dict())
+        if gate_receipt.timed_out:
+            gate_output = f"QA Gate Execution Error: Command {manifest.verify_cmd!r} timed out after 300 seconds"
+        else:
+            exit_code = gate_receipt.returncode
+            gate_passed = (exit_code == 0)
+            gate_output = gate_receipt.stdout + gate_receipt.stderr
     except Exception as ex:
         gate_output = f"QA Gate Execution Error: {ex}"
 
@@ -286,16 +285,10 @@ def run_qa_phase(
     committed_clean = True
     uncommitted_paths: List[str] = []
     try:
-        status_proc = subprocess.run(
-            ["git", "status", "--porcelain"],
-            cwd=str(cwd),
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            timeout=30,
-        )
-        if status_proc.returncode == 0:
-            dirty_lines = [l for l in status_proc.stdout.splitlines() if l.strip()]
+        status_receipt = run_command(["git", "status", "--porcelain"], cwd=str(cwd), timeout=30)
+        command_receipts.append(status_receipt.to_dict())
+        if status_receipt.returncode == 0:
+            dirty_lines = [l for l in status_receipt.stdout.splitlines() if l.strip()]
             source_dirty = [l for l in dirty_lines if Path(l[3:].strip()).suffix in SOURCE_EXTENSIONS]
             if source_dirty:
                 committed_clean = False
@@ -427,4 +420,5 @@ def run_qa_phase(
         receipt_path=receipt_path,
         committed_clean=committed_clean,
         uncommitted_paths=uncommitted_paths,
+        command_receipts=command_receipts,
     )

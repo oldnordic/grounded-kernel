@@ -7,6 +7,38 @@ All notable changes to the Grounded Kernel Harness are documented in this file.
 ## [Unreleased]
 
 ### Changed / Fixed
+- **H6: Every external command goes through the receipts layer** (11 production files, honesty remediation spec F9 — subagent-executed, orchestrator-verified):
+  - `receipts.py`: `run_command` gains `input_text` (stdin piping); `CommandReceipt` gains a `stdin` field so piped input (e.g. the elitism patch) is provenance too.
+  - Converted all 38 raw `subprocess`/`os.system` sites: `qa.py` (incl. `shell=True` gate run → `["sh", "-c", cmd]` with the receipt recorded on the new `QAResult.command_receipts`), `pipeline.py` (incl. investigator `shell=True`), `audit.py` (`_git_changed_files` receipts now actually land in `provenance.commands` — the module docstring's claim is finally true), `evolution/supervisor.py` (12 sites incl. `git apply` via `input_text`), `kernel.py` spawn worker (timeout path now leaves a receipt — previously invisible), `cli.py`, `opencode_eval.py`, `swebench_runner.py`, `swebench_batch_eval.py`, `rules.py` seed commands.
+  - Documented deviations: missing executable raises `KernelError` (was `FileNotFoundError`) at uncaught paths; previously unbounded commands carry explicit bounds (clone/batch runs 3600s); merged-stderr sites concatenate stdout+stderr.
+  - New static guard `tests/test_receipts_compliance.py` (AST-based, alias-aware) — raw process spawning outside `receipts.py` now fails the gate. Allowlist: empty.
+
+### Receipt — Phase H6
+Gate (orchestrator re-run, not subagent claim): `.venv/bin/python -m unittest discover -s tests` → `Ran 525 tests in 230.263s / OK (skipped=16)` (517 baseline + 8 new, no new skips)
+Fail-first: `tests/test_receipts.py` + `tests/test_receipts_compliance.py` + `test_qa_records_gate_command_receipt` before conversion → `FAILED (failures=1, errors=6)` — `TypeError: run_command() got an unexpected keyword argument 'input_text'`, `AttributeError: 'QAResult' object has no attribute 'command_receipts'`, compliance guard listed 38 offenders.
+Banned-pattern scan: hits are pre-existing detector pattern tables only (`qa.py:60`, `audit.py:43-47`, `rules.py:57`).
+Orchestrator rg sweep: only real `subprocess.run` left in production is `receipts.py:76` itself (remaining hits: docstring + `audit_security.py` regex pattern data).
+Files (`git diff --numstat 9695233558..`; new files via `wc -l`):
+```
+22	21	src/grounded_kernel/audit.py
+10	3	src/grounded_kernel/cli.py
+23	46	src/grounded_kernel/evolution/supervisor.py
+11	15	src/grounded_kernel/kernel.py
+20	23	src/grounded_kernel/opencode_eval.py
+41	34	src/grounded_kernel/pipeline.py
+20	26	src/grounded_kernel/qa.py
+16	2	src/grounded_kernel/receipts.py
+10	5	src/grounded_kernel/rules.py
+6	6	src/grounded_kernel/swebench_batch_eval.py
+38	36	src/grounded_kernel/swebench_runner.py
+6	5	tests/test_diff_hygiene.py
+4	4	tests/test_pipeline.py
+27	0	tests/test_qa.py
+5	2	tests/test_silent_failures.py
++	tests/test_receipts.py, tests/test_receipts_compliance.py (new)
+```
+
+### Changed / Fixed
 - **H5: Workspace diff hygiene and honest elitism failure** (`evolution/supervisor.py`, honesty remediation spec F5):
   - `git_diff_including_untracked` now excludes `*.db`, `*.db-shm`, `*.db-wal`, and `.gkh/` — binary database content in candidate patches previously made the elitism `git apply` fail (observed live: `cannot apply binary patch to 'atheneum.db'`).
   - Elitism restore failure (`git apply` of the best organism's patch after workspace reset) now terminates the campaign immediately with status `ELITISM_RESTORE_FAILED` and a `restore_error` field, instead of printing a warning and reporting results measured against a workspace that no longer matches them.

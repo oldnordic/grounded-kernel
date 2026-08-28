@@ -13,7 +13,6 @@ import argparse
 import json
 import os
 import re
-import subprocess
 import sys
 import time
 from pathlib import Path
@@ -21,6 +20,7 @@ from pathlib import Path
 from grounded_kernel import connect
 from grounded_kernel.ab_eval import TASKS, TASK_INSTRUCTION, check_success, is_abstention, extract_prose, strip_think
 from grounded_kernel.driver import run_agent_loop
+from grounded_kernel.receipts import run_command
 import grounded_kernel.driver as driver
 
 OPENCODE_BIN = "/home/feanor/.opencode/bin/opencode"
@@ -86,17 +86,29 @@ def run_opencode_task(task: dict, timeout_sec: int = 180) -> dict:
     tools_used = []
     
     try:
-        proc = subprocess.run(
+        receipt = run_command(
             cmd,
             cwd=str(Path(__file__).parent.parent.parent),
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
             timeout=timeout_sec,
         )
+        if receipt.timed_out:
+            return {
+                "task_id": task["id"],
+                "condition": "opencode",
+                "success": False,
+                "abstained": False,
+                "wrong_claim": False,
+                "prompt_tokens": 0,
+                "completion_tokens": 0,
+                "tokens": 0,
+                "duration_sec": timeout_sec,
+                "tools_used": tools_used,
+                "output": "",
+                "error": "timeout",
+            }
         duration = time.time() - start_time
-        stdout = proc.stdout or ""
-        stderr = proc.stderr or ""
+        stdout = receipt.stdout or ""
+        stderr = receipt.stderr or ""
         output = stdout + "\n" + stderr
         
         # Parse tool events from stdout (e.g. "→ Read file.py", "→ Grep ...")
@@ -122,22 +134,7 @@ def run_opencode_task(task: dict, timeout_sec: int = 180) -> dict:
             "duration_sec": round(duration, 2),
             "tools_used": tools_used,
             "output": stdout.strip()[-500:],
-            "error": None if proc.returncode == 0 else f"exit_code_{proc.returncode}",
-        }
-    except subprocess.TimeoutExpired:
-        return {
-            "task_id": task["id"],
-            "condition": "opencode",
-            "success": False,
-            "abstained": False,
-            "wrong_claim": False,
-            "prompt_tokens": 0,
-            "completion_tokens": 0,
-            "tokens": 0,
-            "duration_sec": timeout_sec,
-            "tools_used": tools_used,
-            "output": "",
-            "error": "timeout",
+            "error": None if receipt.returncode == 0 else f"exit_code_{receipt.returncode}",
         }
     except Exception as e:
         return {

@@ -183,6 +183,33 @@ class TestQAPhase(unittest.TestCase):
         self.assertTrue(result.symbols_verified)
         self.assertEqual(len(result.missing_symbols), 0)
 
+    def test_qa_records_gate_command_receipt(self):
+        """The independent gate re-run must leave a CommandReceipt in
+        QAResult.command_receipts recording the exact argv that ran
+        (['sh', '-c', verify_cmd]) — provenance is structural, not prose."""
+        test_script = self.root / "verify.sh"
+        test_script.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        test_script.chmod(0o755)
+
+        manifest = HandoffManifest(
+            task_id="receipt_task",
+            spec_path="spec.md",
+            verify_cmd=str(test_script),
+            targets=[],
+            cwd=str(self.root),
+            receipt_path=str(self.root / "qa_receipt.md"),
+        )
+
+        result = run_qa_phase(manifest)
+        gate_receipts = [
+            r for r in result.command_receipts
+            if r["argv"] == ["sh", "-c", str(test_script)]
+        ]
+        self.assertEqual(len(gate_receipts), 1)
+        self.assertEqual(gate_receipts[0]["returncode"], 0)
+        self.assertEqual(gate_receipts[0]["cwd"], str(self.root))
+        self.assertFalse(gate_receipts[0]["timed_out"])
+
     def _init_git_repo(self):
         subprocess.run(["git", "init", "-q"], cwd=str(self.root), check=True)
         subprocess.run(["git", "config", "user.email", "test@test"], cwd=str(self.root), check=True)

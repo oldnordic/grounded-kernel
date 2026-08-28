@@ -14,9 +14,9 @@ from typing import Any
 
 from .events import EventBus, PreStepEvent, PreExecuteEvent, PostExecuteEvent, PostVerifyEvent
 from .kernel import VERBS
-from .llm import complete, guided_complete, probe_tool_calling_capability
+from .llm import complete, guided_complete
 from .plugins.router_shadow import extract_verb, log_shadow_prediction
-from .tool_schemas import get_phase_tools
+from .tool_schemas import PHASE_VERBS, get_phase_tools
 
 
 def _parse_tool_args(raw: Any) -> tuple[dict, str | None]:
@@ -745,9 +745,24 @@ def run_agent_loop(
     gate_touch_reminder = GateFileTouchReminder()
     loop_start_time = time.time()
 
-    # Determine tool calling mode
+    # Determine tool calling mode. "auto" now prefers codeblock: a real
+    # transcript tonight (phase2d_verb_registry, 2026-08-28) showed native
+    # mode breaking on this deployment - the model emitted a bare JSON
+    # tool-call-shaped blob outside any tool-call mechanism, and the driver
+    # choked on it (NameError: name 'json' is not defined) trying to treat
+    # it as a code block. That is a real reliability signal for this
+    # model/endpoint, not a token-cost argument - get_phase_tools() already
+    # scopes native schemas to <=12 verbs, well under any token-cost
+    # concern, so this is deliberately not "codeblock is always cheaper."
+    # Native stays available: GKH_TOOL_CALLING=on, or tool_mode="native"
+    # explicitly, both still take native unconditionally (see the env-var
+    # short-circuit in probe_tool_calling_capability itself).
     if tool_mode == "auto":
-        effective_tool_mode = "native" if probe_tool_calling_capability() else "codeblock"
+        env_setting = os.environ.get("GKH_TOOL_CALLING", "").strip().lower()
+        if env_setting in ("1", "true", "yes", "on"):
+            effective_tool_mode = "native"
+        else:
+            effective_tool_mode = "codeblock"
     elif tool_mode == "native":
         effective_tool_mode = "native"
     else:
@@ -828,9 +843,21 @@ def run_agent_loop(
     )
     if rule_section:
         system_prompt += rule_section
-    system_prompt += "\nAvailable verbs on `k`:\n"
-    for verb, desc in VERBS.items():
-        system_prompt += f"- {desc}\n"
+    # Phase-scoped, same allowlist get_phase_tools() already uses for native
+    # schemas (PHASE_VERBS in tool_schemas.py) - reusing it here closes the
+    # gap where code-block mode saw the full ~60-verb core registry every
+    # episode regardless of phase relevance, while native mode was already
+    # capped at <=12. A verb missing from this text listing is still
+    # directly callable (k.<verb>(...) still works) - this only controls
+    # what gets advertised, matching the DIRECTOR/scaffold/etc. verbs that
+    # were never phase-relevant to MUTATOR-shaped port/fix episodes anyway.
+    phase_key = phase.upper().replace("-", "_")
+    scoped_verb_names = PHASE_VERBS.get(phase_key, PHASE_VERBS["MUTATOR"])
+    system_prompt += "\nAvailable verbs on `k` (scoped to this phase; see k.list_plugins() / k.status() for the full registry):\n"
+    for verb in scoped_verb_names:
+        desc = VERBS.get(verb)
+        if desc:
+            system_prompt += f"- {desc}\n"
     plugin_verbs = k.plugins.all_verbs() if hasattr(k, "plugins") else {}
     if plugin_verbs:
         system_prompt += "\nPlugin verbs on `k` (registered plugins, invoked flat like core verbs):\n"

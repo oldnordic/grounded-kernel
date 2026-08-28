@@ -294,6 +294,39 @@ class TestDriver(unittest.TestCase):
         finally:
             os.environ.pop("GKH_LLM_TEMPERATURE", None)
 
+    def test_system_prompt_scopes_core_verbs_to_phase(self):
+        # DIRECTOR-only verbs (e.g. map_repo) must not appear in a MUTATOR
+        # episode's system prompt; MUTATOR verbs (e.g. write, patch) must.
+        res = run_agent_loop(self.k, "test_done", max_turns=1, phase="MUTATOR")
+        self.assertEqual(res["status"], "DONE")
+        sys_msg = next(m["content"] for m in res["messages"] if m["role"] == "system")
+        self.assertIn("k.write(", sys_msg)
+        self.assertIn("k.patch(", sys_msg)
+        self.assertNotIn("k.map_repo(", sys_msg)
+
+    def test_system_prompt_scoping_follows_phase_argument(self):
+        res = run_agent_loop(self.k, "test_done", max_turns=1, phase="DIRECTOR")
+        self.assertEqual(res["status"], "DONE")
+        sys_msg = next(m["content"] for m in res["messages"] if m["role"] == "system")
+        self.assertIn("k.map_repo(", sys_msg)
+        # DIRECTOR's own PHASE_VERBS list has no "write" entry.
+        self.assertNotIn("k.write(", sys_msg)
+
+    def test_tool_mode_auto_defaults_to_codeblock_without_env_override(self):
+        os.environ.pop("GKH_TOOL_CALLING", None)
+        res = run_agent_loop(self.k, "test_done", max_turns=1, tool_mode="auto")
+        self.assertEqual(res["status"], "DONE")
+        self.assertIsNone(DriverFixtureHandler.last_request.get("tools"))
+
+    def test_tool_mode_auto_takes_native_when_explicitly_enabled(self):
+        os.environ["GKH_TOOL_CALLING"] = "on"
+        try:
+            res = run_agent_loop(self.k, "test_done", max_turns=1, tool_mode="auto")
+            self.assertEqual(res["status"], "DONE")
+            self.assertIsNotNone(DriverFixtureHandler.last_request.get("tools"))
+        finally:
+            os.environ.pop("GKH_TOOL_CALLING", None)
+
 
 class TestRepeatToolReminder(unittest.TestCase):
     """Repetition detector must fingerprint every k-call in a block, not just calls[0]."""

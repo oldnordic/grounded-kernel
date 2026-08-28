@@ -21,8 +21,33 @@ jobs:
       - name: Sync dependencies
         run: uv sync
 
+      # The suite expects the real toolstack: connect("grounded-kernel")
+      # validates a magellan code index at ~/.magellan/grounded-kernel/.
+      # Build the public magellan CLI and index this repo's src, mirroring
+      # the dev machine instead of stubbing the index away.
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: magellan
+
+      - name: Build magellan CLI
+        run: |
+          git clone --depth 1 https://github.com/oldnordic/magellan.git magellan
+          cargo build --release --manifest-path magellan/Cargo.toml
+          echo "$PWD/magellan/target/release" >> "$GITHUB_PATH"
+
+      - name: Index grounded-kernel src with magellan
+        run: |
+          DB="$HOME/.magellan/grounded-kernel/grounded-kernel.db"
+          mkdir -p "$(dirname "$DB")"
+          find src -name '*.py' | while read -r f; do
+            magellan index --db "$DB" --file "$f"
+          done
+          test -s "$DB"
+
       - name: Run test gate
         # The repo's only gate (AGENTS.md): full unittest discovery.
-        # Environment-dependent tests self-skip (no atheneum/magellan DB,
-        # no LLM endpoint, no memoria bridge on the runner).
+        # Environment-dependent tests self-skip (no atheneum DB, no LLM
+        # endpoint, no memoria bridge on the runner).
         run: uv run python -m unittest discover -s tests

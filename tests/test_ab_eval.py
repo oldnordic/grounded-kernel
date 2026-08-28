@@ -1,5 +1,6 @@
 import os
 import json
+import sqlite3
 import unittest
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -74,16 +75,22 @@ class TestABEVal(unittest.TestCase):
         os.environ["GKH_LLM_MODEL"] = "test-model"
         
         self.cwd = str(Path(__file__).parent.parent)
-        # Create a magellan db if it doesn't exist so we can connect
-        # The test runner usually already has one or we can just mock it, but connect checks for it.
-        # Actually, let's just make sure the directory exists and has a .db file for test purposes, or use unified.
-        self.db_dir = Path.home() / ".magellan" / "grounded-kernel"
-        self.db_dir.mkdir(parents=True, exist_ok=True)
-        self.db_path = self.db_dir / "grounded-kernel.db"
-        self.db_path.touch(exist_ok=True)
-        self.k = connect("grounded-kernel", cwd=self.cwd)
+        # Kernel fixture: a valid (header-correct, zero-table) SQLite DB in a
+        # temp dir, connected by explicit path. Never touch the real
+        # $HOME/.magellan — touching a 0-byte grounded-kernel.db there poisons
+        # connect() for every other test on machines without a real index
+        # (CI red 2026-08-28: ~120 cascading errors from one touch()).
+        self.tmp_dir = tempfile.TemporaryDirectory()
+        self.db_path = Path(self.tmp_dir.name) / "gkh-test.db"
+        # sqlite3 only writes the header on the first transaction — a bare
+        # connect/close leaves a 0-byte file, which connect() rightly rejects.
+        init_conn = sqlite3.connect(self.db_path)
+        init_conn.execute("CREATE TABLE _init (id INTEGER)")
+        init_conn.close()
+        self.k = connect(str(self.db_path), cwd=self.cwd)
 
     def tearDown(self):
+        self.tmp_dir.cleanup()
         for k in ["GKH_LLM_BASE_URL", "GKH_LLM_API_KEY", "GKH_LLM_MODEL"]:
             os.environ.pop(k, None)
 

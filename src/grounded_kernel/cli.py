@@ -600,9 +600,9 @@ def main(argv: list[str] | None = None) -> int:
                     verify_cmd=args.verify_cmd,
                 )
 
-            print(f"\n🏁 [GKH EVOLVE VERDICT] Status: {res.get('status', 'COMPLETED')}")
+            print(f"\n🏁 [GKH EVOLVE VERDICT] Status: {res['status']}")
             print_receipt_footer(cwd)
-            return 0 if res.get("status") in ("ACCEPTED", "COMPLETED") else 1
+            return 0 if res["status"] == "RESOLVED" else 1
 
     finally:
         release_pid_lock(pid_file)

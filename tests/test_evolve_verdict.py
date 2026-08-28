@@ -1,0 +1,171 @@
+"""Regression tests: evolve campaign status must be real, never fabricated.
+
+Before the H1 fix, cli.py read ``res.get("status", "COMPLETED")`` while the
+supervisor return dicts carried no ``status`` key at all — every campaign
+printed COMPLETED and exited 0. These tests pin the honest contract:
+the dicts carry an explicit status and the CLI exits 0 iff RESOLVED.
+"""
+
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+from grounded_kernel.evolution.learning_log import EvolutionaryLog
+from grounded_kernel.evolution.log_store import LogStore
+from grounded_kernel.evolution.novelty import NoveltyJudge
+from grounded_kernel.evolution.supervisor import SupervisorMetaAgent
+
+
+def _worker_result():
+    return {
+        "status": "max_turns_exhausted",
+        "messages": [
+            {
+                "role": "assistant",
+                "content": "```python\nk.patch('a.py', target='x', replacement='y')\n```",
+            }
+        ],
+        "receipts": [],
+        "usage": {"total_tokens": 10},
+    }
+
+
+class TestEvolveVerdict(unittest.TestCase):
+    def setUp(self):
+        self.tmp_dir = tempfile.TemporaryDirectory()
+        self.evo_log = EvolutionaryLog(Path(self.tmp_dir.name) / "evo.db")
+        self.log_store = LogStore(Path(self.tmp_dir.name) / "fts.db")
+        self.novelty = NoveltyJudge(stagnation_threshold=0.90)
+        self.supervisor = SupervisorMetaAgent(self.evo_log, self.log_store, self.novelty)
+        self.kernel = MagicMock()
+        self.kernel._cwd = self.tmp_dir.name
+        self.kernel.verbs = {"patch": "patch usage", "exec": "exec usage"}
+
+    def tearDown(self):
+        self.tmp_dir.cleanup()
+
+    def test_unresolved_campaign_reports_unresolved(self):
+        with patch(
+            "grounded_kernel.evolution.supervisor.run_agent_loop",
+            return_value=_worker_result(),
+        ):
+            res = self.supervisor.evolve_solution(
+                k=self.kernel,
+                task_id="t-unresolved",
+                problem_statement="fix the bug",
+                max_generations=1,
+                turns_per_generation=2,
+                verify_fn=lambda: (False, 0, 1, "still failing"),
+            )
+        self.assertEqual(res["status"], "UNRESOLVED")
+        self.assertFalse(res["resolved"])
+
+    def test_resolved_campaign_reports_resolved(self):
+        with patch(
+            "grounded_kernel.evolution.supervisor.run_agent_loop",
+            return_value=_worker_result(),
+        ):
+            res = self.supervisor.evolve_solution(
+                k=self.kernel,
+                task_id="t-resolved",
+                problem_statement="fix the bug",
+                max_generations=1,
+                turns_per_generation=2,
+                verify_fn=lambda: (True, 1, 1, "ok"),
+            )
+        self.assertEqual(res["status"], "RESOLVED")
+        self.assertTrue(res["resolved"])
+
+    def test_forever_iteration_limit_reports_iteration_limit(self):
+        res = self.supervisor.evolve_solution_forever(
+            k=self.kernel,
+            task_id="t-limit",
+            problem_statement="fix the bug",
+            max_total_iterations=0,
+            verify_fn=lambda: (False, 0, 1, "still failing"),
+        )
+        self.assertEqual(res["status"], "ITERATION_LIMIT")
+        self.assertFalse(res["stopped_by_signal"])
+
+    def test_forever_stop_file_reports_stopped_by_signal(self):
+        (Path(self.tmp_dir.name) / ".stop_evolution").write_text("stop", encoding="utf-8")
+        res = self.supervisor.evolve_solution_forever(
+            k=self.kernel,
+            task_id="t-signal",
+            problem_statement="fix the bug",
+            verify_fn=lambda: (False, 0, 1, "still failing"),
+        )
+        self.assertEqual(res["status"], "STOPPED_BY_SIGNAL")
+        self.assertTrue(res["stopped_by_signal"])
+
+    def test_forever_resolved_iteration_reports_resolved(self):
+        with patch(
+            "grounded_kernel.evolution.supervisor.run_agent_loop",
+            return_value=_worker_result(),
+        ):
+            res = self.supervisor.evolve_solution_forever(
+                k=self.kernel,
+                task_id="t-forever-resolved",
+                problem_statement="fix the bug",
+                max_total_iterations=1,
+                verify_fn=lambda: (True, 1, 1, "ok"),
+            )
+        self.assertEqual(res["status"], "RESOLVED")
+
+
+class TestEvolveCliExitCode(unittest.TestCase):
+    """The CLI must propagate the real status and must not default it."""
+
+    def setUp(self):
+        self.tmp_dir = tempfile.TemporaryDirectory()
+
+    def tearDown(self):
+        self.tmp_dir.cleanup()
+
+    def _run_cli(self, evolve_return):
+        from grounded_kernel import cli
+
+        mock_kernel = MagicMock()
+        mock_kernel._cwd = self.tmp_dir.name
+        mock_supervisor = MagicMock()
+        mock_supervisor.evolve_solution.return_value = evolve_return
+        argv = [
+            "gkh",
+            "evolve",
+            "--task",
+            "fix the bug",
+            "--verify-cmd",
+            "true",
+            "--max-iterations",
+            "1",
+        ]
+        with (
+            patch.object(sys, "argv", argv),
+            patch("grounded_kernel.cli.acquire_pid_lock"),
+            patch("grounded_kernel.cli.release_pid_lock"),
+            patch("grounded_kernel.cli.check_llm_health", return_value=(True, "ok")),
+            patch("grounded_kernel.cli.connect", return_value=mock_kernel),
+            patch("grounded_kernel.cli.SupervisorMetaAgent", return_value=mock_supervisor),
+            patch("grounded_kernel.cli.print_receipt_footer"),
+        ):
+            return cli.main()
+
+    def test_cli_exit_zero_on_resolved(self):
+        rc = self._run_cli({"status": "RESOLVED", "resolved": True})
+        self.assertEqual(rc, 0)
+
+    def test_cli_exit_one_on_unresolved(self):
+        rc = self._run_cli({"status": "UNRESOLVED", "resolved": False})
+        self.assertEqual(rc, 1)
+
+    def test_cli_crashes_honestly_when_status_key_missing(self):
+        # A provider dict without "status" is a kernel bug; the CLI must
+        # raise (loud) rather than print a fabricated COMPLETED (silent lie).
+        with self.assertRaises(KeyError):
+            self._run_cli({"resolved": False})
+
+
+if __name__ == "__main__":
+    unittest.main()

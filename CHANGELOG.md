@@ -7,6 +7,22 @@ All notable changes to the Grounded Kernel Harness are documented in this file.
 ## [Unreleased]
 
 ### Changed / Fixed
+- **H1: `gkh evolve` verdict and exit code are real** (`src/grounded_kernel/evolution/supervisor.py`, `src/grounded_kernel/cli.py`, `tests/test_evolve_verdict.py`, honesty remediation spec F1):
+  - `evolve_solution` and `evolve_solution_forever` return dicts now carry an explicit `status`: `RESOLVED` / `UNRESOLVED` (bounded) and `RESOLVED` / `STOPPED_BY_SIGNAL` / `ITERATION_LIMIT` (forever, via new `resolved_any` accumulator).
+  - `cli.py` reads `res["status"]` with no default — a provider dict missing the key raises `KeyError` (loud kernel bug) instead of printing a fabricated `COMPLETED`. Exit code is 0 iff `RESOLVED`, else 1. Previously every campaign printed `COMPLETED` and exited 0 regardless of outcome.
+
+### Receipt — Phase H1
+Gate: `.venv/bin/python -m unittest discover -s tests` → `Ran 498 tests in 213.828s / OK (skipped=16)`
+Fail-first: `tests/test_evolve_verdict.py` before the fix → `FAILED (failures=2, errors=5)`: 5× `KeyError: 'status'` on the supervisor dicts; CLI did not raise on missing status key; CLI returned 1 for a RESOLVED campaign (`"RESOLVED" not in ("ACCEPTED", "COMPLETED")`).
+Banned-pattern scan: `rg` on `supervisor.py`, `cli.py`, `test_evolve_verdict.py` → clean (exit 1, no hits)
+Files (`git diff --numstat 0cfaec67ac..`, new file line count via `wc -l`):
+```
+2	2	src/grounded_kernel/cli.py
+10	0	src/grounded_kernel/evolution/supervisor.py
+171	0	tests/test_evolve_verdict.py (new file, 171 lines per `wc -l`)
+```
+
+### Changed / Fixed
 - **H0: Test gate restored to green** (`tests/test_plugins.py`, honesty remediation spec F2):
   - Fixed `TestPluginLazyLoad.setUp` cross-test pollution: purging `grounded_kernel.plugins.*` from `sys.modules` left stale module objects bound as attributes on the parent package, so `from grounded_kernel.plugins import memoria` resolved to an orphaned module while `patch("grounded_kernel.plugins.memoria._bridge")` patched a fresh one (root cause of the `test_uncertified_math` discover-order failure). `setUp` now also deletes the stale parent-package attributes.
   - Added `skipUnless` guard (`needs_memoria_bridge`) on `test_flat_verb_dispatches_to_its_owning_plugin_without_namespacing`, which asserted a certified calc result against the hardcoded bridge binary `/home/feanor/Projects/memoria/target/release/phase35_bridge` without checking it exists (matches the existing `needs_magellan_db` pattern).

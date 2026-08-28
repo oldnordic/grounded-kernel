@@ -753,6 +753,7 @@ class SupervisorMetaAgent:
         resolved_flag = best_organism.status == "resolved" if best_organism else False
         return {
             "task_id": task_id,
+            "status": "RESOLVED" if resolved_flag else "UNRESOLVED",
             "resolved": resolved_flag,
             "generations_run": gen + 1,
             "best_fitness": best_organism.fitness if best_organism else 0.0,
@@ -790,6 +791,7 @@ class SupervisorMetaAgent:
         best_organism: Optional[EpisodeOrganism] = None
         stagnation_depth = 0
         stopped_by_signal = False
+        resolved_any = False
         tsv_file = Path(tsv_path) if tsv_path else (Path(k._cwd) / "results.tsv")
 
         # Multi-target setup
@@ -859,6 +861,7 @@ class SupervisorMetaAgent:
                 latest_org = pop[-1] if pop else None
 
                 if res.get("resolved"):
+                    resolved_any = True
                     print(f"🎉 [{_ts()}] [SUPERVISOR FOREVER] Iteration {gen} resolved/advanced successfully!")
                     fit_score = latest_org.fitness if latest_org else res.get("best_fitness", 1.0)
                     # Persist the keep as a git commit — otherwise the next
@@ -937,8 +940,15 @@ class SupervisorMetaAgent:
             stopped_by_signal = True
 
         duration = time.time() - start_time
+        if resolved_any:
+            campaign_status = "RESOLVED"
+        elif stopped_by_signal:
+            campaign_status = "STOPPED_BY_SIGNAL"
+        else:
+            campaign_status = "ITERATION_LIMIT"
         return {
             "task_id": task_id,
+            "status": campaign_status,
             "generations_run": gen,
             "iterations_run": gen,
             "target_history": target_history,

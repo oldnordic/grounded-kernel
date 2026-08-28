@@ -46,6 +46,18 @@ jobs:
           done
           test -s "$DB"
 
+      # Many tests connect to the *magellan project's* own index
+      # (connect("magellan")), not grounded-kernel's. Index the magellan
+      # clone we just built from, so those tests run against real data.
+      - name: Index magellan src with magellan
+        run: |
+          DB="$HOME/.magellan/magellan/magellan.db"
+          mkdir -p "$(dirname "$DB")"
+          find magellan/src -name '*.rs' | while read -r f; do
+            magellan index --db "$DB" --file "$f"
+          done
+          test -s "$DB"
+
       - name: Run test gate
         # The repo's only gate (AGENTS.md): full unittest discovery.
         # Environment-dependent tests self-skip (no atheneum DB, no LLM

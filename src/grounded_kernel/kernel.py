@@ -675,6 +675,27 @@ class Kernel:
             }
             return make_response("patch", payload, receipts, self._dbs(), self._git_head, budget)
 
+        if not str(target).strip():
+            # Real bug found 2026-08-28 (phase2d_verb_registry retest): an
+            # empty target is "" in text -> always True in Python, so this
+            # silently "succeeded" by inserting replacement at position 0
+            # (str.replace('', X, 1)) and reported a nonsensical
+            # occurrences_found (every position in the file). Refuse it
+            # explicitly with a message that teaches the actual fix.
+            payload = {
+                "path": str(path),
+                "patched": False,
+                "error": (
+                    "refused: target is empty. patch() replaces an exact, "
+                    "non-empty substring - it cannot mean 'prepend' or "
+                    "'append'. To add content at the top of a file, "
+                    "k.read() it first and use its first real line as the "
+                    "target with your addition included in replacement, or "
+                    "use k.write() to rewrite the whole file."
+                ),
+            }
+            return make_response("patch", payload, receipts, self._dbs(), self._git_head, budget)
+
         file_path = self._resolve_write_target(path)
         if file_path is None:
             payload = {

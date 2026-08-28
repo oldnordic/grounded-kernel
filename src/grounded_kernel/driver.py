@@ -895,6 +895,7 @@ def run_agent_loop(
         
         current_tools = phase_tools if effective_tool_mode == "native" else None
         tool_calls = None
+        truncation_notice = None
 
         if guided:
             has_comp = len(pager.compaction_events) > 0
@@ -930,6 +931,27 @@ def run_agent_loop(
             )
             content, err, usage = res[0], res[1], res[2]
             tool_calls = getattr(res, "tool_calls", None)
+            # Real bug found 2026-08-28 (phase2d_verb_registry retest): the
+            # LLM API's finish_reason was never read anywhere in this
+            # codebase, so the driver had zero visibility into a response
+            # being cut off mid-<thought> by hitting max_tokens versus the
+            # model genuinely stopping - it just fed the truncated content
+            # back and the model repeated the same cut-off reasoning every
+            # retry with no growing budget (unlike the SyntaxError path,
+            # which already doubles current_segment_tokens). Now: on a real
+            # length-truncation, grow max_tokens for subsequent turns and
+            # tell the model plainly what happened as harness feedback (a
+            # separate user-role turn, not mixed into the assistant's own
+            # recorded message - it did not say this, the harness did).
+            truncation_notice = None
+            if getattr(res, "finish_reason", None) == "length":
+                max_tokens = min(8192, max(max_tokens or 2048, 1) * 2)
+                truncation_notice = (
+                    f"[HARNESS NOTE: your previous response was cut off by hitting the token "
+                    f"limit mid-thought, not because you finished. Budget increased to "
+                    f"{max_tokens} tokens for the next turn - be more concise and get to a "
+                    "concrete action sooner."
+                )
 
         if usage:
             total_usage["prompt_tokens"] += usage.get("prompt_tokens", 0)
@@ -951,6 +973,8 @@ def run_agent_loop(
         if tool_calls:
             assistant_msg["tool_calls"] = tool_calls
         messages.append(assistant_msg)
+        if truncation_notice:
+            messages.append({"role": "user", "content": truncation_notice})
 
         # ---------------------------------------------------------------------
         # Native Tool Calling Execution Bridge (FR3)
@@ -1264,7 +1288,21 @@ def run_agent_loop(
             res_str = out.getvalue()
             if not res_str and auto_observe:
                 val = namespace.get("_gk_last")
-                if val is not None:
+                if val is Ellipsis:
+                    # Real bug found 2026-08-28 (phase2d_verb_registry
+                    # retest): a code block ending in a bare `...` (models
+                    # routinely use it as an elision placeholder) evaluated
+                    # to the Ellipsis singleton, and json.dumps(..., default=str)
+                    # silently serialized it to the literal string "Ellipsis"
+                    # - fed back as if it were real tool output, teaching
+                    # the model nothing about what actually went wrong.
+                    res_str = (
+                        "Your code block ended with `...` and produced no other output. "
+                        "`...` is not valid as a stand-in for real code here - write the "
+                        "complete statement (e.g. the full k.patch(...)/k.write(...) call "
+                        "with real arguments), not a placeholder."
+                    )
+                elif val is not None:
                     payload = getattr(val, "payload", val)
                     res_str = payload if isinstance(payload, str) else json.dumps(payload, indent=2, default=str)
                     if isinstance(payload, dict) and payload.get("path"):

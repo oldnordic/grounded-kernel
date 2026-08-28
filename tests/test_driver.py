@@ -11,15 +11,18 @@ from grounded_kernel.driver import ContextPager, GateFileTouchReminder, RepeatTo
 
 class DriverFixtureHandler(BaseHTTPRequestHandler):
     last_request = None
+    max_tokens_seen = []
 
     def do_POST(self):
         content_len = int(self.headers.get('Content-Length', 0))
         post_body = self.rfile.read(content_len)
         req_data = json.loads(post_body)
         DriverFixtureHandler.last_request = req_data
+        DriverFixtureHandler.max_tokens_seen.append(req_data.get("max_tokens"))
         messages = req_data.get("messages", [])
         last_msg = messages[-1]["content"] if messages else ""
-        
+        finish_reason = None
+
         # State machine
         if "test_codeplusdone" in last_msg:
             resp_content = "```python\nk.write('marker.txt', 'executed')\n```\nI wrote the marker file.\nDONE"
@@ -36,8 +39,24 @@ class DriverFixtureHandler(BaseHTTPRequestHandler):
             resp_content = "Checked exhaustively.\nUNKNOWN: grep across src/ found no definition of the requested symbol"
         elif "test_autoprint" in last_msg:
             resp_content = "```python\nk.investigate(\"anything\")\n```"
+        elif "test_ellipsis_placeholder" in last_msg or (len(messages) > 1 and "test_ellipsis_placeholder" in messages[1]["content"]):
+            # Real bug found 2026-08-28 (phase2d_verb_registry retest): a
+            # code block ending in a bare `...` used to auto-observe as the
+            # Ellipsis singleton and serialize to the literal string
+            # "Ellipsis" via json.dumps(default=str) - meaningless feedback.
+            resp_content = "```python\nk.status()\n...\n```"
         elif "test_naked_def" in last_msg:
             resp_content = "```python\ndef my_fix(x):\n    return x + 1\n```"
+        elif "test_truncation" in last_msg or (len(messages) > 1 and "test_truncation" in messages[1]["content"]):
+            # Real bug found 2026-08-28 (phase2d_verb_registry retest):
+            # finish_reason was never read anywhere, so a response cut off
+            # mid-<thought> by hitting max_tokens got silently fed back as
+            # if complete, with no growing budget and no explanation.
+            if any("HARNESS NOTE" in m.get("content", "") for m in messages if m.get("role") == "user"):
+                resp_content = "Got it, being concise now.\nDONE"
+            else:
+                resp_content = "<thought>\nStill reasoning and got cut off here"
+                finish_reason = "length"
         elif "CIRCUIT BREAKER TERMINAL DIAGNOSTIC" in last_msg:
             resp_content = "1. ROOT CAUSE: Repeated print statement due to missing output parsing.\n2. FAILED HYPOTHESIS: Expected stdout to trigger state advancement.\n3. NEXT GENERATION ACTION: Use k.read instead."
         elif "test_exhaust" in last_msg or (len(messages) > 1 and "test_exhaust" in messages[1]["content"]):
@@ -48,7 +67,7 @@ class DriverFixtureHandler(BaseHTTPRequestHandler):
             resp_content = "DONE"
             
         resp = {
-            "choices": [{"message": {"content": resp_content}}]
+            "choices": [{"message": {"content": resp_content}, "finish_reason": finish_reason}]
         }
         body = json.dumps(resp).encode("utf-8")
         self.send_response(200)
@@ -168,6 +187,43 @@ class TestDriver(unittest.TestCase):
         user_msgs = [m["content"] for m in res["messages"] if m["role"] == "user"]
         self.assertTrue(any('"found"' in m for m in user_msgs),
                         f"payload was not auto-observed: {user_msgs}")
+
+    def test_bare_ellipsis_placeholder_gets_real_guidance_not_the_literal_word(self):
+        res = run_agent_loop(self.k, "test_ellipsis_placeholder", max_turns=2)
+        user_msgs = [m["content"] for m in res["messages"] if m["role"] == "user"]
+        self.assertTrue(
+            any("not valid as a stand-in for real code" in m for m in user_msgs),
+            f"no real guidance injected for a bare `...` block: {user_msgs}")
+        self.assertFalse(
+            any(m.strip() == '"Ellipsis"' for m in user_msgs),
+            f"the literal, meaningless 'Ellipsis' string leaked back to the model: {user_msgs}")
+
+    def test_length_truncation_grows_budget_and_notifies_instead_of_silent_reuse(self):
+        # Real bug found 2026-08-28 (phase2d_verb_registry retest):
+        # finish_reason was never read anywhere in the codebase, so a
+        # response cut off mid-thought by hitting max_tokens got silently
+        # fed back as if it were complete, with the same budget reused
+        # every retry - the model repeated the same cut-off reasoning
+        # every turn until the turn budget ran out.
+        DriverFixtureHandler.max_tokens_seen = []
+        res = run_agent_loop(self.k, "test_truncation", max_turns=3)
+        self.assertEqual(res["status"], "DONE")
+
+        user_msgs = [m["content"] for m in res["messages"] if m["role"] == "user"]
+        self.assertTrue(
+            any("cut off by hitting the token limit" in m for m in user_msgs),
+            f"no truncation notice injected: {user_msgs}")
+
+        seen = [v for v in DriverFixtureHandler.max_tokens_seen if v is not None]
+        self.assertGreaterEqual(len(seen), 2, f"expected at least 2 requests, got {seen}")
+        self.assertGreater(seen[1], seen[0], f"budget did not grow after truncation: {seen}")
+
+        # The truncation notice must be separate harness feedback, not
+        # mixed into the assistant's own recorded (truncated) message.
+        assistant_msgs = [m["content"] for m in res["messages"] if m["role"] == "assistant"]
+        self.assertFalse(
+            any("HARNESS NOTE" in m for m in assistant_msgs),
+            f"harness note leaked into the assistant's own message history: {assistant_msgs}")
 
     def test_budget_exhaustion(self):
         res = run_agent_loop(self.k, "test_exhaust", max_turns=2)

@@ -2737,6 +2737,25 @@ def execute(ctx, x: int, y: int, budget: int = 400):
             r_read2 = k.read("src/calculator.rs")
             self.assertIn("a + b /* verified */", r_read2.payload["content"])
 
+    def test_patch_refuses_empty_target(self):
+        # Real bug found 2026-08-28 (phase2d_verb_registry retest): an empty
+        # target string is "" in text -> always True in Python, so patch()
+        # silently "succeeded" by inserting replacement at position 0 via
+        # str.replace('', X, 1) and reported a nonsensical occurrences_found
+        # (every position in the file matches an empty string).
+        with tempfile.TemporaryDirectory() as tmpdir:
+            k = connect(cwd=tmpdir)
+            k.write("mod.py", "import os\nprint('hi')\n")
+            original = k.read("mod.py").payload["content"]
+
+            r_patch = k.patch("mod.py", "", "import json\n")
+            self.assertFalse(r_patch.payload["patched"])
+            self.assertIn("empty", r_patch.payload["error"].lower())
+
+            # The file must be untouched by the refused patch.
+            r_read = k.read("mod.py")
+            self.assertEqual(r_read.payload["content"], original)
+
     def test_write_and_patch_refuse_paths_outside_workspace(self):
         # Real incident 2026-08-27: a cross-repo port episode called
         # k.write() with an ABSOLUTE path into a DIFFERENT repo (the model's

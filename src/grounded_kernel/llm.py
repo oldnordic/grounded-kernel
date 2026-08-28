@@ -18,12 +18,13 @@ class LLMResult(tuple):
     """3-tuple (content, err, usage) that preserves backward compatibility with
     tuple unpacking while exposing the .tool_calls attribute for native function calling.
     """
-    def __new__(cls, content: Optional[str], err: Optional[dict], usage: Optional[dict], tool_calls: Optional[list] = None):
+    def __new__(cls, content: Optional[str], err: Optional[dict], usage: Optional[dict], tool_calls: Optional[list] = None, finish_reason: Optional[str] = None):
         instance = super().__new__(cls, (content, err, usage))
         instance.content = content
         instance.err = err
         instance.usage = usage
         instance.tool_calls = tool_calls
+        instance.finish_reason = finish_reason
         return instance
 
 
@@ -145,7 +146,8 @@ def complete(
                         content = raw_content
                     usage = resp_data.get("usage")
                     tool_calls = msg.get("tool_calls")
-                    return LLMResult(content, None, usage, tool_calls=tool_calls)
+                    finish_reason = (resp_data.get("choices") or [{}])[0].get("finish_reason")
+                    return LLMResult(content, None, usage, tool_calls=tool_calls, finish_reason=finish_reason)
                 except (json.JSONDecodeError, KeyError, IndexError) as e:
                     return LLMResult(None, {"error": "Malformed JSON response from LLM endpoint", "details": str(e), "body_snippet": body[:200]}, None)
         except urllib.error.HTTPError as e:
@@ -175,6 +177,7 @@ def complete(
     usage = None
     done_received = False
     stream_interrupted = False
+    stream_finish_reason = None
 
     try:
         with urllib.request.urlopen(req, timeout=timeout) as response:
@@ -194,7 +197,8 @@ def complete(
                         content = raw_content
                     usage = resp_data.get("usage")
                     tool_calls = msg.get("tool_calls")
-                    return LLMResult(content, None, usage, tool_calls=tool_calls)
+                    finish_reason = (resp_data.get("choices") or [{}])[0].get("finish_reason")
+                    return LLMResult(content, None, usage, tool_calls=tool_calls, finish_reason=finish_reason)
                 except (json.JSONDecodeError, KeyError, IndexError) as e:
                     return LLMResult(None, {"error": "Malformed JSON response from LLM endpoint", "details": str(e), "body_snippet": body[:200]}, None)
 
@@ -221,6 +225,8 @@ def complete(
 
                 choices = chunk.get("choices") or []
                 for choice in choices:
+                    if choice.get("finish_reason"):
+                        stream_finish_reason = choice["finish_reason"]
                     delta = choice.get("delta") or {}
                     c = delta.get("content")
                     if c:
@@ -285,7 +291,7 @@ def complete(
             usage["stream_interrupted"] = True
 
     final_tool_calls = [accumulated_tool_calls[i] for i in sorted(accumulated_tool_calls.keys())] if accumulated_tool_calls else None
-    return LLMResult(content, None, usage, tool_calls=final_tool_calls)
+    return LLMResult(content, None, usage, tool_calls=final_tool_calls, finish_reason=stream_finish_reason)
 
 
 

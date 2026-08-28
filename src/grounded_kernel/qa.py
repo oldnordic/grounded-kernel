@@ -245,7 +245,8 @@ def run_qa_phase(
         except Exception:
             has_git_head = False
 
-    has_receipts = bool(receipt_path)
+    # A not-yet-written receipt path is not evidence; only an existing file counts.
+    has_receipts = Path(receipt_path).exists()
 
     # 2. Independent Gate Execution
     gate_passed = False
@@ -361,7 +362,14 @@ def run_qa_phase(
 
     # 7. Overall Verdict (Requires gate passed, banned clean, symbols verified,
     # typed check passed, tree committed clean, AND summary requirements)
-    summary_ok = has_tsv_lines or has_git_head or has_receipts
+    if getattr(manifest, "mock_run", False):
+        # Mock dry-runs skip the mutator by definition; the summary audit is
+        # an explicit skip, never a pass on fabricated or vacuous evidence.
+        summary_ok = True
+        summary_note = "SKIPPED (mock run — no mutation evidence required)"
+    else:
+        summary_ok = has_tsv_lines or has_git_head or has_receipts
+        summary_note = "VERIFIED" if summary_ok else "FAILED (Missing results.tsv / git head / receipts)"
     if gate_passed and banned_clean and symbols_ok and summary_ok and typed_check_ok and committed_clean:
         verdict = QAVerdict.PASS
     else:
@@ -376,7 +384,7 @@ def run_qa_phase(
         f"- **Banned Patterns**: {'CLEAN (0 violations)' if banned_clean else f'FAILED ({len(violations)} violations)'}",
         f"- **Symbol Audit**: {'VERIFIED' if symbols_ok else f'MISSING ({len(missing_syms)} symbols)'}",
         f"- **Stage Check Audit**: {'VERIFIED' if typed_check_ok else f'FAILED ({typed_violation_reason})'}",
-        f"- **Summary Audit**: {'VERIFIED' if summary_ok else 'FAILED (Missing results.tsv / git head / receipts)'}",
+        f"- **Summary Audit**: {summary_note}",
         f"- **Commit-State Audit**: {'VERIFIED (working tree clean)' if committed_clean else f'FAILED ({len(uncommitted_paths)} uncommitted path(s) - kept work not committed is not durable)'}",
         "",
         "## Deliverable Checksums",

@@ -7,6 +7,30 @@ All notable changes to the Grounded Kernel Harness are documented in this file.
 ## [Unreleased]
 
 ### Changed / Fixed
+- **H2: Receipts, ledger, and manifests carry no fabricated provenance** (`efficiency.py`, `evolution/learning_log.py`, `evolution/supervisor.py`, `pipeline.py`, `qa.py`, honesty remediation spec F4/F6/F8):
+  - `efficiency.py` (both batch and live receipt paths): the invented 80/20 prompt/completion split is deleted. Per-direction telemetry is either measured or unavailable — new `token_split_available` flag; `completion_share` / `prompt_mass_per_turn` are `None` when unmeasured; `format_efficiency_report` prints `unavailable`. Violated the file's own "Never estimate" rule.
+  - `learning_log.append_results_tsv`: unknown commit is written as `unknown`, never the sentinel `0000000`; `commit` param is `Optional[str]`.
+  - `supervisor.git_get_head_commit`: returns `None` on git failure (was sentinel `"0000000"` written into `results.tsv` keep/discard rows).
+  - `pipeline.py`: `HandoffManifest.mock_run` flag added; mock mutator path sets it and leaves `git_head=None` (was `"mock_head_sha"`); real path failure leaves `None` (was `"untracked_worktree"`).
+  - `qa.py`: `has_receipts` was vacuous (`bool(receipt_path)` — always true for a path QA itself writes); now checks the file exists. Mock runs get an explicit `SKIPPED (mock run — no mutation evidence required)` summary note instead of passing on vacuous evidence.
+  - Three pre-existing QA tests encoded the vacuous pass; they now write a real `results.tsv` row (what a mutator actually produces) via `_write_results_tsv()`.
+
+### Receipt — Phase H2
+Gate: `.venv/bin/python -m unittest discover -s tests` → `Ran 505 tests in 216.341s / OK (skipped=16)`
+Fail-first: `tests/test_provenance_honesty.py` before the fix → `FAILED (failures=3, errors=4)`: `0000000` sentinel written for `commit=None`; `git_get_head_commit` returned `"0000000"` outside a repo; `AttributeError: token_split_available` / `mock_run` (fields absent); QA receipt showed `Summary Audit: VERIFIED` with a nonexistent receipt file.
+Banned-pattern scan: hits are justified detector/fixture data only — `qa.py:59-60` (the banned-pattern regex table itself), `test_qa.py` fixtures deliberately containing TODO patterns, `pipeline.py:98,249,257` pre-existing `auto_scaffold`/placeholder-DB comments (unrelated, pre-existing), `pipeline.py:397` the word "placeholder" in the new honesty comment.
+Files (`git diff --numstat 738a4a85c..`; new file via `wc -l`):
+```
+41	16	src/grounded_kernel/efficiency.py
+5	2	src/grounded_kernel/evolution/learning_log.py
+7	3	src/grounded_kernel/evolution/supervisor.py
+6	3	src/grounded_kernel/pipeline.py
+11	3	src/grounded_kernel/qa.py
+11	0	tests/test_qa.py
+148	0	tests/test_provenance_honesty.py (new file, 148 lines)
+```
+
+### Changed / Fixed
 - **H1: `gkh evolve` verdict and exit code are real** (`src/grounded_kernel/evolution/supervisor.py`, `src/grounded_kernel/cli.py`, `tests/test_evolve_verdict.py`, honesty remediation spec F1):
   - `evolve_solution` and `evolve_solution_forever` return dicts now carry an explicit `status`: `RESOLVED` / `UNRESOLVED` (bounded) and `RESOLVED` / `STOPPED_BY_SIGNAL` / `ITERATION_LIMIT` (forever, via new `resolved_any` accumulator).
   - `cli.py` reads `res["status"]` with no default — a provider dict missing the key raises `KeyError` (loud kernel bug) instead of printing a fabricated `COMPLETED`. Exit code is 0 iff `RESOLVED`, else 1. Previously every campaign printed `COMPLETED` and exited 0 regardless of outcome.

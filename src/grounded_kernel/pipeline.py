@@ -40,6 +40,7 @@ class HandoffManifest:
     target_metric: Optional[float] = None
     metric_direction: str = "higher"
     feature_green_start: bool = False  # feature/port track that started on a green gate — QA must require new test files in the diff
+    mock_run: bool = False  # mutator phase was skipped for a mock dry-run — QA summary audit is explicitly skipped, never passed on fake evidence
 
     def to_json(self) -> str:
         return json.dumps(asdict(self), indent=2)
@@ -311,12 +312,14 @@ def run_mutator_phase(
 
     if skip_mutations_for_mock:
         manifest.mutations_count = 1
-        # Record git head if in repo
+        manifest.mock_run = True
+        # Record git head if in repo; a mock run outside a repo has no head
+        # and the manifest says so (None) rather than carrying a fake one.
         try:
             head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=str(cwd), text=True).strip()
             manifest.git_head = head
         except Exception:
-            manifest.git_head = "mock_head_sha"
+            manifest.git_head = None
         return manifest
 
     from grounded_kernel.kernel import connect
@@ -391,7 +394,7 @@ def run_mutator_phase(
     try:
         manifest.git_head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=str(cwd), text=True).strip()
     except Exception:
-        manifest.git_head = "untracked_worktree"
+        manifest.git_head = None  # honest: no HEAD readable — never a placeholder string
 
     return manifest
 

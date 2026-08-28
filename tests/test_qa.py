@@ -25,6 +25,14 @@ class TestQAPhase(unittest.TestCase):
     def tearDown(self):
         self.tmp_dir.cleanup()
 
+    def _write_results_tsv(self):
+        """The mutation evidence a real mutator phase leaves behind."""
+        (self.root / "results.tsv").write_text(
+            "commit\tscore\tstatus\tcomplexity_delta\tdescription\n"
+            "unknown\t0.500000\tkeep\t+0\tgeneration 1\n",
+            encoding="utf-8",
+        )
+
     def test_banned_pattern_scanner(self):
         dirty_file = self.root / "dirty.rs"
         dirty_file.write_text("fn foo() { todo!(); }\n", encoding="utf-8")
@@ -94,6 +102,7 @@ class TestQAPhase(unittest.TestCase):
             receipt_path=str(self.root / "qa_receipt.md"),
         )
 
+        self._write_results_tsv()
         result = run_qa_phase(manifest, cited_symbols=["calculate"])
         self.assertEqual(result.verdict, QAVerdict.PASS)
         self.assertTrue(result.gate_passed)
@@ -142,6 +151,7 @@ class TestQAPhase(unittest.TestCase):
             receipt_path=str(self.root / "qa_receipt.md"),
         )
 
+        self._write_results_tsv()
         result = run_qa_phase(manifest, cited_symbols=None)
         self.assertEqual(result.verdict, QAVerdict.PASS)
         self.assertTrue(result.symbols_verified)
@@ -165,6 +175,7 @@ class TestQAPhase(unittest.TestCase):
             receipt_path=str(self.root / "qa_receipt.md"),
         )
 
+        self._write_results_tsv()
         result = run_qa_phase(manifest, cited_symbols=None)
         self.assertEqual(result.verdict, QAVerdict.PASS)
         self.assertTrue(result.gate_passed)

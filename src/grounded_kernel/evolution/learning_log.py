@@ -603,7 +603,7 @@ class LearningLogView:
 
 def append_results_tsv(
     tsv_path: Path | str,
-    commit: str,
+    commit: Optional[str],
     score: float,
     status: str,
     complexity_delta: int,
@@ -613,6 +613,9 @@ def append_results_tsv(
 
     Schema (matches Karpathy autoresearch):
     commit \\t score \\t status \\t complexity_delta \\t description
+
+    An unknown commit is recorded as the literal string "unknown" — never a
+    fabricated sentinel hash.
     """
     path = Path(tsv_path)
     if path.parent and not path.parent.exists():
@@ -621,5 +624,5 @@ def append_results_tsv(
     with open(path, "a", encoding="utf-8") as f:
         if write_header:
             f.write("commit\tscore\tstatus\tcomplexity_delta\tdescription\n")
-        short_commit = commit[:7] if commit else "0000000"
+        short_commit = commit[:7] if commit else "unknown"
         f.write(f"{short_commit}\t{score:.6f}\t{status}\t{complexity_delta:+d}\t{description}\n")

@@ -71,7 +71,7 @@ class EfficiencyReceipt:
     keeps: int = 0
     tokens_per_kept_mutation: float = float("inf")
     tokens_per_gate_pass: float = float("inf")
-    prompt_mass_per_turn: float = 0.0
+    prompt_mass_per_turn: Optional[float] = 0.0
     recall_calls_total: int = 0
     recall_calls_per_generation: float = 0.0
     recall_tokens_total: int = 0
@@ -95,7 +95,8 @@ class EfficiencyReceipt:
     route_tokens: Dict[str, int] = field(default_factory=dict)
     route_empty: Dict[str, int] = field(default_factory=dict)
     verb_calls: Dict[str, int] = field(default_factory=dict)
-    completion_share: float = 0.0
+    completion_share: Optional[float] = 0.0
+    token_split_available: bool = True
     cache_telemetry: Dict[str, Any] = field(default_factory=lambda: {"available": False, "reason": "No cache usage fields returned by endpoint"})
     tool_mode: str = "codeblock"
 
@@ -135,6 +136,7 @@ class EfficiencyReceipt:
             "route_empty": self.route_empty,
             "verb_calls": self.verb_calls,
             "completion_share": self.completion_share,
+            "token_split_available": self.token_split_available,
             "cache_telemetry": self.cache_telemetry,
             "tool_mode": self.tool_mode,
         }
@@ -175,6 +177,8 @@ def compute_efficiency_receipt(
     total_tokens = 0
     prompt_tokens = 0
     completion_tokens = 0
+    idx_p_tok = -1
+    idx_c_tok = -1
     total_generations = 0
     gate_passes = 0
     recall_calls_total = 0
@@ -315,17 +319,21 @@ def compute_efficiency_receipt(
         except Exception:
             pass
 
-    # If prompt/completion tokens were not recorded individually, fallback estimate
-    if prompt_tokens == 0 and completion_tokens == 0 and total_tokens > 0:
-        prompt_tokens = int(total_tokens * 0.8)
-        completion_tokens = total_tokens - prompt_tokens
+    # Per-direction token telemetry is either measured or unavailable.
+    # Never estimate a split (house rule, line ~21: "Never estimate").
+    token_split_available = idx_p_tok >= 0 and idx_c_tok >= 0
 
     tokens_per_kept = (total_tokens / keeps) if keeps > 0 else float("inf")
     tokens_per_gate = (total_tokens / gate_passes) if gate_passes > 0 else float("inf")
-    completion_share = (completion_tokens / total_tokens) if total_tokens > 0 else 0.0
+    if token_split_available:
+        completion_share: Optional[float] = (completion_tokens / total_tokens) if total_tokens > 0 else 0.0
+        prompt_mass_per_turn: Optional[float] = (prompt_tokens / max(1, total_generations * 5)) if total_generations > 0 else 0.0
+    else:
+        completion_share = None
+        prompt_mass_per_turn = None
+
     recall_calls_per_gen = (recall_calls_total / max(1, total_generations))
     recall_tokens_per_gen = (recall_tokens_total / max(1, total_generations))
-    prompt_mass_per_turn = (prompt_tokens / max(1, total_generations * 5)) if total_generations > 0 else 0.0
 
     auto_recall_inj_rate = ((driver_recall_calls - driver_recall_empty_calls) / max(1, driver_recall_calls)) if driver_recall_calls > 0 else 0.0
     model_recall_per_gen = model_recall_calls / max(1, total_generations)
@@ -372,6 +380,7 @@ def compute_efficiency_receipt(
         route_empty=route_empty_acc,
         verb_calls={},
         completion_share=completion_share,
+        token_split_available=token_split_available,
         cache_telemetry={"available": False, "reason": "No cache usage fields returned by endpoint"},
         tool_mode=dominant_tool_mode,
     )
@@ -468,16 +477,24 @@ def compute_efficiency_receipt_from_log_records(
                     route_tokens_acc[r_name] = route_tokens_acc.get(r_name, 0) + int(r_stats.get("tokens", 0))
                     route_empty_acc[r_name] = route_empty_acc.get(r_name, 0) + int(r_stats.get("empty", 0))
 
-    if prompt_tokens == 0 and completion_tokens == 0 and total_tokens > 0:
-        prompt_tokens = int(total_tokens * 0.8)
-        completion_tokens = total_tokens - prompt_tokens
+    # Per-direction token telemetry is either measured or unavailable.
+    # Never estimate a split (house rule: "Never estimate").
+    token_split_available = any(
+        r.get("prompt_tokens") is not None or r.get("completion_tokens") is not None
+        for r in records
+    )
 
     tokens_per_kept = (total_tokens / keeps) if keeps > 0 else float("inf")
     tokens_per_gate = (total_tokens / gate_passes) if gate_passes > 0 else float("inf")
-    completion_share = (completion_tokens / total_tokens) if total_tokens > 0 else 0.0
+    if token_split_available:
+        completion_share: Optional[float] = (completion_tokens / total_tokens) if total_tokens > 0 else 0.0
+        prompt_mass_per_turn: Optional[float] = (prompt_tokens / max(1, total_generations * 5)) if total_generations > 0 else 0.0
+    else:
+        completion_share = None
+        prompt_mass_per_turn = None
+
     recall_calls_per_gen = (recall_calls_total / max(1, total_generations))
     recall_tokens_per_gen = (recall_tokens_total / max(1, total_generations))
-    prompt_mass_per_turn = (prompt_tokens / max(1, total_generations * 5)) if total_generations > 0 else 0.0
 
     auto_recall_inj_rate = ((driver_recall_calls - driver_recall_empty_calls) / max(1, driver_recall_calls)) if driver_recall_calls > 0 else 0.0
     model_recall_per_gen = model_recall_calls / max(1, total_generations)
@@ -521,6 +538,7 @@ def compute_efficiency_receipt_from_log_records(
         route_tokens=route_tokens_acc,
         route_empty=route_empty_acc,
         completion_share=completion_share,
+        token_split_available=token_split_available,
         cache_telemetry=extract_cache_telemetry(None),
         tool_mode=dominant_tool_mode,
     )
@@ -544,8 +562,12 @@ def format_efficiency_report(receipt_or_cwd: Union[EfficiencyReceipt, Path, str]
     lines.append("============================================================")
     lines.append(f"• Campaign Scope:               {receipt.campaign_id or 'ALL'}")
     lines.append(f"• Total Generations:            {receipt.total_generations}")
-    lines.append(f"• Total Tokens Consumed:        {receipt.total_tokens:,} (Prompt: {receipt.prompt_tokens:,} | Completion: {receipt.completion_tokens:,})")
-    lines.append(f"• Completion Share:             {receipt.completion_share * 100:.2f}%")
+    if receipt.token_split_available:
+        lines.append(f"• Total Tokens Consumed:        {receipt.total_tokens:,} (Prompt: {receipt.prompt_tokens:,} | Completion: {receipt.completion_tokens:,})")
+        lines.append(f"• Completion Share:             {receipt.completion_share * 100:.2f}%")
+    else:
+        lines.append(f"• Total Tokens Consumed:        {receipt.total_tokens:,} (prompt/completion split unavailable — not recorded per direction)")
+        lines.append("• Completion Share:             unavailable")
     lines.append(f"• Verified Gate Passes:         {receipt.gate_passes}")
     lines.append(f"• Kept Mutations (results.tsv): {receipt.keeps}")
     
@@ -554,7 +576,10 @@ def format_efficiency_report(receipt_or_cwd: Union[EfficiencyReceipt, Path, str]
     
     lines.append(f"• tokens_per_kept_mutation:     {kept_str}")
     lines.append(f"• tokens_per_gate_pass:         {gate_str}")
-    lines.append(f"• Mean Prompt Mass per Turn:    {receipt.prompt_mass_per_turn:,.1f} tokens")
+    if receipt.prompt_mass_per_turn is not None:
+        lines.append(f"• Mean Prompt Mass per Turn:    {receipt.prompt_mass_per_turn:,.1f} tokens")
+    else:
+        lines.append("• Mean Prompt Mass per Turn:    unavailable")
     lines.append("------------------------------------------------------------")
     lines.append("=== RECALL INJECTION TELEMETRY (FR1, FR2, FR3) ===")
     lines.append(f"• Total Recall Calls:           {receipt.recall_calls_total} (Driver: {receipt.driver_recall_calls} | Model: {receipt.model_recall_calls})")

@@ -345,8 +345,12 @@ class SupervisorMetaAgent:
         self.log_view = LearningLogView(self.learning_log)
 
     @staticmethod
-    def git_get_head_commit(cwd: Path | str) -> str:
-        """Returns the current HEAD commit hash in the specified directory."""
+    def git_get_head_commit(cwd: Path | str) -> Optional[str]:
+        """Returns the current HEAD commit hash, or None when git fails.
+
+        Callers must propagate None honestly (e.g. "unknown" in the ledger);
+        a fabricated sentinel hash is not acceptable provenance.
+        """
         try:
             res = subprocess.run(
                 ["git", "rev-parse", "HEAD"],
@@ -359,7 +363,7 @@ class SupervisorMetaAgent:
                 return res.stdout.strip()
         except Exception:
             pass
-        return "0000000"
+        return None
 
     @staticmethod
     def git_commit_candidate(cwd: Path | str, message: str) -> Optional[str]:

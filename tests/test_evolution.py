@@ -237,8 +237,13 @@ class TestEvolution(unittest.TestCase):
         self.assertEqual(recipe[1]["verb"], "exec")
         self.assertEqual(recipe[1]["args"]["cmd"], "pytest tests/test_dense.py")
 
-    def test_supervisor_failure_branch_wires_mutator_and_strategy_summary(self):
-        # FIX 4: On failure, mutator is called and org.strategy_summary is populated.
+    def test_supervisor_failure_branch_sets_strategy_summary_without_inline_mutation(self):
+        # Design change 2026-08-28: self-evolution (ReflectiveMutator) no
+        # longer runs inline on every failed/stagnant generation - it was a
+        # full extra LLM call per retry whose output only ever fed this one
+        # log field, with zero effect on the next attempt. strategy_summary
+        # now reuses the deterministic org.reflection already computed for
+        # the failure branch - free, real, no LLM round trip mid-campaign.
         from grounded_kernel.evolution.supervisor import SupervisorMetaAgent
         from unittest.mock import MagicMock, patch
 
@@ -272,12 +277,11 @@ class TestEvolution(unittest.TestCase):
         org = pop[0]
         # strategy_summary should not be the generic "Generation 1 attempt"
         self.assertNotEqual(org.strategy_summary, "Generation 1 attempt")
-        self.assertTrue(
-            "Mutat" in org.strategy_summary or "Fallback" in org.strategy_summary or "trace" in org.strategy_summary,
-            f"strategy_summary was not updated with mutation: {org.strategy_summary}",
-        )
         # reflection should contain real failure reflection, not the generic template
         self.assertIn("KeyError", org.reflection)
+        # strategy_summary reuses the same real reflection - no separate
+        # mutator LLM call, no "Mutated strategy:"/"Fallback"/"Mutation error" text.
+        self.assertEqual(org.strategy_summary, org.reflection)
 
     def test_mutator_strips_thought_tags_and_parses_json_codeblock(self):
         # FIX 2: ReflectiveMutator must strip <thought> tags containing curly braces and parse ```json

@@ -19,8 +19,6 @@ from grounded_kernel.events import RecallEvent
 from grounded_kernel.kernel import Kernel
 from grounded_kernel.evolution.learning_log import EpisodeOrganism, EvolutionaryLog, LearningLogView, append_results_tsv
 from grounded_kernel.evolution.log_store import LogStore
-from grounded_kernel.evolution.miner import TrajectoryMiner
-from grounded_kernel.evolution.mutator import ReflectiveMutator
 from grounded_kernel.evolution.novelty import NoveltyJudge
 
 
@@ -687,23 +685,20 @@ class SupervisorMetaAgent:
                 org.reflection = worker_result.get("terminal_diagnostic") or _extract_failure_reflection(test_output, tests_passed, total_tests)
                 print(f"❌ [{_ts()}] [SUPERVISOR] Generation {gen + 1} failed. (Fitness: {org.fitness})")
 
-            # FIX 4: Wire mutator into failure / stagnation branch
-            try:
-                messages = worker_result.get("messages", [])
-                trajectory = TrajectoryMiner.mine_from_history(task=problem_statement, history=messages)
-                if not trajectory.steps or not messages:
-                    org.strategy_summary = "No usable trajectory mined from worker messages"
-                else:
-                    available_verbs = set(k.verbs.keys()) if hasattr(k, "verbs") else set()
-                    current_recipe = _extract_recipe_from_history(messages, available_verbs)
-                    mutation = ReflectiveMutator.mutate_skill_recipe(
-                        skill_name=f"solve_{task_id.replace('-', '_')}",
-                        current_recipe=current_recipe,
-                        trajectory=trajectory,
-                    )
-                    org.strategy_summary = f"Mutated strategy: {mutation.reflection_notes}"
-            except Exception as e:
-                org.strategy_summary = f"Mutation error: {e}"
+            # Self-evolution (LLM-based reflective mutation) deliberately does
+            # NOT run inline during live task delivery (design change,
+            # 2026-08-28): it used to call ReflectiveMutator.mutate_skill_recipe
+            # on every single failed/stagnant generation - a full extra LLM
+            # turn per retry, whose output only ever fed org.strategy_summary
+            # (a log field), with zero effect on the actual next attempt (the
+            # next generation runs the same run_agent_loop worker episode
+            # regardless of what the mutator said). Real trace-grounded
+            # reflective mutation still exists (ReflectiveMutator, k.evolve_skill,
+            # k.evolve_plugin) and still works - it's just never auto-fired
+            # mid-campaign now. It belongs post-delivery, once a task is
+            # actually approved, as a deliberate consolidation pass (k.dream),
+            # not mixed into every retry of work still in flight.
+            org.strategy_summary = org.reflection or "No usable reflection captured"
 
             self.learning_log.add_organism(org)
             if best_organism is None or org.fitness > best_organism.fitness:

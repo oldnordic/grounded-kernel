@@ -39,13 +39,18 @@ def git_diff_including_untracked(cwd: Path | str) -> str:
     results.tsv, transcripts/, qa receipts) are EXCLUDED: the queue's own
     status writes would otherwise make every diff non-empty and defeat
     starvation detection (run-7 evidence: escalation never fired).
+    Database files (*.db, *.db-shm, *.db-wal) and .gkh/ are EXCLUDED too:
+    binary DB content in a patch makes the elitism `git apply` fail
+    (phase38-test evidence: atheneum.db embedded in candidate diffs).
     """
     try:
         subprocess.run(["git", "add", "-N", "."], cwd=str(cwd), capture_output=True, timeout=15)
         out = subprocess.run(
             ["git", "diff", "--", ".",
              ":(exclude)conductor/", ":(exclude)results.tsv", ":(exclude)transcripts/",
-             ":(exclude)handoff_manifest.json", ":(exclude)*qa_receipt*"],
+             ":(exclude)handoff_manifest.json", ":(exclude)*qa_receipt*",
+             ":(exclude)*.db", ":(exclude)*.db-shm", ":(exclude)*.db-wal",
+             ":(exclude).gkh/"],
             cwd=str(cwd), capture_output=True, text=True, timeout=15)
         # Unstage the intent-to-add marks — they were only needed for the diff;
         # leaving them in the index breaks later checkout/clean/apply cycles.
@@ -737,6 +742,7 @@ class SupervisorMetaAgent:
 
         # Restore best organism's patch to physical workspace on disk (Elitism workspace restoration)
         if best_organism is not None and best_organism.patch_diff:
+            restore_error: Optional[str] = None
             try:
                 subprocess.run(["git", "checkout", "."], cwd=k._cwd, capture_output=True, text=True, timeout=15)
                 subprocess.run(["git", "clean", "-fd"], cwd=k._cwd, capture_output=True, text=True, timeout=15)
@@ -749,9 +755,28 @@ class SupervisorMetaAgent:
                     timeout=15,
                 )
                 if apply_proc.returncode != 0:
-                    print(f"⚠️ [SUPERVISOR] git apply failed: {apply_proc.stderr}")
+                    restore_error = apply_proc.stderr
             except (subprocess.SubprocessError, FileNotFoundError, OSError) as e:
-                print(f"⚠️ [SUPERVISOR] git apply failed: {e}")
+                restore_error = str(e)
+            if restore_error is not None:
+                # The workspace was just reset and the best patch did not
+                # land: any status computed earlier no longer matches the
+                # files on disk. Stop loudly instead of reporting a result
+                # measured against a different workspace.
+                print(f"❌ [SUPERVISOR] Elitism restore failed, refusing to report against a mismatched workspace: {restore_error}")
+                return {
+                    "task_id": task_id,
+                    "status": "ELITISM_RESTORE_FAILED",
+                    "resolved": False,
+                    "generations_run": gen + 1,
+                    "best_fitness": best_organism.fitness,
+                    "duration": time.time() - start_time,
+                    "tokens": total_tokens,
+                    "patch_diff": best_organism.patch_diff,
+                    "turns_used": last_turns_used,
+                    "starved": False,
+                    "restore_error": restore_error,
+                }
 
         duration = time.time() - start_time
         resolved_flag = best_organism.status == "resolved" if best_organism else False

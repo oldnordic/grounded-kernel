@@ -7,6 +7,21 @@ All notable changes to the Grounded Kernel Harness are documented in this file.
 ## [Unreleased]
 
 ### Changed / Fixed
+- **H5: Workspace diff hygiene and honest elitism failure** (`evolution/supervisor.py`, honesty remediation spec F5):
+  - `git_diff_including_untracked` now excludes `*.db`, `*.db-shm`, `*.db-wal`, and `.gkh/` — binary database content in candidate patches previously made the elitism `git apply` fail (observed live: `cannot apply binary patch to 'atheneum.db'`).
+  - Elitism restore failure (`git apply` of the best organism's patch after workspace reset) now terminates the campaign immediately with status `ELITISM_RESTORE_FAILED` and a `restore_error` field, instead of printing a warning and reporting results measured against a workspace that no longer matches them.
+
+### Receipt — Phase H5
+Gate: `.venv/bin/python -m unittest discover -s tests` → `Ran 517 tests in 212.513s / OK (skipped=16)`
+Fail-first: `tests/test_diff_hygiene.py` before the fix → `FAILED (failures=2)`: binary `.db`/`.gkh/` content present in workspace diff; `git apply` failure left status as a normal result with no `restore_error`.
+Banned-pattern scan: clean (exit 1, no hits)
+Files (`git diff --numstat cfe41ba98b..`; new file via `wc -l`):
+```
+28	3	src/grounded_kernel/evolution/supervisor.py
+125	0	tests/test_diff_hygiene.py (new file, 125 lines)
+```
+
+### Changed / Fixed
 - **H4: Silent failures surfaced in queue and rule seeding** (`queue.py`, `rules.py`, honesty remediation spec F7/F8):
   - `read_track_metadata`: corrupt `metadata.json` now yields `status="ERROR"` with `failure_reason` — never silently `READY` (which would re-execute finished/broken work). `TrackMetadata.from_dict` no longer coerces unknown status strings to READY either (now ERROR with reason).
   - `scan_tracks` never flips ERROR tracks to BLOCKED/READY; `run_work_order_queue` skips ERROR tracks (recorded in `phases_failed`, plan marked not-clean, no halt); `format_queue_board` shows an `ERROR` count.

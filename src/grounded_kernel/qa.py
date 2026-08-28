@@ -47,6 +47,8 @@ class QAResult:
     missing_symbols: List[str]
     deliverable_hashes: Dict[str, str]
     receipt_path: str
+    committed_clean: bool
+    uncommitted_paths: List[str]
 
 
 BANNED_REGEXES = [
@@ -92,12 +94,70 @@ def scan_banned_patterns(target_files: List[Path]) -> List[BannedViolation]:
     return violations
 
 
+def _rust_reachable_files(root_dir: Path) -> Optional[set]:
+    """BFS over `mod X;` declarations from every real Cargo compilation root
+    (src/lib.rs, src/main.rs, each src/bin/*.rs) to find which .rs files are
+    actually part of the compiled crate. Returns None if this isn't a Cargo
+    repo (no Cargo.toml) - callers should fall back to plain text search.
+
+    A file that merely EXISTS and contains the right text is not "verified":
+    a real bug found 2026-08-28 (phase2d_verb_registry) had a genuine
+    src/verbs.rs on disk, containing the string "VERBS", never declared via
+    `mod verbs;` anywhere - never compiled, never tested - and the old
+    text-only search called it VERIFIED anyway.
+    """
+    if not (root_dir / "Cargo.toml").exists():
+        return None
+
+    src_dir = root_dir / "src"
+    if not src_dir.is_dir():
+        return set()
+
+    mod_decl_re = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+([A-Za-z_][A-Za-z0-9_]*)\s*;", re.MULTILINE)
+
+    def module_file(parent_file: Path, mod_name: str) -> Optional[Path]:
+        parent_dir = parent_file.parent if parent_file.name in ("lib.rs", "main.rs", "mod.rs") else parent_file.parent / parent_file.stem
+        for cand in (parent_dir / f"{mod_name}.rs", parent_dir / mod_name / "mod.rs"):
+            if cand.is_file():
+                return cand
+        return None
+
+    reachable: set = set()
+    roots = [p for p in (src_dir / "lib.rs", src_dir / "main.rs") if p.is_file()]
+    bin_dir = src_dir / "bin"
+    if bin_dir.is_dir():
+        roots.extend(bin_dir.glob("*.rs"))
+
+    queue = list(roots)
+    while queue:
+        current = queue.pop()
+        if current in reachable:
+            continue
+        reachable.add(current)
+        try:
+            text = current.read_text(encoding="utf-8", errors="ignore")
+        except Exception:
+            continue
+        for mod_name in mod_decl_re.findall(text):
+            child = module_file(current, mod_name)
+            if child is not None and child not in reachable:
+                queue.append(child)
+
+    # tests/*.rs are independent Cargo integration-test binaries - each one
+    # compiles and runs regardless of any mod declaration anywhere else.
+    tests_dir = root_dir / "tests"
+    if tests_dir.is_dir():
+        reachable.update(tests_dir.glob("*.rs"))
+
+    return reachable
+
+
 def audit_cited_symbols(
     root_dir: Path,
     symbols: List[str],
     required_symbols: Optional[List[str]] = None,
 ) -> Tuple[bool, List[str]]:
-    """Verifies that every cited symbol exists in the repository.
+    """Verifies that every cited symbol exists AND is actually compiled.
 
     If symbols is empty, falls back to auditing against required_symbols if provided.
     If both are empty, returns (True, []) for genuine zero-target tracks.
@@ -106,27 +166,44 @@ def audit_cited_symbols(
     if not to_check:
         return True, []
 
+    reachable = _rust_reachable_files(root_dir)
+
     missing: List[str] = []
     for sym in to_check:
-        # Check if sym is a target file path that exists on disk
-        if (root_dir / sym).is_file() or (root_dir / sym).exists() or Path(sym).is_file() or Path(sym).exists():
+        # Check if sym is a target file path that exists on disk - but for a
+        # Rust repo, "exists" is not "compiled": an orphaned src/*.rs file
+        # with no mod declaration reaching it from a real crate root is a
+        # false positive (the exact bug this function used to have).
+        sym_path = (root_dir / sym) if not Path(sym).is_absolute() else Path(sym)
+        if sym_path.is_file():
+            if reachable is None or sym_path.suffix != ".rs" or sym_path in reachable:
+                continue
+            missing.append(f"{sym} (file exists but is not compiled - no `mod` declaration reaches it from src/lib.rs, src/main.rs, or a src/bin/*.rs root)")
+            continue
+        if sym_path.exists():
             continue
 
         found = False
+        found_only_unreachable = False
         for ext in ("*.rs", "*.py", "*.c", "*.h", "*.cpp", "*.toml", "*.md"):
             for path in root_dir.rglob(ext):
                 if ".git" in path.parts or ".venv" in path.parts:
                     continue
                 try:
                     if sym in path.read_text(encoding="utf-8", errors="ignore"):
-                        found = True
-                        break
+                        if path.suffix != ".rs" or reachable is None or path in reachable:
+                            found = True
+                            break
+                        found_only_unreachable = True
                 except Exception:
                     continue
             if found:
                 break
         if not found:
-            missing.append(sym)
+            if found_only_unreachable:
+                missing.append(f"{sym} (only found in .rs file(s) not reachable from a real crate root - not compiled)")
+            else:
+                missing.append(sym)
 
     return len(missing) == 0, missing
 
@@ -179,6 +256,43 @@ def run_qa_phase(
         gate_output = proc.stdout
     except Exception as ex:
         gate_output = f"QA Gate Execution Error: {ex}"
+
+    # 2b. Commit-State Audit: a real bug found 2026-08-28 (phase2d_verb_registry)
+    # marked a track DONE/PASS while the mutator's own changes sat entirely
+    # uncommitted in the working tree - `git_head` in the manifest just
+    # pointed at the PRIOR commit, and nothing checked the tree was clean.
+    # "Kept" work that isn't committed is one `git clean`/campaign-reset
+    # away from vanishing (PORTING.md rule 6: "the vanishing-deliverables
+    # bug"). QA must refuse to pass on a dirty tree.
+    # Only source-code extensions count as "kept work that must be
+    # committed" - pipeline bookkeeping (handoff_manifest.json, results.tsv,
+    # qa_receipt_*.md, config.json, recipe_output.json, solution.json, *.db)
+    # is generated fresh every run and was never meant to be committed; a
+    # blanket "whole tree clean" check would flag that operational churn on
+    # every single track, not just the real bug (an actual .rs/.py source
+    # deliverable left uncommitted).
+    SOURCE_EXTENSIONS = (".rs", ".py", ".c", ".h", ".cpp", ".hpp", ".toml")
+    committed_clean = True
+    uncommitted_paths: List[str] = []
+    try:
+        status_proc = subprocess.run(
+            ["git", "status", "--porcelain"],
+            cwd=str(cwd),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=30,
+        )
+        if status_proc.returncode == 0:
+            dirty_lines = [l for l in status_proc.stdout.splitlines() if l.strip()]
+            source_dirty = [l for l in dirty_lines if Path(l[3:].strip()).suffix in SOURCE_EXTENSIONS]
+            if source_dirty:
+                committed_clean = False
+                uncommitted_paths = [l[3:].strip() for l in source_dirty[:20]]
+        # else: not a git repo, or git unavailable - not this audit's
+        # problem to enforce; leave committed_clean True rather than block.
+    except Exception:
+        pass
 
     # 3. Banned Pattern Audit
     violations = scan_banned_patterns(target_paths)
@@ -235,9 +349,10 @@ def run_qa_phase(
                 typed_check_ok = False
                 typed_violation_reason = "Improvement track gate output missing metric (FITNESS/TOK_S/METRIC/SCORE)"
 
-    # 7. Overall Verdict (Requires gate passed, banned clean, symbols verified, typed check passed, AND summary requirements)
+    # 7. Overall Verdict (Requires gate passed, banned clean, symbols verified,
+    # typed check passed, tree committed clean, AND summary requirements)
     summary_ok = has_tsv_lines or has_git_head or has_receipts
-    if gate_passed and banned_clean and symbols_ok and summary_ok and typed_check_ok:
+    if gate_passed and banned_clean and symbols_ok and summary_ok and typed_check_ok and committed_clean:
         verdict = QAVerdict.PASS
     else:
         verdict = QAVerdict.FAIL
@@ -252,6 +367,7 @@ def run_qa_phase(
         f"- **Symbol Audit**: {'VERIFIED' if symbols_ok else f'MISSING ({len(missing_syms)} symbols)'}",
         f"- **Stage Check Audit**: {'VERIFIED' if typed_check_ok else f'FAILED ({typed_violation_reason})'}",
         f"- **Summary Audit**: {'VERIFIED' if summary_ok else 'FAILED (Missing results.tsv / git head / receipts)'}",
+        f"- **Commit-State Audit**: {'VERIFIED (working tree clean)' if committed_clean else f'FAILED ({len(uncommitted_paths)} uncommitted path(s) - kept work not committed is not durable)'}",
         "",
         "## Deliverable Checksums",
     ]
@@ -267,6 +383,11 @@ def run_qa_phase(
         receipt_lines.append("\n## Missing Cited Symbols")
         for s in missing_syms:
             receipt_lines.append(f"- Missing: `{s}`")
+
+    if uncommitted_paths:
+        receipt_lines.append("\n## Uncommitted Paths (work not durable)")
+        for p in uncommitted_paths:
+            receipt_lines.append(f"- `{p}`")
 
     receipt_content = "\n".join(receipt_lines)
     try:
@@ -286,4 +407,6 @@ def run_qa_phase(
         missing_symbols=missing_syms,
         deliverable_hashes=deliverable_hashes,
         receipt_path=receipt_path,
+        committed_clean=committed_clean,
+        uncommitted_paths=uncommitted_paths,
     )

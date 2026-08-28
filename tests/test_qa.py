@@ -8,6 +8,7 @@ Covers:
 - Mandatory Teeth Proof: QA MUST fail a planted doctored deliverable!
 """
 
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -170,6 +171,95 @@ class TestQAPhase(unittest.TestCase):
         self.assertTrue(result.banned_patterns_clean)
         self.assertTrue(result.symbols_verified)
         self.assertEqual(len(result.missing_symbols), 0)
+
+    def _init_git_repo(self):
+        subprocess.run(["git", "init", "-q"], cwd=str(self.root), check=True)
+        subprocess.run(["git", "config", "user.email", "test@test"], cwd=str(self.root), check=True)
+        subprocess.run(["git", "config", "user.name", "test"], cwd=str(self.root), check=True)
+
+    def test_qa_fails_when_kept_work_is_uncommitted(self):
+        """Real bug found 2026-08-28 (phase2d_verb_registry): a track was marked
+        DONE/PASS while the mutator's own changes sat entirely uncommitted -
+        one campaign reset away from vanishing. QA must refuse to pass a dirty tree."""
+        self._init_git_repo()
+        test_script = self.root / "verify.sh"
+        test_script.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        test_script.chmod(0o755)
+
+        target = self.root / "module.rs"
+        target.write_text("pub fn calculate() -> i32 { 10 }\n", encoding="utf-8")
+        # Deliberately left uncommitted - this is the exact real bug shape.
+
+        manifest = HandoffManifest(
+            task_id="uncommitted_task",
+            spec_path="spec.md",
+            verify_cmd=str(test_script),
+            targets=[str(target)],
+            cwd=str(self.root),
+            receipt_path=str(self.root / "qa_receipt.md"),
+        )
+
+        result = run_qa_phase(manifest, cited_symbols=["calculate"])
+        self.assertEqual(result.verdict, QAVerdict.FAIL)
+        self.assertFalse(result.committed_clean)
+        self.assertTrue(any("module.rs" in p for p in result.uncommitted_paths))
+        # The rest of the audits still individually pass - only the new
+        # commit-state check is what flips the overall verdict.
+        self.assertTrue(result.gate_passed)
+        self.assertTrue(result.symbols_verified)
+
+    def test_qa_passes_when_kept_work_is_committed(self):
+        self._init_git_repo()
+        test_script = self.root / "verify.sh"
+        test_script.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        test_script.chmod(0o755)
+
+        target = self.root / "module.rs"
+        target.write_text("pub fn calculate() -> i32 { 10 }\n", encoding="utf-8")
+        subprocess.run(["git", "add", "-A"], cwd=str(self.root), check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "kept"], cwd=str(self.root), check=True)
+
+        manifest = HandoffManifest(
+            task_id="committed_task",
+            spec_path="spec.md",
+            verify_cmd=str(test_script),
+            targets=[str(target)],
+            cwd=str(self.root),
+            receipt_path=str(self.root / "qa_receipt.md"),
+        )
+
+        result = run_qa_phase(manifest, cited_symbols=["calculate"])
+        self.assertEqual(result.verdict, QAVerdict.PASS)
+        self.assertTrue(result.committed_clean)
+        self.assertEqual(len(result.uncommitted_paths), 0)
+
+    def test_symbol_audit_rejects_orphaned_rust_file_not_wired_into_crate(self):
+        """Real bug found 2026-08-28 (phase2d_verb_registry): src/verbs.rs
+        existed on disk, contained the literal string "VERBS", but was never
+        declared via `mod verbs;` anywhere - never compiled, never tested.
+        The old text-only search called it VERIFIED. It must not."""
+        (self.root / "Cargo.toml").write_text("[package]\nname = \"x\"\n", encoding="utf-8")
+        src = self.root / "src"
+        src.mkdir()
+        (src / "lib.rs").write_text("pub mod exec;\n", encoding="utf-8")
+        (src / "exec.rs").write_text("pub fn run() {}\n", encoding="utf-8")
+        # Orphan: real file, real text match, but no `mod verbs;` anywhere.
+        (src / "verbs.rs").write_text("pub const VERBS: &str = \"registry\";\n", encoding="utf-8")
+
+        ok, missing = audit_cited_symbols(self.root, symbols=["VERBS"])
+        self.assertFalse(ok)
+        self.assertTrue(any("VERBS" in m for m in missing))
+
+    def test_symbol_audit_accepts_rust_file_actually_wired_into_crate(self):
+        (self.root / "Cargo.toml").write_text("[package]\nname = \"x\"\n", encoding="utf-8")
+        src = self.root / "src"
+        src.mkdir()
+        (src / "lib.rs").write_text("pub mod verbs;\n", encoding="utf-8")
+        (src / "verbs.rs").write_text("pub const VERBS: &str = \"registry\";\n", encoding="utf-8")
+
+        ok, missing = audit_cited_symbols(self.root, symbols=["VERBS"])
+        self.assertTrue(ok)
+        self.assertEqual(len(missing), 0)
 
 
 if __name__ == "__main__":

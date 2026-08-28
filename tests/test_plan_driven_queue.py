@@ -10,6 +10,7 @@ Covers:
 import json
 import os
 import shutil
+import subprocess
 import tempfile
 import time
 import unittest
@@ -211,6 +212,8 @@ class TestPlanDrivenQueue(unittest.TestCase):
         """QA phase passes when metric beats baseline and fails when it does not."""
         from grounded_kernel.qa import run_qa_phase, QAVerdict
         (self.root / "target.py").write_text("x = 1\n", encoding="utf-8")
+        subprocess.run(["git", "add", "target.py"], cwd=str(self.root), check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "kept target.py"], cwd=str(self.root), check=True)
 
         # Beating baseline: passes
         manifest_win = HandoffManifest(

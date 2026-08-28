@@ -2,6 +2,7 @@
 
 import os
 import shutil
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -60,18 +61,21 @@ class TestCLIPipeline(unittest.TestCase):
     def test_qa_cli_execution_pass(self):
         clean_file = self.root / "clean.rs"
         clean_file.write_text("pub fn test() {}\n", encoding="utf-8")
-        
+        subprocess.run(["git", "add", "clean.rs"], cwd=str(self.root), check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "kept clean.rs"], cwd=str(self.root), check=True)
+
         verify_script = self.root / "verify.sh"
         verify_script.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
         verify_script.chmod(0o755)
 
-        rc = main([
-            "qa",
-            "--verify-cmd", str(verify_script),
-            "--targets", str(clean_file),
-            "--task-id", "clean_run",
-            "--receipt", str(self.root / "qa_receipt.md"),
-        ])
+        with patch("grounded_kernel.cli.Path.cwd", return_value=self.root):
+            rc = main([
+                "qa",
+                "--verify-cmd", str(verify_script),
+                "--targets", str(clean_file),
+                "--task-id", "clean_run",
+                "--receipt", str(self.root / "qa_receipt.md"),
+            ])
         self.assertEqual(rc, 0)
         self.assertTrue((self.root / "qa_receipt.md").exists())
 

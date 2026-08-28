@@ -348,6 +348,17 @@ class Kernel:
         self._hot_cache: OrderedDict[tuple[str, int, int | None], dict] = OrderedDict()
         self._max_hot_cache_entries = 8
 
+    def _archive_db(self, override: str | None = None) -> str:
+        """Resolve the GKH-owned thread archive DB path.
+
+        Default is `<cwd>/.gkh/archive.db` — GKH-private archive tables must
+        never live in atheneum's memory DB (daemon-held, CLI-only per repo
+        policy). An explicit override is honored as-is.
+        """
+        if override:
+            return override
+        return str(Path(self._cwd) / ".gkh" / "archive.db")
+
     # -- introspection ----------------------------------------------------
 
     @property
@@ -2446,7 +2457,7 @@ def manifest():
                                 subthread_data = manifest.get("context_subthread")
                                 if subthread_data:
                                     try:
-                                        db_path = str(self._atheneum_db) if self._atheneum_db else None
+                                        db_path = self._archive_db()
                                         self.context_graph.archive_rejected_subthread(
                                             subthread_data,
                                             reason or "Receipt verification failed",
@@ -2519,7 +2530,7 @@ def manifest():
         archive_db_path: str | None = None,
         budget: int = 400,
     ) -> Response:
-        db_path = archive_db_path or str(self._atheneum_db)
+        db_path = archive_db_path or self._archive_db()
         summary_card = self.context_graph.close_thread(
             thread_id, summary, archive_db_path=db_path
         )
@@ -2540,7 +2551,7 @@ def manifest():
         budget: int = 400,
         origin: str = "model",
     ) -> Response:
-        db_path = archive_db_path or str(self._atheneum_db)
+        db_path = archive_db_path or self._archive_db()
         try:
             thread = self.context_graph.recall_thread(
                 thread_id, archive_db_path=db_path
@@ -2576,7 +2587,7 @@ def manifest():
         archive_db_path: str | None = None,
         budget: int = 400,
     ) -> Response:
-        db_path = archive_db_path or str(self._atheneum_db)
+        db_path = archive_db_path or self._archive_db()
         node_data = self.context_graph.inspect_node(
             node_id, archive_db_path=db_path
         )

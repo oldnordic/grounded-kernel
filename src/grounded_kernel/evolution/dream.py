@@ -104,15 +104,12 @@ class MemoryDreamer:
         archive_db_path: str | Path | None = None,
     ) -> DreamReport:
         """Run complete memory consolidation pass over SQLite thread archive and rule seed."""
-        # 1. Resolve SQLite archive DB
+        # 1. Resolve SQLite archive DB — GKH-owned only. Atheneum's memory DB
+        # is daemon-held and CLI-only; the dream pass must never open it.
         db_path = (
             Path(archive_db_path)
             if archive_db_path is not None
-            else (
-                kernel._atheneum_db
-                if kernel._atheneum_db and kernel._atheneum_db.exists()
-                else Path(kernel._cwd) / ".gkh_threads.db"
-            )
+            else Path(kernel._cwd) / ".gkh" / "archive.db"
         )
 
         threads_scanned = 0

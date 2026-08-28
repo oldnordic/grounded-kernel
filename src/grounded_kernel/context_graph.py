@@ -357,6 +357,7 @@ class ContextGraph:
 
 
     def _archive_thread_to_sqlite(self, thread: Thread, db_path: str) -> None:
+        Path(db_path).parent.mkdir(parents=True, exist_ok=True)
         conn = sqlite3.connect(db_path)
         try:
             with conn:

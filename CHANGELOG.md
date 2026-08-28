@@ -7,6 +7,26 @@ All notable changes to the Grounded Kernel Harness are documented in this file.
 ## [Unreleased]
 
 ### Changed / Fixed
+- **H3: GKH-private thread archives moved out of atheneum's DB** (`kernel.py`, `context_graph.py`, `evolution/dream.py`, honesty remediation spec F3):
+  - New `Kernel._archive_db()` resolver: default archive path is `<cwd>/.gkh/archive.db` (GKH-owned). Previously `close_thread`, `recall_thread`, `inspect_node`, the spawn-reject archival path, and the dream pass all defaulted to atheneum's memory DB — opening it with raw sqlite3 and creating GKH-private tables (`threads_archive`, `thread_nodes_archive`) inside a daemon-held database, violating the repo's CLI-only rule.
+  - `context_graph._archive_thread_to_sqlite` now creates parent dirs (`.gkh/` is created on demand).
+  - Dream pass default no longer falls back to atheneum; explicit `archive_db_path` override still honored everywhere.
+  - Legacy archive rows previously written into atheneum.db are abandoned in place (spec decision: honest abandonment over silently rewriting the daemon's file).
+  - Regression note: the first insertion of `_archive_db` split `__init__` mid-body (25 errors + 1 failure on the gate) — caught by the gate, repaired before commit.
+
+### Receipt — Phase H3
+Gate: `.venv/bin/python -m unittest discover -s tests` → `Ran 509 tests in 220.886s / OK (skipped=16)`
+Fail-first: `tests/test_archive_db_ownership.py` before the fix → `FAILED (failures=1, errors=1)`: `close_thread` payload `archived_to` was the atheneum DB path; dream pass opened the atheneum file.
+Banned-pattern scan: hits are pre-existing feature strings only (`scaffold` verb docs, placeholder-interception detector at `kernel.py:677-683`, stubbed-functions prompt text at `:2142`) — none in the diff.
+Files (`git diff --numstat d707bc77f2..`; new file via `wc -l`):
+```
+15	4	src/grounded_kernel/kernel.py
+1	0	src/grounded_kernel/context_graph.py
+3	6	src/grounded_kernel/evolution/dream.py
+99	0	tests/test_archive_db_ownership.py (new file, 99 lines)
+```
+
+### Changed / Fixed
 - **H2: Receipts, ledger, and manifests carry no fabricated provenance** (`efficiency.py`, `evolution/learning_log.py`, `evolution/supervisor.py`, `pipeline.py`, `qa.py`, honesty remediation spec F4/F6/F8):
   - `efficiency.py` (both batch and live receipt paths): the invented 80/20 prompt/completion split is deleted. Per-direction telemetry is either measured or unavailable — new `token_split_available` flag; `completion_share` / `prompt_mass_per_turn` are `None` when unmeasured; `format_efficiency_report` prints `unavailable`. Violated the file's own "Never estimate" rule.
   - `learning_log.append_results_tsv`: unknown commit is written as `unknown`, never the sentinel `0000000`; `commit` param is `Optional[str]`.

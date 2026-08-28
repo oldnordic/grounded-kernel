@@ -185,7 +185,17 @@ def audit_cited_symbols(
 
         found = False
         found_only_unreachable = False
-        for ext in ("*.rs", "*.py", "*.c", "*.h", "*.cpp", "*.toml", "*.md"):
+        # For a detected Rust repo, only .rs files (reachability-checked)
+        # and Cargo.toml count. A real bug found 2026-08-28
+        # (phase2d_verb_registry) had BOTH the track's own spec.md
+        # ("kernel.py (VERBS)") and an auxiliary fixtures/*.py generator
+        # script mention the target name in prose/comments - neither is
+        # part of the compiled crate. Docs, scripts, and fixtures
+        # describing intent are not proof the Rust code was written.
+        exts = ("*.rs", "*.toml") if reachable is not None else (
+            "*.rs", "*.py", "*.c", "*.h", "*.cpp", "*.toml"
+        )
+        for ext in exts:
             for path in root_dir.rglob(ext):
                 if ".git" in path.parts or ".venv" in path.parts:
                     continue

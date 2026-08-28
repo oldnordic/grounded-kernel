@@ -831,7 +831,12 @@ def run_agent_loop(
     system_prompt += "\nAvailable verbs on `k`:\n"
     for verb, desc in VERBS.items():
         system_prompt += f"- {desc}\n"
-    
+    plugin_verbs = k.plugins.all_verbs() if hasattr(k, "plugins") else {}
+    if plugin_verbs:
+        system_prompt += "\nPlugin verbs on `k` (registered plugins, invoked flat like core verbs):\n"
+        for verb, desc in plugin_verbs.items():
+            system_prompt += f"- k.{desc}\n"
+
     messages = [
         {"role": "system", "content": system_prompt},
         {"role": "user", "content": task_statement}

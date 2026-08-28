@@ -401,6 +401,13 @@ class Kernel:
         # Errors teach: unknown attributes list the valid verbs with usage.
         if name.startswith("_"):
             raise AttributeError(name)
+        # Flat plugin-verb dispatch: k.calc(...) resolves the same as the
+        # namespaced k.plugins.memoria.calc(...) when exactly one registered
+        # plugin claims the name (see PluginManager.find_verb_owner — static
+        # lookup, does not import the plugin module until actually called).
+        owner = self.plugins.find_verb_owner(name)
+        if owner is not None:
+            return getattr(self.plugins.plugin(owner), name)
         close = difflib.get_close_matches(name, VERBS, n=1)
         hint = f" Did you mean '{close[0]}'?" if close else ""
         usage = "\n".join(f"  {line}" for line in VERBS.values())

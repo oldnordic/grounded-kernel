@@ -123,6 +123,41 @@ class TestPluginLazyLoad(unittest.TestCase):
             k.plugins.nosuchplugin
         self.assertIn("atheneum", str(ctx.exception))
 
+    def test_flat_verb_dispatches_to_its_owning_plugin_without_namespacing(self):
+        # A model naturally tries k.calc(...) the same way it tries every
+        # core verb flat; before this fix Kernel.__getattr__ never consulted
+        # self.plugins at all, so every plugin verb was reachable only via
+        # the namespaced k.plugins.memoria.calc(...) form.
+        k = _kernel()
+        self.assertNotIn("grounded_kernel.plugins.memoria", sys.modules)
+        resp = k.calc("2+2", budget=400)
+        self.assertTrue(resp.payload.get("certified"))
+        self.assertEqual(resp.payload.get("answer"), "4")
+        self.assertIn("grounded_kernel.plugins.memoria", sys.modules)
+
+    def test_flat_dispatch_stays_lazy_for_unrelated_plugins(self):
+        k = _kernel()
+        k.calc("1+1", budget=400)
+        self.assertNotIn("grounded_kernel.plugins.web", sys.modules)
+        self.assertNotIn("grounded_kernel.plugins.envoy", sys.modules)
+
+    def test_all_verbs_excludes_names_a_core_kernel_method_already_owns(self):
+        # magellan.navigate/impact and llmgrep/web.search would silently
+        # shadow (or be shadowed by) the real k.navigate/k.impact/k.search
+        # core methods if advertised flat - they must stay namespaced-only.
+        k = _kernel()
+        flat = k.plugins.all_verbs()
+        for shadowed in ("search", "navigate", "impact", "patch", "git_status", "ci", "map_repo"):
+            self.assertNotIn(shadowed, flat, f"{shadowed!r} is a core verb; must not be flat-advertised")
+        self.assertIn("calc", flat)
+        self.assertIn("thread", flat)
+
+    def test_unknown_flat_name_still_teaches_core_verbs(self):
+        k = _kernel()
+        with self.assertRaises(UnknownVerbError) as ctx:
+            k.definitely_not_a_real_verb_anywhere()
+        self.assertIn("Valid verbs:", str(ctx.exception))
+
 
 @needs_magellan_db
 @needs_atheneum_db

@@ -35,60 +35,124 @@ from ..responses import Response, make_response
 
 # Static registry: the at-rest advertisement. The module path listed here is
 # imported lazily, on first verb invocation. The purpose line duplicates the
-# module's manifest() on purpose — reading manifest() would require the
-# import this registry exists to defer.
+# module's manifest() on purpose, and the verbs map duplicates the module's
+# VERBS dict verbatim (name -> usage line) — both duplications exist for the
+# same reason: reading manifest()/VERBS live would require the import this
+# registry exists to defer. Keep verbs in sync with the module by hand; a
+# mismatch only affects advertising/flat-dispatch, never plugin behavior
+# (the module's own VERBS dict is still the load-time source of truth).
 _PLUGIN_REGISTRY = {
     "atheneum": {
         "module": "grounded_kernel.plugins.atheneum",
         "purpose": "atheneum memory graph: decision threads, task kanban, session digests",
+        "verbs": {
+            "thread": "thread(query, depth=3, budget=400) — walk a decision chain (caused_by/led_to), typed subgraphs",
+            "tasks": "tasks(status=None, budget=300) — task kanban list, typed payloads",
+            "task_done": "task_done(task_id, budget=200) — mark a task DONE",
+            "digest": "digest(tokens=500, budget=400) — bounded session bootstrap digest",
+        },
     },
     "envoy": {
         "module": "grounded_kernel.plugins.envoy",
         "purpose": "envoy coordination bus: messages, heartbeat, agent presence",
+        "verbs": {
+            "send_message": "send_message(to, text, budget=300) — POST /messages as a direct message",
+            "messages": "messages(since=None, limit=50, budget=400) — poll this agent's inbox (GET /messages)",
+            "heartbeat": "heartbeat(status=None, budget=200) — POST /heartbeat for this agent",
+            "agents": "agents(budget=400) — list registered agents (GET /agents)",
+        },
     },
     "context_manage": {
         "module": "grounded_kernel.plugins.context_manage",
         "purpose": "model-callable context management: inspect and manage context segment policy & state",
+        "verbs": {
+            "context_inspect": "context_inspect(session='default', budget=400) — typed, token-budgeted context segment listing with provenance receipts",
+            "context_manage": "context_manage(action, target, session='default', new_budget=None, budget=400) — manage context segment (pin, unpin, demote, summarize-request) with policy enforcement",
+        },
     },
     "magellan": {
         "module": "grounded_kernel.plugins.magellan",
         "purpose": "magellan code index: compiler-grade symbol graph, ICFG callers/callees, blast radius",
+        "verbs": {
+            "find": "find(symbol, path=None, budget=400) — symbol lookup across indexed AST",
+            "refs": "refs(symbol, direction='in', symbol_id=None, path=None, budget=400) — callers/callees graph traversal",
+            "navigate": "navigate(question, budget=400) — natural language query over call graph",
+            "impact": "impact(symbol, depth=3, budget=400) — compute blast radius of symbol changes",
+        },
     },
     "mirage": {
         "module": "grounded_kernel.plugins.mirage",
         "purpose": "mirage control flow graph: paths, dominance, loops, hotspots, blast zones",
+        "verbs": {
+            "cfg": "cfg(function, budget=400) — extract control flow graph for function",
+            "paths": "paths(function, budget=400) — enumerate execution paths through function",
+            "hotspots": "hotspots(budget=400) — compute graph hotspots and complexity hubs",
+            "cycles": "cycles(budget=400) — detect recursive cycles in graph",
+        },
     },
     "llmgrep": {
         "module": "grounded_kernel.plugins.llmgrep",
         "purpose": "llmgrep structural & semantic search: symbol references, facts, concepts",
+        "verbs": {
+            "search": "search(query, mode='symbols', budget=400) — structural/semantic search over code index",
+        },
     },
     "splice": {
         "module": "grounded_kernel.plugins.splice",
         "purpose": "splice span-safe refactoring: graph-backed patching, rename, code suggestions",
+        "verbs": {
+            "patch": "patch(file, symbol, patch_file, dry_run=True, budget=400) — span-safe graph patch",
+        },
     },
     "memoria": {
         "module": "grounded_kernel.plugins.memoria",
         "purpose": "memoria certified bridge: exact arithmetic, cortex-gated memory, floor-gated recall",
+        "verbs": {
+            "calc": "calc(expression, budget=400) — certified exact answer or honest abstain (stateless)",
+            "memorize": "memorize(claim, budget=300) — cortex-gated admission into the persistent store",
+            "recollect": "recollect(query, budget=300) — recall with 0.80 score floor; abstains below it",
+            "solve": "solve(equation, budget=300) — symbolic linear equation solver with Cortex certification (stateless)",
+            "check_invariants": "check_invariants(trace, budget=300) — validate Rust borrow & C++ RAII traces with Cortex validator (stateless)",
+        },
     },
     "web": {
         "module": "grounded_kernel.plugins.web",
         "purpose": "web online research: search HTML endpoint, fetch and extract readable page text",
+        "verbs": {
+            "search": "search(query, budget=500) — search web via HTML endpoint -> top 5 {title, url, snippet}",
+            "fetch": "fetch(url, budget=800) — fetch web page, extract readable text, strip scripts/styles -> {url, title, text}",
+        },
     },
     "repomap": {
         "module": "grounded_kernel.plugins.repomap",
         "purpose": "repomap codebase onboarding: detect languages, manifests, build/test layout, and verify command",
+        "verbs": {
+            "map_repo": "map_repo(path: str, budget: int = 800) -> structured onboarding map",
+        },
     },
     "scaffold": {
         "module": "grounded_kernel.plugins.scaffold",
         "purpose": "scaffold new codebase with manifest, git init, fail-first test, and registry entry",
+        "verbs": {
+            "scaffold": "scaffold(name: str, path: str, lang: str = 'python', verify_cmd: str = None, purpose: str = None) -> proof",
+        },
     },
     "gitops": {
         "module": "grounded_kernel.plugins.gitops",
         "purpose": "gitops receipted repository inspection and guarded mutations",
+        "verbs": {
+            "git_status": "git_status(path: str = '.') -> porcelain status with branch info",
+            "git_diff": "git_diff(path: str = '.', staged: bool = False) -> git diff output",
+            "git_log": "git_log(path: str = '.', limit: int = 10) -> commit log history",
+            "git_commit": "git_commit(path: str = '.', message: str = '', files: list = None) -> guarded commit with proof",
+        },
     },
     "ci": {
         "module": "grounded_kernel.plugins.ci",
         "purpose": "ci gate runner with compact digest and failure signatures",
+        "verbs": {
+            "ci": "ci(path: str = None, verify_cmd: str = None) -> compact gate digest with failure signatures",
+        },
     },
 }
 
@@ -433,6 +497,39 @@ class PluginManager:
                 out[name] = f"{name} — QUARANTINED ({handle.quarantine_reason})"
             else:
                 out[name] = f"{name} — {entry['purpose']}"
+        return out
+
+    def find_verb_owner(self, verb_name: str) -> str | None:
+        """Which registered plugin declares this flat verb name, without
+        loading any plugin module (reads the static registry's duplicated
+        verbs map). Returns None if no plugin claims it, or if more than one
+        does — an ambiguous name must go through the namespaced
+        ``k.plugins.<name>.<verb>`` form instead of flat dispatch."""
+        owners = [
+            name
+            for name, entry in self._registry.items()
+            if verb_name in entry.get("verbs", {})
+        ]
+        return owners[0] if len(owners) == 1 else None
+
+    def all_verbs(self) -> dict[str, str]:
+        """Flat verb name -> usage line, for every non-ambiguous plugin verb
+        (one not also claimed by a core Kernel method or by another
+        plugin — those remain reachable only via ``k.plugins.<name>.<verb>``).
+        Static, at-rest: no plugin module is imported to build this."""
+        counts: dict[str, int] = {}
+        for entry in self._registry.values():
+            for verb_name in entry.get("verbs", {}):
+                counts[verb_name] = counts.get(verb_name, 0) + 1
+        # Check the CLASS, not the instance: hasattr(instance, x) would
+        # trigger Kernel.__getattr__'s own plugin fallback (see below) and
+        # report every resolvable plugin verb as "already a core method".
+        kernel_cls = type(self._kernel)
+        out: dict[str, str] = {}
+        for entry in self._registry.values():
+            for verb_name, usage in entry.get("verbs", {}).items():
+                if counts[verb_name] == 1 and not hasattr(kernel_cls, verb_name):
+                    out[verb_name] = usage
         return out
 
     def plugin(self, name: str, **config) -> PluginHandle:

@@ -322,6 +322,46 @@ class TestEvolution(unittest.TestCase):
         self.assertEqual(len(mutated_recipe), 1)
         self.assertEqual(mutated_recipe[0]["args"]["path"], "src/core.py")
 
+    def test_mutate_skill_recipe_grounds_the_model_in_real_verbs(self):
+        # Real bug found 2026-08-28 (phase2d_verb_registry, all 5 retest
+        # iterations): mutate_skill_recipe's system prompt never listed a
+        # single verb, so the model inferred "valid verbs" purely from
+        # whatever names appeared in the prior failed recipe's JSON -
+        # producing a wrong set missing write/patch entirely, then getting
+        # stuck re-deriving the same broken premise every retry. The
+        # system prompt sent to the model must ground it in the real
+        # MUTATOR-phase verb set (same list driver.py's run_agent_loop
+        # already uses), not leave it to hallucinate one.
+        from unittest.mock import patch
+        from grounded_kernel.evolution.miner import TrajectorySummary
+        from grounded_kernel.evolution.mutator import ReflectiveMutator
+
+        trajectory = TrajectorySummary(
+            task="Fix core issue",
+            steps=[],
+            status="failed",
+            failure_point=None,
+            root_cause_hint="missing target",
+        )
+
+        captured_messages = []
+
+        def fake_complete(messages, max_tokens=8192):
+            captured_messages.extend(messages)
+            return ('{"reflection": "ok", "improved_recipe": []}', None, None)
+
+        with patch("grounded_kernel.evolution.mutator.complete", side_effect=fake_complete):
+            ReflectiveMutator.mutate_skill_recipe(
+                skill_name="solve_core",
+                current_recipe=[{"verb": "patch", "args": {}}],
+                trajectory=trajectory,
+            )
+
+        system_msg = next(m["content"] for m in captured_messages if m["role"] == "system")
+        self.assertIn("k.write(", system_msg)
+        self.assertIn("k.patch(", system_msg)
+        self.assertIn("k.exec(", system_msg)
+
     def test_mutator_strips_thought_tags_and_parses_generic_markdown_codeblock(self):
         from unittest.mock import patch
         from grounded_kernel.evolution.miner import TrajectorySummary

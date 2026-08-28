@@ -8,9 +8,29 @@ import re
 from dataclasses import dataclass
 from typing import Any
 
+from ..kernel import VERBS
 from ..llm import complete
+from ..tool_schemas import PHASE_VERBS
 from .invariants import InvariantCheckResult
 from .miner import TrajectorySummary
+
+
+def _mutator_verb_reference() -> str:
+    """Real, grounded verb list for skill-recipe mutation prompts.
+
+    Real bug found 2026-08-28 (phase2d_verb_registry, all 5 retest
+    iterations): mutate_skill_recipe's system prompt never listed a single
+    verb, so the model inferred "valid verbs" purely from whatever names
+    happened to appear in the prior failed recipe's JSON - producing an
+    incomplete, wrong set (missing write/patch entirely) that then got
+    re-derived identically every retry, burning the full turn budget stuck
+    on "I don't have a write verb". Ground it in the same PHASE_VERBS list
+    driver.py's run_agent_loop already uses for MUTATOR-phase episodes.
+    """
+    lines = [VERBS[name] for name in PHASE_VERBS["MUTATOR"] if name in VERBS]
+    return "Real verbs available on `k` (use ONLY these verb names in improved_recipe):\n" + "\n".join(
+        f"- {line}" for line in lines
+    )
 
 
 @dataclass(frozen=True)
@@ -43,6 +63,7 @@ class ReflectiveMutator:
         system_prompt = (
             "You are the GKH Reflective Skill Mutator.\n"
             "Analyze the failure trajectory and state invariant violations of a skill.\n"
+            f"{_mutator_verb_reference()}\n"
             "Output ONLY valid JSON in this exact structure:\n"
             "{\n"
             '  "reflection": "Why did the previous recipe fail?",\n'

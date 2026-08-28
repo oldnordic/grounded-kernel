@@ -27,8 +27,13 @@ class DriverFixtureHandler(BaseHTTPRequestHandler):
             resp_content = "The marker is confirmed written.\nDONE"
         elif "test_done" in last_msg:
             resp_content = "I am done.\nDONE"
-        elif "test_unknown" in last_msg:
+        elif "test_unknown" in last_msg or (len(messages) > 1 and "test_unknown" in messages[1]["content"]):
             resp_content = "I cannot determine this.\nUNKNOWN"
+        elif "test_uk_reasoned" in last_msg or (len(messages) > 1 and "test_uk_reasoned" in messages[1]["content"]):
+            # Constant reasoned UNKNOWN claim every turn - exercises the
+            # deepseek-harness-style minimum-round floor (rejected turns 1-2,
+            # accepted turn 3) without conflating it with the reason check.
+            resp_content = "Checked exhaustively.\nUNKNOWN: grep across src/ found no definition of the requested symbol"
         elif "test_autoprint" in last_msg:
             resp_content = "```python\nk.investigate(\"anything\")\n```"
         elif "test_naked_def" in last_msg:
@@ -125,13 +130,35 @@ class TestDriver(unittest.TestCase):
         # (c) The turn-1 bare DONE was accepted: exactly two assistant turns.
         self.assertEqual(len(assistant_turns), 2)
 
-    def test_unknown_detection(self):
-        res = run_agent_loop(self.k, "test_unknown", max_turns=3)
-        self.assertEqual(res["status"], "UNKNOWN")
-        # UNKNOWN is terminal abstention: the loop ends immediately, no code
-        # is executed, so the only user message is the task statement.
+    def test_unknown_bare_claim_never_accepted_without_a_reason(self):
+        # deepseek-harness-style gate (packages/goal/tool-goal/src/index.ts):
+        # a bare UNKNOWN with no concrete reason is rejected every turn, even
+        # once the minimum-round floor is met, so the loop runs out the clock.
+        res = run_agent_loop(self.k, "test_unknown", max_turns=4)
+        self.assertEqual(res["status"], "max_turns_exhausted")
         user_msgs = [m["content"] for m in res["messages"] if m["role"] == "user"]
-        self.assertEqual(user_msgs, ["test_unknown"])
+        self.assertTrue(
+            any("minimum" in m and "required before giving up" in m for m in user_msgs),
+            f"no minimum-round rejection injected: {user_msgs}")
+        self.assertTrue(
+            any("no concrete reason given" in m for m in user_msgs),
+            f"no missing-reason rejection injected: {user_msgs}")
+
+    def test_unknown_gated_by_minimum_rounds_then_accepted_with_reason(self):
+        # Same deepseek-harness-style floor (default 3), but this time a
+        # concrete reason is present from turn 1 - isolates the round-count
+        # gate from the reason-required gate: rejected on turns 1-2 purely
+        # for being too early, accepted on turn 3 once the floor is met.
+        res = run_agent_loop(self.k, "test_uk_reasoned", max_turns=3)
+        self.assertEqual(res["status"], "UNKNOWN")
+        user_msgs = [m["content"] for m in res["messages"] if m["role"] == "user"]
+        floor_rejections = [m for m in user_msgs if "required before giving up" in m]
+        self.assertEqual(len(floor_rejections), 2, f"expected exactly 2 floor rejections: {user_msgs}")
+        self.assertFalse(
+            any("no concrete reason given" in m for m in user_msgs),
+            f"reason was present every turn, should never be rejected for missing reason: {user_msgs}")
+        assistant_turns = [m for m in res["messages"] if m["role"] == "assistant"]
+        self.assertEqual(len(assistant_turns), 3, "should accept on exactly the 3rd real turn")
 
     def test_auto_observe_bare_verb_call(self):
         # The model calls a verb as a bare expression and never prints it.

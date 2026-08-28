@@ -680,6 +680,37 @@ class GateFileTouchReminder:
         return "".join(notices)
 
 
+def _find_unknown_line(lines: list[str]) -> str | None:
+    """Return the line claiming UNKNOWN (bare or 'UNKNOWN: reason'/'UNKNOWN reason'), else None."""
+    for ln in lines:
+        if ln == "UNKNOWN" or ln.startswith("UNKNOWN:") or ln.startswith("UNKNOWN "):
+            return ln
+    return None
+
+
+def _check_unknown_gate(unknown_line: str, turn: int, min_turns: int) -> str | None:
+    """Real turn (turn+1) and concrete-reason gate for an UNKNOWN claim, mirroring
+    deepseek-harness's blockedAfterConsecutiveRounds round floor plus its required
+    blocked_reason field. Returns a rejection message to inject if the claim is not
+    yet honored, or None if it should be accepted (status="UNKNOWN", loop breaks)."""
+    real_turn = turn + 1
+    if real_turn < min_turns:
+        return (
+            f"UNKNOWN rejected: only turn {real_turn} of a minimum {min_turns} required before giving up "
+            "(matches deepseek-harness's blockedAfterConsecutiveRounds gate). Keep investigating - try a "
+            "different search angle, read more of the surrounding code, or run a verification command "
+            "before reconsidering."
+        )
+    reason = unknown_line[len("UNKNOWN"):].lstrip(" :-—").strip()
+    if not reason:
+        return (
+            "UNKNOWN rejected: no concrete reason given. State the specific blocking fact you found, e.g. "
+            "'UNKNOWN: grep across src/ found no definition of X' or 'UNKNOWN: k.exec(...) failed with <error>'. "
+            "Difficulty, uncertainty, or 'not sure' alone is not a valid reason - name the concrete evidence."
+        )
+    return None
+
+
 def run_agent_loop(
     k,
     task_statement: str,
@@ -701,6 +732,12 @@ def run_agent_loop(
     phase: str = "MUTATOR",
 ):
     bus = getattr(k, "event_bus", None) or event_bus or EventBus()
+    # Minimum real turn number (1-indexed) before an UNKNOWN abstention is honored.
+    # Matches deepseek-harness's blockedAfterConsecutiveRounds default (3): a simple
+    # round-count floor, not a semantic same-condition detector (their own docs
+    # disclose the semantic part is model-judgment-only and deferred - verified in
+    # packages/goal/tool-goal/src/index.ts, not guessed).
+    MIN_TURNS_BEFORE_UNKNOWN = 3
     if max_tokens is None:
         max_tokens = int(os.environ.get("GKH_LLM_MAX_TOKENS", "2048"))
     pager = ContextPager(k)
@@ -780,7 +817,10 @@ def run_agent_loop(
         f"{atheneum_section}"
         "Your code/tool calls will be executed in-process. "
         "When you have found and verified the fix/answer in the codebase, output the answer and then the exact word DONE on the last line.\n"
-        "If the entity, function, or answer does not exist or cannot be verified after searching, output UNKNOWN.\n"
+        "If the entity, function, or answer does not exist or cannot be verified after searching, output "
+        "'UNKNOWN: <concrete reason>' on the last line, e.g. 'UNKNOWN: grep across src/ found no definition of X'. "
+        "Difficulty, uncertainty, or 'not sure' alone is not a valid reason - name the specific evidence you found. "
+        f"UNKNOWN is only honored starting turn {MIN_TURNS_BEFORE_UNKNOWN}; before that, keep investigating.\n"
         "Best Practices & Execution Guidelines:\n"
         "1. Combine search, read, patch, and test commands efficiently.\n"
         "2. Read broad line spans (e.g. `k.read(path, start=100, end=250)`) to inspect entire methods or classes in one shot.\n"
@@ -938,7 +978,12 @@ def run_agent_loop(
                         continue
                 status = "DONE"
                 break
-            if last_line == "UNKNOWN" or "UNKNOWN" in lines:
+            unknown_line = _find_unknown_line(lines)
+            if unknown_line is not None:
+                rejection = _check_unknown_gate(unknown_line, turn, MIN_TURNS_BEFORE_UNKNOWN)
+                if rejection:
+                    messages.append({"role": "user", "content": rejection})
+                    continue
                 status = "UNKNOWN"
                 break
             continue
@@ -978,7 +1023,12 @@ def run_agent_loop(
                     continue
             status = "DONE"
             break
-        if last_line == "UNKNOWN" or "UNKNOWN" in lines:
+        unknown_line = _find_unknown_line(lines)
+        if unknown_line is not None:
+            rejection = _check_unknown_gate(unknown_line, turn, MIN_TURNS_BEFORE_UNKNOWN)
+            if rejection:
+                messages.append({"role": "user", "content": rejection})
+                continue
             status = "UNKNOWN"
             break
 

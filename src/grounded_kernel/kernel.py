@@ -1637,7 +1637,7 @@ def manifest():
         — structured data the model can reason over directly, not a pre-flattened
         summary blob.
         """
-        from grounded_kernel.evolution.learning_log import EvolutionaryLog
+        from grounded_kernel.evolution.learning_log import EvolutionaryLog, _age_seconds, _sanitize_reflection
 
         receipts: list = []
         log = EvolutionaryLog()
@@ -1658,11 +1658,19 @@ def manifest():
             "task_id": task_id,
             "available": True,
             "lineage": [
-                {"id": o.id, "iteration": o.iteration, "status": o.status, "fitness": o.fitness, "reflection": o.reflection[:200]}
+                {
+                    "id": o.id, "iteration": o.iteration, "status": o.status, "fitness": o.fitness,
+                    "reflection": _sanitize_reflection(o.reflection)[:200],
+                    "created_at": o.created_at, "age_seconds": _age_seconds(o.created_at),
+                }
                 for o in walk["lineage"]
             ],
             "related": [
-                {"id": o.id, "task_id": o.task_id, "iteration": o.iteration, "status": o.status, "reflection": o.reflection[:200]}
+                {
+                    "id": o.id, "task_id": o.task_id, "iteration": o.iteration, "status": o.status,
+                    "reflection": _sanitize_reflection(o.reflection)[:200],
+                    "created_at": o.created_at, "age_seconds": _age_seconds(o.created_at),
+                }
                 for o in walk["related"]
             ],
             "all_targets": walk["all_targets"],

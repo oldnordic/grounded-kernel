@@ -277,6 +277,24 @@ class TestRecallLineageAndMistakes(unittest.TestCase):
         self.assertTrue(r["lineage"], "expected at least one lineage entry")
         self.assertEqual(r["lineage"][0]["status"], "failed")
 
+    def test_recall_lineage_surfaces_created_at_and_sanitizes_legacy_reflection(self):
+        """recall_lineage is the model's pull-based query verb over the same
+        lineage graph render_context reads — it must not hand back raw
+        pre-mutator-fix JSON reflections either, and must surface created_at
+        so the model can reason about recency, not just content."""
+        import json as _json
+        contaminated = _json.dumps({"reflection": "note", "improved_recipe": ["step1"]})
+        self._seed(task_id="legacy_task", iteration=1, status="failed", fitness=0.3, reflection=contaminated)
+        r = self.k.recall_lineage("legacy_task")
+        self.assertTrue(r["available"])
+        entry = r["lineage"][0]
+        self.assertIn("created_at", entry, f"expected created_at in lineage entry: {entry}")
+        self.assertIn("age_seconds", entry, f"expected age_seconds in lineage entry: {entry}")
+        self.assertIsInstance(entry["age_seconds"], (int, float))
+        self.assertGreaterEqual(entry["age_seconds"], 0)
+        self.assertNotIn("improved_recipe", entry["reflection"], f"raw contaminated JSON leaked into recall_lineage payload: {entry}")
+        self.assertIn("legacy record", entry["reflection"])
+
     def test_mistakes_returns_honest_empty_when_none_recorded(self):
         self._seed(task_id="clean_task", iteration=1, status="failed", fitness=0.5, test_output="AssertionError: expected 2 got 3")
         r = self.k.mistakes(task_id="clean_task")

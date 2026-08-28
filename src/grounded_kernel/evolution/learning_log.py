@@ -469,6 +469,51 @@ class LearningLog(EvolutionaryLog):
 
 
 
+_LEGACY_REFLECTION_ARTIFACT_MARKER = "[legacy record, pre-mutator-fix, format artifact — content not shown]"
+
+
+def _sanitize_reflection(text: str) -> str:
+    """Replaces JSON-shaped reflection text with an honest marker instead of
+    embedding it raw. Reflections written by the pre-mutator-fix mutator
+    (commit before b7d176a39) are raw {"reflection": ..., "improved_recipe":
+    [...]} JSON, not prose — truncated and handed to a model as "guidance", the
+    model imitates the JSON *shape* instead of reading it as an anti-pattern to
+    avoid (root cause of the fixtures/generate_receipts.py contamination,
+    2026-08-28 phase2d retest)."""
+    stripped = text.strip()
+    if stripped.startswith("{") or '"reflection":' in text or '"improved_recipe":' in text:
+        return _LEGACY_REFLECTION_ARTIFACT_MARKER
+    return text
+
+
+def _age_seconds(created_at: str) -> Optional[float]:
+    """Seconds elapsed since an ISO-8601 created_at, or None if unparsable."""
+    try:
+        ts = datetime.fromisoformat(created_at)
+    except (TypeError, ValueError):
+        return None
+    if ts.tzinfo is None:
+        ts = ts.replace(tzinfo=timezone.utc)
+    return max(0.0, (datetime.now(timezone.utc) - ts).total_seconds())
+
+
+def _relative_time(created_at: str) -> str:
+    """Renders created_at as a short '(3h ago)' style marker, or '' if unparsable."""
+    seconds = _age_seconds(created_at)
+    if seconds is None:
+        return ""
+    if seconds < 60:
+        return f"({int(seconds)}s ago)"
+    minutes = seconds / 60
+    if minutes < 60:
+        return f"({int(minutes)}m ago)"
+    hours = minutes / 60
+    if hours < 24:
+        return f"({int(hours)}h ago)"
+    days = hours / 24
+    return f"({int(days)}d ago)"
+
+
 class LearningLogView:
     """Formats evolutionary lineage and historical discoveries into compact prompt sections."""
 
@@ -514,14 +559,18 @@ class LearningLogView:
         if related:
             rel_notes = []
             for r in related[:3]:
-                note_text = r.reflection if r.reflection else r.strategy_summary
-                rel_notes.append(f"- Task {r.task_id} (Attempt {r.iteration}, {r.status}): {note_text[:120]}")
+                note_text = _sanitize_reflection(r.reflection) if r.reflection else r.strategy_summary
+                age = _relative_time(r.created_at)
+                rel_notes.append(f"- Task {r.task_id} (Attempt {r.iteration}, {r.status}) {age}: {note_text[:120]}")
             if rel_notes:
                 sections.append("### [RELATED LINEAGE DISCOVERIES (Shared Targets)]:\n" + "\n".join(rel_notes))
 
         # 4. Fatal dead ends / anti-patterns from failed attempts
         if failures:
-            notes = [f"- Attempt {f.iteration} ({f.status}): {f.reflection[:120]}" for f in failures[:4]]
+            notes = [
+                f"- Attempt {f.iteration} ({f.status}) {_relative_time(f.created_at)}: {_sanitize_reflection(f.reflection)[:120]}"
+                for f in failures[:4]
+            ]
             sections.append("### [ANTI-PATTERNS / DEAD ENDS TO AVOID]:\n" + "\n".join(notes))
 
         # 5. Most recent failed attempt failure details

@@ -12,6 +12,7 @@ import os
 import tempfile
 import threading
 import unittest
+from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
@@ -244,6 +245,49 @@ class TestContextManagementV2(unittest.TestCase):
         # Must include the related anti-pattern and target file from Task A reachable via graph walk
         self.assertIn("sympy/matrices/expressions/matexpr.py", rendered)
         self.assertIn("Modifying shape tuple directly breaks immutable MatrixExpr", rendered)
+
+    def test_render_context_sanitizes_legacy_json_reflection_and_shows_age(self):
+        """A reflection written by the pre-mutator-fix mutator (commit before
+        b7d176a39) is raw {"reflection": ..., "improved_recipe": [...]} JSON, not
+        prose. render_context must not embed that JSON verbatim — a model shown
+        it imitates the JSON *shape* as if it were guidance (the
+        fixtures/generate_receipts.py contamination, 2026-08-28 phase2d retest).
+        It must also surface a relative-time marker computed from created_at."""
+        db_path = Path(self.cwd) / "evo_graph_contaminated.db"
+        evo_log = EvolutionaryLog(db_path)
+
+        three_hours_ago = (datetime.now(timezone.utc) - timedelta(hours=3)).isoformat()
+        contaminated = json.dumps({"reflection": "the actual note", "improved_recipe": ["step1", "step2"]})
+        org_a1 = EpisodeOrganism(
+            id="org-a1",
+            task_id="task-legacy-prev",
+            iteration=1,
+            target_files=["sympy/matrices/expressions/matexpr.py"],
+            fitness=0.4,
+            status="failed",
+            reflection=contaminated,
+            created_at=three_hours_ago,
+        )
+        evo_log.add_organism(org_a1)
+
+        org_b1 = EpisodeOrganism(
+            id="org-b1",
+            task_id="task-legacy-curr",
+            iteration=1,
+            target_files=["sympy/matrices/expressions/matexpr.py"],
+            fitness=0.5,
+            status="failed",
+            reflection="Tried modifying args directly.",
+        )
+        evo_log.add_organism(org_b1)
+
+        view = LearningLogView(evo_log)
+        rendered = view.render_context("task-legacy-curr", current_parent_id="org-b1")
+
+        self.assertNotIn("improved_recipe", rendered, f"raw contaminated JSON leaked into rendered context:\n{rendered}")
+        self.assertNotIn(contaminated, rendered)
+        self.assertIn("legacy record", rendered, f"expected a sanitization marker in:\n{rendered}")
+        self.assertIn("3h ago", rendered, f"expected a relative-time marker in:\n{rendered}")
 
 
 if __name__ == "__main__":

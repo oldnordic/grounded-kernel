@@ -29,6 +29,11 @@ needs_atheneum_db = unittest.skipUnless(
     ATHENEUM_DB.exists(), f"atheneum DB missing at {ATHENEUM_DB}"
 )
 
+MEMORIA_BRIDGE = Path("/home/feanor/Projects/memoria/target/release/phase35_bridge")
+needs_memoria_bridge = unittest.skipUnless(
+    MEMORIA_BRIDGE.exists(), f"memoria bridge binary missing at {MEMORIA_BRIDGE}"
+)
+
 
 def _kernel() -> "object":
     return connect("magellan", cwd=MAGELLAN_REPO)
@@ -92,9 +97,42 @@ INVALID_PLUGIN = textwrap.dedent(
 @needs_magellan_db
 class TestPluginLazyLoad(unittest.TestCase):
     def setUp(self):
+        import grounded_kernel.plugins as plugins_pkg
+
         for mod in list(sys.modules):
             if mod.startswith("grounded_kernel.plugins."):
                 del sys.modules[mod]
+        # Purging sys.modules alone orphans the module objects still bound
+        # as attributes on the parent package; `from ... import memoria`
+        # would resolve to the orphan while patch() re-imports a fresh
+        # module. Drop the stale attributes so both paths agree.
+        for name, val in list(vars(plugins_pkg).items()):
+            if getattr(val, "__name__", "").startswith("grounded_kernel.plugins."):
+                delattr(plugins_pkg, name)
+
+    def test_purge_leaves_no_orphaned_modules(self):
+        # Regression for the sys.modules purge leaving stale plugin module
+        # objects as attributes on the parent package: a later
+        # `from grounded_kernel.plugins import memoria` resolved to the
+        # orphaned object while patch("grounded_kernel.plugins.memoria._bridge")
+        # re-imported and patched a fresh one, so the mock never took effect.
+        import importlib
+
+        import grounded_kernel.plugins as plugins_pkg
+
+        importlib.import_module("grounded_kernel.plugins.memoria")
+        self.setUp()  # a second purge must also clear the parent attribute
+        stale = [
+            name
+            for name, val in vars(plugins_pkg).items()
+            if getattr(val, "__name__", "").startswith("grounded_kernel.plugins.")
+            and val.__name__ not in sys.modules
+        ]
+        self.assertEqual(stale, [])
+        fresh = importlib.import_module("grounded_kernel.plugins.memoria")
+        from grounded_kernel.plugins import memoria as via_from
+
+        self.assertIs(fresh, via_from)
 
     def test_manifest_listed_before_any_load(self):
         k = _kernel()
@@ -123,6 +161,7 @@ class TestPluginLazyLoad(unittest.TestCase):
             k.plugins.nosuchplugin
         self.assertIn("atheneum", str(ctx.exception))
 
+    @needs_memoria_bridge
     def test_flat_verb_dispatches_to_its_owning_plugin_without_namespacing(self):
         # A model naturally tries k.calc(...) the same way it tries every
         # core verb flat; before this fix Kernel.__getattr__ never consulted

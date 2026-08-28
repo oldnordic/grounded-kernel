@@ -7,6 +7,26 @@ All notable changes to the Grounded Kernel Harness are documented in this file.
 ## [Unreleased]
 
 ### Changed / Fixed
+- **H7: Dead code removal and verdict-vocabulary clarification** (honesty remediation spec F10/F11):
+  - Deleted `run_gkh_swebench_task` and `run_opencode_swebench_task` from `swebench_runner.py` (zero call sites repo-wide, verified by rg) and root-level `run_test_prop.py` (ad-hoc debug harness). Newly-unused imports removed with them — no suppressions.
+  - `AGENTS.md`: verdict rule now names both domains explicitly — QA/audit verdicts are `PASS`/`FAIL`/`INCONCLUSIVE`; campaign statuses (`RESOLVED`/`UNRESOLVED`/`STOPPED_BY_SIGNAL`/`ITERATION_LIMIT`/`ELITISM_RESTORE_FAILED`) and gate decisions (`ACCEPTED`/`REJECTED`/`QUARANTINED`) are separate, documented domains.
+
+### Receipt — Phase H7
+Gate: `.venv/bin/python -m unittest discover -s tests` → `Ran 525 tests in 219.509s / OK (skipped=16)`; `python3 -m compileall -q src/ tests/` → exit 0
+Pre-check: `rg -n "run_gkh_swebench_task|run_opencode_swebench_task|run_test_prop" --type py .` → only their own definitions (zero call sites)
+Banned-pattern scan: only hit is AGENTS.md:10 — the policy text itself
+Files (`git diff --numstat b4acf0a4c6..`):
+```
+5	1	AGENTS.md
+0	174	src/grounded_kernel/swebench_runner.py
+-	run_test_prop.py deleted (untracked debug script)
+```
+
+## Remediation complete — all phases H0–H7 PASS
+
+Audit: atheneum discovery `1007801`. Spec/plan: `docs/honesty_remediation_spec.md`, `docs/honesty_remediation_plan.md`. Phase hashes: H0 `0cfaec67ac`, H1 `738a4a85c`, H2 `d707bc77f2`, H3 `4e9349eba8`, H4 `cfe41ba98b`, H5 `9695233558`, H6 `b4acf0a4c6`, H7 (this entry's commit). Gate went from `FAILED (failures=2)` at base `3d75609953` to `Ran 525 tests / OK (skipped=16)`.
+
+### Changed / Fixed
 - **H6: Every external command goes through the receipts layer** (11 production files, honesty remediation spec F9 — subagent-executed, orchestrator-verified):
   - `receipts.py`: `run_command` gains `input_text` (stdin piping); `CommandReceipt` gains a `stdin` field so piped input (e.g. the elitism patch) is provenance too.
   - Converted all 38 raw `subprocess`/`os.system` sites: `qa.py` (incl. `shell=True` gate run → `["sh", "-c", cmd]` with the receipt recorded on the new `QAResult.command_receipts`), `pipeline.py` (incl. investigator `shell=True`), `audit.py` (`_git_changed_files` receipts now actually land in `provenance.commands` — the module docstring's claim is finally true), `evolution/supervisor.py` (12 sites incl. `git apply` via `input_text`), `kernel.py` spawn worker (timeout path now leaves a receipt — previously invisible), `cli.py`, `opencode_eval.py`, `swebench_runner.py`, `swebench_batch_eval.py`, `rules.py` seed commands.

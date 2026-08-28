@@ -13,7 +13,11 @@ designing anything.
   repo's runner) and read the output.
 - Every external command goes through the receipts layer (`receipts.py`)
   — never raw `subprocess` outside it. Provenance is structural, not prose.
-- Verdicts are exactly `PASS` / `FAIL` / `INCONCLUSIVE`. Nothing else.
+- Verdicts in the QA/audit layer are exactly `PASS` / `FAIL` /
+  `INCONCLUSIVE` (see `qa.py` `QAVerdict`). The evolutionary gate layer is
+  a separate domain: campaign statuses are `RESOLVED` / `UNRESOLVED` /
+  `STOPPED_BY_SIGNAL` / `ITERATION_LIMIT` / `ELITISM_RESTORE_FAILED`, and
+  gate decisions are `ACCEPTED` / `REJECTED` / `QUARANTINED`. Nothing else.
 - NEVER query atheneum's SQLite DB directly — use the `atheneum` CLI
   (binary on PATH) via the plugin pattern in `plugins/atheneum.py`.
 - Do not run `git commit`/`git push`. Leave changes in the worktree; the

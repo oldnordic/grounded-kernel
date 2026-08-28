@@ -45,9 +45,13 @@ class TrackMetadata:
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any], slug: str) -> "TrackMetadata":
-        status = data.get("status", "READY").upper()
+        raw_status = data.get("status", "READY")
+        status = str(raw_status).upper()
+        failure_reason = data.get("failure_reason")
         if status not in VALID_STATUSES:
-            status = "READY"
+            # An unrecognized status is corrupt metadata, not a ready track.
+            failure_reason = f"unknown status {raw_status!r} in metadata.json"
+            status = "ERROR"
         raw_type = str(data.get("type") or data.get("track_type") or "feature").lower()
         if raw_type not in VALID_TRACK_TYPES:
             raw_type = "feature"
@@ -63,7 +67,7 @@ class TrackMetadata:
             repo=data.get("repo"),
             receipts_path=data.get("receipts_path"),
             updated_at=data.get("updated_at"),
-            failure_reason=data.get("failure_reason"),
+            failure_reason=failure_reason,
             depends_on=deps,
             track_type=raw_type,
             blocked_by=data.get("blocked_by", []),
@@ -129,8 +133,14 @@ def read_track_metadata(track_dir: Path) -> TrackMetadata:
         try:
             data = json.loads(meta_file.read_text(encoding="utf-8"))
             return TrackMetadata.from_dict(data, slug=slug)
-        except Exception:
-            pass
+        except Exception as e:
+            # Corrupt metadata is an ERROR track — never silently READY,
+            # which would re-execute finished or broken work.
+            return TrackMetadata(
+                slug=slug,
+                status="ERROR",
+                failure_reason=f"corrupt metadata.json: {e}",
+            )
     return TrackMetadata(slug=slug, status="READY")
 
 
@@ -227,7 +237,7 @@ def scan_tracks(tracks_dir: Path) -> List[Tuple[Path, TrackMetadata]]:
                     unmet.append(dep)
             meta.blocked_by = unmet
             if unmet:
-                if meta.status not in ("DONE", "FAILED", "IN_PROGRESS"):
+                if meta.status not in ("DONE", "FAILED", "IN_PROGRESS", "ERROR"):
                     meta.status = "BLOCKED"
             else:
                 if meta.status == "BLOCKED":
@@ -306,6 +316,21 @@ def run_work_order_queue(
                 all_passed = False
                 failed_phase_name = meta.slug
                 break
+            continue
+
+        if meta.status == "ERROR":
+            # Corrupt/unreadable metadata: never execute, never halt the
+            # rest of the plan, but the plan as a whole is not clean.
+            phases_failed.append(meta.slug)
+            per_phase_metrics[meta.slug] = {
+                "type": meta.track_type,
+                "status": "ERROR",
+                "tokens": 0,
+                "wall_time_s": 0.0,
+                "verdict": meta.failure_reason or "corrupt metadata",
+            }
+            results.append(meta)
+            all_passed = False
             continue
 
         if meta.status == "DONE":
@@ -472,11 +497,11 @@ def format_queue_board(tracks_dir: Path) -> str:
     if not tracks:
         lines.append(f"No tracks found in {tracks_dir}")
     else:
-        counts = {"READY": 0, "IN_PROGRESS": 0, "DONE": 0, "FAILED": 0, "BLOCKED": 0}
+        counts = {"READY": 0, "IN_PROGRESS": 0, "DONE": 0, "FAILED": 0, "BLOCKED": 0, "ERROR": 0}
         for _, meta in tracks:
             counts[meta.status] = counts.get(meta.status, 0) + 1
         c_r, c_i, c_d, c_f, c_b = counts["READY"], counts["IN_PROGRESS"], counts["DONE"], counts["FAILED"], counts["BLOCKED"]
-        lines.append(f"Summary: READY: {c_r} | IN_PROGRESS: {c_i} | DONE: {c_d} | FAILED: {c_f} | BLOCKED: {c_b}")
+        lines.append(f"Summary: READY: {c_r} | IN_PROGRESS: {c_i} | DONE: {c_d} | FAILED: {c_f} | BLOCKED: {c_b} | ERROR: {counts['ERROR']}")
         lines.append("------------------------------------------------------------")
         for track_dir, meta in tracks:
             status_icon = {

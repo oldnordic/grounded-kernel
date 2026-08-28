@@ -7,6 +7,23 @@ All notable changes to the Grounded Kernel Harness are documented in this file.
 ## [Unreleased]
 
 ### Changed / Fixed
+- **H4: Silent failures surfaced in queue and rule seeding** (`queue.py`, `rules.py`, honesty remediation spec F7/F8):
+  - `read_track_metadata`: corrupt `metadata.json` now yields `status="ERROR"` with `failure_reason` — never silently `READY` (which would re-execute finished/broken work). `TrackMetadata.from_dict` no longer coerces unknown status strings to READY either (now ERROR with reason).
+  - `scan_tracks` never flips ERROR tracks to BLOCKED/READY; `run_work_order_queue` skips ERROR tracks (recorded in `phases_failed`, plan marked not-clean, no halt); `format_queue_board` shows an `ERROR` count.
+  - `rules.seed_rule_graph` returns new `SeedResult` (a `list` subclass, backward-compatible for iteration) with a `seed_errors` side-channel: atheneum CLI failures in both seeding sources are recorded instead of swallowed by bare `except: pass`. Empty graph + seeding failure is now distinguishable from a genuinely empty knowledge base. (Discovered while testing: the atheneum CLI silently *creates* a missing DB and returns rc=0 — a failure there needs a missing binary, which the test simulates via patch.)
+
+### Receipt — Phase H4
+Gate: `.venv/bin/python -m unittest discover -s tests` → `Ran 515 tests in 211.785s / OK (skipped=16)`
+Fail-first: `tests/test_silent_failures.py` before the fix → `FAILED (failures=4, errors=1)`: corrupt metadata returned status `READY`; unknown status string coerced to `READY`; `AttributeError: seed_errors`.
+Banned-pattern scan: hits in `rules.py` are the detector pattern tables themselves (lines 56, 159, 166-167, 400) — justified, not in the diff's logic.
+Files (`git diff --numstat 4e9349eba8..`; new file via `wc -l`):
+```
+33	8	src/grounded_kernel/queue.py
+27	7	src/grounded_kernel/rules.py
+103	0	tests/test_silent_failures.py (new file, 103 lines)
+```
+
+### Changed / Fixed
 - **H3: GKH-private thread archives moved out of atheneum's DB** (`kernel.py`, `context_graph.py`, `evolution/dream.py`, honesty remediation spec F3):
   - New `Kernel._archive_db()` resolver: default archive path is `<cwd>/.gkh/archive.db` (GKH-owned). Previously `close_thread`, `recall_thread`, `inspect_node`, the spawn-reject archival path, and the dream pass all defaulted to atheneum's memory DB — opening it with raw sqlite3 and creating GKH-private tables (`threads_archive`, `thread_nodes_archive`) inside a daemon-held database, violating the repo's CLI-only rule.
   - `context_graph._archive_thread_to_sqlite` now creates parent dirs (`.gkh/` is created on demand).

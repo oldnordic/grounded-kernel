@@ -278,14 +278,34 @@ def classify_pattern_class(text: str) -> str:
     return max(scores.items(), key=lambda item: item[1])[0]
 
 
+class SeedResult(List[Dict[str, Any]]):
+    """Seeded rule nodes plus an honesty side-channel.
+
+    Behaves exactly like a list of node dicts for existing callers, but
+    carries ``seed_errors``: one entry per knowledge source that failed.
+    An empty graph with non-empty ``seed_errors`` means seeding failed —
+    distinguishable from a genuinely empty knowledge base.
+    """
+
+    def __init__(self, nodes=(), seed_errors=()):
+        super().__init__(nodes)
+        self.seed_errors: List[Dict[str, str]] = list(seed_errors)
+
+
 def seed_rule_graph(
     db_path: Path | str | None = None,
     output_path: Path | str | None = None,
-) -> List[Dict[str, Any]]:
-    """Query atheneum for incident discoveries/memories and build rule graph seed nodes."""
+) -> SeedResult:
+    """Query atheneum for incident discoveries/memories and build rule graph seed nodes.
+
+    Returns a SeedResult: a list of nodes with a ``seed_errors`` side-channel
+    recording every knowledge source that failed, so an empty result from a
+    failed seeding is never mistaken for an empty knowledge base.
+    """
     target_db = Path(db_path) if db_path is not None else DEFAULT_ATHENEUM_DB
 
     candidates: Dict[int, Dict[str, Any]] = {}
+    seed_errors: List[Dict[str, str]] = []
 
     # 1. Search for failure/rejection/incident terms
     search_cmd = [
@@ -303,8 +323,8 @@ def seed_rule_graph(
             iid = item.get("id")
             if iid is not None:
                 candidates[iid] = item
-    except Exception:
-        pass
+    except Exception as e:
+        seed_errors.append({"source": "atheneum search", "error": str(e)})
 
     # 2. Fetch discoveries-recent
     disc_cmd = [
@@ -321,8 +341,8 @@ def seed_rule_graph(
             iid = item.get("id")
             if iid is not None and iid not in candidates:
                 candidates[iid] = item
-    except Exception:
-        pass
+    except Exception as e:
+        seed_errors.append({"source": "atheneum discoveries-recent", "error": str(e)})
 
     nodes: List[Dict[str, Any]] = []
 
@@ -406,7 +426,7 @@ def seed_rule_graph(
             json.dump(nodes, f, indent=2)
         temp_file.replace(out_p)
 
-    return nodes
+    return SeedResult(nodes, seed_errors)
 
 
 def _tokenize(text: str) -> set[str]:

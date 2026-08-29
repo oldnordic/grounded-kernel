@@ -117,6 +117,7 @@ def complete(
         "Authorization": f"Bearer {api_key}"
     }
     use_stream = os.environ.get("GKH_LLM_STREAM", "1") not in ("0", "false", "False", "no", "NO")
+    reasoning_effort = os.environ.get("GKH_LLM_REASONING_EFFORT")
 
     if not use_stream:
         data = {
@@ -125,6 +126,8 @@ def complete(
             "temperature": temperature,
             "max_tokens": max_tokens,
         }
+        if reasoning_effort is not None:
+            data["reasoning_effort"] = reasoning_effort
         if tools:
             data["tools"] = tools
             data["tool_choice"] = tool_choice if tool_choice is not None else "auto"
@@ -166,6 +169,8 @@ def complete(
         "stream": True,
         "stream_options": {"include_usage": True},
     }
+    if reasoning_effort is not None:
+        data["reasoning_effort"] = reasoning_effort
     if tools:
         data["tools"] = tools
         data["tool_choice"] = tool_choice if tool_choice is not None else "auto"

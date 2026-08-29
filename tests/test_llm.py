@@ -217,3 +217,18 @@ class TestLLM(unittest.TestCase):
         self.assertEqual(usage, {"prompt_tokens": 8, "completion_tokens": 3, "total_tokens": 11})
         self.assertFalse(FixtureHandler.last_request.get("stream", False))
 
+    def test_reasoning_effort_env_present_included_in_request(self):
+        os.environ["GKH_LLM_REASONING_EFFORT"] = "none"
+        content, err, usage = complete([{"role": "user", "content": "hi"}])
+        self.assertIsNone(err)
+        self.assertIsNotNone(FixtureHandler.last_request)
+        self.assertEqual(FixtureHandler.last_request.get("reasoning_effort"), "none")
+
+    def test_reasoning_effort_env_unset_absent_from_request(self):
+        os.environ.pop("GKH_LLM_REASONING_EFFORT", None)
+        content, err, usage = complete([{"role": "user", "content": "hi"}])
+        self.assertIsNone(err)
+        self.assertIsNotNone(FixtureHandler.last_request)
+        self.assertNotIn("reasoning_effort", FixtureHandler.last_request)
+
+

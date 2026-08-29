@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import tempfile
 import threading
 import unittest
@@ -14,12 +15,13 @@ from grounded_kernel import connect
 from grounded_kernel.digester import _cluster_failures
 from grounded_kernel.ledger import _compute_entry_hash
 
-ATHENEUM_DB = Path("/home/feanor/.atheneum/atheneum.db")
-MAGELLAN_DB = Path("/home/feanor/.magellan/magellan/magellan.db")
+# HOME-relative so the paths follow whatever HOME the runner uses.
+ATHENEUM_DB = Path.home() / ".atheneum" / "atheneum.db"
+MAGELLAN_DB = Path.home() / ".magellan" / "magellan" / "magellan.db"
 
 needs_atheneum_db = unittest.skipUnless(
-    ATHENEUM_DB.exists() and MAGELLAN_DB.exists(), 
-    "atheneum DB or magellan DB missing"
+    ATHENEUM_DB.exists() and MAGELLAN_DB.exists() and shutil.which("atheneum"),
+    "atheneum CLI/DB or magellan DB missing"
 )
 
 

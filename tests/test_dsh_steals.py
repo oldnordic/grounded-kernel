@@ -14,8 +14,11 @@ class TestDshSteals(unittest.TestCase):
         self.temp_dir = Path(tempfile.mkdtemp(prefix="gkh_dsh_test_"))
         self.db_path = self.temp_dir / "test.db"
         self.db_path.touch()
+        # Deliberately NOT created: a present atheneum DB file makes
+        # register_plugin_code invoke the real atheneum CLI for persistence,
+        # which is absent on CI runners. These tests verify plugin
+        # registration/unregistration/checkpoint unwind, not persistence.
         self.ath_db = self.temp_dir / "atheneum.db"
-        self.ath_db.touch()
         self.k = Kernel(
             db=self.db_path,
             project="test_proj",

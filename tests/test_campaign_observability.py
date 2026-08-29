@@ -31,8 +31,11 @@ class TestCampaignObservability(unittest.TestCase):
     def setUp(self):
         self.temp_dir = tempfile.TemporaryDirectory()
         self.workspace = Path(self.temp_dir.name)
+        # Deliberately NOT created: a present atheneum DB file makes recall
+        # verbs invoke the real atheneum CLI, which is absent on CI runners.
+        # The absent-DB path still emits RecallEvents with origin/status,
+        # which is what the observability tests assert on.
         self.ath_db = self.workspace / "atheneum.db"
-        self.ath_db.touch()
 
     def tearDown(self):
         self.temp_dir.cleanup()

@@ -30,15 +30,27 @@ class TestEfficiencyReceipt(unittest.TestCase):
     def setUp(self):
         self.temp_dir = tempfile.TemporaryDirectory()
         self.workspace = Path(self.temp_dir.name)
+        # Deliberately NOT created: a present atheneum DB file makes recall
+        # verbs invoke the real atheneum CLI, which is absent on CI runners.
+        # The absent-DB path still emits RecallEvents (status
+        # "returned_nothing"), which is what the telemetry tests count.
         self.ath_db = self.workspace / "atheneum.db"
-        self.ath_db.touch()
+        # Kernel fixture: valid (header-correct) SQLite DB connected by
+        # explicit path; the project name "test_project" only resolves on
+        # machines with that leftover unified index. sqlite3 writes the
+        # header on first transaction — bare connect/close leaves a 0-byte
+        # file that connect() rejects.
+        self.db_path = self.workspace / "gkh-efficiency-test.db"
+        init_conn = sqlite3.connect(self.db_path)
+        init_conn.execute("CREATE TABLE _init (id INTEGER)")
+        init_conn.close()
 
     def tearDown(self):
         self.temp_dir.cleanup()
 
     def test_recall_counting_via_event_bus(self):
         """FR1: Recall telemetry counts k.recall, k.recall_rules, k.recall_thread via EventBus."""
-        k = connect("test_project", cwd=str(self.workspace), atheneum_db=str(self.ath_db), timeout=5)
+        k = connect(str(self.db_path), cwd=str(self.workspace), atheneum_db=str(self.ath_db), timeout=5)
         bus = getattr(k, "event_bus", None)
         self.assertIsNotNone(bus, "Kernel must have an event_bus attribute")
 

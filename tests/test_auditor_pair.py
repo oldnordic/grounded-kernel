@@ -11,7 +11,21 @@ from unittest.mock import patch
 
 from grounded_kernel import KernelError, connect
 
-MAGELLAN_DB = Path("/home/feanor/.magellan/magellan/magellan.db")
+# HOME-relative so the paths follow whatever HOME the runner uses.
+MAGELLAN_DB = Path.home() / ".magellan" / "magellan" / "magellan.db"
+
+
+def _cargo_usable() -> bool:
+    """A rustup shim can be on PATH with no default toolchain configured
+    (e.g. a scratch HOME) — probe that cargo actually runs, not just exists."""
+    cargo = shutil.which("cargo")
+    if not cargo:
+        return False
+    try:
+        probe = subprocess.run([cargo, "--version"], capture_output=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return probe.returncode == 0
 
 
 def _kernel(cwd: str, atheneum_db: Path | None = None):
@@ -229,7 +243,7 @@ class TestAuditorPairMocked(unittest.TestCase):
 def _has_atheneum() -> bool:
     if not shutil.which("atheneum"):
         return False
-    return Path("/home/feanor/.atheneum/atheneum.db").exists()
+    return (Path.home() / ".atheneum" / "atheneum.db").exists()
 
 
 @unittest.skipUnless(_has_atheneum(), "atheneum CLI or DB unavailable")
@@ -304,6 +318,10 @@ class TestAuditorPairEndToEnd(unittest.TestCase):
                 "adversarial read: downgrade with stated reasoning",
             )
 
+    @unittest.skipUnless(
+        _cargo_usable(),
+        "floor verdict must come from a real cargo build of the clean fixture",
+    )
     def test_reviewer_downgrade_surfaces_error_when_atheneum_unavailable(self):
         # Reviewer speaks but the review cannot be recorded: the payload must
         # say so, not silently keep the floor verdict.

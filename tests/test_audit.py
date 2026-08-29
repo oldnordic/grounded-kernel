@@ -17,7 +17,21 @@ from pathlib import Path
 
 from grounded_kernel import KernelError, connect
 
-MAGELLAN_DB = Path("/home/feanor/.magellan/magellan/magellan.db")
+# HOME-relative so the path follows whatever HOME the runner uses.
+MAGELLAN_DB = Path.home() / ".magellan" / "magellan" / "magellan.db"
+
+
+def _cargo_usable() -> bool:
+    """A rustup shim can be on PATH with no default toolchain configured
+    (e.g. a scratch HOME) — probe that cargo actually runs, not just exists."""
+    cargo = shutil.which("cargo")
+    if not cargo:
+        return False
+    try:
+        probe = subprocess.run([cargo, "--version"], capture_output=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return probe.returncode == 0
 
 
 def _kernel(cwd: str):
@@ -98,7 +112,7 @@ class TestBannedScanFails(unittest.TestCase):
         self.assertEqual([h["line"] for h in hits], [1])
 
 
-@unittest.skipUnless(shutil.which("cargo"), "cargo unavailable")
+@unittest.skipUnless(_cargo_usable(), "cargo toolchain unusable or unavailable")
 class TestCleanRustLibPasses(unittest.TestCase):
     def test_clean_lib_passes_with_cargo_receipt(self):
         with tempfile.TemporaryDirectory() as tmp:

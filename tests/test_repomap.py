@@ -9,6 +9,8 @@ Verifies:
 - Conductor track & readiness counts
 """
 
+import os
+import sqlite3
 import subprocess
 import tempfile
 import unittest
@@ -21,9 +23,39 @@ class TestRepomapPlugin(unittest.TestCase):
     def setUp(self):
         self.tmp_dir = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp_dir.name)
-        self.k = connect("test_project", cwd=str(self.root), timeout=10)
+        # Kernel fixture: a valid (header-correct) SQLite DB in the temp dir,
+        # connected by explicit path. A project name like "test_project" only
+        # resolves on machines that happen to have that leftover unified index.
+        # sqlite3 writes the header on the first transaction — a bare
+        # connect/close leaves a 0-byte file, which connect() rightly rejects.
+        self.db_path = self.root / "gkh-repomap-test.db"
+        init_conn = sqlite3.connect(self.db_path)
+        init_conn.execute("CREATE TABLE _init (id INTEGER)")
+        init_conn.close()
+        self.k = connect(str(self.db_path), cwd=str(self.root), timeout=10)
+        # git commits need an identity; CI runners and scratch HOMEs have no
+        # ~/.gitconfig. Provide one via the environment (inherited by every
+        # subprocess this test spawns) instead of touching global git config.
+        self._git_env = {
+            k: os.environ.get(k)
+            for k in (
+                "GIT_AUTHOR_NAME",
+                "GIT_AUTHOR_EMAIL",
+                "GIT_COMMITTER_NAME",
+                "GIT_COMMITTER_EMAIL",
+            )
+        }
+        os.environ["GIT_AUTHOR_NAME"] = "GKH Test"
+        os.environ["GIT_AUTHOR_EMAIL"] = "gkh-test@example.invalid"
+        os.environ["GIT_COMMITTER_NAME"] = "GKH Test"
+        os.environ["GIT_COMMITTER_EMAIL"] = "gkh-test@example.invalid"
 
     def tearDown(self):
+        for k, v in self._git_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
         self.tmp_dir.cleanup()
 
     def test_pure_rust_fixture(self):

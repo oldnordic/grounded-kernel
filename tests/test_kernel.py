@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import tempfile
 import unittest
 from pathlib import Path
@@ -26,15 +27,24 @@ from grounded_kernel import (
 )
 from grounded_kernel.kernel import parse_diff
 
-MAGELLAN_DB = Path("/home/feanor/.magellan/magellan/magellan.db")
+# HOME-relative so the paths follow whatever HOME the runner uses; the
+# connect() project-name resolution is rooted at Path.home()/".magellan".
+MAGELLAN_DB = Path.home() / ".magellan" / "magellan" / "magellan.db"
 MAGELLAN_REPO = "/home/feanor/Projects/magellan"
-ATHENEUM_DB = Path("/home/feanor/.atheneum/atheneum.db")
+ATHENEUM_DB = Path.home() / ".atheneum" / "atheneum.db"
+GKH_DB = Path.home() / ".magellan" / "grounded-kernel" / "grounded-kernel.db"
+REPO_ROOT = Path(__file__).resolve().parent.parent
 
 needs_magellan_db = unittest.skipUnless(
-    MAGELLAN_DB.exists(), f"unified magellan DB missing at {MAGELLAN_DB}"
+    MAGELLAN_DB.exists() and Path(MAGELLAN_REPO).is_dir(),
+    f"unified magellan DB missing at {MAGELLAN_DB} or magellan repo checkout missing at {MAGELLAN_REPO}"
 )
 needs_atheneum_db = unittest.skipUnless(
-    ATHENEUM_DB.exists(), f"atheneum DB missing at {ATHENEUM_DB}"
+    ATHENEUM_DB.exists() and shutil.which("atheneum"),
+    f"atheneum DB missing at {ATHENEUM_DB} or atheneum CLI not on PATH"
+)
+needs_gkh_db = unittest.skipUnless(
+    GKH_DB.exists(), f"unified grounded-kernel DB missing at {GKH_DB}"
 )
 
 
@@ -346,11 +356,14 @@ class TestHonestyStructural(unittest.TestCase):
             )
 
 
+@needs_gkh_db
 class TestSearchVerb(unittest.TestCase):
     """k.search: grep-style content search with receipts, cwd-scoped."""
 
     def _kernel(self):
-        return connect("grounded-kernel", cwd="/home/feanor/Projects/grounded-kernel")
+        # cwd must be the actual repo checkout so content search has real
+        # files to grep; the checkout location differs per machine/runner.
+        return connect("grounded-kernel", cwd=str(REPO_ROOT))
 
     def test_search_finds_existing_content(self):
         k = self._kernel()
@@ -368,6 +381,8 @@ class TestSearchVerb(unittest.TestCase):
         self.assertIn("UNKNOWN", r.payload["guidance"])
 
 
+@needs_magellan_db
+@needs_atheneum_db
 class TestNavigateVerb(unittest.TestCase):
     """k.navigate: associative graph-walk recall via atheneum navigate with provenance, budgets, errors teach."""
 
@@ -411,7 +426,7 @@ class TestServeVerb(unittest.TestCase):
         try:
             for k in ("GKH_LLM_BASE_URL", "GKH_LLM_API_KEY", "GKH_LLM_MODEL"):
                 os.environ.pop(k, None)
-            k = connect("magellan", cwd=MAGELLAN_REPO)
+            k = connect("magellan", cwd=str(REPO_ROOT))
             r = k.serve("hello")
             self.assertFalse(r["ok"])
             self.assertIn("error", r.payload)
@@ -430,7 +445,7 @@ class TestServeVerb(unittest.TestCase):
             os.environ["GKH_LLM_BASE_URL"] = "http://127.0.0.1:59999/v1"
             os.environ["GKH_LLM_API_KEY"] = "dummy"
             os.environ["GKH_LLM_MODEL"] = "dummy"
-            k = connect("magellan", cwd=MAGELLAN_REPO)
+            k = connect("magellan", cwd=str(REPO_ROOT))
             r = k.serve("hello")
             self.assertFalse(r["ok"])
             self.assertIn("error", r.payload)
@@ -478,7 +493,7 @@ class TestServeVerb(unittest.TestCase):
             os.environ["GKH_LLM_BASE_URL"] = f"http://127.0.0.1:{port}/v1"
             os.environ["GKH_LLM_API_KEY"] = "test-key"
             os.environ["GKH_LLM_MODEL"] = "test-model"
-            k = connect("magellan", cwd=MAGELLAN_REPO)
+            k = connect("magellan", cwd=str(REPO_ROOT))
             r = k.serve("Reply with exactly: GKH-SERVE-OK", system="You are helpful")
             self.assertTrue(r["ok"])
             self.assertEqual(r["content"], "GKH-SERVE-OK")
@@ -756,7 +771,7 @@ class TestAdversarialReviewVerb(unittest.TestCase):
         try:
             for k in ("GKH_LLM_BASE_URL", "GKH_LLM_API_KEY", "GKH_LLM_MODEL"):
                 os.environ.pop(k, None)
-            k = connect("magellan", cwd=MAGELLAN_REPO)
+            k = connect("magellan", cwd=str(REPO_ROOT))
             r = k.adversarial_review("fake diff", "fake task")
             self.assertFalse(r["ok"])
             self.assertIn("error", r.payload)
@@ -806,7 +821,7 @@ class TestAdversarialReviewVerb(unittest.TestCase):
             os.environ["GKH_LLM_BASE_URL"] = f"http://127.0.0.1:{port}/v1"
             os.environ["GKH_LLM_API_KEY"] = "test-key"
             os.environ["GKH_LLM_MODEL"] = "test-model"
-            k = connect("magellan", cwd=MAGELLAN_REPO)
+            k = connect("magellan", cwd=str(REPO_ROOT))
             diff = "diff --git a/src/test.rs b/src/test.rs\n@@ -10,3 +10,3 @@\n-    old_function()\n+    stub_function()\n"
             task_statement = "Implement stub function to handle new API"
             r = k.adversarial_review(diff, task_statement)
@@ -860,7 +875,7 @@ class TestAdversarialReviewVerb(unittest.TestCase):
             os.environ["GKH_LLM_BASE_URL"] = f"http://127.0.0.1:{port}/v1"
             os.environ["GKH_LLM_API_KEY"] = "test-key"
             os.environ["GKH_LLM_MODEL"] = "test-model"
-            k = connect("magellan", cwd=MAGELLAN_REPO)
+            k = connect("magellan", cwd=str(REPO_ROOT))
             diff = "diff --git a/src/test.rs b/src/test.rs\n@@ -10,3 +10,3 @@\n-    old_function()\n+    new_function()\n"
             task_statement = "Update function call"
             r = k.adversarial_review(diff, task_statement)
@@ -922,7 +937,7 @@ class TestAdversarialReviewVerb(unittest.TestCase):
             os.environ["GKH_LLM_BASE_URL"] = f"http://127.0.0.1:{port}/v1"
             os.environ["GKH_LLM_API_KEY"] = "test-key"
             os.environ["GKH_LLM_MODEL"] = "test-model"
-            k = connect("magellan", cwd=MAGELLAN_REPO)
+            k = connect("magellan", cwd=str(REPO_ROOT))
             diff = "diff --git a/src/test.rs b/src/test.rs\n@@ -10,3 +10,3 @@\n-    old_function()\n+    new_function()\n"
             task_statement = "Implement new function"
             r = k.adversarial_review(diff, task_statement)
@@ -980,7 +995,7 @@ class TestAdversarialReviewVerb(unittest.TestCase):
             os.environ["GKH_LLM_BASE_URL"] = f"http://127.0.0.1:{port}/v1"
             os.environ["GKH_LLM_API_KEY"] = "test-key"
             os.environ["GKH_LLM_MODEL"] = "test-model"
-            k = connect("magellan", cwd=MAGELLAN_REPO)
+            k = connect("magellan", cwd=str(REPO_ROOT))
             diff = "diff --git a/src/test.rs b/src/test.rs\n@@ -10,3 +10,3 @@\n-    old_function()\n+    new_function()\n"
             task_statement = "Implement new function"
             r = k.adversarial_review(diff, task_statement)
@@ -1038,7 +1053,7 @@ class TestAdversarialReviewVerb(unittest.TestCase):
             os.environ["GKH_LLM_BASE_URL"] = f"http://127.0.0.1:{port}/v1"
             os.environ["GKH_LLM_API_KEY"] = "test-key"
             os.environ["GKH_LLM_MODEL"] = "test-model"
-            k = connect("magellan", cwd=MAGELLAN_REPO)
+            k = connect("magellan", cwd=str(REPO_ROOT))
             diff = "diff --git a/src/test.rs b/src/test.rs\n@@ -10,3 +10,3 @@\n-    old_function()\n+    new_function()\n"
             task_statement = "Implement new function"
             r = k.adversarial_review(diff, task_statement)
@@ -1096,7 +1111,7 @@ class TestAdversarialReviewVerb(unittest.TestCase):
             os.environ["GKH_LLM_BASE_URL"] = f"http://127.0.0.1:{port}/v1"
             os.environ["GKH_LLM_API_KEY"] = "test-key"
             os.environ["GKH_LLM_MODEL"] = "test-model"
-            k = connect("magellan", cwd=MAGELLAN_REPO)
+            k = connect("magellan", cwd=str(REPO_ROOT))
             diff = "diff --git a/src/test.rs b/src/test.rs\n@@ -10,3 +10,3 @@\n-    old_function()\n+    new_function()\n"
             task_statement = "Implement new function"
             r = k.adversarial_review(diff, task_statement)
@@ -1154,7 +1169,7 @@ class TestAdversarialReviewVerb(unittest.TestCase):
             os.environ["GKH_LLM_BASE_URL"] = f"http://127.0.0.1:{port}/v1"
             os.environ["GKH_LLM_API_KEY"] = "test-key"
             os.environ["GKH_LLM_MODEL"] = "test-model"
-            k = connect("magellan", cwd=MAGELLAN_REPO)
+            k = connect("magellan", cwd=str(REPO_ROOT))
             diff = "diff --git a/src/test.rs b/src/test.rs\n@@ -10,3 +10,3 @@\n-    old_function()\n+    new_function()\n"
             task_statement = "Implement new function"
             r = k.adversarial_review(diff, task_statement)
@@ -1212,7 +1227,7 @@ class TestAdversarialReviewVerb(unittest.TestCase):
             os.environ["GKH_LLM_BASE_URL"] = f"http://127.0.0.1:{port}/v1"
             os.environ["GKH_LLM_API_KEY"] = "test-key"
             os.environ["GKH_LLM_MODEL"] = "test-model"
-            k = connect("magellan", cwd=MAGELLAN_REPO)
+            k = connect("magellan", cwd=str(REPO_ROOT))
             diff = "diff --git a/src/test.rs b/src/test.rs\n@@ -10,3 +10,3 @@\n-    old_function()\n+    new_function()\n"
             task_statement = "Implement new function"
             r = k.adversarial_review(diff, task_statement)
@@ -1270,7 +1285,7 @@ class TestAdversarialReviewVerb(unittest.TestCase):
             os.environ["GKH_LLM_BASE_URL"] = f"http://127.0.0.1:{port}/v1"
             os.environ["GKH_LLM_API_KEY"] = "test-key"
             os.environ["GKH_LLM_MODEL"] = "test-model"
-            k = connect("magellan", cwd=MAGELLAN_REPO)
+            k = connect("magellan", cwd=str(REPO_ROOT))
             diff = "diff --git a/src/test.rs b/src/test.rs\n@@ -10,3 +10,3 @@\n-    old_function()\n+    new_function()\n"
             task_statement = "Implement new function"
             r = k.adversarial_review(diff, task_statement)
@@ -1328,7 +1343,7 @@ class TestAdversarialReviewVerb(unittest.TestCase):
             os.environ["GKH_LLM_BASE_URL"] = f"http://127.0.0.1:{port}/v1"
             os.environ["GKH_LLM_API_KEY"] = "test-key"
             os.environ["GKH_LLM_MODEL"] = "test-model"
-            k = connect("magellan", cwd=MAGELLAN_REPO)
+            k = connect("magellan", cwd=str(REPO_ROOT))
             diff = "diff --git a/src/test.rs b/src/test.rs\n@@ -10,3 +10,3 @@\n-    old_function()\n+    new_function()\n"
             task_statement = "Implement new function"
             r = k.adversarial_review(diff, task_statement)
@@ -1386,7 +1401,7 @@ class TestAdversarialReviewVerb(unittest.TestCase):
             os.environ["GKH_LLM_BASE_URL"] = f"http://127.0.0.1:{port}/v1"
             os.environ["GKH_LLM_API_KEY"] = "test-key"
             os.environ["GKH_LLM_MODEL"] = "test-model"
-            k = connect("magellan", cwd=MAGELLAN_REPO)
+            k = connect("magellan", cwd=str(REPO_ROOT))
             diff = "diff --git a/src/test.rs b/src/test.rs\n@@ -10,3 +10,3 @@\n-    old_function()\n+    new_function()\n"
             task_statement = "Implement new function"
             r = k.adversarial_review(diff, task_statement)
@@ -1444,7 +1459,7 @@ class TestAdversarialReviewVerb(unittest.TestCase):
             os.environ["GKH_LLM_BASE_URL"] = f"http://127.0.0.1:{port}/v1"
             os.environ["GKH_LLM_API_KEY"] = "test-key"
             os.environ["GKH_LLM_MODEL"] = "test-model"
-            k = connect("magellan", cwd=MAGELLAN_REPO)
+            k = connect("magellan", cwd=str(REPO_ROOT))
             diff = "diff --git a/src/test.rs b/src/test.rs\n@@ -10,3 +10,3 @@\n-    old_function()\n+    new_function()\n"
             task_statement = "Implement new function"
             r = k.adversarial_review(diff, task_statement)
@@ -1502,7 +1517,7 @@ class TestAdversarialReviewVerb(unittest.TestCase):
             os.environ["GKH_LLM_BASE_URL"] = f"http://127.0.0.1:{port}/v1"
             os.environ["GKH_LLM_API_KEY"] = "test-key"
             os.environ["GKH_LLM_MODEL"] = "test-model"
-            k = connect("magellan", cwd=MAGELLAN_REPO)
+            k = connect("magellan", cwd=str(REPO_ROOT))
             diff = "diff --git a/src/test.rs b/src/test.rs\n@@ -10,3 +10,3 @@\n-    old_function()\n+    new_function()\n"
             task_statement = "Implement new function"
             r = k.adversarial_review(diff, task_statement)
@@ -1560,7 +1575,7 @@ class TestAdversarialReviewVerb(unittest.TestCase):
             os.environ["GKH_LLM_BASE_URL"] = f"http://127.0.0.1:{port}/v1"
             os.environ["GKH_LLM_API_KEY"] = "test-key"
             os.environ["GKH_LLM_MODEL"] = "test-model"
-            k = connect("magellan", cwd=MAGELLAN_REPO)
+            k = connect("magellan", cwd=str(REPO_ROOT))
             diff = "diff --git a/src/test.rs b/src/test.rs\n@@ -10,3 +10,3 @@\n-    old_function()\n+    new_function()\n"
             task_statement = "Implement new function"
             r = k.adversarial_review(diff, task_statement)
@@ -1643,7 +1658,7 @@ class TestGuidedCompletionAndDetectors(unittest.TestCase):
         for k in ("GKH_LLM_BASE_URL", "GKH_LLM_API_KEY", "GKH_LLM_MODEL"):
             os.environ.pop(k, None)
         try:
-            k = connect("magellan", cwd=MAGELLAN_REPO)
+            k = connect("magellan", cwd=str(REPO_ROOT))
             r = k.guided_serve("hello")
             self.assertFalse(r["ok"])
             self.assertIn("error", r.payload)

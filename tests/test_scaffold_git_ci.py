@@ -23,8 +23,30 @@ class TestScaffoldGitCIVerbs(unittest.TestCase):
         self.ath_db.touch()
         self.reg_file = Path(self.tmpdir) / "registry.json"
         self.registry = RepoRegistry(self.reg_file)
+        # git commits need an identity; CI runners and scratch HOMEs have no
+        # ~/.gitconfig. Provide one via the environment (inherited by the
+        # kernel's receipts layer and direct subprocess calls) instead of
+        # touching global git config.
+        self._git_env = {
+            k: os.environ.get(k)
+            for k in (
+                "GIT_AUTHOR_NAME",
+                "GIT_AUTHOR_EMAIL",
+                "GIT_COMMITTER_NAME",
+                "GIT_COMMITTER_EMAIL",
+            )
+        }
+        os.environ["GIT_AUTHOR_NAME"] = "GKH Test"
+        os.environ["GIT_AUTHOR_EMAIL"] = "gkh-test@example.invalid"
+        os.environ["GIT_COMMITTER_NAME"] = "GKH Test"
+        os.environ["GIT_COMMITTER_EMAIL"] = "gkh-test@example.invalid"
 
     def tearDown(self):
+        for k, v in self._git_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
         shutil.rmtree(self.tmpdir, ignore_errors=True)
 
     def _make_kernel(self):

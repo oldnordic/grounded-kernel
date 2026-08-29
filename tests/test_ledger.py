@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
+import sqlite3
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch, MagicMock
@@ -12,12 +15,12 @@ from grounded_kernel import CommandReceipt, connect
 from grounded_kernel.ledger import _hash_receipt, _ledger_key
 from grounded_kernel.errors import KernelError
 
-ATHENEUM_DB = Path("/home/feanor/.atheneum/atheneum.db")
-MAGELLAN_DB = Path("/home/feanor/.magellan/magellan/magellan.db")
+ATHENEUM_DB = Path.home() / ".atheneum" / "atheneum.db"
+MAGELLAN_DB = Path.home() / ".magellan" / "magellan" / "magellan.db"
 
 needs_atheneum_db = unittest.skipUnless(
-    ATHENEUM_DB.exists() and MAGELLAN_DB.exists(), 
-    f"atheneum DB or magellan DB missing"
+    ATHENEUM_DB.exists() and MAGELLAN_DB.exists() and shutil.which("atheneum"),
+    "atheneum CLI/DB or magellan DB missing"
 )
 
 class TestLedgerHashing(unittest.TestCase):
@@ -64,7 +67,21 @@ class TestLedgerHashing(unittest.TestCase):
 
 class TestLedgerVerification(unittest.TestCase):
     def setUp(self):
-        self.k = connect(str(MAGELLAN_DB) if MAGELLAN_DB.exists() else "magellan", cwd=".")
+        # The atheneum CLI call is mocked in every test below, but the verbs
+        # gate on atheneum DB existence before that call — so point the kernel
+        # at a valid (header-correct) SQLite fixture in a temp dir. sqlite3
+        # writes the header on first transaction; a bare connect/close leaves
+        # a 0-byte file.
+        self.tmp_dir = tempfile.TemporaryDirectory()
+        self.ath_db = Path(self.tmp_dir.name) / "atheneum.db"
+        init_conn = sqlite3.connect(self.ath_db)
+        init_conn.execute("CREATE TABLE _init (id INTEGER)")
+        init_conn.close()
+        self.k = connect(
+            str(MAGELLAN_DB) if MAGELLAN_DB.exists() else "magellan",
+            cwd=".",
+            atheneum_db=str(self.ath_db),
+        )
         self.session_id = "test_sess_123"
         self.mock_chain = [
             {
@@ -108,6 +125,9 @@ class TestLedgerVerification(unittest.TestCase):
         self.mock_chain[1]["entry_hash"] = _compute_entry_hash(self.mock_chain[1])
         self.mock_chain[2]["prev_hash"] = self.mock_chain[1]["entry_hash"]
         self.mock_chain[2]["entry_hash"] = _compute_entry_hash(self.mock_chain[2])
+
+    def tearDown(self):
+        self.tmp_dir.cleanup()
 
     def mock_fetch(self, chain):
         return CommandReceipt(

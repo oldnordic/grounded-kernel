@@ -8,6 +8,7 @@ quarantine tests load real plugin modules written to a temp dir.
 from __future__ import annotations
 
 import json
+import shutil
 import socket
 import subprocess
 import sys
@@ -18,15 +19,18 @@ from pathlib import Path
 
 from grounded_kernel import Response, UnknownVerbError, connect
 
-MAGELLAN_DB = Path("/home/feanor/.magellan/magellan/magellan.db")
-MAGELLAN_REPO = "/home/feanor/Projects/magellan"
-ATHENEUM_DB = Path("/home/feanor/.atheneum/atheneum.db")
+# HOME-relative so the paths follow whatever HOME the runner uses; the
+# connect() project-name resolution is rooted at Path.home()/".magellan".
+MAGELLAN_DB = Path.home() / ".magellan" / "magellan" / "magellan.db"
+ATHENEUM_DB = Path.home() / ".atheneum" / "atheneum.db"
+REPO_ROOT = Path(__file__).resolve().parent.parent
 
 needs_magellan_db = unittest.skipUnless(
     MAGELLAN_DB.exists(), f"unified magellan DB missing at {MAGELLAN_DB}"
 )
 needs_atheneum_db = unittest.skipUnless(
-    ATHENEUM_DB.exists(), f"atheneum DB missing at {ATHENEUM_DB}"
+    ATHENEUM_DB.exists() and shutil.which("atheneum"),
+    f"atheneum DB missing at {ATHENEUM_DB} or atheneum CLI not on PATH"
 )
 
 MEMORIA_BRIDGE = Path("/home/feanor/Projects/memoria/target/release/phase35_bridge")
@@ -36,7 +40,9 @@ needs_memoria_bridge = unittest.skipUnless(
 
 
 def _kernel() -> "object":
-    return connect("magellan", cwd=MAGELLAN_REPO)
+    # cwd must be a real checkout that exists on every runner; the kernels
+    # here never grep cwd content, they only need a valid working directory.
+    return connect("magellan", cwd=str(REPO_ROOT))
 
 
 def _free_port() -> int:
@@ -203,7 +209,7 @@ class TestPluginLazyLoad(unittest.TestCase):
 class TestAtheneumPlugin(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.k = connect("magellan", cwd=MAGELLAN_REPO)
+        cls.k = connect("magellan", cwd=str(REPO_ROOT))
 
     def test_thread_returns_real_parsed_data_with_provenance(self):
         r = self.k.plugins.atheneum.thread("pathseeker", budget=1500)
@@ -277,7 +283,7 @@ class TestAtheneumPlugin(unittest.TestCase):
 class TestEnvoyDegraded(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.k = connect("magellan", cwd=MAGELLAN_REPO)
+        cls.k = connect("magellan", cwd=str(REPO_ROOT))
         cls.dead_addr = f"http://127.0.0.1:{_free_port()}"
 
     def test_plugin_loads_fine_and_agents_reports_unreachable(self):

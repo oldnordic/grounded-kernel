@@ -63,6 +63,15 @@ class DriverFixtureHandler(BaseHTTPRequestHandler):
             resp_content = "```python\nprint('hello')\n```"
         elif "test_security" in last_msg:
             resp_content = "```python\nimport subprocess\nsubprocess.run('ls', shell=True)\n```"
+        elif "test_400_n_ctx" in last_msg:
+            err_body = json.dumps({"error": {"message": "context_length_exceeded: prompt exceeds n_ctx=2048", "type": "invalid_request_error", "code": 400}}).encode("utf-8")
+            self.send_response(400)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(err_body)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(err_body)
+            return
         else:
             resp_content = "DONE"
             
@@ -258,6 +267,12 @@ class TestDriver(unittest.TestCase):
         self.assertEqual(res["status"], "max_turns_exhausted")
         user_msgs = [m["content"] for m in res["messages"] if m["role"] == "user"]
         self.assertTrue(any("Security audit tripped" in m for m in user_msgs))
+
+    def test_provider_400_surfaces_as_infra_error(self):
+        res = run_agent_loop(self.k, "test_400_n_ctx", max_turns=3)
+        self.assertEqual(res["status"], "INFRA_ERROR")
+        self.assertIsNotNone(res.get("error"))
+        self.assertIn("400", str(res.get("error")))
 
     def test_guided_mode_rule_injection_and_settlement(self):
         # Create a rule seed file in the test repo

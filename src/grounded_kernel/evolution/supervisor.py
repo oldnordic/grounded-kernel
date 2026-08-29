@@ -427,6 +427,7 @@ class SupervisorMetaAgent:
         last_had_diff = False
         tsv_file = Path(tsv_path) if tsv_path else (Path(k._cwd) / "results.tsv")
         last_entry: Optional[dict[str, Any]] = None
+        campaign_infra_error: Optional[dict[str, Any]] = None
 
         print(f"\n============================================================")
         print(f"=== [SUPERVISOR] Starting Evolutionary Run for {task_id} ===")
@@ -594,6 +595,54 @@ class SupervisorMetaAgent:
             )
             accumulated_paths.extend(gen_paths)
             accumulated_queries.extend(gen_queries)
+
+            # Check for infrastructure / transport failure (e.g. n_ctx limit exceeded, HTTP 400/500, stream drop)
+            if worker_result.get("status") in ("INFRA_ERROR", "infra_error", "llm_error") or bool(worker_result.get("error")):
+                infra_err = worker_result.get("error") or {"error": "Unknown LLM infrastructure failure"}
+                campaign_infra_error = infra_err
+                print(f"❌ [{_ts()}] [SUPERVISOR] Generation {gen + 1} aborted due to LLM infrastructure failure: {infra_err}")
+
+                org = EpisodeOrganism(
+                    parent_id=current_parent_id,
+                    task_id=task_id,
+                    iteration=gen + 1,
+                    strategy_summary=f"Generation {gen + 1} aborted (infrastructure error: {infra_err})",
+                    reproduction_code=repro_code,
+                    reproduction_passed=False,
+                    target_files=list(dict.fromkeys(gen_paths))[:10],
+                    patch_diff=candidate_diff,
+                    test_output=f"INFRASTRUCTURE ERROR: LLM endpoint failed with {infra_err}",
+                    fitness=0.0,
+                    status="infra_error",
+                    reflection=f"Infrastructure failure: {infra_err}",
+                    tokens_used=worker_result.get("usage", {}).get("total_tokens", 0),
+                    prompt_tokens=worker_result.get("usage", {}).get("prompt_tokens", 0),
+                    completion_tokens=worker_result.get("usage", {}).get("completion_tokens", 0),
+                    recall_calls=gen_recall_calls,
+                    recall_tokens_injected=gen_recall_tokens,
+                    driver_recall_calls=gen_driver_recall_calls,
+                    model_recall_calls=gen_model_recall_calls,
+                    recall_empty_calls=gen_recall_empty_calls,
+                    driver_recall_empty_calls=gen_driver_recall_empty_calls,
+                    model_recall_empty_calls=gen_model_recall_empty_calls,
+                    mandates_injected=worker_result.get("mandates_injected", 0),
+                    amnesia_steers=worker_result.get("amnesia_steers", 0),
+                    route_telemetry=json.dumps(gen_route_telemetry),
+                    gcot_interventions=json.dumps(worker_result.get("gcot_interventions", [])),
+                    tool_mode=worker_result.get("tool_mode", "codeblock"),
+                )
+                head_commit = self.git_get_head_commit(k._cwd)
+                desc = f"Gen {gen + 1}: Infrastructure error: {str(infra_err)[:60]}"
+                append_results_tsv(tsv_file, head_commit, 0.0, "infra_error", 0, desc)
+                last_entry = {
+                    "commit": head_commit,
+                    "score": 0.0,
+                    "status": "infra_error",
+                    "complexity_delta": 0,
+                    "description": desc,
+                }
+                self.learning_log.add_organism(org)
+                break
 
             # 5. Run verification if provided — but NEVER trust a gate that the
             # diff itself weakened. Gate-gaming check: if the candidate diff
@@ -811,9 +860,16 @@ class SupervisorMetaAgent:
 
         duration = time.time() - start_time
         resolved_flag = best_organism.status == "resolved" if best_organism else False
-        return {
+        if campaign_infra_error is not None:
+            campaign_status = "INFRA_ERROR"
+        elif resolved_flag:
+            campaign_status = "RESOLVED"
+        else:
+            campaign_status = "UNRESOLVED"
+
+        res_dict = {
             "task_id": task_id,
-            "status": "RESOLVED" if resolved_flag else "UNRESOLVED",
+            "status": campaign_status,
             "resolved": resolved_flag,
             "generations_run": gen + 1,
             "best_fitness": best_organism.fitness if best_organism else 0.0,
@@ -821,12 +877,15 @@ class SupervisorMetaAgent:
             "tokens": total_tokens,
             "patch_diff": best_organism.patch_diff if best_organism else "",
             "turns_used": last_turns_used,
-            "starved": (not resolved_flag) and (not last_had_diff) and (last_turns_used >= current_turns),
+            "starved": (not resolved_flag) and (not last_had_diff) and (last_turns_used >= current_turns) and (campaign_infra_error is None),
             "commit": (last_entry or {}).get("commit", "unknown"),
             "complexity_delta": (last_entry or {}).get("complexity_delta", 0),
             "description": (last_entry or {}).get("description", ""),
             "last_entry": last_entry,
         }
+        if campaign_infra_error is not None:
+            res_dict["error"] = campaign_infra_error
+        return res_dict
 
 
     def evolve_solution_forever(
@@ -856,6 +915,8 @@ class SupervisorMetaAgent:
         best_organism: Optional[EpisodeOrganism] = None
         stagnation_depth = 0
         stopped_by_signal = False
+        stopped_by_infra_error = False
+        infra_error_details = None
         resolved_any = False
         tsv_file = Path(tsv_path) if tsv_path else (Path(k._cwd) / "results.tsv")
 
@@ -924,6 +985,12 @@ class SupervisorMetaAgent:
                 # Check if solved or improved
                 pop = self.learning_log.get_task_population(f"{task_id}_iter_{gen}")
                 latest_org = pop[-1] if pop else None
+
+                if res.get("status") == "INFRA_ERROR":
+                    print(f"🛑 [{_ts()}] [SUPERVISOR FOREVER] Iteration {gen} hit infrastructure error: {res.get('error')}. Halting forever campaign.")
+                    stopped_by_infra_error = True
+                    infra_error_details = res.get("error")
+                    break
 
                 if res.get("resolved"):
                     resolved_any = True
@@ -1007,11 +1074,13 @@ class SupervisorMetaAgent:
         duration = time.time() - start_time
         if resolved_any:
             campaign_status = "RESOLVED"
+        elif stopped_by_infra_error:
+            campaign_status = "INFRA_ERROR"
         elif stopped_by_signal:
             campaign_status = "STOPPED_BY_SIGNAL"
         else:
             campaign_status = "ITERATION_LIMIT"
-        return {
+        res_forever = {
             "task_id": task_id,
             "status": campaign_status,
             "generations_run": gen,
@@ -1023,6 +1092,9 @@ class SupervisorMetaAgent:
             "stopped_by_signal": stopped_by_signal,
             "patch_diff": best_organism.patch_diff if best_organism else "",
         }
+        if stopped_by_infra_error and infra_error_details is not None:
+            res_forever["error"] = infra_error_details
+        return res_forever
 
 
     def _build_generation_prompt(

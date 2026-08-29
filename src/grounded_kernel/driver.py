@@ -965,7 +965,7 @@ def run_agent_loop(
                 effective_tool_mode = "fallback"
                 phase_tools = None
                 continue
-            status = "llm_error"
+            status = "INFRA_ERROR"
             llm_error = err
             break
 

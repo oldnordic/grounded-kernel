@@ -114,6 +114,56 @@ class TestEvolveVerdict(unittest.TestCase):
             )
         self.assertEqual(res["status"], "RESOLVED")
 
+    def test_infra_error_campaign_reports_infra_error_not_unresolved(self):
+        with patch(
+            "grounded_kernel.evolution.supervisor.run_agent_loop",
+            return_value={
+                "status": "INFRA_ERROR",
+                "error": {"error": "context_length_exceeded", "code": 400},
+                "messages": [],
+                "receipts": [],
+                "usage": {"total_tokens": 0},
+            },
+        ):
+            res = self.supervisor.evolve_solution(
+                k=self.kernel,
+                task_id="t-infra-err",
+                problem_statement="fix the bug",
+                max_generations=1,
+                turns_per_generation=2,
+                verify_fn=lambda: (False, 0, 1, "still failing"),
+            )
+        self.assertEqual(res["status"], "INFRA_ERROR")
+        self.assertFalse(res["resolved"])
+        self.assertIn("error", res)
+        tsv = Path(self.tmp_dir.name) / "results.tsv"
+        self.assertTrue(tsv.exists())
+        lines = tsv.read_text(encoding="utf-8").strip().splitlines()
+        self.assertIn("infra_error", lines[-1])
+        self.assertNotIn("discard", lines[-1])
+
+    def test_forever_infra_error_halts_campaign_and_reports_infra_error(self):
+        with patch(
+            "grounded_kernel.evolution.supervisor.run_agent_loop",
+            return_value={
+                "status": "INFRA_ERROR",
+                "error": {"error": "context_length_exceeded", "code": 400},
+                "messages": [],
+                "receipts": [],
+                "usage": {"total_tokens": 0},
+            },
+        ):
+            res = self.supervisor.evolve_solution_forever(
+                k=self.kernel,
+                task_id="t-forever-infra-err",
+                problem_statement="fix the bug",
+                max_total_iterations=5,
+                verify_fn=lambda: (False, 0, 1, "still failing"),
+            )
+        self.assertEqual(res["status"], "INFRA_ERROR")
+        self.assertEqual(res["generations_run"], 1)
+        self.assertIn("error", res)
+
 
 class TestEvolveCliExitCode(unittest.TestCase):
     """The CLI must propagate the real status and must not default it."""

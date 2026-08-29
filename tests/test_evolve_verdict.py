@@ -160,6 +160,42 @@ class TestEvolveCliExitCode(unittest.TestCase):
         rc = self._run_cli({"status": "UNRESOLVED", "resolved": False})
         self.assertEqual(rc, 1)
 
+    def test_cli_bounded_evolve_accepts_targets_list(self):
+        # Regression: the CLI passed target_files/max_stagnation_per_target to
+        # bounded evolve_solution, which never accepted them — TypeError at
+        # launch (found live on the first real campaign).
+        captured = {}
+
+        def fake_evolve(**kwargs):
+            captured.update(kwargs)
+            return {"status": "UNRESOLVED", "resolved": False}
+
+        from grounded_kernel import cli
+
+        mock_kernel = MagicMock()
+        mock_kernel._cwd = self.tmp_dir.name
+        mock_supervisor = MagicMock()
+        mock_supervisor.evolve_solution.side_effect = fake_evolve
+        argv = [
+            "gkh", "evolve", "--task", "fix it", "--verify-cmd", "true",
+            "--targets", "a.py,b.py", "--max-iterations", "1",
+        ]
+        with (
+            patch.object(sys, "argv", argv),
+            patch("grounded_kernel.cli.acquire_pid_lock"),
+            patch("grounded_kernel.cli.release_pid_lock"),
+            patch("grounded_kernel.cli.check_llm_health", return_value=(True, "ok")),
+            patch("grounded_kernel.cli.connect", return_value=mock_kernel),
+            patch(
+                "grounded_kernel.cli.SupervisorMetaAgent",
+                autospec=True,
+            ) as supervisor_cls,
+            patch("grounded_kernel.cli.print_receipt_footer"),
+        ):
+            supervisor_cls.return_value.evolve_solution.side_effect = fake_evolve
+            cli.main()
+        self.assertEqual(captured.get("target_files"), ["a.py", "b.py"])
+
     def test_cli_crashes_honestly_when_status_key_missing(self):
         # A provider dict without "status" is a kernel bug; the CLI must
         # raise (loud) rather than print a fabricated COMPLETED (silent lie).

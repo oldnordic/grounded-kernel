@@ -396,9 +396,24 @@ class SupervisorMetaAgent:
         turns_per_generation: int = 4,
         verify_fn: Optional[Callable[[], tuple[bool, int, int, str]]] = None,
         target_file: Optional[str] = None,
+        target_files: Optional[list[str]] = None,
+        max_stagnation_per_target: int = 3,
         verify_cmd: Optional[str] = None,
     ) -> dict[str, Any]:
-        """Runs iterative evolutionary generations to solve the problem statement."""
+        """Runs iterative evolutionary generations to solve the problem statement.
+
+        Bounded mode addresses the primary target only: target_files[0] (or
+        target_file). Rotation across the rest of the list is a forever-mode
+        feature (evolve_solution_forever); extra targets here are logged, not
+        silently dropped. max_stagnation_per_target is accepted for CLI
+        signature parity with forever mode.
+        """
+        if target_file is None and target_files:
+            target_file = target_files[0]
+        if target_files and len(target_files) > 1:
+            print(f"ℹ️ [SUPERVISOR] Bounded campaign targets primary file '{target_file}'; "
+                  f"{len(target_files) - 1} additional target(s) rotate only in --forever mode.")
+        _ = max_stagnation_per_target
         current_parent_id: Optional[str] = None
         best_organism: Optional[EpisodeOrganism] = None
         total_tokens = 0

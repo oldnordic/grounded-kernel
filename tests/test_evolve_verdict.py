@@ -252,6 +252,39 @@ class TestEvolveCliExitCode(unittest.TestCase):
         with self.assertRaises(KeyError):
             self._run_cli({"resolved": False})
 
+    def test_verify_fn_uses_gate_timeout_not_exec_default(self):
+        # Regression: verify_fn called k.exec(cmd, budget=...) with no timeout,
+        # hitting Kernel.exec's 30s default and killing every minutes-long
+        # gate run (2026-08-30: all campaigns scored 0.3 on gate timeouts).
+        from grounded_kernel import cli
+
+        mock_kernel = MagicMock()
+        mock_kernel._cwd = self.tmp_dir.name
+        mock_kernel._gate_timeout = 900
+        resp = MagicMock()
+        resp.payload = {"returncode": 0, "stdout": "ok", "stderr": ""}
+        mock_kernel.exec.return_value = resp
+        mock_supervisor = MagicMock()
+        mock_supervisor.evolve_solution.return_value = {"status": "UNRESOLVED", "resolved": False}
+        argv = [
+            "gkh", "evolve", "--task", "fix it", "--verify-cmd", "true",
+            "--max-iterations", "1",
+        ]
+        with (
+            patch.object(sys, "argv", argv),
+            patch("grounded_kernel.cli.acquire_pid_lock"),
+            patch("grounded_kernel.cli.release_pid_lock"),
+            patch("grounded_kernel.cli.check_llm_health", return_value=(True, "ok")),
+            patch("grounded_kernel.cli.connect", return_value=mock_kernel),
+            patch("grounded_kernel.cli.SupervisorMetaAgent", return_value=mock_supervisor),
+            patch("grounded_kernel.cli.print_receipt_footer"),
+        ):
+            cli.main()
+        verify_fn = mock_supervisor.evolve_solution.call_args.kwargs["verify_fn"]
+        verify_fn()
+        _, kwargs = mock_kernel.exec.call_args
+        self.assertEqual(kwargs.get("timeout"), 900)
+
     def test_bounded_evolve_appends_to_results_tsv(self):
         evo_log = EvolutionaryLog(Path(self.tmp_dir.name) / "evo.db")
         log_store = LogStore(Path(self.tmp_dir.name) / "fts.db")

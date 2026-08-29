@@ -568,7 +568,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         # Initialize Kernel
         ath_db = Path.home() / ".atheneum" / "atheneum.db"
-        k = connect(cwd.name, cwd=str(cwd), atheneum_db=str(ath_db) if ath_db.exists() else None, timeout=60, gate_timeout=60)
+        k = connect(cwd.name, cwd=str(cwd), atheneum_db=str(ath_db) if ath_db.exists() else None, timeout=60, gate_timeout=900)
 
         if args.command == "run":
             print(f"🚀 [GKH RUN] Starting single episode for task: {args.task}")
@@ -588,7 +588,12 @@ def main(argv: list[str] | None = None) -> int:
             supervisor = SupervisorMetaAgent()
 
             def verify_fn() -> Tuple[bool, int, int, str]:
-                v_resp = k.exec(args.verify_cmd, budget=1200)
+                # The verification gate is a build+test+bench pipeline — it
+                # takes minutes. Kernel.exec's 30s default timeout killed every
+                # campaign generation's gate run (found 2026-08-30: "Tests
+                # failed (0/1). No test output captured" on every attempt).
+                # Use the kernel's gate timeout, which exists for exactly this.
+                v_resp = k.exec(args.verify_cmd, timeout=k._gate_timeout, budget=1200)
                 rc = v_resp.payload.get("returncode", -1)
                 stdout = v_resp.payload.get("stdout", "")
                 stderr = v_resp.payload.get("stderr", "")

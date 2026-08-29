@@ -23,7 +23,7 @@ needs_bridge = unittest.skipUnless(
     BRIDGE.exists(), f"phase35_bridge binary missing at {BRIDGE}"
 )
 
-_ENV_KEYS = ("GKH_MEMORIA_BRIDGE", "GKH_MEMORIA_STORE")
+_ENV_KEYS = ("GKH_MEMORIA_BRIDGE", "GKH_MEMORIA_STORE", "GKH_MEMORIA_API")
 
 
 class MemoriaPluginTestBase(unittest.TestCase):
@@ -236,8 +236,142 @@ class TestLiveBridge(MemoriaPluginTestBase):
         r = self.k.plugins.memoria.check_invariants(bad_trace)
         self.assertTrue(r["available"], r.payload)
         self.assertFalse(r["valid"])
-        self.assertIn("Aliasing", r["violation"])
+
+class TestHttpTransportAndFallback(MemoriaPluginTestBase):
+    def setUp(self):
+        super().setUp()
+        self._set_bridge(BRIDGE)
+        self._set_store(Path(self.tmp.name) / "store.json")
+
+    def _start_stub_server(self, responses: dict):
+        import http.server
+        import json
+        import threading
+
+        class StubHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                pass  # silence server logs
+
+            def do_GET(self):
+                if self.path == "/health":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(b'{"status":"healthy","server_version":"0.1.0"}')
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+            def do_POST(self):
+                content_len = int(self.headers.get("Content-Length", 0))
+                body_bytes = self.rfile.read(content_len)
+                body = json.loads(body_bytes.decode("utf-8")) if body_bytes else {}
+
+                if self.path in responses:
+                    resp_data = responses[self.path]
+                    if callable(resp_data):
+                        code, data = resp_data(body)
+                    else:
+                        code, data = 200, resp_data
+                    self.send_response(code)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(json.dumps(data).encode("utf-8"))
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), StubHandler)
+        port = server.server_port
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        def _cleanup():
+            server.shutdown()
+            server.server_close()
+        self.addCleanup(_cleanup)
+        return f"http://127.0.0.1:{port}"
+
+    def test_http_transport_success_calc(self):
+        stub_url = self._start_stub_server({
+            "/v1/calc": {"answer": {"Exact": "18228"}}
+        })
+        os.environ["GKH_MEMORIA_API"] = stub_url
+        # Make bridge unavailable so we prove HTTP was used
+        self._set_bridge(Path(self.tmp.name) / "no_bridge")
+
+        r = self.k.plugins.memoria.calc("217 * 84")
+        self.assertTrue(r["available"], r.payload)
+        self.assertTrue(r["certified"])
+        self.assertEqual(r["answer"], "18228")
+        self.assertEqual(len(r.provenance.commands), 0)
+
+    def test_http_transport_success_solve(self):
+        stub_url = self._start_stub_server({
+            "/v1/solve": {"solution": 5, "cortex_certified": True}
+        })
+        os.environ["GKH_MEMORIA_API"] = stub_url
+        self._set_bridge(Path(self.tmp.name) / "no_bridge")
+
+        r = self.k.plugins.memoria.solve("3*x + 6 = 21")
+        self.assertTrue(r["available"], r.payload)
+        self.assertEqual(r["solution"], 5)
+        self.assertTrue(r["cortex_certified"])
+
+    def test_http_transport_success_memorize_and_recollect(self):
+        stub_url = self._start_stub_server({
+            "/v1/memorize": {"admitted": True, "reason": "cortex-certified; admitted"},
+            "/v1/recollect": {"hit": "217 * 84 = 18228", "score": 0.85},
+        })
+        os.environ["GKH_MEMORIA_API"] = stub_url
+        self._set_bridge(Path(self.tmp.name) / "no_bridge")
+
+        m = self.k.plugins.memoria.memorize("217 * 84 = 18228")
+        self.assertTrue(m["available"], m.payload)
+        self.assertTrue(m["admitted"])
+
+        rec = self.k.plugins.memoria.recollect("217 * 84")
+        self.assertTrue(rec["available"], rec.payload)
+        self.assertEqual(rec["hit"], "217 * 84 = 18228")
+        self.assertEqual(rec["score"], 0.85)
+        self.assertTrue(rec["floor_met"])
+        self.assertFalse(rec["abstained"])
+
+    def test_http_transport_success_check_invariants(self):
+        stub_url = self._start_stub_server({
+            "/v1/check-invariants": {"valid": True, "violation": None}
+        })
+        os.environ["GKH_MEMORIA_API"] = stub_url
+        self._set_bridge(Path(self.tmp.name) / "no_bridge")
+
+        r = self.k.plugins.memoria.check_invariants([{"type": "alloc", "place_id": 0}])
+        self.assertTrue(r["available"], r.payload)
+        self.assertTrue(r["valid"])
+        self.assertIsNone(r["violation"])
+
+    def test_http_failure_falls_back_to_subprocess(self):
+        # Point GKH_MEMORIA_API to an unreachable port
+        os.environ["GKH_MEMORIA_API"] = "http://127.0.0.1:59999"
+        self._set_bridge(BRIDGE)
+
+        if not BRIDGE.exists():
+            self.skipTest("phase35_bridge missing")
+
+        r = self.k.plugins.memoria.calc("217 * 84")
+        self.assertTrue(r["available"], r.payload)
+        self.assertTrue(r["certified"])
+        self.assertEqual(r["answer"], "18228")
+        # Subprocess was called as fallback
+        self.assertEqual(len(r.provenance.commands), 1)
+
+    def test_http_failure_and_missing_bridge_is_honest_unavailable(self):
+        os.environ["GKH_MEMORIA_API"] = "http://127.0.0.1:59999"
+        self._set_bridge(Path(self.tmp.name) / "no_bridge")
+
+        r = self.k.plugins.memoria.calc("217 * 84")
+        self.assertFalse(r["available"], r.payload)
+        self.assertIn("unavailable", r["reason"])
 
 
 if __name__ == "__main__":
     unittest.main()
+

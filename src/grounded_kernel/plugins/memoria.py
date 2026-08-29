@@ -14,7 +14,10 @@ plugins/__init__.py for the contract this module satisfies.
 
 from __future__ import annotations
 
+import json
 import os
+import urllib.error
+import urllib.request
 from pathlib import Path
 
 from ..receipts import parse_tool_json
@@ -57,12 +60,47 @@ def _store() -> Path:
     return Path(os.environ.get("GKH_MEMORIA_STORE", _DEFAULT_STORE)).expanduser()
 
 
+def _api_url() -> str | None:
+    api = os.environ.get("GKH_MEMORIA_API")
+    return api.rstrip("/") if api else None
+
+
+def _http_post(endpoint: str, body: dict, timeout: float = 2.0) -> dict | None:
+    base = _api_url()
+    if not base:
+        return None
+    url = f"{base}{endpoint}"
+    data = json.dumps(body).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=data,
+        headers={"Content-Type": "application/json", "User-Agent": "GKH-Memoria-Plugin/0.2.0"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            if resp.status == 200:
+                raw = resp.read().decode("utf-8")
+                return json.loads(raw)
+    except Exception:
+        return None
+    return None
+
+
 def _unavailable(ctx, verb: str, receipts: list, budget: int):
+    api = _api_url()
+    if api:
+        reason = (
+            f"no reachable HTTP server at {api} and no phase35_bridge binary at {_bridge()}; {verb} is "
+            "unavailable. Nothing was returned — do not treat this as an abstain or an empty result."
+        )
+    else:
+        reason = (
+            f"no phase35_bridge binary at {_bridge()}; {verb} is "
+            "unavailable. Nothing was returned — do not treat this as an abstain or an empty result."
+        )
     payload = {
         "available": False,
-        "reason": f"no phase35_bridge binary at {_bridge()}; {verb} is "
-        "unavailable. Nothing was returned — do not treat this as an "
-        "abstain or an empty result.",
+        "reason": reason,
     }
     return ctx.respond(payload, receipts, budget)
 
@@ -93,9 +131,33 @@ def _bad_shape(ctx, receipts: list, budget: int, verb: str, parsed):
 
 def calc(ctx, expression: str, budget: int = 400):
     receipts: list = []
+
+    # 1. HTTP transport if configured
+    http_resp = _http_post("/v1/calc", {"expression": expression})
+    if http_resp is not None and isinstance(http_resp, dict) and "answer" in http_resp:
+        answer = http_resp.get("answer")
+        if isinstance(answer, dict) and ({"Exact", "Abstain"} & set(answer)):
+            if "Exact" in answer:
+                payload = {
+                    "available": True,
+                    "expression": expression,
+                    "certified": True,
+                    "abstained": False,
+                    "answer": answer["Exact"],
+                }
+            else:
+                payload = {
+                    "available": True,
+                    "expression": expression,
+                    "certified": False,
+                    "abstained": True,
+                    "reason": answer["Abstain"],
+                }
+            return ctx.respond(payload, receipts, budget)
+
+    # 2. Subprocess fallback
     if not _bridge().exists():
         return _unavailable(ctx, "calc", receipts, budget)
-    # Stateless: no --store.
     receipt = ctx.run([str(_bridge()), "calc", expression], receipts)
     parsed = parse_tool_json(receipt.stdout)
     if parsed is None or receipt.returncode != 0:
@@ -124,10 +186,26 @@ def calc(ctx, expression: str, budget: int = 400):
 
 def memorize(ctx, claim: str, budget: int = 300):
     receipts: list = []
-    if not _bridge().exists():
-        return _unavailable(ctx, "memorize", receipts, budget)
     store = _store()
     store.parent.mkdir(parents=True, exist_ok=True)
+
+    # 1. HTTP transport if configured
+    http_resp = _http_post("/v1/memorize", {"content": claim, "store": str(store)})
+    if http_resp is not None and isinstance(http_resp, dict) and "admitted" in http_resp:
+        admitted = http_resp.get("admitted")
+        if isinstance(admitted, bool):
+            payload = {
+                "available": True,
+                "claim": claim,
+                "admitted": admitted,
+                "reason": http_resp.get("reason"),
+                "store": str(store),
+            }
+            return ctx.respond(payload, receipts, budget)
+
+    # 2. Subprocess fallback
+    if not _bridge().exists():
+        return _unavailable(ctx, "memorize", receipts, budget)
     receipt = ctx.run(
         [str(_bridge()), "memorize", claim, "--store", str(store)], receipts
     )
@@ -149,9 +227,30 @@ def memorize(ctx, claim: str, budget: int = 300):
 
 def recollect(ctx, query: str, budget: int = 300):
     receipts: list = []
+    store = _store()
+
+    # 1. HTTP transport if configured
+    http_resp = _http_post("/v1/recollect", {"query": query, "store": str(store)})
+    if http_resp is not None and isinstance(http_resp, dict) and "hit" in http_resp and "score" in http_resp:
+        hit = http_resp["hit"]
+        score = http_resp["score"]
+        if (hit is None or isinstance(hit, str)) and isinstance(score, (int, float)) and not isinstance(score, bool):
+            floor_met = score >= RECOLLECT_FLOOR
+            payload = {
+                "available": True,
+                "query": query,
+                "hit": hit,
+                "score": score,
+                "floor": RECOLLECT_FLOOR,
+                "floor_met": floor_met,
+                "abstained": hit is None,
+                "store": str(store),
+            }
+            return ctx.respond(payload, receipts, budget)
+
+    # 2. Subprocess fallback
     if not _bridge().exists():
         return _unavailable(ctx, "recollect", receipts, budget)
-    store = _store()
     receipt = ctx.run(
         [str(_bridge()), "recollect", query, "--store", str(store)], receipts
     )
@@ -174,8 +273,6 @@ def recollect(ctx, query: str, budget: int = 300):
         "score": score,
         "floor": RECOLLECT_FLOOR,
         "floor_met": floor_met,
-        # The bridge returns hit=null below the floor; abstained names that
-        # domain outcome so a miss is never confused with a bridge failure.
         "abstained": hit is None,
         "store": str(store),
     }
@@ -184,9 +281,28 @@ def recollect(ctx, query: str, budget: int = 300):
 
 def solve(ctx, equation: str, budget: int = 300):
     receipts: list = []
+
+    # 1. HTTP transport if configured
+    http_resp = _http_post("/v1/solve", {"equation": equation, "var": "x"})
+    if http_resp is not None and isinstance(http_resp, dict) and ({"solution", "error"} & set(http_resp)):
+        if "solution" in http_resp:
+            payload = {
+                "available": True,
+                "equation": equation,
+                "solution": http_resp["solution"],
+                "cortex_certified": http_resp.get("cortex_certified", False),
+            }
+        else:
+            payload = {
+                "available": True,
+                "equation": equation,
+                "error": http_resp["error"],
+            }
+        return ctx.respond(payload, receipts, budget)
+
+    # 2. Subprocess fallback
     if not _bridge().exists():
         return _unavailable(ctx, "solve", receipts, budget)
-    # Stateless: no --store.
     receipt = ctx.run([str(_bridge()), "solve", equation], receipts)
     parsed = parse_tool_json(receipt.stdout)
     if parsed is None or receipt.returncode != 0:
@@ -211,12 +327,29 @@ def solve(ctx, equation: str, budget: int = 300):
 
 def check_invariants(ctx, trace: str | list | dict, budget: int = 300):
     receipts: list = []
+
+    # 1. HTTP transport if configured
+    trace_obj = trace
+    if isinstance(trace, str):
+        try:
+            trace_obj = json.loads(trace)
+        except Exception:
+            trace_obj = trace
+    http_resp = _http_post("/v1/check-invariants", {"trace": trace_obj})
+    if http_resp is not None and isinstance(http_resp, dict) and "valid" in http_resp and isinstance(http_resp["valid"], bool):
+        payload = {
+            "available": True,
+            "valid": http_resp["valid"],
+            "violation": http_resp.get("violation"),
+        }
+        return ctx.respond(payload, receipts, budget)
+
+    # 2. Subprocess fallback
     if not _bridge().exists():
         return _unavailable(ctx, "check_invariants", receipts, budget)
     if isinstance(trace, str):
         trace_str = trace
     else:
-        import json
         trace_str = json.dumps(trace)
     receipt = ctx.run([str(_bridge()), "check-invariants", trace_str], receipts)
     parsed = parse_tool_json(receipt.stdout)
@@ -230,3 +363,4 @@ def check_invariants(ctx, trace: str | list | dict, budget: int = 300):
         "violation": parsed.get("violation"),
     }
     return ctx.respond(payload, receipts, budget)
+

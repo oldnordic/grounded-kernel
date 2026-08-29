@@ -399,6 +399,7 @@ class SupervisorMetaAgent:
         target_files: Optional[list[str]] = None,
         max_stagnation_per_target: int = 3,
         verify_cmd: Optional[str] = None,
+        tsv_path: Optional[Path | str] = None,
     ) -> dict[str, Any]:
         """Runs iterative evolutionary generations to solve the problem statement.
 
@@ -424,6 +425,8 @@ class SupervisorMetaAgent:
         current_turns = turns_per_generation
         last_turns_used = 0
         last_had_diff = False
+        tsv_file = Path(tsv_path) if tsv_path else (Path(k._cwd) / "results.tsv")
+        last_entry: Optional[dict[str, Any]] = None
 
         print(f"\n============================================================")
         print(f"=== [SUPERVISOR] Starting Evolutionary Run for {task_id} ===")
@@ -673,6 +676,22 @@ class SupervisorMetaAgent:
                             k.verify_skill(skill_name)
                 except Exception as e:
                     print(f"⚠️ [SUPERVISOR] skill registration failed: {e}")
+
+                # Compute complexity delta and append results.tsv
+                diff_lines = candidate_diff.splitlines()
+                plus = sum(1 for l in diff_lines if l.startswith("+") and not l.startswith("+++"))
+                minus = sum(1 for l in diff_lines if l.startswith("-") and not l.startswith("---"))
+                complexity_delta = plus - minus
+                head_commit = self.git_get_head_commit(k._cwd)
+                desc = f"Gen {gen + 1}: {org.strategy_summary[:60]}"
+                append_results_tsv(tsv_file, head_commit, org.fitness, "keep", complexity_delta, desc)
+                last_entry = {
+                    "commit": head_commit,
+                    "score": org.fitness,
+                    "status": "keep",
+                    "complexity_delta": complexity_delta,
+                    "description": desc,
+                }
                 break
 
             elif stagnant:
@@ -703,10 +722,30 @@ class SupervisorMetaAgent:
             # not mixed into every retry of work still in flight.
             org.strategy_summary = org.reflection or "No usable reflection captured"
 
+            # Compute complexity delta and append results.tsv
+            diff_lines = candidate_diff.splitlines()
+            plus = sum(1 for l in diff_lines if l.startswith("+") and not l.startswith("+++"))
+            minus = sum(1 for l in diff_lines if l.startswith("-") and not l.startswith("---"))
+            complexity_delta = plus - minus
+            head_commit = self.git_get_head_commit(k._cwd)
+            row_status = "keep" if resolved else "discard"
+            desc = f"Gen {gen + 1}: {org.strategy_summary[:60]}"
+            append_results_tsv(tsv_file, head_commit, org.fitness, row_status, complexity_delta, desc)
+            last_entry = {
+                "commit": head_commit,
+                "score": org.fitness,
+                "status": row_status,
+                "complexity_delta": complexity_delta,
+                "description": desc,
+            }
+
             self.learning_log.add_organism(org)
             if best_organism is None or org.fitness > best_organism.fitness:
                 best_organism = org
                 current_parent_id = org.id
+
+            if resolved:
+                break
 
             # Adaptive turn budget: escalate when the generation starved
             # (unresolved, no diff produced, full budget exhausted).
@@ -783,7 +822,12 @@ class SupervisorMetaAgent:
             "patch_diff": best_organism.patch_diff if best_organism else "",
             "turns_used": last_turns_used,
             "starved": (not resolved_flag) and (not last_had_diff) and (last_turns_used >= current_turns),
+            "commit": (last_entry or {}).get("commit", "unknown"),
+            "complexity_delta": (last_entry or {}).get("complexity_delta", 0),
+            "description": (last_entry or {}).get("description", ""),
+            "last_entry": last_entry,
         }
+
 
     def evolve_solution_forever(
         self,

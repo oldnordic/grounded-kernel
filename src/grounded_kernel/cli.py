@@ -163,24 +163,46 @@ def format_status_report(cwd: Path) -> str:
     return "\n".join(lines)
 
 
-def print_receipt_footer(cwd: Path) -> None:
-    """Prints standard receipt footer for auditable verification."""
-    entries = []
-    tsv = cwd / "results.tsv"
-    if tsv.exists():
-        rows = [ln.split("\t") for ln in tsv.read_text(encoding="utf-8").splitlines() if ln.strip()]
-        header = rows[0] if rows else []
-        for r in rows[1:]:
-            entries.append(dict(zip(header, r)))
-    if entries:
-        last = entries[-1]
+def print_receipt_footer(cwd: Path, res: dict | None = None) -> None:
+    """Prints standard receipt footer for auditable verification scoped to current run."""
+    last = None
+    if res and (res.get("last_entry") or "status" in res or "commit" in res):
+        entry = res.get("last_entry") or {}
+        last = {
+            "commit": res.get("commit") or entry.get("commit") or "unknown",
+            "status": res.get("status") or entry.get("status") or "UNKNOWN",
+            "score": res.get("best_fitness") if "best_fitness" in res else (entry.get("score") if "score" in entry else res.get("score")),
+            "complexity_delta": res.get("complexity_delta") if "complexity_delta" in res else entry.get("complexity_delta", 0),
+            "description": res.get("description") or entry.get("description", ""),
+        }
+    else:
+        entries = []
+        tsv = cwd / "results.tsv"
+        if tsv.exists():
+            rows = [ln.split("\t") for ln in tsv.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            header = rows[0] if rows else []
+            for r in rows[1:]:
+                entries.append(dict(zip(header, r)))
+        if entries:
+            last = entries[-1]
+
+    if last:
         print("\n--- GKH AUDIT RECEIPT ---")
         print(f"Commit:            {last.get('commit')}")
         print(f"Status:            {last.get('status')}")
-        print(f"Score:             {last.get('score')}")
-        print(f"Complexity Delta:  {last.get('complexity_delta')}")
+        score_val = last.get('score')
+        if isinstance(score_val, float):
+            print(f"Score:             {score_val:.6f}")
+        else:
+            print(f"Score:             {score_val}")
+        cd = last.get('complexity_delta')
+        if isinstance(cd, int):
+            print(f"Complexity Delta:  {cd:+d}")
+        else:
+            print(f"Complexity Delta:  {cd}")
         print(f"Description:       {last.get('description')}")
         print("-------------------------")
+
 
 
 def run_agent_loop(
@@ -559,7 +581,7 @@ def main(argv: list[str] | None = None) -> int:
                 verify_cmd=args.verify_cmd,
             )
             print(f"\n🏁 [GKH RUN VERDICT] Status: {res.get('status')}")
-            print_receipt_footer(cwd)
+            print_receipt_footer(cwd, res=res)
             return 0 if res.get("status") == "DONE" else 1
 
         if args.command == "evolve":
@@ -608,8 +630,9 @@ def main(argv: list[str] | None = None) -> int:
                 )
 
             print(f"\n🏁 [GKH EVOLVE VERDICT] Status: {res['status']}")
-            print_receipt_footer(cwd)
+            print_receipt_footer(cwd, res=res)
             return 0 if res["status"] == "RESOLVED" else 1
+
 
     finally:
         release_pid_lock(pid_file)

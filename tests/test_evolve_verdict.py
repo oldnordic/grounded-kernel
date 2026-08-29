@@ -202,6 +202,59 @@ class TestEvolveCliExitCode(unittest.TestCase):
         with self.assertRaises(KeyError):
             self._run_cli({"resolved": False})
 
+    def test_bounded_evolve_appends_to_results_tsv(self):
+        evo_log = EvolutionaryLog(Path(self.tmp_dir.name) / "evo.db")
+        log_store = LogStore(Path(self.tmp_dir.name) / "fts.db")
+        novelty = NoveltyJudge()
+        supervisor = SupervisorMetaAgent(evo_log, log_store, novelty)
+        kernel = MagicMock()
+        kernel._cwd = self.tmp_dir.name
+        kernel.verbs = {"patch": "...", "exec": "..."}
+
+        with patch("grounded_kernel.evolution.supervisor.run_agent_loop", return_value=_worker_result()):
+            supervisor.evolve_solution(
+                k=kernel,
+                task_id="t-bounded-tsv",
+                problem_statement="fix the bug",
+                max_generations=1,
+                turns_per_generation=2,
+                verify_fn=lambda: (True, 1, 1, "ok"),
+            )
+
+        tsv = Path(self.tmp_dir.name) / "results.tsv"
+        self.assertTrue(tsv.exists())
+        lines = tsv.read_text(encoding="utf-8").strip().splitlines()
+        self.assertGreaterEqual(len(lines), 2)  # Header + at least 1 record
+        self.assertIn("keep", lines[-1])
+
+    def test_print_receipt_footer_scoped_to_campaign_res(self):
+        from grounded_kernel.cli import print_receipt_footer
+        import io
+
+        # Pre-existing foreign results.tsv with old commit
+        tsv = Path(self.tmp_dir.name) / "results.tsv"
+        tsv.write_text("commit\tscore\tstatus\tcomplexity_delta\tdescription\nolddead\t0.500000\tkeep\t+0\tOld foreign commit\n", encoding="utf-8")
+
+        # Capture output when passed current campaign's result
+        out = io.StringIO()
+        res = {
+            "task_id": "current-task",
+            "status": "UNRESOLVED",
+            "best_fitness": 0.3,
+            "commit": "curr123",
+            "complexity_delta": 5,
+            "description": "Current run description",
+        }
+        with patch("sys.stdout", out):
+            print_receipt_footer(Path(self.tmp_dir.name), res=res)
+
+        output_str = out.getvalue()
+        self.assertIn("curr123", output_str)
+        self.assertIn("UNRESOLVED", output_str)
+        self.assertNotIn("olddead", output_str)
+        self.assertNotIn("Old foreign commit", output_str)
+
 
 if __name__ == "__main__":
     unittest.main()
+

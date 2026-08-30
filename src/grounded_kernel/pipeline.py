@@ -59,13 +59,20 @@ class HandoffManifest:
     feature_green_start: bool = False  # feature/port track that started on a green gate — QA must require new test files in the diff
     mock_run: bool = False  # mutator phase was skipped for a mock dry-run — QA summary audit is explicitly skipped, never passed on fake evidence
 
+    def to_dict(self) -> dict:
+        return asdict(self)
+
     def to_json(self) -> str:
-        return json.dumps(asdict(self), indent=2)
+        return json.dumps(self.to_dict(), indent=2)
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "HandoffManifest":
+        return cls(**data)
 
     @classmethod
     def from_json(cls, data: str) -> "HandoffManifest":
         obj = json.loads(data)
-        return cls(**obj)
+        return cls.from_dict(obj)
 
 
 def load_phase_template(phase_name: str, custom_templates_dir: Optional[Path] = None) -> str:
@@ -422,9 +429,9 @@ def run_mutator_phase(
 
 
 def run_gkh_pipeline(
-    spec_path: str,
-    verify_cmd: str,
-    targets: List[str],
+    spec_path: Optional[str] = None,
+    verify_cmd: Optional[str] = None,
+    targets: Optional[List[str]] = None,
     task_id: str = "pipeline_task",
     task_text: Optional[str] = None,
     cwd: Optional[str] = None,
@@ -432,53 +439,119 @@ def run_gkh_pipeline(
     skip_mutations_for_mock: bool = False,
     cited_symbols: Optional[List[str]] = None,
     templates_dir: Optional[Path] = None,
-    turns_per_generation: int = 4,
+    turns_per_generation: Optional[int] = None,
     track_type: str = "feature",
     baseline_metric: Optional[float] = None,
     target_metric: Optional[float] = None,
     metric_direction: str = "higher",
+    campaign_id: Optional[str] = None,
+    resume_from: Optional[str] = None,
+    checkpoint_dir: Optional[Path | str] = None,
 ) -> HandoffManifest:
-    """Executes the complete four-phase GKH pipeline."""
+    """Executes the complete four-phase GKH pipeline with versioned, atomic episode checkpointing and resumption."""
     from grounded_kernel.qa import run_qa_phase, QAVerdict
+    from .checkpoint import CheckpointManager, EpisodeCheckpoint
 
-    manifest = HandoffManifest(
-        task_id=task_id,
-        spec_path=spec_path,
-        verify_cmd=verify_cmd,
-        targets=targets,
-        cwd=cwd or str(Path.cwd()),
-        receipt_path=str((Path(cwd) if cwd else Path.cwd()) / f"qa_receipt_{task_id}.md"),
-        track_type=track_type,
-        baseline_metric=baseline_metric,
-        target_metric=target_metric,
-        metric_direction=metric_direction,
-    )
+    eff_cwd = cwd or str(Path.cwd())
+
+    # Handle Resumption
+    if resume_from:
+        cp_path = CheckpointManager.resolve_checkpoint_file(resume_from, eff_cwd)
+        cp = EpisodeCheckpoint.load(cp_path)
+        manifest = HandoffManifest.from_dict(cp.manifest)
+        eff_campaign_id = cp.campaign_id
+        checkpoint_mgr = CheckpointManager(eff_campaign_id, manifest.cwd or eff_cwd, checkpoint_dir)
+        current_phase = cp.phase.upper()
+        print(f"🔄 [GKH RESUME] Resuming campaign '{eff_campaign_id}' from phase {current_phase} (turn {cp.turn})")
+    else:
+        eff_campaign_id = campaign_id or f"campaign_{task_id}_{int(time.time())}"
+        checkpoint_mgr = CheckpointManager(eff_campaign_id, eff_cwd, checkpoint_dir)
+        manifest = HandoffManifest(
+            task_id=task_id,
+            spec_path=spec_path or "spec.md",
+            verify_cmd=verify_cmd or "cargo test --lib",
+            targets=targets or [],
+            cwd=eff_cwd,
+            receipt_path=str(Path(eff_cwd) / f"qa_receipt_{task_id}.md"),
+            track_type=track_type,
+            baseline_metric=baseline_metric,
+            target_metric=target_metric,
+            metric_direction=metric_direction,
+        )
+        current_phase = "DIRECTOR"
 
     # 1. Director Phase
-    manifest = run_director_phase(manifest, task_text=task_text, templates_dir=templates_dir)
+    if current_phase == "DIRECTOR":
+        manifest = run_director_phase(manifest, task_text=task_text, templates_dir=templates_dir)
+        checkpoint_mgr.checkpoint_turn(
+            phase="INVESTIGATOR",
+            turn=0,
+            spec_path=manifest.spec_path,
+            verify_cmd=manifest.verify_cmd,
+            targets=manifest.targets,
+            manifest=manifest.to_dict(),
+            messages=[],
+            receipts=[],
+        )
+        current_phase = "INVESTIGATOR"
 
     # 2. Investigator Phase (Watch it fail first)
-    manifest = run_investigator_phase(manifest, templates_dir=templates_dir)
+    if current_phase == "INVESTIGATOR":
+        manifest = run_investigator_phase(manifest, templates_dir=templates_dir)
+        checkpoint_mgr.checkpoint_turn(
+            phase="MUTATOR",
+            turn=0,
+            spec_path=manifest.spec_path,
+            verify_cmd=manifest.verify_cmd,
+            targets=manifest.targets,
+            manifest=manifest.to_dict(),
+            messages=[],
+            receipts=[],
+        )
+        current_phase = "MUTATOR"
 
     # 3. Mutator Phase (Evolve solution)
-    manifest = run_mutator_phase(
-        manifest,
-        max_iterations=max_iterations,
-        skip_mutations_for_mock=skip_mutations_for_mock,
-        templates_dir=templates_dir,
-        turns_per_generation=turns_per_generation,
-    )
+    if current_phase == "MUTATOR":
+        manifest = run_mutator_phase(
+            manifest,
+            max_iterations=max_iterations,
+            skip_mutations_for_mock=skip_mutations_for_mock,
+            templates_dir=templates_dir,
+            turns_per_generation=turns_per_generation,
+        )
+        checkpoint_mgr.checkpoint_turn(
+            phase="QA",
+            turn=0,
+            spec_path=manifest.spec_path,
+            verify_cmd=manifest.verify_cmd,
+            targets=manifest.targets,
+            manifest=manifest.to_dict(),
+            messages=[],
+            receipts=[],
+        )
+        current_phase = "QA"
 
     # 4. QA Phase (Independent gate + audits + receipts)
-    qa_res = run_qa_phase(manifest, cited_symbols=cited_symbols, templates_dir=templates_dir)
-    manifest.qa_verdict = qa_res.verdict.value
+    if current_phase == "QA":
+        qa_res = run_qa_phase(manifest, cited_symbols=cited_symbols, templates_dir=templates_dir)
+        manifest.qa_verdict = qa_res.verdict.value
+        if qa_res.verdict == QAVerdict.PASS:
+            manifest.status = "DONE"
+        else:
+            manifest.status = "FAILED"
 
-    if qa_res.verdict == QAVerdict.PASS:
-        manifest.status = "DONE"
-    else:
-        manifest.status = "FAILED"
+        checkpoint_mgr.checkpoint_turn(
+            phase=manifest.status,
+            turn=0,
+            spec_path=manifest.spec_path,
+            verify_cmd=manifest.verify_cmd,
+            targets=manifest.targets,
+            manifest=manifest.to_dict(),
+            messages=[],
+            receipts=[],
+        )
 
-    # Write final handoff manifest to disk
+    # Write final handoff manifest to disk (subsumed by checkpoints during flight, written at completion)
     manifest_path = (Path(manifest.cwd) if manifest.cwd else Path.cwd()) / "handoff_manifest.json"
     manifest_path.write_text(manifest.to_json(), encoding="utf-8")
 

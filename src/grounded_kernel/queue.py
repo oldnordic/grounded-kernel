@@ -258,7 +258,7 @@ def run_work_order_queue(
     registry: Optional[RepoRegistry] = None,
     halt_on_failure: bool = True,
     plan_name: Optional[str] = None,
-    turns_per_generation: int = 4,
+    turns_per_generation: Optional[int] = None,
 ) -> Tuple[List[TrackMetadata], PlanReceipt]:
     reg = registry or RepoRegistry()
     tracks = scan_tracks(tracks_dir)

@@ -833,6 +833,10 @@ def run_agent_loop(
     event_bus: EventBus | None = None,
     tool_mode: str = "auto",
     phase: str = "MUTATOR",
+    start_turn: int = 0,
+    initial_messages: list[dict] | None = None,
+    initial_receipts: list[dict] | None = None,
+    checkpoint_callback: Any = None,
 ):
     bus = getattr(k, "event_bus", None) or event_bus or EventBus()
     # Minimum real turn number (1-indexed) before an UNKNOWN abstention is honored.
@@ -840,7 +844,7 @@ def run_agent_loop(
     # round-count floor, not a semantic same-condition detector (their own docs
     # disclose the semantic part is model-judgment-only and deferred - verified in
     # packages/goal/tool-goal/src/index.ts, not guessed).
-    MIN_TURNS_BEFORE_UNKNOWN = 3
+    MIN_TURNS_BEFORE_UNKNOWN = 8 if is_local_endpoint() else 3
     if max_tokens is None:
         max_tokens = int(os.environ.get("GKH_LLM_MAX_TOKENS", "2048"))
     if max_turns is None:
@@ -974,12 +978,15 @@ def run_agent_loop(
         for verb, desc in plugin_verbs.items():
             system_prompt += f"- k.{desc}\n"
 
-    messages = [
-        {"role": "system", "content": system_prompt},
-        {"role": "user", "content": task_statement}
-    ]
+    if initial_messages is not None and len(initial_messages) > 0:
+        messages = list(initial_messages)
+    else:
+        messages = [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": task_statement}
+        ]
     
-    all_receipts = []
+    all_receipts = list(initial_receipts) if initial_receipts is not None else []
     status = "max_turns_exhausted"
     llm_error = None
     terminal_diagnostic = None
@@ -991,7 +998,7 @@ def run_agent_loop(
     current_segment_tokens = max(1024, max_tokens or 1024)
     gcot_watcher = GCOTPostSteerWatcher(campaign_id=session_id, generation=None, event_bus=bus)
 
-    for turn in range(max_turns):
+    for turn in range(start_turn, max_turns):
         # Wall-clock dose check (excluding warmup)
         current_time = time.time()
         active_elapsed = max(0.0, (current_time - loop_start_time) - warmup_seconds)
@@ -1430,7 +1437,8 @@ def run_agent_loop(
                 res_str += gate_touch_notice
 
             has_patched = any("k.patch(" in m.get("content", "") for m in messages if m.get("role") == "assistant")
-            if not has_patched and turn >= 3:
+            commit_mandate_turn = max(5, int(max_turns * 0.6))
+            if not has_patched and turn >= commit_mandate_turn:
                 steer_txt = (
                     f"Investigation phase is complete ({turn + 1} turns). Do NOT issue more k.read() or k.search() queries. "
                     f"Construct and apply your fix now using `k.patch(path, target=..., replacement=...)`."
@@ -1461,6 +1469,12 @@ def run_agent_loop(
             messages.append({"role": "user", "content":
                 "Your DONE claim was rejected this turn because the same message contained an executable code block. "
                 "The code was executed and its result is above. Inspect the result, and claim DONE only after confirming it."})
+
+        if checkpoint_callback is not None:
+            try:
+                checkpoint_callback(turn + 1, messages, all_receipts)
+            except Exception as cp_err:
+                print(f"[{_ts()}] [Checkpoint Warning] Failed to invoke checkpoint callback: {cp_err}")
 
     # Post-loop
     gcot_interventions = gcot_watcher.finalize()

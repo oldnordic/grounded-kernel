@@ -4,15 +4,23 @@ Public API: connect() -> Kernel, plus the response/receipt types for
 callers that need to pass receipts to k.rerun().
 """
 
+from .checkpoint import CheckpointError, CheckpointIncompatibleError, CheckpointManager, EpisodeCheckpoint
 from .errors import KernelError, UnknownVerbError
 from .kernel import VERBS, Kernel, connect
-from .plugins import PluginManager
-from .receipts import CommandReceipt
-from .responses import Provenance, Response
 from .pipeline import HandoffManifest, run_gkh_pipeline
+from .plugins import PluginManager
 from .qa import QAResult, QAVerdict, run_qa_phase
+from .queue import (
+    PlanReceipt,
+    TrackMetadata,
+    compute_execution_order,
+    format_queue_board,
+    run_work_order_queue,
+    scan_tracks,
+)
+from .receipts import CommandReceipt
 from .registry import RepoRegistry, format_registry_report
-from .queue import TrackMetadata, run_work_order_queue, format_queue_board, scan_tracks, compute_execution_order, PlanReceipt
+from .responses import Provenance, Response
 
 __version__ = "0.4.0"
 __all__ = [
@@ -26,6 +34,10 @@ __all__ = [
     "KernelError",
     "UnknownVerbError",
     "HandoffManifest",
+    "EpisodeCheckpoint",
+    "CheckpointManager",
+    "CheckpointError",
+    "CheckpointIncompatibleError",
     "run_gkh_pipeline",
     "run_qa_phase",
     "QAVerdict",

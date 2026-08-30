@@ -243,7 +243,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p_run.add_argument("--target", default=None, help="Target file for single-file scope")
     p_run.add_argument("--wall-clock", type=float, default=None, help="Wall-clock timeout in seconds")
     p_run.add_argument("--verify-cmd", default=None, help="Verification command to evaluate solution")
-    p_run.add_argument("--turns", type=int, default=10, help="Max turns for episode (default: 10)")
+    p_run.add_argument("--turns", type=int, default=None, help="Max turns for episode (default: unbounded/50 on local endpoints, 10 on cloud)")
     p_run.add_argument("--force", action="store_true", help="Force execution ignoring existing pidfile")
 
     # 2. gkh evolve
@@ -254,7 +254,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p_evolve.add_argument("--verify-cmd", required=True, help="Frozen verification command")
     p_evolve.add_argument("--forever", action="store_true", help="Run in continuous forever mode")
     p_evolve.add_argument("--wall-clock", type=float, default=28800.0, help="Wall clock budget in seconds (default: 8h)")
-    p_evolve.add_argument("--turns-per-gen", type=int, default=4, help="Turns per generation episode (default: 4)")
+    p_evolve.add_argument("--turns-per-gen", type=int, default=None, help="Turns per generation episode (default: 25 on local endpoints, 4 on cloud)")
     p_evolve.add_argument("--max-stagnation-per-target", type=int, default=3, help="Max stagnant attempts before rotating target (default: 3)")
     p_evolve.add_argument("--max-iterations", type=int, default=None, help="Total iteration limit for campaign")
     p_evolve.add_argument("--force", action="store_true", help="Force execution ignoring existing pidfile")
@@ -267,9 +267,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p_pipe.add_argument("--targets", default=None, help="Comma-separated list of candidate target files")
     p_pipe.add_argument("--verify-cmd", default=None, help="Verification command to evaluate solution")
     p_pipe.add_argument("--max-iterations", type=int, default=5, help="Max iterations for mutator phase (default: 5)")
-    p_pipe.add_argument("--turns-per-gen", type=int, default=4, help="Turns per generation episode (default: 4, adaptive escalation up to 40 on starvation)")
+    p_pipe.add_argument("--turns-per-gen", type=int, default=None, help="Turns per generation episode (default: 25 on local endpoints, 4 on cloud)")
     p_pipe.add_argument("--mock", action="store_true", help="Run with mock mutations for fast dry-run testing")
     p_pipe.add_argument("--cited-symbols", "--symbols", default=None, help="Comma-separated list of cited symbols to audit")
+    p_pipe.add_argument("--resume", "-r", default=None, help="Resume an in-flight episode from campaign ID or checkpoint file")
+    p_pipe.add_argument("--campaign-id", default=None, help="Explicit campaign ID for durable episode state checkpointing")
     p_pipe.add_argument("--force", action="store_true", help="Force execution ignoring existing pidfile")
 
     # 4. gkh queue
@@ -280,7 +282,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p_queue.add_argument("--plan", default=None, help="Path to a plan directory containing ordered tracks")
     p_queue.add_argument("--dry-run", action="store_true", help="Print dependency execution order without executing")
     p_queue.add_argument("--max-iterations", type=int, default=5, help="Max iterations for mutator phase (default: 5)")
-    p_queue.add_argument("--turns-per-gen", type=int, default=4, help="Turns per generation episode (default: 4, adaptive escalation up to 40 on starvation)")
+    p_queue.add_argument("--turns-per-gen", type=int, default=None, help="Turns per generation episode (default: 25 on local endpoints, 4 on cloud)")
     p_queue.add_argument("--mock", action="store_true", help="Run with mock mutations for fast dry-run testing")
     p_queue.add_argument("--force", action="store_true", help="Force execution ignoring existing pidfile")
 
@@ -531,7 +533,10 @@ def main(argv: list[str] | None = None) -> int:
 
             spec_file = args.spec or "spec.md"
             verify_cmd = verify_cmd or "cargo test --lib"
-            print(f"🏭 [GKH FACTORY PIPELINE] Starting 4-phase factory run for spec: {spec_file} (cwd: {target_cwd})")
+            if args.resume:
+                print(f"🏭 [GKH FACTORY PIPELINE] Resuming factory run from checkpoint: {args.resume} (cwd: {target_cwd})")
+            else:
+                print(f"🏭 [GKH FACTORY PIPELINE] Starting 4-phase factory run for spec: {spec_file} (cwd: {target_cwd})")
 
             manifest = run_gkh_pipeline(
                 spec_path=spec_file,
@@ -544,6 +549,8 @@ def main(argv: list[str] | None = None) -> int:
                 turns_per_generation=args.turns_per_gen,
                 skip_mutations_for_mock=getattr(args, "mock", False),
                 cited_symbols=getattr(args, "cited_symbols", None),
+                resume_from=args.resume,
+                campaign_id=getattr(args, "campaign_id", None),
             )
             print(f"\n🏁 [GKH PIPELINE VERDICT] Status: {manifest.status} (QA Verdict: {manifest.qa_verdict})")
             print(f"📄 Final Manifest: {target_cwd / 'handoff_manifest.json'}")

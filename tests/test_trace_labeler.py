@@ -135,5 +135,83 @@ class TestTraceLabelerIntegration(unittest.TestCase):
         self.assertGreater(report["labeled"], 0)
 
 
+class TestTraceLabelerMerge(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.dataset_dir = Path(self.tmp.name)
+
+        # Initial dummy train, val, summary
+        self.train_file = self.dataset_dir / "train.jsonl"
+        self.val_file = self.dataset_dir / "val.jsonl"
+        self.summary_file = self.dataset_dir / "summary.json"
+        self.labeled_file = self.dataset_dir / "labeled_real.jsonl"
+
+        with open(self.train_file, "w", encoding="utf-8") as f:
+            f.write(json.dumps({"state": "existing prompt", "verb": "read", "source": "mined"}) + "\n")
+
+        with open(self.val_file, "w", encoding="utf-8") as f:
+            f.write(json.dumps({"state": "initial val prompt", "verb": "search", "source": "mined"}) + "\n")
+
+        with open(self.summary_file, "w", encoding="utf-8") as f:
+            json.dump({
+                "total_samples": 2,
+                "train_samples": 1,
+                "val_samples": 1,
+                "mined_samples": 2,
+                "synthetic_samples": 0,
+                "verb_coverage": {"read": 1, "search": 1},
+            }, f)
+
+    def test_merge_labeled_traces_dedup_and_holdout_routing(self):
+        from grounded_kernel.trace_labeler import merge_labeled_traces
+
+        # 3 labeled rows: 1 dup, 1 new train, 1 new val (holdout=True)
+        labeled_rows = [
+            {"id": 1, "prompt": "existing prompt", "verb": "read", "holdout": False},
+            {"id": 2, "prompt": "new train prompt", "verb": "patch", "holdout": False},
+            {"id": 3, "prompt": "new val prompt", "verb": "calc", "holdout": True},
+        ]
+        with open(self.labeled_file, "w", encoding="utf-8") as f:
+            for r in labeled_rows:
+                f.write(json.dumps(r) + "\n")
+
+        stats = merge_labeled_traces(
+            dataset_dir=self.dataset_dir,
+            labeled_traces_path=self.labeled_file,
+        )
+
+        self.assertEqual(stats["input_labeled"], 3)
+        self.assertEqual(stats["train_added"], 1)
+        self.assertEqual(stats["val_added"], 1)
+        self.assertEqual(stats["duplicates_skipped"], 1)
+        self.assertEqual(
+            stats["input_labeled"],
+            stats["train_added"] + stats["val_added"] + stats["duplicates_skipped"],
+        )
+
+        # Check train.jsonl
+        train_lines = [json.loads(l) for l in self.train_file.read_text(encoding="utf-8").strip().splitlines()]
+        train_prompts = [r.get("state") or r.get("prompt") for r in train_lines]
+        self.assertIn("existing prompt", train_prompts)
+        self.assertIn("new train prompt", train_prompts)
+        self.assertNotIn("new val prompt", train_prompts)  # Holdout never enters train
+
+        # Check val.jsonl
+        val_lines = [json.loads(l) for l in self.val_file.read_text(encoding="utf-8").strip().splitlines()]
+        val_prompts = [r.get("state") or r.get("prompt") for r in val_lines]
+        self.assertIn("initial val prompt", val_prompts)
+        self.assertIn("new val prompt", val_prompts)
+
+        # Check summary.json
+        summary = json.loads(self.summary_file.read_text(encoding="utf-8"))
+        self.assertEqual(summary["total_samples"], 4)
+        self.assertEqual(summary["train_samples"], 2)
+        self.assertEqual(summary["val_samples"], 2)
+        self.assertEqual(summary["verb_coverage"]["patch"], 1)
+        self.assertEqual(summary["verb_coverage"]["calc"], 1)
+
+
 if __name__ == "__main__":
     unittest.main()
+

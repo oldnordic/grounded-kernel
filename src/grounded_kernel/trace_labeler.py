@@ -193,3 +193,134 @@ class TraceLabeler:
             json.dump(report, f_rep, indent=2)
 
         return report
+
+
+def merge_labeled_traces(
+    dataset_dir: Path | str,
+    labeled_traces_path: Optional[Path | str] = None,
+) -> Dict[str, Any]:
+    """Merges newly labeled real traces into train.jsonl / val.jsonl with prompt-hash dedup."""
+    import hashlib
+
+    dir_path = Path(dataset_dir)
+    labeled_path = Path(labeled_traces_path) if labeled_traces_path else dir_path / "labeled_real.jsonl"
+    train_path = dir_path / "train.jsonl"
+    val_path = dir_path / "val.jsonl"
+    summary_path = dir_path / "summary.json"
+
+    if not labeled_path.exists():
+        raise FileNotFoundError(f"Labeled traces file not found: {labeled_path}")
+
+    # Load existing train rows & hashes
+    seen_train_hashes: Set[str] = set()
+    train_rows: List[Dict[str, Any]] = []
+    if train_path.exists():
+        with open(train_path, "r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if line:
+                    row = json.loads(line)
+                    train_rows.append(row)
+                    p = row.get("state") or row.get("prompt", "")
+                    if p:
+                        seen_train_hashes.add(hashlib.sha256(p.strip().encode("utf-8")).hexdigest())
+
+    # Load existing val rows & hashes
+    seen_val_hashes: Set[str] = set()
+    val_rows: List[Dict[str, Any]] = []
+    if val_path.exists():
+        with open(val_path, "r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if line:
+                    row = json.loads(line)
+                    val_rows.append(row)
+                    p = row.get("state") or row.get("prompt", "")
+                    if p:
+                        seen_val_hashes.add(hashlib.sha256(p.strip().encode("utf-8")).hexdigest())
+
+    # Process labeled rows
+    input_labeled = 0
+    train_added = 0
+    val_added = 0
+    duplicates_skipped = 0
+
+    with open(labeled_path, "r", encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            input_labeled += 1
+            rec = json.loads(line)
+            prompt = rec.get("prompt") or rec.get("state", "")
+            if not prompt:
+                duplicates_skipped += 1
+                continue
+
+            p_hash = hashlib.sha256(prompt.strip().encode("utf-8")).hexdigest()
+            if p_hash in seen_train_hashes or p_hash in seen_val_hashes:
+                duplicates_skipped += 1
+                continue
+
+            # Format row
+            new_row: Dict[str, Any] = {
+                "state": prompt,
+                "verb": rec["verb"],
+                "verb_chain": rec.get("verb_chain", [rec["verb"]]),
+                "source": "real_trace",
+            }
+            if "outcome_evidence" in rec:
+                new_row["outcome_evidence"] = rec["outcome_evidence"]
+            if "certified" in rec:
+                new_row["certified"] = rec["certified"]
+
+            if rec.get("holdout") is True:
+                val_rows.append(new_row)
+                seen_val_hashes.add(p_hash)
+                val_added += 1
+            else:
+                train_rows.append(new_row)
+                seen_train_hashes.add(p_hash)
+                train_added += 1
+
+    # Write back train.jsonl and val.jsonl
+    with open(train_path, "w", encoding="utf-8") as f:
+        for r in train_rows:
+            f.write(json.dumps(r) + "\n")
+
+    with open(val_path, "w", encoding="utf-8") as f:
+        for r in val_rows:
+            f.write(json.dumps(r) + "\n")
+
+    # Update summary.json
+    all_rows = train_rows + val_rows
+    mined_count = sum(1 for r in all_rows if r.get("source") in ("mined", "real_trace"))
+    synthetic_count = sum(1 for r in all_rows if r.get("source") == "synthetic_grounded")
+
+    verb_coverage: Dict[str, int] = {}
+    for r in all_rows:
+        v = r.get("verb")
+        if v:
+            verb_coverage[v] = verb_coverage.get(v, 0) + 1
+
+    summary_data = {
+        "total_samples": len(all_rows),
+        "train_samples": len(train_rows),
+        "val_samples": len(val_rows),
+        "mined_samples": mined_count,
+        "synthetic_samples": synthetic_count,
+        "verb_coverage": verb_coverage,
+    }
+    with open(summary_path, "w", encoding="utf-8") as f:
+        json.dump(summary_data, f, indent=2)
+
+    return {
+        "input_labeled": input_labeled,
+        "train_added": train_added,
+        "val_added": val_added,
+        "duplicates_skipped": duplicates_skipped,
+        "total_train": len(train_rows),
+        "total_val": len(val_rows),
+        "total_samples": len(all_rows),
+    }
+

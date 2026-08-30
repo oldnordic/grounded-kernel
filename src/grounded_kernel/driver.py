@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from .events import EventBus, PreStepEvent, PreExecuteEvent, PostExecuteEvent, PostVerifyEvent
+from .harness_telemetry import HarnessTelemetryEmitter
 from .kernel import VERBS
 from .llm import complete, guided_complete, is_local_endpoint, probe_server_context_window
 from .plugins.router_shadow import extract_verb, log_shadow_prediction
@@ -844,7 +845,7 @@ def run_agent_loop(
     # round-count floor, not a semantic same-condition detector (their own docs
     # disclose the semantic part is model-judgment-only and deferred - verified in
     # packages/goal/tool-goal/src/index.ts, not guessed).
-    MIN_TURNS_BEFORE_UNKNOWN = 8 if is_local_endpoint() else 3
+    MIN_TURNS_BEFORE_UNKNOWN = int(os.environ.get("GKH_MIN_TURNS_UNKNOWN", "3"))
     if max_tokens is None:
         max_tokens = int(os.environ.get("GKH_LLM_MAX_TOKENS", "2048"))
     if max_turns is None:
@@ -858,6 +859,19 @@ def run_agent_loop(
     repeat_reminder = RepeatToolReminder()
     gate_touch_reminder = GateFileTouchReminder()
     loop_start_time = time.time()
+
+    server_n_ctx = probe_server_context_window()
+    turns_source = "env" if "GKH_MAX_TURNS" in os.environ else ("local-override" if is_local_endpoint() else "default")
+    budget_source = "cli" if wall_clock_budget is not None else ("env" if "GKH_WALL_CLOCK" in os.environ else "default")
+    harness_emitter = HarnessTelemetryEmitter(
+        campaign_id=session_id,
+        cwd=getattr(k, "_cwd", None) or Path.cwd(),
+        server_n_ctx=server_n_ctx,
+        gen_budget_seconds=wall_clock_budget,
+        gen_budget_source=budget_source,
+        turns_budget_source=turns_source,
+    )
+    harness_emitter.log_campaign_startup(max_turns=max_turns, phase=phase)
 
     # Determine tool calling mode. "auto" now prefers codeblock: a real
     # transcript tonight (phase2d_verb_registry, 2026-08-28) showed native
@@ -1077,6 +1091,33 @@ def run_agent_loop(
             total_usage["prompt_tokens"] += usage.get("prompt_tokens", 0)
             total_usage["completion_tokens"] += usage.get("completion_tokens", 0)
             total_usage["total_tokens"] += usage.get("total_tokens", 0)
+
+        # Harness Self-Telemetry Record (Q16)
+        if tool_calls:
+            ext_method = "native"
+        elif err:
+            ext_method = "failed"
+        else:
+            cand_code = _extract_code_block(_strip_think(content or "")) or _extract_code_block(content or "")
+            if cand_code:
+                if any(tag in (content or "") for tag in ["<tool_call>", "<function=", "<invoke>"]):
+                    ext_method = "xml"
+                else:
+                    ext_method = "codeblock"
+            else:
+                ext_method = "none"
+
+        llm_lat = getattr(res, "latency_seconds", 0.0) if not guided else 0.0
+        elapsed_loop = time.time() - loop_start_time
+        harness_emitter.record_turn(
+            phase=phase,
+            turn=turn + 1,
+            max_turns=max_turns,
+            extraction_method=ext_method,
+            usage=usage,
+            llm_latency_seconds=llm_lat,
+            gen_wall_clock_seconds=elapsed_loop,
+        )
 
         if err:
             # Fallback if endpoint rejected tools (e.g. HTTP 400)

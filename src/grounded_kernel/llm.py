@@ -5,6 +5,7 @@ Standard library only. Configuration ONLY from environment variables.
 
 import json
 import os
+import time
 import urllib.request
 import urllib.error
 from typing import Any, Dict, List, Optional, Tuple, Union
@@ -16,15 +17,26 @@ class LLMError(Exception):
 
 class LLMResult(tuple):
     """3-tuple (content, err, usage) that preserves backward compatibility with
-    tuple unpacking while exposing the .tool_calls attribute for native function calling.
+    tuple unpacking while exposing .tool_calls, .finish_reason, .latency_seconds, and .tokens_per_second.
     """
-    def __new__(cls, content: Optional[str], err: Optional[dict], usage: Optional[dict], tool_calls: Optional[list] = None, finish_reason: Optional[str] = None):
+    def __new__(
+        cls,
+        content: Optional[str],
+        err: Optional[dict],
+        usage: Optional[dict],
+        tool_calls: Optional[list] = None,
+        finish_reason: Optional[str] = None,
+        latency_seconds: float = 0.0,
+        tokens_per_second: float = 0.0,
+    ):
         instance = super().__new__(cls, (content, err, usage))
         instance.content = content
         instance.err = err
         instance.usage = usage
         instance.tool_calls = tool_calls
         instance.finish_reason = finish_reason
+        instance.latency_seconds = latency_seconds
+        instance.tokens_per_second = tokens_per_second
         return instance
 
 
@@ -177,6 +189,8 @@ def complete(
     if reasoning_effort is None:
         reasoning_effort = os.environ.get("GKH_LLM_REASONING_EFFORT")
 
+    t_start = time.time()
+
     if not use_stream:
         data = {
             "model": model,
@@ -208,7 +222,10 @@ def complete(
                     usage = resp_data.get("usage")
                     tool_calls = msg.get("tool_calls")
                     finish_reason = (resp_data.get("choices") or [{}])[0].get("finish_reason")
-                    return LLMResult(content, None, usage, tool_calls=tool_calls, finish_reason=finish_reason)
+                    lat = max(0.001, time.time() - t_start)
+                    comp_toks = (usage.get("completion_tokens", 0) if isinstance(usage, dict) else 0)
+                    tps = (comp_toks / lat) if comp_toks > 0 else 0.0
+                    return LLMResult(content, None, usage, tool_calls=tool_calls, finish_reason=finish_reason, latency_seconds=lat, tokens_per_second=tps)
                 except (json.JSONDecodeError, KeyError, IndexError) as e:
                     return LLMResult(None, {"error": "Malformed JSON response from LLM endpoint", "details": str(e), "body_snippet": body[:200]}, None)
         except urllib.error.HTTPError as e:
@@ -354,7 +371,10 @@ def complete(
             usage["stream_interrupted"] = True
 
     final_tool_calls = [accumulated_tool_calls[i] for i in sorted(accumulated_tool_calls.keys())] if accumulated_tool_calls else None
-    return LLMResult(content, None, usage, tool_calls=final_tool_calls, finish_reason=stream_finish_reason)
+    lat = max(0.001, time.time() - t_start)
+    comp_toks = (usage.get("completion_tokens", 0) if isinstance(usage, dict) else 0)
+    tps = (comp_toks / lat) if comp_toks > 0 else 0.0
+    return LLMResult(content, None, usage, tool_calls=final_tool_calls, finish_reason=stream_finish_reason, latency_seconds=lat, tokens_per_second=tps)
 
 
 

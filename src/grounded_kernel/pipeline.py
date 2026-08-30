@@ -20,7 +20,21 @@ from pathlib import Path
 from typing import List, Optional, Dict, Any, Tuple
 
 from .errors import KernelError
+from .kernel import connect
+from .llm import is_local_endpoint
 from .receipts import run_command
+
+
+def _default_turns_per_gen() -> int:
+    """Returns local-friendly unbounded turn count on local models, or standard 4 for cloud."""
+    if "GKH_TURNS_PER_GEN" in os.environ:
+        try:
+            return int(os.environ["GKH_TURNS_PER_GEN"])
+        except ValueError:
+            pass
+    if is_local_endpoint():
+        return 25  # Local models: electricity, not money. Unblock exploration.
+    return 4
 
 
 @dataclass
@@ -294,7 +308,7 @@ def run_mutator_phase(
     max_stagnation_per_target: int = 2,
     skip_mutations_for_mock: bool = False,
     templates_dir: Optional[Path] = None,
-    turns_per_generation: int = 4,
+    turns_per_generation: Optional[int] = None,
 ) -> HandoffManifest:
     """Mutator phase: Invokes the core GKH supervisor evolution loop.
     
@@ -303,6 +317,7 @@ def run_mutator_phase(
     2. Rejects any mutation candidate that attempts to modify the gate or test files (frozen gate).
     """
     _ = load_phase_template("mutator", custom_templates_dir=templates_dir)
+    eff_turns = turns_per_generation if turns_per_generation is not None else _default_turns_per_gen()
 
     # 1. Refusal check: Handoff must include fail_first_receipt
     if not manifest.fail_first_receipt or not manifest.fail_first_receipt.strip():
@@ -326,9 +341,9 @@ def run_mutator_phase(
             manifest.git_head = head_receipt.stdout.strip() if head_receipt.returncode == 0 else None
         except Exception:
             manifest.git_head = None
+        manifest.status = "DONE"
         return manifest
 
-    from grounded_kernel.kernel import connect
     from grounded_kernel.evolution.supervisor import SupervisorMetaAgent
 
     ath_db = Path.home() / ".atheneum" / "atheneum.db"
@@ -388,7 +403,7 @@ def run_mutator_phase(
         k=k,
         task_id=manifest.task_id,
         problem_statement=f"Implement changes according to spec {manifest.spec_path}",
-        turns_per_generation=turns_per_generation,
+        turns_per_generation=eff_turns,
         verify_fn=verify_fn,
         target_file=primary_target,
         target_files=target_files_str,

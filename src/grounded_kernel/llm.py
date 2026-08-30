@@ -29,6 +29,62 @@ class LLMResult(tuple):
 
 
 _TOOL_CALLING_PROBE_CACHE: Dict[str, bool] = {}
+_SERVER_CTX_CACHE: Dict[str, Optional[int]] = {}
+
+
+def is_local_endpoint(base_url: Optional[str] = None) -> bool:
+    """Detects whether the configured LLM endpoint is running on local hardware or a LAN node."""
+    url = (base_url or os.environ.get("GKH_LLM_BASE_URL", "")).strip().lower()
+    if not url:
+        return True  # Default to local
+    return any(host in url for host in (
+        "localhost", "127.0.0.1", "0.0.0.0", "strix",
+        "192.168.", "10.", "172.16.", "172.17.", "172.18.", "172.19.", "172.20.",
+        "172.21.", "172.22.", "172.23.", "172.24.", "172.25.", "172.26.", "172.27.",
+        "172.28.", "172.29.", "172.30.", "172.31.",
+        ":8080", ":11434", ":8000", ":9876",
+    ))
+
+
+def probe_server_context_window(
+    base_url: Optional[str] = None,
+    timeout: int = 5,
+) -> Optional[int]:
+    """Probes the server context window size (n_ctx) to manage context limits proactively."""
+    if "GKH_SERVER_N_CTX" in os.environ:
+        try:
+            return int(os.environ["GKH_SERVER_N_CTX"])
+        except ValueError:
+            pass
+
+    base_url = (base_url or os.environ.get("GKH_LLM_BASE_URL", "")).rstrip("/")
+    if not base_url:
+        return None
+
+    if base_url in _SERVER_CTX_CACHE:
+        return _SERVER_CTX_CACHE[base_url]
+
+    # Try probing /props endpoint (standard llama.cpp / llama-rs server)
+    req_url = f"{base_url}/props"
+    try:
+        req = urllib.request.Request(req_url, headers={"User-Agent": "grounded-kernel/1.0"})
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            if resp.status == 200:
+                data = json.loads(resp.read().decode("utf-8"))
+                n_ctx = data.get("default_generation_settings", {}).get("n_ctx") or data.get("n_ctx")
+                if n_ctx and isinstance(n_ctx, int):
+                    _SERVER_CTX_CACHE[base_url] = n_ctx
+                    return n_ctx
+    except Exception:
+        pass
+
+    # Default fallback for local servers: 32768
+    if is_local_endpoint(base_url):
+        _SERVER_CTX_CACHE[base_url] = 32768
+        return 32768
+
+    _SERVER_CTX_CACHE[base_url] = None
+    return None
 
 
 def probe_tool_calling_capability(
@@ -95,6 +151,7 @@ def complete(
     temperature=None,
     tools: Optional[list] = None,
     tool_choice: Optional[Union[str, dict]] = None,
+    reasoning_effort: Optional[str] = None,
 ):
     base_url = os.environ.get("GKH_LLM_BASE_URL")
     api_key = os.environ.get("GKH_LLM_API_KEY")
@@ -117,7 +174,8 @@ def complete(
         "Authorization": f"Bearer {api_key}"
     }
     use_stream = os.environ.get("GKH_LLM_STREAM", "1") not in ("0", "false", "False", "no", "NO")
-    reasoning_effort = os.environ.get("GKH_LLM_REASONING_EFFORT")
+    if reasoning_effort is None:
+        reasoning_effort = os.environ.get("GKH_LLM_REASONING_EFFORT")
 
     if not use_stream:
         data = {
@@ -313,6 +371,7 @@ def guided_complete(
     has_compaction=False,
     tools: Optional[list] = None,
     tool_choice: Optional[Union[str, dict]] = None,
+    reasoning_effort: Optional[str] = None,
 ):
     """Rule-guided chain-of-thought completion channel (GCOT).
 
@@ -344,6 +403,7 @@ def guided_complete(
             temperature=temperature,
             tools=tools,
             tool_choice=tool_choice,
+            reasoning_effort=reasoning_effort,
         )
         content, err, usage = res[0], res[1], res[2]
         if getattr(res, "tool_calls", None):

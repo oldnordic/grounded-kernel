@@ -17,6 +17,7 @@ from grounded_kernel.driver import is_test_or_gate_path, run_agent_loop
 from grounded_kernel.errors import KernelError
 from grounded_kernel.events import RecallEvent
 from grounded_kernel.kernel import Kernel
+from grounded_kernel.llm import is_local_endpoint
 from grounded_kernel.evolution.learning_log import EpisodeOrganism, EvolutionaryLog, LearningLogView, append_results_tsv
 from grounded_kernel.evolution.log_store import LogStore
 from grounded_kernel.evolution.novelty import NoveltyJudge
@@ -393,7 +394,7 @@ class SupervisorMetaAgent:
         task_id: str,
         problem_statement: str,
         max_generations: int = 3,
-        turns_per_generation: int = 4,
+        turns_per_generation: Optional[int] = None,
         verify_fn: Optional[Callable[[], tuple[bool, int, int, str]]] = None,
         target_file: Optional[str] = None,
         target_files: Optional[list[str]] = None,
@@ -409,6 +410,8 @@ class SupervisorMetaAgent:
         silently dropped. max_stagnation_per_target is accepted for CLI
         signature parity with forever mode.
         """
+        if turns_per_generation is None:
+            turns_per_generation = 25 if is_local_endpoint() else 4
         if target_file is None and target_files:
             target_file = target_files[0]
         if target_files and len(target_files) > 1:
@@ -893,7 +896,7 @@ class SupervisorMetaAgent:
         k: Kernel,
         task_id: str,
         problem_statement: str,
-        turns_per_generation: int = 4,
+        turns_per_generation: Optional[int] = None,
         verify_fn: Optional[Callable[[], tuple[bool, int, int, str]]] = None,
         stop_file: str = ".stop_evolution",
         max_stagnation_depth: int = 5,
@@ -908,6 +911,8 @@ class SupervisorMetaAgent:
         Implements Karpathy autoresearch mechanics with stagnation backoff and multi-target rotation.
         NEVER pauses to ask the user whether to continue.
         """
+        if turns_per_generation is None:
+            turns_per_generation = 25 if is_local_endpoint() else 4
         start_time = time.time()
         gen = 0
         total_tokens = 0

@@ -14,9 +14,26 @@ from typing import Any
 
 from .events import EventBus, PreStepEvent, PreExecuteEvent, PostExecuteEvent, PostVerifyEvent
 from .kernel import VERBS
-from .llm import complete, guided_complete
+from .llm import complete, guided_complete, is_local_endpoint, probe_server_context_window
 from .plugins.router_shadow import extract_verb, log_shadow_prediction
 from .tool_schemas import PHASE_VERBS, get_phase_tools
+
+PHASE_REASONING_EFFORTS = {
+    "INVESTIGATOR": "low",
+    "DIRECTOR": "medium",
+    "MUTATOR": "high",
+    "QA": "medium",
+}
+
+
+def get_phase_reasoning_effort(phase: str) -> str:
+    """Returns phase-graded reasoning effort: low for Investigator (reading/mapping),
+    medium for Director/QA, high for Mutator (math/code derivation).
+    Can be overridden globally via GKH_LLM_REASONING_EFFORT.
+    """
+    if "GKH_LLM_REASONING_EFFORT" in os.environ:
+        return os.environ["GKH_LLM_REASONING_EFFORT"]
+    return PHASE_REASONING_EFFORTS.get((phase or "").upper(), "medium")
 
 
 def _parse_tool_args(raw: Any) -> tuple[dict, str | None]:
@@ -148,12 +165,14 @@ def _extract_code_block_raw(text: str) -> str:
     if xml_code:
         return xml_code
 
-    # 4. Fallback to bare text if valid AST
+    # 4. Fallback to bare text if valid AST and not a terminal token or bare identifier
     stripped = text.strip()
-    if stripped:
+    if stripped and not stripped.startswith("DONE") and not stripped.startswith("UNKNOWN"):
         try:
-            ast.parse(stripped)
-            return stripped
+            parsed = ast.parse(stripped)
+            # Ensure it contains actual executable statements/calls, not just a bare Name/Constant
+            if any(not isinstance(stmt, ast.Expr) or not isinstance(stmt.value, (ast.Name, ast.Constant)) for stmt in parsed.body):
+                return stripped
         except Exception:
             pass
 
@@ -416,14 +435,23 @@ class GCOTPostSteerWatcher:
 
 
 class ContextPager:
-    """Manages in-flight context budget, microcompaction, and topological carding for driver."""
+    """Manages in-flight context budget, proactive microcompaction, and topological carding for driver."""
 
     def __init__(self, k, max_prompt_tokens: int | None = None):
         self.k = k
         if max_prompt_tokens is not None:
             self.max_prompt_tokens = max_prompt_tokens
+        elif "GKH_CTX_BUDGET_TOKENS" in os.environ:
+            self.max_prompt_tokens = int(os.environ["GKH_CTX_BUDGET_TOKENS"])
         else:
-            self.max_prompt_tokens = int(os.environ.get("GKH_CTX_BUDGET_TOKENS", "48000"))
+            server_n_ctx = probe_server_context_window()
+            if server_n_ctx is not None:
+                # Reserve 25% of the server context window for generation + safety margin
+                self.max_prompt_tokens = int(server_n_ctx * 0.75)
+            elif is_local_endpoint():
+                self.max_prompt_tokens = 24000  # 75% of standard 32k local context
+            else:
+                self.max_prompt_tokens = 48000
         self.compaction_events: list[dict] = []
         self.mandates_injected: int = 0
 
@@ -515,8 +543,8 @@ class ContextPager:
                             span_str = ""
 
                         content_str = str(read_content)
-                        if len(content_str) > 2048:
-                            content_str = content_str[:2048] + "\n[...remaining lines truncated for compaction...]"
+                        if len(content_str) > 400:
+                            content_str = content_str[:400] + "\n[...remaining lines truncated for compaction...]"
                         summary_items.append({
                             "type": "read",
                             "header": f"[Observation - Read {path}{span_str}]:",
@@ -536,8 +564,8 @@ class ContextPager:
                         stderr_str = str(data.get("stderr", "") or "").strip()
                         raw_output = f"{stdout_str}\n{stderr_str}".strip() if stdout_str and stderr_str else (stdout_str or stderr_str)
                         if raw_output:
-                            if len(raw_output) > 500:
-                                snippet = raw_output[:250] + " ... " + raw_output[-250:]
+                            if len(raw_output) > 400:
+                                snippet = raw_output[:200] + " ... " + raw_output[-200:]
                             else:
                                 snippet = raw_output
                             obs_lines.append(f"Output: {snippet}")
@@ -573,10 +601,8 @@ class ContextPager:
                     "k.recall_thread / k.recall before proceeding. This is non-negotiable."
                 )
 
-            # Card budget is a compaction-artifact cap, not the attention budget:
-            # do not let it scale with GKH_CTX_BUDGET_TOKENS or the "compacted"
-            # history card could grow to fill the whole window.
-            max_budget_chars = min(16384, max(8192, self.max_prompt_tokens * 4))
+            # Card budget is scaled to a fraction of max_prompt_tokens (at most 50% of prompt budget)
+            max_budget_chars = min(16384, max(1200, int(self.max_prompt_tokens * 2.0)))
             current_total_chars = sum(
                 len(item["text"]) if item["type"] == "text" else len(item["header"]) + 1 + len(item["content"])
                 for item in summary_items
@@ -791,7 +817,7 @@ def _check_unknown_gate(unknown_line: str, turn: int, min_turns: int) -> str | N
 def run_agent_loop(
     k,
     task_statement: str,
-    max_turns: int = 10,
+    max_turns: int | None = None,
     max_tokens: int | None = None,
     session_id: str = "default_session",
     reviewer=None,
@@ -817,6 +843,13 @@ def run_agent_loop(
     MIN_TURNS_BEFORE_UNKNOWN = 3
     if max_tokens is None:
         max_tokens = int(os.environ.get("GKH_LLM_MAX_TOKENS", "2048"))
+    if max_turns is None:
+        # For local models, token cost is electricity, not money. Unbound turns and let
+        # DONE+verify gate, wall-clock budget, and context management govern the episode.
+        if is_local_endpoint():
+            max_turns = int(os.environ.get("GKH_MAX_TURNS", "50"))
+        else:
+            max_turns = int(os.environ.get("GKH_MAX_TURNS", "10"))
     pager = ContextPager(k)
     repeat_reminder = RepeatToolReminder()
     gate_touch_reminder = GateFileTouchReminder()
@@ -974,6 +1007,7 @@ def run_agent_loop(
         tool_calls = None
         truncation_notice = None
 
+        phase_reasoning_effort = get_phase_reasoning_effort(phase)
         if guided:
             has_comp = len(pager.compaction_events) > 0
             content, err, usage, details = guided_complete(
@@ -989,6 +1023,7 @@ def run_agent_loop(
                 has_compaction=has_comp,
                 tools=current_tools,
                 tool_choice="auto" if current_tools else None,
+                reasoning_effort=phase_reasoning_effort,
             )
             if details:
                 tool_calls = details.get("tool_calls")
@@ -1005,6 +1040,7 @@ def run_agent_loop(
                 temperature=temperature,
                 tools=current_tools,
                 tool_choice="auto" if current_tools else None,
+                reasoning_effort=phase_reasoning_effort,
             )
             content, err, usage = res[0], res[1], res[2]
             tool_calls = getattr(res, "tool_calls", None)

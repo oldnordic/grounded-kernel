@@ -13,6 +13,19 @@ class DriverFixtureHandler(BaseHTTPRequestHandler):
     last_request = None
     max_tokens_seen = []
 
+    def do_GET(self):
+        if self.path.endswith("/props"):
+            props_body = json.dumps({"default_generation_settings": {"n_ctx": 4096}}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(props_body)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(props_body)
+            return
+        self.send_response(404)
+        self.end_headers()
+
     def do_POST(self):
         content_len = int(self.headers.get('Content-Length', 0))
         post_body = self.rfile.read(content_len)
@@ -24,7 +37,26 @@ class DriverFixtureHandler(BaseHTTPRequestHandler):
         finish_reason = None
 
         # State machine
-        if "test_codeplusdone" in last_msg:
+        if any("test_proactive_ctx" in m.get("content", "") for m in messages):
+            # Simulated strict server context window of 2000 tokens (~8000 characters)
+            total_chars = sum(len(str(m.get("content", ""))) for m in messages)
+            if total_chars > 8000:
+                err_body = json.dumps({"error": {"message": f"context_length_exceeded: prompt ({total_chars} chars) exceeds n_ctx=2000", "code": 400}}).encode("utf-8")
+                self.send_response(400)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(err_body)))
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(err_body)
+                return
+            cnt = getattr(DriverFixtureHandler, "_proactive_turn_cnt", 0) + 1
+            DriverFixtureHandler._proactive_turn_cnt = cnt
+            if cnt < 4:
+                resp_content = "<thought>thinking deeply about large context</thought>```python\nk.read('large_file.txt')\n```"
+            else:
+                DriverFixtureHandler._proactive_turn_cnt = 0
+                resp_content = "DONE"
+        elif "test_codeplusdone" in last_msg:
             resp_content = "```python\nk.write('marker.txt', 'executed')\n```\nI wrote the marker file.\nDONE"
         elif "DONE claim was rejected" in last_msg:
             resp_content = "The marker is confirmed written.\nDONE"
@@ -613,6 +645,58 @@ class TestXmlToolCallExtraction(unittest.TestCase):
         code = _extract_code_block(raw)
         self.assertEqual(code, "k.patch(path='src/main.rs', target='old_fn()', replacement='new_fn()')")
         ast.parse(code)
+
+
+class TestQ11LocalModelGateAndContextSemantics(TestDriver):
+    """Q11 verification: local-model gate semantics and proactive context overflow prevention."""
+
+    def test_local_endpoint_detection(self):
+        from grounded_kernel.llm import is_local_endpoint
+
+        self.assertTrue(is_local_endpoint("http://localhost:8080/v1"))
+        self.assertTrue(is_local_endpoint("http://127.0.0.1:8080/v1"))
+        self.assertTrue(is_local_endpoint("http://192.168.1.206:8080/v1"))
+        self.assertTrue(is_local_endpoint("http://strix:8080/v1"))
+        self.assertTrue(is_local_endpoint("http://10.0.0.5:11434/v1"))
+        self.assertFalse(is_local_endpoint("https://api.openai.com/v1"))
+        self.assertFalse(is_local_endpoint("https://api.anthropic.com/v1"))
+
+    def test_probe_server_context_window_reads_props(self):
+        from grounded_kernel.llm import probe_server_context_window
+        os.environ.pop("GKH_SERVER_N_CTX", None)
+        base_url = f"http://127.0.0.1:{self.port}"
+        n_ctx = probe_server_context_window(base_url)
+        self.assertEqual(n_ctx, 4096)
+
+    def test_phase_graded_reasoning_effort(self):
+        from grounded_kernel.driver import get_phase_reasoning_effort
+        # Default phase-graded levels
+        os.environ.pop("GKH_LLM_REASONING_EFFORT", None)
+        self.assertEqual(get_phase_reasoning_effort("INVESTIGATOR"), "low")
+        self.assertEqual(get_phase_reasoning_effort("investigator"), "low")
+        self.assertEqual(get_phase_reasoning_effort("DIRECTOR"), "medium")
+        self.assertEqual(get_phase_reasoning_effort("QA"), "medium")
+        self.assertEqual(get_phase_reasoning_effort("MUTATOR"), "high")
+
+        # Global env override takes precedence
+        os.environ["GKH_LLM_REASONING_EFFORT"] = "high"
+        self.assertEqual(get_phase_reasoning_effort("INVESTIGATOR"), "high")
+        os.environ.pop("GKH_LLM_REASONING_EFFORT", None)
+
+    def test_proactive_context_pager_prevents_server_400_overflow(self):
+        """Simulated endpoint rejects prompts > 3200 chars (~800 tokens) with HTTP 400.
+        With proactive ContextPager enabled, intermediate turns are compacted, preventing HTTP 400."""
+        (Path(self.tmp.name) / "large_file.txt").write_text("detailed source code line\n" * 40, encoding="utf-8")
+        os.environ["GKH_CTX_BUDGET_TOKENS"] = "1200"
+
+        res = run_agent_loop(
+            self.k,
+            task_statement="test_proactive_ctx: execute multi-turn investigation without hitting 400",
+            max_turns=10,
+            phase="INVESTIGATOR",
+        )
+        self.assertEqual(res.get("status"), "DONE", f"Episode should succeed without HTTP 400 overflow, got {res}")
+
 
 
 

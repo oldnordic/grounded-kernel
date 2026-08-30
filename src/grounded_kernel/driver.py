@@ -143,7 +143,12 @@ def _extract_code_block_raw(text: str) -> str:
             except Exception:
                 pass
 
-    # 3. Fallback to bare text if valid AST
+    # 3. Fallback: Parse Hermes/Qwen XML tool_call markup (<tool_call><function=NAME><parameter=KEY>VALUE</parameter></function></tool_call>)
+    xml_code = _extract_xml_tool_calls(text)
+    if xml_code:
+        return xml_code
+
+    # 4. Fallback to bare text if valid AST
     stripped = text.strip()
     if stripped:
         try:
@@ -152,7 +157,7 @@ def _extract_code_block_raw(text: str) -> str:
         except Exception:
             pass
 
-    # 4. Fallback: If model wrote a non-python code block targeting a file (e.g. ```rust ... ```)
+    # 5. Fallback: If model wrote a non-python code block targeting a file (e.g. ```rust ... ```)
     m = re.search(r"```(?:rust|toml|json|yaml|c|cpp|rs)\s*\n(.*?)(?:\n```|$)", text, re.DOTALL)
     if m:
         file_m = re.search(r"[`'\"]([a-zA-Z0-9_\-./]+\.(?:rs|toml|json|yaml|c|cpp|py|txt))[`'\"]", text[:m.start()])
@@ -161,6 +166,78 @@ def _extract_code_block_raw(text: str) -> str:
             content_code = m.group(1).strip()
             if content_code:
                 return f"k.write({target_file!r}, {content_code!r})\nk.exec('cargo check')"
+
+    return ""
+
+
+def _extract_xml_tool_calls(text: str) -> str:
+    """Extract Hermes/Qwen-style XML tool calls into executable Python sandbox statements.
+
+    Handles single and multiple <tool_call><function=NAME><parameter=KEY>VALUE</parameter></function></tool_call>
+    blocks, with or without attribute quotes, mapping them directly to sandbox verbs (e.g. k.read, k.exec).
+    """
+    if "<tool_call" not in text:
+        return ""
+
+    statements = []
+    call_blocks = re.findall(r"<tool_call>(.*?)(?:</tool_call>|$)", text, flags=re.DOTALL)
+    for block in call_blocks:
+        block = block.strip()
+        if not block:
+            continue
+
+        fn_match = re.search(
+            r"<function(?:=([a-zA-Z0-9_\.]+)|(?:\s+name=[\"']?([a-zA-Z0-9_\.]+)[\"']?))\s*>(.*?)(?:</function>|$)",
+            block,
+            flags=re.DOTALL,
+        )
+        if not fn_match:
+            continue
+
+        fn_name = (fn_match.group(1) or fn_match.group(2) or "").strip()
+        fn_body = fn_match.group(3)
+        if not fn_name:
+            continue
+
+        # Normalize verb name: 'read' -> 'k.read', 'k.read' -> 'k.read'
+        if not fn_name.startswith("k.") and not fn_name.startswith("k_"):
+            call_name = f"k.{fn_name}"
+        else:
+            call_name = fn_name
+
+        params = re.findall(
+            r"<parameter(?:=([a-zA-Z0-9_\.]+)|(?:\s+name=[\"']?([a-zA-Z0-9_\.]+)[\"']?))\s*>(.*?)</parameter>",
+            fn_body,
+            flags=re.DOTALL,
+        )
+
+        arg_strs = []
+        for g1, g2, val in params:
+            key = (g1 or g2 or "").strip()
+            if not key:
+                continue
+            val = val.strip()
+            if val.isdigit() or (val.startswith("-") and val[1:].isdigit()):
+                arg_strs.append(f"{key}={int(val)}")
+            elif val.lower() == "true":
+                arg_strs.append(f"{key}=True")
+            elif val.lower() == "false":
+                arg_strs.append(f"{key}=False")
+            elif val.lower() in ("none", "null"):
+                arg_strs.append(f"{key}=None")
+            else:
+                arg_strs.append(f"{key}={val!r}")
+
+        call_stmt = f"{call_name}({', '.join(arg_strs)})"
+        statements.append(call_stmt)
+
+    if statements:
+        combined = "\n".join(statements)
+        try:
+            ast.parse(combined)
+            return combined
+        except Exception:
+            pass
 
     return ""
 

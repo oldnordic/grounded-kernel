@@ -569,3 +569,50 @@ class TestContextPagerPreservesReasoningUnderBudget(unittest.TestCase):
         self.assertIn("exec.rs, not receipt.rs", str(card["content"]))
 
 
+class TestXmlToolCallExtraction(unittest.TestCase):
+    """Q10 verification: Qwen3.8-Flash-Next and Hermes-style XML tool_call extraction."""
+
+    def test_single_tool_call_xml_extraction(self):
+        from grounded_kernel.driver import _extract_code_block
+        raw = "<tool_call><function=k.read><parameter=path>src/lib.rs</parameter><parameter=start>1</parameter><parameter=end>100</parameter></function></tool_call>"
+        code = _extract_code_block(raw)
+        self.assertEqual(code, "k.read(path='src/lib.rs', start=1, end=100)")
+        # Must be valid python AST
+        ast.parse(code)
+
+    def test_multiple_tool_calls_in_single_turn(self):
+        from grounded_kernel.driver import _extract_code_block
+        raw = (
+            "<thought>Need to inspect and test</thought>\n"
+            "<tool_call><function=k.write><parameter=path>test.txt</parameter><parameter=content>hello world</parameter></function></tool_call>\n"
+            "<tool_call><function=k.exec><parameter=cmd>cargo test --lib</parameter></function></tool_call>"
+        )
+        code = _extract_code_block(raw)
+        expected = "k.write(path='test.txt', content='hello world')\nk.exec(cmd='cargo test --lib')"
+        self.assertEqual(code, expected)
+        ast.parse(code)
+
+    def test_bare_function_name_normalizes_to_k_prefix(self):
+        from grounded_kernel.driver import _extract_code_block
+        raw = "<tool_call><function=read><parameter=path>Cargo.toml</parameter></function></tool_call>"
+        code = _extract_code_block(raw)
+        self.assertEqual(code, "k.read(path='Cargo.toml')")
+        ast.parse(code)
+
+    def test_xml_with_newlines_and_attributes(self):
+        from grounded_kernel.driver import _extract_code_block
+        raw = (
+            "<tool_call>\n"
+            "  <function name=\"k.patch\">\n"
+            "    <parameter name=\"path\">src/main.rs</parameter>\n"
+            "    <parameter name=\"target\">old_fn()</parameter>\n"
+            "    <parameter name=\"replacement\">new_fn()</parameter>\n"
+            "  </function>\n"
+            "</tool_call>"
+        )
+        code = _extract_code_block(raw)
+        self.assertEqual(code, "k.patch(path='src/main.rs', target='old_fn()', replacement='new_fn()')")
+        ast.parse(code)
+
+
+

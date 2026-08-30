@@ -1,0 +1,3408 @@
+WEBVTT
+Kind: captions
+Language: en
+
+00:00:00.000 --> 00:00:02.150 align:start position:0%
+ 
+Every<00:00:00.400><c> AI</c><00:00:00.680><c> agent</c><00:00:01.000><c> you</c><00:00:01.120><c> have</c><00:00:01.280><c> ever</c><00:00:01.520><c> built</c><00:00:01.880><c> calls</c>
+
+00:00:02.150 --> 00:00:02.160 align:start position:0%
+Every AI agent you have ever built calls
+ 
+
+00:00:02.160 --> 00:00:04.470 align:start position:0%
+Every AI agent you have ever built calls
+its<00:00:02.320><c> tools</c><00:00:02.640><c> the</c><00:00:02.720><c> same</c><00:00:03.040><c> way.</c><00:00:03.640><c> The</c><00:00:03.760><c> model</c><00:00:04.160><c> emits</c>
+
+00:00:04.470 --> 00:00:04.480 align:start position:0%
+its tools the same way. The model emits
+ 
+
+00:00:04.480 --> 00:00:06.670 align:start position:0%
+its tools the same way. The model emits
+a<00:00:04.520><c> structured</c><00:00:05.000><c> JSON</c><00:00:05.360><c> object.</c><00:00:06.160><c> Flood</c><00:00:06.440><c> that</c>
+
+00:00:06.670 --> 00:00:06.680 align:start position:0%
+a structured JSON object. Flood that
+ 
+
+00:00:06.680 --> 00:00:09.670 align:start position:0%
+a structured JSON object. Flood that
+agent's<00:00:06.960><c> context</c><00:00:07.520><c> with</c><00:00:07.640><c> 128</c><00:00:08.720><c> tool</c><00:00:08.920><c> schemas</c>
+
+00:00:09.670 --> 00:00:09.680 align:start position:0%
+agent's context with 128 tool schemas
+ 
+
+00:00:09.680 --> 00:00:12.270 align:start position:0%
+agent's context with 128 tool schemas
+and<00:00:09.800><c> its</c><00:00:10.000><c> accuracy</c><00:00:10.680><c> gets</c><00:00:10.880><c> measurably</c><00:00:11.480><c> worse,</c>
+
+00:00:12.270 --> 00:00:12.280 align:start position:0%
+and its accuracy gets measurably worse,
+ 
+
+00:00:12.280 --> 00:00:14.430 align:start position:0%
+and its accuracy gets measurably worse,
+two<00:00:12.480><c> and</c><00:00:12.600><c> a</c><00:00:12.680><c> third</c><00:00:12.960><c> points</c><00:00:13.280><c> worse</c><00:00:13.520><c> on</c><00:00:13.680><c> average,</c>
+
+00:00:14.430 --> 00:00:14.440 align:start position:0%
+two and a third points worse on average,
+ 
+
+00:00:14.440 --> 00:00:16.310 align:start position:0%
+two and a third points worse on average,
+measured<00:00:14.800><c> across</c><00:00:15.160><c> 14</c><00:00:15.640><c> different</c><00:00:15.920><c> production</c>
+
+00:00:16.310 --> 00:00:16.320 align:start position:0%
+measured across 14 different production
+ 
+
+00:00:16.320 --> 00:00:18.990 align:start position:0%
+measured across 14 different production
+models.<00:00:17.080><c> Now</c><00:00:17.240><c> change</c><00:00:17.560><c> exactly</c><00:00:18.080><c> one</c><00:00:18.320><c> thing.</c>
+
+00:00:18.990 --> 00:00:19.000 align:start position:0%
+models. Now change exactly one thing.
+ 
+
+00:00:19.000 --> 00:00:20.510 align:start position:0%
+models. Now change exactly one thing.
+Let<00:00:19.160><c> those</c><00:00:19.360><c> same</c><00:00:19.560><c> models</c><00:00:19.960><c> write</c><00:00:20.120><c> a</c><00:00:20.200><c> short</c>
+
+00:00:20.510 --> 00:00:20.520 align:start position:0%
+Let those same models write a short
+ 
+
+00:00:20.520 --> 00:00:22.950 align:start position:0%
+Let those same models write a short
+Python<00:00:20.880><c> script</c><00:00:21.320><c> instead</c><00:00:21.640><c> of</c><00:00:21.720><c> emitting</c><00:00:22.080><c> JSON.</c>
+
+00:00:22.950 --> 00:00:22.960 align:start position:0%
+Python script instead of emitting JSON.
+ 
+
+00:00:22.960 --> 00:00:25.110 align:start position:0%
+Python script instead of emitting JSON.
+Under<00:00:23.200><c> the</c><00:00:23.360><c> identical</c><00:00:23.840><c> flood</c><00:00:24.440><c> with</c><00:00:24.640><c> identical</c>
+
+00:00:25.110 --> 00:00:25.120 align:start position:0%
+Under the identical flood with identical
+ 
+
+00:00:25.120 --> 00:00:27.510 align:start position:0%
+Under the identical flood with identical
+tools,<00:00:25.720><c> they</c><00:00:25.880><c> do</c><00:00:26.040><c> not</c><00:00:26.240><c> get</c><00:00:26.440><c> worse.</c><00:00:27.160><c> They</c><00:00:27.280><c> get</c>
+
+00:00:27.510 --> 00:00:27.520 align:start position:0%
+tools, they do not get worse. They get
+ 
+
+00:00:27.520 --> 00:00:29.430 align:start position:0%
+tools, they do not get worse. They get
+five<00:00:27.840><c> and</c><00:00:27.960><c> a</c><00:00:28.000><c> half</c><00:00:28.200><c> points</c><00:00:28.520><c> better.</c><00:00:29.160><c> One</c>
+
+00:00:29.430 --> 00:00:29.440 align:start position:0%
+five and a half points better. One
+ 
+
+00:00:29.440 --> 00:00:31.550 align:start position:0%
+five and a half points better. One
+interface<00:00:29.960><c> degrades</c><00:00:30.360><c> under</c><00:00:30.600><c> load,</c><00:00:31.120><c> the</c><00:00:31.320><c> other</c>
+
+00:00:31.550 --> 00:00:31.560 align:start position:0%
+interface degrades under load, the other
+ 
+
+00:00:31.560 --> 00:00:33.630 align:start position:0%
+interface degrades under load, the other
+improves<00:00:32.080><c> under</c><00:00:32.279><c> load.</c><00:00:32.880><c> Nothing</c><00:00:33.280><c> about</c><00:00:33.520><c> the</c>
+
+00:00:33.630 --> 00:00:33.640 align:start position:0%
+improves under load. Nothing about the
+ 
+
+00:00:33.640 --> 00:00:35.950 align:start position:0%
+improves under load. Nothing about the
+task<00:00:33.960><c> itself</c><00:00:34.320><c> changed.</c><00:00:35.080><c> That</c><00:00:35.320><c> is</c><00:00:35.440><c> context</c>
+
+00:00:35.950 --> 00:00:35.960 align:start position:0%
+task itself changed. That is context
+ 
+
+00:00:35.960 --> 00:00:38.270 align:start position:0%
+task itself changed. That is context
+rot,<00:00:36.600><c> measured</c><00:00:37.160><c> on</c><00:00:37.280><c> the</c><00:00:37.360><c> precise</c><00:00:37.800><c> thing</c><00:00:38.080><c> your</c>
+
+00:00:38.270 --> 00:00:38.280 align:start position:0%
+rot, measured on the precise thing your
+ 
+
+00:00:38.280 --> 00:00:40.510 align:start position:0%
+rot, measured on the precise thing your
+agent<00:00:38.560><c> framework</c><00:00:38.960><c> is</c><00:00:39.080><c> doing</c><00:00:39.440><c> all</c><00:00:39.680><c> day,</c><00:00:40.240><c> every</c>
+
+00:00:40.510 --> 00:00:40.520 align:start position:0%
+agent framework is doing all day, every
+ 
+
+00:00:40.520 --> 00:00:42.670 align:start position:0%
+agent framework is doing all day, every
+day.<00:00:41.200><c> And</c><00:00:41.320><c> it</c><00:00:41.440><c> comes</c><00:00:41.640><c> from</c><00:00:41.800><c> a</c><00:00:41.880><c> paper</c><00:00:42.200><c> submitted</c>
+
+00:00:42.670 --> 00:00:42.680 align:start position:0%
+day. And it comes from a paper submitted
+ 
+
+00:00:42.680 --> 00:00:44.950 align:start position:0%
+day. And it comes from a paper submitted
+11<00:00:43.000><c> days</c><00:00:43.240><c> ago,</c><00:00:43.880><c> which</c><00:00:44.080><c> did</c><00:00:44.280><c> not</c><00:00:44.520><c> come</c><00:00:44.680><c> out</c><00:00:44.800><c> of</c><00:00:44.880><c> a</c>
+
+00:00:44.950 --> 00:00:44.960 align:start position:0%
+11 days ago, which did not come out of a
+ 
+
+00:00:44.960 --> 00:00:47.310 align:start position:0%
+11 days ago, which did not come out of a
+frontier<00:00:45.360><c> lab</c><00:00:45.600><c> at</c><00:00:45.760><c> all.</c><00:00:46.600><c> It</c><00:00:46.720><c> is</c><00:00:46.800><c> from</c><00:00:47.000><c> four</c>
+
+00:00:47.310 --> 00:00:47.320 align:start position:0%
+frontier lab at all. It is from four
+ 
+
+00:00:47.320 --> 00:00:48.790 align:start position:0%
+frontier lab at all. It is from four
+researchers<00:00:48.040><c> working</c><00:00:48.400><c> inside</c>
+
+00:00:48.790 --> 00:00:48.800 align:start position:0%
+researchers working inside
+ 
+
+00:00:48.800 --> 00:00:50.790 align:start position:0%
+researchers working inside
+PricewaterhouseCoopers,<00:00:50.120><c> the</c><00:00:50.240><c> big</c><00:00:50.560><c> four</c>
+
+00:00:50.790 --> 00:00:50.800 align:start position:0%
+PricewaterhouseCoopers, the big four
+ 
+
+00:00:50.800 --> 00:00:54.070 align:start position:0%
+PricewaterhouseCoopers, the big four
+accounting<00:00:51.240><c> firm.</c><00:00:51.920><c> 14</c><00:00:52.400><c> models,</c><00:00:53.120><c> 309</c>
+
+00:00:54.070 --> 00:00:54.080 align:start position:0%
+accounting firm. 14 models, 309
+ 
+
+00:00:54.080 --> 00:00:56.830 align:start position:0%
+accounting firm. 14 models, 309
+benchmark<00:00:54.520><c> tasks,</c><00:00:55.240><c> eight</c><00:00:55.440><c> categories,</c><00:00:56.640><c> one</c>
+
+00:00:56.830 --> 00:00:56.840 align:start position:0%
+benchmark tasks, eight categories, one
+ 
+
+00:00:56.840 --> 00:00:58.870 align:start position:0%
+benchmark tasks, eight categories, one
+question<00:00:57.240><c> underneath</c><00:00:57.680><c> all</c><00:00:57.880><c> of</c><00:00:57.960><c> it.</c><00:00:58.480><c> So</c><00:00:58.680><c> should</c>
+
+00:00:58.870 --> 00:00:58.880 align:start position:0%
+question underneath all of it. So should
+ 
+
+00:00:58.880 --> 00:01:01.030 align:start position:0%
+question underneath all of it. So should
+your<00:00:59.080><c> agent</c><00:00:59.400><c> still</c><00:00:59.680><c> be</c><00:00:59.840><c> emitting</c><00:01:00.200><c> JSON</c><00:01:00.880><c> or</c>
+
+00:01:01.030 --> 00:01:01.040 align:start position:0%
+your agent still be emitting JSON or
+ 
+
+00:01:01.040 --> 00:01:02.510 align:start position:0%
+your agent still be emitting JSON or
+should<00:01:01.240><c> it</c><00:01:01.320><c> simply</c><00:01:01.600><c> be</c><00:01:01.760><c> writing</c><00:01:02.040><c> the</c><00:01:02.120><c> code</c><00:01:02.400><c> for</c>
+
+00:01:02.510 --> 00:01:02.520 align:start position:0%
+should it simply be writing the code for
+ 
+
+00:01:02.520 --> 00:01:04.670 align:start position:0%
+should it simply be writing the code for
+itself?<00:01:03.360><c> The</c><00:01:03.520><c> answer</c><00:01:03.800><c> depends</c><00:01:04.199><c> on</c><00:01:04.320><c> how</c><00:01:04.440><c> many</c>
+
+00:01:04.670 --> 00:01:04.680 align:start position:0%
+itself? The answer depends on how many
+ 
+
+00:01:04.680 --> 00:01:06.790 align:start position:0%
+itself? The answer depends on how many
+tools<00:01:04.960><c> your</c><00:01:05.120><c> agent</c><00:01:05.400><c> has,</c><00:01:06.000><c> how</c><00:01:06.160><c> deep</c><00:01:06.440><c> its</c><00:01:06.600><c> call</c>
+
+00:01:06.790 --> 00:01:06.800 align:start position:0%
+tools your agent has, how deep its call
+ 
+
+00:01:06.800 --> 00:01:09.270 align:start position:0%
+tools your agent has, how deep its call
+chains<00:01:07.120><c> run,</c><00:01:07.880><c> and</c><00:01:08.360><c> uncomfortably</c><00:01:09.040><c> which</c>
+
+00:01:09.270 --> 00:01:09.280 align:start position:0%
+chains run, and uncomfortably which
+ 
+
+00:01:09.280 --> 00:01:11.550 align:start position:0%
+chains run, and uncomfortably which
+model<00:01:09.600><c> you</c><00:01:09.680><c> are</c><00:01:09.760><c> paying</c><00:01:10.040><c> for.</c><00:01:10.840><c> The</c><00:01:10.960><c> paper</c><00:01:11.360><c> is</c>
+
+00:01:11.550 --> 00:01:11.560 align:start position:0%
+model you are paying for. The paper is
+ 
+
+00:01:11.560 --> 00:01:13.870 align:start position:0%
+model you are paying for. The paper is
+the<00:01:11.680><c> bitter</c><00:01:12.000><c> lesson</c><00:01:12.280><c> of</c><00:01:12.440><c> tool</c><00:01:12.640><c> calling.</c><00:01:13.560><c> Eshan</c>
+
+00:01:13.870 --> 00:01:13.880 align:start position:0%
+the bitter lesson of tool calling. Eshan
+ 
+
+00:01:13.880 --> 00:01:17.070 align:start position:0%
+the bitter lesson of tool calling. Eshan
+Patel,<00:01:14.640><c> Sahil</c><00:01:15.040><c> Sen,</c><00:01:15.720><c> Elias</c><00:01:16.160><c> Lumer,</c><00:01:16.520><c> and</c><00:01:16.760><c> Vamsi</c>
+
+00:01:17.070 --> 00:01:17.080 align:start position:0%
+Patel, Sahil Sen, Elias Lumer, and Vamsi
+ 
+
+00:01:17.080 --> 00:01:18.750 align:start position:0%
+Patel, Sahil Sen, Elias Lumer, and Vamsi
+Kumar<00:01:17.360><c> Sabbella</c><00:01:18.120><c> from</c><00:01:18.280><c> the</c><00:01:18.360><c> commercial</c>
+
+00:01:18.750 --> 00:01:18.760 align:start position:0%
+Kumar Sabbella from the commercial
+ 
+
+00:01:18.760 --> 00:01:20.430 align:start position:0%
+Kumar Sabbella from the commercial
+technology<00:01:19.320><c> and</c><00:01:19.440><c> innovation</c><00:01:19.920><c> office</c><00:01:20.280><c> at</c>
+
+00:01:20.430 --> 00:01:20.440 align:start position:0%
+technology and innovation office at
+ 
+
+00:01:20.440 --> 00:01:22.750 align:start position:0%
+technology and innovation office at
+PricewaterhouseCoopers.<00:01:21.920><c> That</c><00:01:22.160><c> byline</c><00:01:22.560><c> is</c>
+
+00:01:22.750 --> 00:01:22.760 align:start position:0%
+PricewaterhouseCoopers. That byline is
+ 
+
+00:01:22.760 --> 00:01:24.150 align:start position:0%
+PricewaterhouseCoopers. That byline is
+worth<00:01:23.000><c> sitting</c><00:01:23.320><c> with.</c>
+
+00:01:24.150 --> 00:01:24.160 align:start position:0%
+worth sitting with.
+ 
+
+00:01:24.160 --> 00:01:26.030 align:start position:0%
+worth sitting with.
+This<00:01:24.360><c> is</c><00:01:24.480><c> not</c><00:01:24.720><c> a</c><00:01:24.760><c> frontier</c><00:01:25.240><c> lab</c><00:01:25.560><c> publishing</c><00:01:25.960><c> a</c>
+
+00:01:26.030 --> 00:01:26.040 align:start position:0%
+This is not a frontier lab publishing a
+ 
+
+00:01:26.040 --> 00:01:28.270 align:start position:0%
+This is not a frontier lab publishing a
+flattering<00:01:26.480><c> result</c><00:01:26.880><c> about</c><00:01:27.120><c> its</c><00:01:27.320><c> own</c><00:01:27.480><c> models.</c>
+
+00:01:28.270 --> 00:01:28.280 align:start position:0%
+flattering result about its own models.
+ 
+
+00:01:28.280 --> 00:01:29.910 align:start position:0%
+flattering result about its own models.
+It<00:01:28.400><c> is</c><00:01:28.480><c> a</c><00:01:28.560><c> consultancy</c><00:01:29.240><c> that</c><00:01:29.400><c> has</c><00:01:29.600><c> to</c><00:01:29.680><c> make</c>
+
+00:01:29.910 --> 00:01:29.920 align:start position:0%
+It is a consultancy that has to make
+ 
+
+00:01:29.920 --> 00:01:31.870 align:start position:0%
+It is a consultancy that has to make
+agents<00:01:30.240><c> work</c><00:01:30.480><c> for</c><00:01:30.600><c> clients</c><00:01:31.320><c> on</c><00:01:31.560><c> whatever</c>
+
+00:01:31.870 --> 00:01:31.880 align:start position:0%
+agents work for clients on whatever
+ 
+
+00:01:31.880 --> 00:01:33.790 align:start position:0%
+agents work for clients on whatever
+model<00:01:32.160><c> the</c><00:01:32.280><c> client</c><00:01:32.680><c> already</c><00:01:32.960><c> bought.</c><00:01:33.640><c> So</c>
+
+00:01:33.790 --> 00:01:33.800 align:start position:0%
+model the client already bought. So
+ 
+
+00:01:33.800 --> 00:01:35.870 align:start position:0%
+model the client already bought. So
+here's<00:01:34.160><c> what</c><00:01:34.280><c> the</c><00:01:34.360><c> frameworks</c><00:01:34.800><c> do</c><00:01:34.960><c> today.</c><00:01:35.720><c> You</c>
+
+00:01:35.870 --> 00:01:35.880 align:start position:0%
+here's what the frameworks do today. You
+ 
+
+00:01:35.880 --> 00:01:37.590 align:start position:0%
+here's what the frameworks do today. You
+hand<00:01:36.120><c> the</c><00:01:36.200><c> model</c><00:01:36.520><c> a</c><00:01:36.600><c> pile</c><00:01:36.880><c> of</c><00:01:37.040><c> JSON</c><00:01:37.400><c> tool</c>
+
+00:01:37.590 --> 00:01:37.600 align:start position:0%
+hand the model a pile of JSON tool
+ 
+
+00:01:37.600 --> 00:01:38.750 align:start position:0%
+hand the model a pile of JSON tool
+schemas.
+
+00:01:38.750 --> 00:01:38.760 align:start position:0%
+schemas.
+ 
+
+00:01:38.760 --> 00:01:40.990 align:start position:0%
+schemas.
+It<00:01:38.920><c> emits</c><00:01:39.240><c> one</c><00:01:39.480><c> structured</c><00:01:39.920><c> call.</c><00:01:40.520><c> Your</c><00:01:40.720><c> code</c>
+
+00:01:40.990 --> 00:01:41.000 align:start position:0%
+It emits one structured call. Your code
+ 
+
+00:01:41.000 --> 00:01:42.990 align:start position:0%
+It emits one structured call. Your code
+runs<00:01:41.280><c> it,</c><00:01:41.760><c> feeds</c><00:01:42.040><c> the</c><00:01:42.120><c> result</c><00:01:42.480><c> back</c><00:01:42.720><c> into</c><00:01:42.920><c> the</c>
+
+00:01:42.990 --> 00:01:43.000 align:start position:0%
+runs it, feeds the result back into the
+ 
+
+00:01:43.000 --> 00:01:44.950 align:start position:0%
+runs it, feeds the result back into the
+conversation,<00:01:43.960><c> and</c><00:01:44.080><c> the</c><00:01:44.160><c> model</c><00:01:44.520><c> goes</c><00:01:44.720><c> round</c>
+
+00:01:44.950 --> 00:01:44.960 align:start position:0%
+conversation, and the model goes round
+ 
+
+00:01:44.960 --> 00:01:47.070 align:start position:0%
+conversation, and the model goes round
+again<00:01:45.240><c> for</c><00:01:45.360><c> the</c><00:01:45.440><c> next</c><00:01:45.720><c> one.</c><00:01:46.280><c> A</c><00:01:46.360><c> turn-by-turn</c>
+
+00:01:47.070 --> 00:01:47.080 align:start position:0%
+again for the next one. A turn-by-turn
+ 
+
+00:01:47.080 --> 00:01:49.590 align:start position:0%
+again for the next one. A turn-by-turn
+negotiation.<00:01:48.360><c> Every</c><00:01:48.600><c> link</c><00:01:48.840><c> in</c><00:01:48.960><c> a</c><00:01:49.000><c> chain</c><00:01:49.360><c> costs</c>
+
+00:01:49.590 --> 00:01:49.600 align:start position:0%
+negotiation. Every link in a chain costs
+ 
+
+00:01:49.600 --> 00:01:51.830 align:start position:0%
+negotiation. Every link in a chain costs
+a<00:01:49.680><c> full</c><00:01:50.000><c> inference</c><00:01:50.480><c> turn,</c><00:01:51.120><c> and</c><00:01:51.320><c> every</c><00:01:51.600><c> raw</c>
+
+00:01:51.830 --> 00:01:51.840 align:start position:0%
+a full inference turn, and every raw
+ 
+
+00:01:51.840 --> 00:01:53.670 align:start position:0%
+a full inference turn, and every raw
+tool<00:01:52.120><c> result</c><00:01:52.520><c> lands</c><00:01:52.800><c> back</c><00:01:53.040><c> in</c><00:01:53.120><c> the</c><00:01:53.200><c> context</c>
+
+00:01:53.670 --> 00:01:53.680 align:start position:0%
+tool result lands back in the context
+ 
+
+00:01:53.680 --> 00:01:55.350 align:start position:0%
+tool result lands back in the context
+window<00:01:54.040><c> whether</c><00:01:54.320><c> the</c><00:01:54.440><c> model</c><00:01:54.760><c> needed</c><00:01:55.120><c> it</c><00:01:55.240><c> or</c>
+
+00:01:55.350 --> 00:01:55.360 align:start position:0%
+window whether the model needed it or
+ 
+
+00:01:55.360 --> 00:01:57.310 align:start position:0%
+window whether the model needed it or
+not.<00:01:56.080><c> That</c><00:01:56.280><c> was</c><00:01:56.400><c> the</c><00:01:56.520><c> right</c><00:01:56.760><c> design</c><00:01:57.160><c> when</c>
+
+00:01:57.310 --> 00:01:57.320 align:start position:0%
+not. That was the right design when
+ 
+
+00:01:57.320 --> 00:01:58.830 align:start position:0%
+not. That was the right design when
+models<00:01:57.680><c> could</c><00:01:57.840><c> not</c><00:01:58.000><c> be</c><00:01:58.120><c> trusted</c><00:01:58.520><c> to</c><00:01:58.640><c> write</c>
+
+00:01:58.830 --> 00:01:58.840 align:start position:0%
+models could not be trusted to write
+ 
+
+00:01:58.840 --> 00:02:01.150 align:start position:0%
+models could not be trusted to write
+code.<00:01:59.600><c> Programmatic</c><00:02:00.200><c> tool</c><00:02:00.400><c> calling</c><00:02:00.800><c> changes</c>
+
+00:02:01.150 --> 00:02:01.160 align:start position:0%
+code. Programmatic tool calling changes
+ 
+
+00:02:01.160 --> 00:02:02.750 align:start position:0%
+code. Programmatic tool calling changes
+the<00:02:01.240><c> shape</c><00:02:01.520><c> of</c><00:02:01.640><c> it.</c>
+
+00:02:02.750 --> 00:02:02.760 align:start position:0%
+the shape of it.
+ 
+
+00:02:02.760 --> 00:02:04.750 align:start position:0%
+the shape of it.
+The<00:02:02.840><c> same</c><00:02:03.120><c> tools</c><00:02:03.479><c> get</c><00:02:03.600><c> compiled</c><00:02:04.120><c> into</c><00:02:04.360><c> typed</c>
+
+00:02:04.750 --> 00:02:04.760 align:start position:0%
+The same tools get compiled into typed
+ 
+
+00:02:04.760 --> 00:02:07.350 align:start position:0%
+The same tools get compiled into typed
+Python<00:02:05.200><c> function</c><00:02:05.560><c> stubs,</c><00:02:06.280><c> one</c><00:02:06.520><c> per</c><00:02:06.640><c> schema,</c>
+
+00:02:07.350 --> 00:02:07.360 align:start position:0%
+Python function stubs, one per schema,
+ 
+
+00:02:07.360 --> 00:02:08.790 align:start position:0%
+Python function stubs, one per schema,
+carrying<00:02:07.680><c> the</c><00:02:07.760><c> schema's</c><00:02:08.200><c> own</c><00:02:08.440><c> argument</c>
+
+00:02:08.790 --> 00:02:08.800 align:start position:0%
+carrying the schema's own argument
+ 
+
+00:02:08.800 --> 00:02:11.110 align:start position:0%
+carrying the schema's own argument
+types.<00:02:09.520><c> The</c><00:02:09.600><c> system</c><00:02:09.960><c> prompt</c><00:02:10.479><c> hands</c><00:02:10.720><c> the</c><00:02:10.800><c> model</c>
+
+00:02:11.110 --> 00:02:11.120 align:start position:0%
+types. The system prompt hands the model
+ 
+
+00:02:11.120 --> 00:02:13.190 align:start position:0%
+types. The system prompt hands the model
+that<00:02:11.280><c> stub</c><00:02:11.560><c> module</c><00:02:11.959><c> as</c><00:02:12.120><c> source</c><00:02:12.360><c> code.</c><00:02:12.959><c> Then</c>
+
+00:02:13.190 --> 00:02:13.200 align:start position:0%
+that stub module as source code. Then
+ 
+
+00:02:13.200 --> 00:02:15.030 align:start position:0%
+that stub module as source code. Then
+the<00:02:13.320><c> model</c><00:02:13.600><c> writes</c><00:02:13.880><c> one</c><00:02:14.120><c> short</c><00:02:14.440><c> script</c><00:02:14.880><c> that</c>
+
+00:02:15.030 --> 00:02:15.040 align:start position:0%
+the model writes one short script that
+ 
+
+00:02:15.040 --> 00:02:17.070 align:start position:0%
+the model writes one short script that
+imports<00:02:15.400><c> the</c><00:02:15.480><c> stubs</c><00:02:15.840><c> and</c><00:02:15.959><c> calls</c><00:02:16.240><c> them.</c><00:02:16.920><c> The</c>
+
+00:02:17.070 --> 00:02:17.080 align:start position:0%
+imports the stubs and calls them. The
+ 
+
+00:02:17.080 --> 00:02:18.750 align:start position:0%
+imports the stubs and calls them. The
+agent<00:02:17.400><c> loop</c><00:02:17.680><c> runs</c><00:02:17.920><c> it</c><00:02:18.040><c> in</c><00:02:18.160><c> a</c><00:02:18.200><c> shell</c><00:02:18.520><c> sub</c>
+
+00:02:18.750 --> 00:02:18.760 align:start position:0%
+agent loop runs it in a shell sub
+ 
+
+00:02:18.760 --> 00:02:20.670 align:start position:0%
+agent loop runs it in a shell sub
+process,<00:02:19.520><c> captures</c><00:02:19.920><c> what</c><00:02:20.040><c> it</c><00:02:20.120><c> printed,</c><00:02:20.560><c> and</c>
+
+00:02:20.670 --> 00:02:20.680 align:start position:0%
+process, captures what it printed, and
+ 
+
+00:02:20.680 --> 00:02:22.830 align:start position:0%
+process, captures what it printed, and
+stops<00:02:21.360><c> before</c><00:02:21.680><c> a</c><00:02:21.720><c> second</c><00:02:22.120><c> inference</c><00:02:22.560><c> ever</c>
+
+00:02:22.830 --> 00:02:22.840 align:start position:0%
+stops before a second inference ever
+ 
+
+00:02:22.840 --> 00:02:25.030 align:start position:0%
+stops before a second inference ever
+happens.<00:02:23.640><c> Here</c><00:02:23.880><c> is</c><00:02:23.959><c> the</c><00:02:24.080><c> paper's</c><00:02:24.520><c> own</c><00:02:24.760><c> worked</c>
+
+00:02:25.030 --> 00:02:25.040 align:start position:0%
+happens. Here is the paper's own worked
+ 
+
+00:02:25.040 --> 00:02:27.470 align:start position:0%
+happens. Here is the paper's own worked
+example.<00:02:25.880><c> Get</c><00:02:26.040><c> the</c><00:02:26.120><c> circumference</c><00:02:27.120><c> with</c>
+
+00:02:27.470 --> 00:02:27.480 align:start position:0%
+example. Get the circumference with
+ 
+
+00:02:27.480 --> 00:02:29.710 align:start position:0%
+example. Get the circumference with
+radius<00:02:27.880><c> 7</c><00:02:28.520><c> and</c><00:02:28.640><c> the</c><00:02:28.720><c> area</c><00:02:29.040><c> of</c><00:02:29.160><c> a</c><00:02:29.200><c> square</c><00:02:29.560><c> with</c>
+
+00:02:29.710 --> 00:02:29.720 align:start position:0%
+radius 7 and the area of a square with
+ 
+
+00:02:29.720 --> 00:02:31.030 align:start position:0%
+radius 7 and the area of a square with
+side<00:02:29.959><c> 5.</c>
+
+00:02:31.030 --> 00:02:31.040 align:start position:0%
+side 5.
+ 
+
+00:02:31.040 --> 00:02:32.750 align:start position:0%
+side 5.
+Under<00:02:31.280><c> JSON,</c><00:02:31.680><c> that</c><00:02:31.880><c> is</c><00:02:32.000><c> two</c><00:02:32.280><c> tool</c><00:02:32.480><c> call</c>
+
+00:02:32.750 --> 00:02:32.760 align:start position:0%
+Under JSON, that is two tool call
+ 
+
+00:02:32.760 --> 00:02:34.949 align:start position:0%
+Under JSON, that is two tool call
+objects<00:02:33.160><c> across</c><00:02:33.520><c> two</c><00:02:33.760><c> model</c><00:02:34.040><c> turns</c><00:02:34.720><c> with</c><00:02:34.880><c> a</c>
+
+00:02:34.949 --> 00:02:34.959 align:start position:0%
+objects across two model turns with a
+ 
+
+00:02:34.959 --> 00:02:37.470 align:start position:0%
+objects across two model turns with a
+round<00:02:35.280><c> trip</c><00:02:35.520><c> in</c><00:02:35.640><c> between.</c><00:02:36.560><c> Under</c><00:02:36.840><c> code,</c><00:02:37.200><c> it</c><00:02:37.320><c> is</c>
+
+00:02:37.470 --> 00:02:37.480 align:start position:0%
+round trip in between. Under code, it is
+ 
+
+00:02:37.480 --> 00:02:39.030 align:start position:0%
+round trip in between. Under code, it is
+one<00:02:37.720><c> call</c><00:02:38.000><c> containing</c><00:02:38.440><c> four</c><00:02:38.680><c> lines</c><00:02:38.959><c> of</c>
+
+00:02:39.030 --> 00:02:39.040 align:start position:0%
+one call containing four lines of
+ 
+
+00:02:39.040 --> 00:02:41.949 align:start position:0%
+one call containing four lines of
+Python.<00:02:39.880><c> Import</c><00:02:40.280><c> both</c><00:02:40.480><c> stubs,</c><00:02:41.120><c> call</c><00:02:41.360><c> both,</c>
+
+00:02:41.949 --> 00:02:41.959 align:start position:0%
+Python. Import both stubs, call both,
+ 
+
+00:02:41.959 --> 00:02:44.550 align:start position:0%
+Python. Import both stubs, call both,
+print<00:02:42.240><c> both</c><00:02:42.440><c> results.</c><00:02:43.200><c> One</c><00:02:43.440><c> turn,</c><00:02:44.120><c> one</c><00:02:44.360><c> sub</c>
+
+00:02:44.550 --> 00:02:44.560 align:start position:0%
+print both results. One turn, one sub
+ 
+
+00:02:44.560 --> 00:02:46.990 align:start position:0%
+print both results. One turn, one sub
+process,<00:02:45.320><c> both</c><00:02:45.600><c> answers.</c><00:02:46.440><c> The</c><00:02:46.560><c> rest</c><00:02:46.840><c> of</c><00:02:46.920><c> the</c>
+
+00:02:46.990 --> 00:02:47.000 align:start position:0%
+process, both answers. The rest of the
+ 
+
+00:02:47.000 --> 00:02:48.630 align:start position:0%
+process, both answers. The rest of the
+paper<00:02:47.320><c> measures</c><00:02:47.760><c> whether</c><00:02:48.000><c> that</c><00:02:48.240><c> survives</c>
+
+00:02:48.630 --> 00:02:48.640 align:start position:0%
+paper measures whether that survives
+ 
+
+00:02:48.640 --> 00:02:50.870 align:start position:0%
+paper measures whether that survives
+contact<00:02:49.120><c> with</c><00:02:49.280><c> reality.</c><00:02:50.320><c> They</c><00:02:50.440><c> measured</c><00:02:50.760><c> it</c>
+
+00:02:50.870 --> 00:02:50.880 align:start position:0%
+contact with reality. They measured it
+ 
+
+00:02:50.880 --> 00:02:52.070 align:start position:0%
+contact with reality. They measured it
+on<00:02:51.000><c> the</c><00:02:51.080><c> Berkeley</c><00:02:51.440><c> function</c><00:02:51.800><c> calling</c>
+
+00:02:52.070 --> 00:02:52.080 align:start position:0%
+on the Berkeley function calling
+ 
+
+00:02:52.080 --> 00:02:55.190 align:start position:0%
+on the Berkeley function calling
+leaderboard,<00:02:52.880><c> version</c><00:02:53.200><c> 4.</c><00:02:53.920><c> 309</c><00:02:54.880><c> entries</c>
+
+00:02:55.190 --> 00:02:55.200 align:start position:0%
+leaderboard, version 4. 309 entries
+ 
+
+00:02:55.200 --> 00:02:57.750 align:start position:0%
+leaderboard, version 4. 309 entries
+across<00:02:55.600><c> eight</c><00:02:55.800><c> categories</c><00:02:56.680><c> on</c><00:02:56.880><c> 14</c><00:02:57.400><c> models</c>
+
+00:02:57.750 --> 00:02:57.760 align:start position:0%
+across eight categories on 14 models
+ 
+
+00:02:57.760 --> 00:03:00.790 align:start position:0%
+across eight categories on 14 models
+spanning<00:02:58.120><c> 20</c><00:02:58.440><c> months</c><00:02:59.080><c> from</c><00:02:59.239><c> November</c><00:02:59.640><c> 2024</c>
+
+00:03:00.790 --> 00:03:00.800 align:start position:0%
+spanning 20 months from November 2024
+ 
+
+00:03:00.800 --> 00:03:03.270 align:start position:0%
+spanning 20 months from November 2024
+through<00:03:00.959><c> July</c><00:03:01.320><c> 2026.</c><00:03:02.600><c> Every</c><00:03:02.880><c> run</c><00:03:03.120><c> at</c>
+
+00:03:03.270 --> 00:03:03.280 align:start position:0%
+through July 2026. Every run at
+ 
+
+00:03:03.280 --> 00:03:04.590 align:start position:0%
+through July 2026. Every run at
+temperature<00:03:03.640><c> zero</c><00:03:04.120><c> and</c><00:03:04.320><c> scored</c>
+
+00:03:04.590 --> 00:03:04.600 align:start position:0%
+temperature zero and scored
+ 
+
+00:03:04.600 --> 00:03:07.110 align:start position:0%
+temperature zero and scored
+deterministically.<00:03:05.920><c> The</c><00:03:06.040><c> headline</c><00:03:06.400><c> result,</c>
+
+00:03:07.110 --> 00:03:07.120 align:start position:0%
+deterministically. The headline result,
+ 
+
+00:03:07.120 --> 00:03:09.030 align:start position:0%
+deterministically. The headline result,
+programmatic<00:03:07.720><c> tool</c><00:03:07.920><c> calling</c><00:03:08.400><c> matches</c><00:03:08.840><c> or</c>
+
+00:03:09.030 --> 00:03:09.040 align:start position:0%
+programmatic tool calling matches or
+ 
+
+00:03:09.040 --> 00:03:12.030 align:start position:0%
+programmatic tool calling matches or
+beats<00:03:09.320><c> JSON</c><00:03:09.760><c> in</c><00:03:09.920><c> 11</c><00:03:10.280><c> of</c><00:03:10.400><c> the</c><00:03:10.480><c> 14.</c><00:03:11.600><c> And</c><00:03:11.720><c> the</c><00:03:11.840><c> two</c>
+
+00:03:12.030 --> 00:03:12.040 align:start position:0%
+beats JSON in 11 of the 14. And the two
+ 
+
+00:03:12.040 --> 00:03:14.190 align:start position:0%
+beats JSON in 11 of the 14. And the two
+largest<00:03:12.400><c> gains</c><00:03:12.760><c> land</c><00:03:13.000><c> in</c><00:03:13.080><c> the</c><00:03:13.160><c> same</c><00:03:13.440><c> family,</c>
+
+00:03:14.190 --> 00:03:14.200 align:start position:0%
+largest gains land in the same family,
+ 
+
+00:03:14.200 --> 00:03:19.190 align:start position:0%
+largest gains land in the same family,
+GPT<00:03:14.840><c> 5.6</c><00:03:15.680><c> Sol</c><00:03:16.280><c> and</c><00:03:16.440><c> GPT</c><00:03:17.000><c> 5.6</c><00:03:17.720><c> Terra</c><00:03:18.360><c> at</c><00:03:18.560><c> 10.6</c>
+
+00:03:19.190 --> 00:03:19.200 align:start position:0%
+GPT 5.6 Sol and GPT 5.6 Terra at 10.6
+ 
+
+00:03:19.200 --> 00:03:22.630 align:start position:0%
+GPT 5.6 Sol and GPT 5.6 Terra at 10.6
+points<00:03:19.480><c> each.</c><00:03:20.200><c> Sol</c><00:03:20.480><c> climbs</c><00:03:20.800><c> from</c><00:03:20.959><c> 72.2%</c><00:03:22.440><c> to</c>
+
+00:03:22.630 --> 00:03:22.640 align:start position:0%
+points each. Sol climbs from 72.2% to
+ 
+
+00:03:22.640 --> 00:03:27.910 align:start position:0%
+points each. Sol climbs from 72.2% to
+82.8.<00:03:23.880><c> Terra</c><00:03:24.239><c> from</c><00:03:24.440><c> 72.5</c><00:03:25.800><c> to</c><00:03:26.000><c> 84.1.</c><00:03:27.400><c> All</c><00:03:27.560><c> five</c>
+
+00:03:27.910 --> 00:03:27.920 align:start position:0%
+82.8. Terra from 72.5 to 84.1. All five
+ 
+
+00:03:27.920 --> 00:03:29.910 align:start position:0%
+82.8. Terra from 72.5 to 84.1. All five
+Anthropic<00:03:28.440><c> models</c><00:03:28.840><c> clear</c><00:03:29.120><c> baseline</c><00:03:29.640><c> on</c><00:03:29.760><c> this</c>
+
+00:03:29.910 --> 00:03:29.920 align:start position:0%
+Anthropic models clear baseline on this
+ 
+
+00:03:29.920 --> 00:03:32.270 align:start position:0%
+Anthropic models clear baseline on this
+main<00:03:30.200><c> benchmark,</c><00:03:30.640><c> too.</c><00:03:31.200><c> From</c><00:03:31.400><c> dead</c><00:03:31.680><c> level</c><00:03:32.080><c> on</c>
+
+00:03:32.270 --> 00:03:32.280 align:start position:0%
+main benchmark, too. From dead level on
+ 
+
+00:03:32.280 --> 00:03:34.870 align:start position:0%
+main benchmark, too. From dead level on
+Opus<00:03:32.640><c> 4.8</c><00:03:33.640><c> to</c><00:03:33.760><c> six</c><00:03:34.040><c> and</c><00:03:34.120><c> a</c><00:03:34.200><c> half</c><00:03:34.440><c> points</c><00:03:34.760><c> on</c>
+
+00:03:34.870 --> 00:03:34.880 align:start position:0%
+Opus 4.8 to six and a half points on
+ 
+
+00:03:34.880 --> 00:03:37.430 align:start position:0%
+Opus 4.8 to six and a half points on
+Sonnet<00:03:35.280><c> 4.6.</c><00:03:36.360><c> So,</c><00:03:36.519><c> the</c><00:03:36.640><c> split</c><00:03:37.000><c> is</c><00:03:37.120><c> not</c>
+
+00:03:37.430 --> 00:03:37.440 align:start position:0%
+Sonnet 4.6. So, the split is not
+ 
+
+00:03:37.440 --> 00:03:39.750 align:start position:0%
+Sonnet 4.6. So, the split is not
+Anthropic<00:03:37.959><c> against</c><00:03:38.280><c> OpenAI.</c><00:03:39.239><c> It</c><00:03:39.360><c> is</c><00:03:39.480><c> newer</c>
+
+00:03:39.750 --> 00:03:39.760 align:start position:0%
+Anthropic against OpenAI. It is newer
+ 
+
+00:03:39.760 --> 00:03:41.710 align:start position:0%
+Anthropic against OpenAI. It is newer
+models<00:03:40.160><c> against</c><00:03:40.519><c> older</c><00:03:40.760><c> ones.</c>
+
+00:03:41.710 --> 00:03:41.720 align:start position:0%
+models against older ones.
+ 
+
+00:03:41.720 --> 00:03:43.630 align:start position:0%
+models against older ones.
+Which<00:03:41.880><c> sounds</c><00:03:42.120><c> like</c><00:03:42.280><c> a</c><00:03:42.320><c> clean</c><00:03:42.600><c> story</c><00:03:43.280><c> right</c><00:03:43.519><c> up</c>
+
+00:03:43.630 --> 00:03:43.640 align:start position:0%
+Which sounds like a clean story right up
+ 
+
+00:03:43.640 --> 00:03:45.550 align:start position:0%
+Which sounds like a clean story right up
+until<00:03:43.920><c> three</c><00:03:44.160><c> of</c><00:03:44.239><c> the</c><00:03:44.320><c> 14</c><00:03:44.880><c> did</c><00:03:45.040><c> not</c><00:03:45.239><c> merely</c>
+
+00:03:45.550 --> 00:03:45.560 align:start position:0%
+until three of the 14 did not merely
+ 
+
+00:03:45.560 --> 00:03:47.949 align:start position:0%
+until three of the 14 did not merely
+fail<00:03:45.840><c> to</c><00:03:45.959><c> improve.</c><00:03:46.760><c> Did</c><00:03:46.920><c> they</c><00:03:47.040><c> slip</c><00:03:47.320><c> a</c><00:03:47.360><c> little?</c>
+
+00:03:47.949 --> 00:03:47.959 align:start position:0%
+fail to improve. Did they slip a little?
+ 
+
+00:03:47.959 --> 00:03:51.110 align:start position:0%
+fail to improve. Did they slip a little?
+No,<00:03:48.600><c> they</c><00:03:48.760><c> fell</c><00:03:49.000><c> off</c><00:03:49.160><c> a</c><00:03:49.200><c> cliff.</c><00:03:49.720><c> GPT-4o,</c><00:03:51.000><c> the</c>
+
+00:03:51.110 --> 00:03:51.120 align:start position:0%
+No, they fell off a cliff. GPT-4o, the
+ 
+
+00:03:51.120 --> 00:03:54.830 align:start position:0%
+No, they fell off a cliff. GPT-4o, the
+model<00:03:51.440><c> from</c><00:03:51.720><c> 2024</c><00:03:52.840><c> drops</c><00:03:53.120><c> 26.9</c><00:03:54.120><c> points.</c>
+
+00:03:54.830 --> 00:03:54.840 align:start position:0%
+model from 2024 drops 26.9 points.
+ 
+
+00:03:54.840 --> 00:04:00.790 align:start position:0%
+model from 2024 drops 26.9 points.
+GPT4.1<00:03:56.320><c> from</c><00:03:56.520><c> 2025</c><00:03:57.640><c> drops</c><00:03:57.960><c> 19.8.</c><00:03:59.400><c> And</c><00:03:59.560><c> GPT5.4</c>
+
+00:04:00.790 --> 00:04:00.800 align:start position:0%
+GPT4.1 from 2025 drops 19.8. And GPT5.4
+ 
+
+00:04:00.800 --> 00:04:02.750 align:start position:0%
+GPT4.1 from 2025 drops 19.8. And GPT5.4
+Mini,<00:04:01.400><c> released</c><00:04:01.840><c> only</c><00:04:02.120><c> in</c><00:04:02.240><c> March</c><00:04:02.520><c> of</c><00:04:02.600><c> this</c>
+
+00:04:02.750 --> 00:04:02.760 align:start position:0%
+Mini, released only in March of this
+ 
+
+00:04:02.760 --> 00:04:05.230 align:start position:0%
+Mini, released only in March of this
+year,<00:04:03.360><c> drops</c><00:04:03.680><c> 24.3.</c>
+
+00:04:05.230 --> 00:04:05.240 align:start position:0%
+year, drops 24.3.
+ 
+
+00:04:05.240 --> 00:04:07.510 align:start position:0%
+year, drops 24.3.
+On<00:04:05.360><c> the</c><00:04:05.440><c> chaining</c><00:04:05.840><c> tasks,</c><00:04:06.280><c> it</c><00:04:06.400><c> is</c><00:04:06.520><c> starker.</c>
+
+00:04:07.510 --> 00:04:07.520 align:start position:0%
+On the chaining tasks, it is starker.
+ 
+
+00:04:07.520 --> 00:04:11.390 align:start position:0%
+On the chaining tasks, it is starker.
+GPT4.1<00:04:08.640><c> scores</c><00:04:08.920><c> 98.1%</c><00:04:10.280><c> under</c><00:04:10.520><c> Jason,</c><00:04:11.280><c> the</c>
+
+00:04:11.390 --> 00:04:11.400 align:start position:0%
+GPT4.1 scores 98.1% under Jason, the
+ 
+
+00:04:11.400 --> 00:04:13.230 align:start position:0%
+GPT4.1 scores 98.1% under Jason, the
+highest<00:04:11.720><c> number</c><00:04:12.040><c> anywhere</c><00:04:12.360><c> in</c><00:04:12.400><c> that</c><00:04:12.560><c> table,</c>
+
+00:04:13.230 --> 00:04:13.240 align:start position:0%
+highest number anywhere in that table,
+ 
+
+00:04:13.240 --> 00:04:16.550 align:start position:0%
+highest number anywhere in that table,
+and<00:04:13.400><c> collapses</c><00:04:13.880><c> to</c><00:04:14.000><c> 40.4</c><00:04:14.880><c> under</c><00:04:15.080><c> code.</c><00:04:16.000><c> 57</c>
+
+00:04:16.550 --> 00:04:16.560 align:start position:0%
+and collapses to 40.4 under code. 57
+ 
+
+00:04:16.560 --> 00:04:19.150 align:start position:0%
+and collapses to 40.4 under code. 57
+points<00:04:16.840><c> gone</c><00:04:17.480><c> on</c><00:04:17.600><c> identical</c><00:04:18.120><c> tasks.</c><00:04:18.920><c> This</c><00:04:19.079><c> is</c>
+
+00:04:19.150 --> 00:04:19.160 align:start position:0%
+points gone on identical tasks. This is
+ 
+
+00:04:19.160 --> 00:04:21.229 align:start position:0%
+points gone on identical tasks. This is
+the<00:04:19.239><c> most</c><00:04:19.480><c> instructive</c><00:04:20.120><c> result</c><00:04:20.359><c> in</c><00:04:20.440><c> the</c><00:04:20.519><c> paper</c>
+
+00:04:21.229 --> 00:04:21.239 align:start position:0%
+the most instructive result in the paper
+ 
+
+00:04:21.239 --> 00:04:22.710 align:start position:0%
+the most instructive result in the paper
+because<00:04:21.519><c> the</c><00:04:21.600><c> cause</c><00:04:21.959><c> is</c><00:04:22.120><c> not</c><00:04:22.360><c> what</c><00:04:22.480><c> you</c><00:04:22.560><c> would</c>
+
+00:04:22.710 --> 00:04:22.720 align:start position:0%
+because the cause is not what you would
+ 
+
+00:04:22.720 --> 00:04:24.590 align:start position:0%
+because the cause is not what you would
+guess.<00:04:23.320><c> It</c><00:04:23.440><c> is</c><00:04:23.560><c> not</c><00:04:23.800><c> an</c><00:04:23.960><c> orchestration</c>
+
+00:04:24.590 --> 00:04:24.600 align:start position:0%
+guess. It is not an orchestration
+ 
+
+00:04:24.600 --> 00:04:26.790 align:start position:0%
+guess. It is not an orchestration
+failure.<00:04:25.480><c> Those</c><00:04:25.680><c> models</c><00:04:26.040><c> are</c><00:04:26.120><c> not</c><00:04:26.360><c> confused</c>
+
+00:04:26.790 --> 00:04:26.800 align:start position:0%
+failure. Those models are not confused
+ 
+
+00:04:26.800 --> 00:04:28.750 align:start position:0%
+failure. Those models are not confused
+about<00:04:27.040><c> which</c><00:04:27.280><c> tools</c><00:04:27.520><c> to</c><00:04:27.640><c> call</c><00:04:28.280><c> or</c><00:04:28.440><c> in</c><00:04:28.560><c> what</c>
+
+00:04:28.750 --> 00:04:28.760 align:start position:0%
+about which tools to call or in what
+ 
+
+00:04:28.760 --> 00:04:31.350 align:start position:0%
+about which tools to call or in what
+order<00:04:29.360><c> or</c><00:04:29.480><c> with</c><00:04:29.680><c> what</c><00:04:29.919><c> arguments.</c><00:04:31.000><c> They</c><00:04:31.120><c> write</c>
+
+00:04:31.350 --> 00:04:31.360 align:start position:0%
+order or with what arguments. They write
+ 
+
+00:04:31.360 --> 00:04:32.830 align:start position:0%
+order or with what arguments. They write
+Python<00:04:31.800><c> containing</c><00:04:32.200><c> two</c><00:04:32.520><c> literal</c>
+
+00:04:32.830 --> 00:04:32.840 align:start position:0%
+Python containing two literal
+ 
+
+00:04:32.840 --> 00:04:34.990 align:start position:0%
+Python containing two literal
+characters,<00:04:33.720><c> a</c><00:04:33.800><c> backslash</c><00:04:34.480><c> and</c><00:04:34.600><c> the</c><00:04:34.680><c> letter</c>
+
+00:04:34.990 --> 00:04:35.000 align:start position:0%
+characters, a backslash and the letter
+ 
+
+00:04:35.000 --> 00:04:37.470 align:start position:0%
+characters, a backslash and the letter
+N,<00:04:35.560><c> where</c><00:04:35.720><c> a</c><00:04:35.800><c> real</c><00:04:36.080><c> newline</c><00:04:36.520><c> belongs.</c><00:04:37.360><c> The</c>
+
+00:04:37.470 --> 00:04:37.480 align:start position:0%
+N, where a real newline belongs. The
+ 
+
+00:04:37.480 --> 00:04:39.790 align:start position:0%
+N, where a real newline belongs. The
+subprocess<00:04:38.120><c> reads</c><00:04:38.360><c> that</c><00:04:38.560><c> as</c><00:04:38.680><c> a</c><00:04:38.760><c> syntax</c><00:04:39.240><c> error</c>
+
+00:04:39.790 --> 00:04:39.800 align:start position:0%
+subprocess reads that as a syntax error
+ 
+
+00:04:39.800 --> 00:04:41.470 align:start position:0%
+subprocess reads that as a syntax error
+and<00:04:39.919><c> the</c><00:04:39.960><c> script</c><00:04:40.280><c> dies</c><00:04:40.600><c> before</c><00:04:40.880><c> a</c><00:04:40.919><c> single</c><00:04:41.280><c> tool</c>
+
+00:04:41.470 --> 00:04:41.480 align:start position:0%
+and the script dies before a single tool
+ 
+
+00:04:41.480 --> 00:04:43.430 align:start position:0%
+and the script dies before a single tool
+gets<00:04:41.640><c> called.</c><00:04:42.440><c> Every</c><00:04:42.720><c> entry</c><00:04:43.000><c> needing</c><00:04:43.280><c> more</c>
+
+00:04:43.430 --> 00:04:43.440 align:start position:0%
+gets called. Every entry needing more
+ 
+
+00:04:43.440 --> 00:04:45.430 align:start position:0%
+gets called. Every entry needing more
+than<00:04:43.640><c> one</c><00:04:43.840><c> line</c><00:04:44.120><c> scores</c><00:04:44.440><c> zero,</c>
+
+00:04:45.430 --> 00:04:45.440 align:start position:0%
+than one line scores zero,
+ 
+
+00:04:45.440 --> 00:04:46.790 align:start position:0%
+than one line scores zero,
+which<00:04:45.560><c> is</c><00:04:45.680><c> why</c><00:04:45.880><c> chaining</c><00:04:46.240><c> is</c><00:04:46.360><c> their</c><00:04:46.520><c> worst</c>
+
+00:04:46.790 --> 00:04:46.800 align:start position:0%
+which is why chaining is their worst
+ 
+
+00:04:46.800 --> 00:04:48.950 align:start position:0%
+which is why chaining is their worst
+case.<00:04:47.480><c> Every</c><00:04:47.800><c> intermediate</c><00:04:48.320><c> step</c><00:04:48.640><c> needs</c><00:04:48.880><c> a</c>
+
+00:04:48.950 --> 00:04:48.960 align:start position:0%
+case. Every intermediate step needs a
+ 
+
+00:04:48.960 --> 00:04:50.710 align:start position:0%
+case. Every intermediate step needs a
+multiline<00:04:49.640><c> script.</c><00:04:50.360><c> This</c><00:04:50.520><c> is</c><00:04:50.640><c> a</c>
+
+00:04:50.710 --> 00:04:50.720 align:start position:0%
+multiline script. This is a
+ 
+
+00:04:50.720 --> 00:04:52.950 align:start position:0%
+multiline script. This is a
+serialization<00:04:51.440><c> defect,</c><00:04:52.120><c> a</c><00:04:52.240><c> text</c><00:04:52.560><c> encoding</c>
+
+00:04:52.950 --> 00:04:52.960 align:start position:0%
+serialization defect, a text encoding
+ 
+
+00:04:52.960 --> 00:04:54.950 align:start position:0%
+serialization defect, a text encoding
+mistake<00:04:53.600><c> in</c><00:04:53.760><c> models</c><00:04:54.120><c> that</c><00:04:54.280><c> otherwise</c><00:04:54.760><c> write</c>
+
+00:04:54.950 --> 00:04:54.960 align:start position:0%
+mistake in models that otherwise write
+ 
+
+00:04:54.960 --> 00:04:57.150 align:start position:0%
+mistake in models that otherwise write
+Python<00:04:55.320><c> perfectly</c><00:04:55.800><c> well.</c><00:04:56.600><c> And</c><00:04:56.680><c> the</c><00:04:56.760><c> control</c>
+
+00:04:57.150 --> 00:04:57.160 align:start position:0%
+Python perfectly well. And the control
+ 
+
+00:04:57.160 --> 00:04:58.750 align:start position:0%
+Python perfectly well. And the control
+sits<00:04:57.400><c> one</c><00:04:57.640><c> row</c><00:04:57.800><c> above</c><00:04:58.120><c> them</c><00:04:58.280><c> in</c><00:04:58.400><c> the</c><00:04:58.480><c> same</c>
+
+00:04:58.750 --> 00:04:58.760 align:start position:0%
+sits one row above them in the same
+ 
+
+00:04:58.760 --> 00:05:02.030 align:start position:0%
+sits one row above them in the same
+table.<00:04:59.600><c> GPT5</c><00:05:00.320><c> Nano,</c><00:05:01.040><c> smaller</c><00:05:01.480><c> and</c><00:05:01.640><c> earlier</c>
+
+00:05:02.030 --> 00:05:02.040 align:start position:0%
+table. GPT5 Nano, smaller and earlier
+ 
+
+00:05:02.040 --> 00:05:04.590 align:start position:0%
+table. GPT5 Nano, smaller and earlier
+and<00:05:02.200><c> cheaper,</c><00:05:02.800><c> does</c><00:05:03.000><c> not</c><00:05:03.240><c> do</c><00:05:03.400><c> it.</c><00:05:04.080><c> Same</c><00:05:04.280><c> system</c>
+
+00:05:04.590 --> 00:05:04.600 align:start position:0%
+and cheaper, does not do it. Same system
+ 
+
+00:05:04.600 --> 00:05:06.670 align:start position:0%
+and cheaper, does not do it. Same system
+prompt,<00:05:05.200><c> same</c><00:05:05.480><c> instruction</c><00:05:05.960><c> to</c><00:05:06.080><c> use</c><00:05:06.280><c> real</c><00:05:06.480><c> new</c>
+
+00:05:06.670 --> 00:05:06.680 align:start position:0%
+prompt, same instruction to use real new
+ 
+
+00:05:06.680 --> 00:05:08.790 align:start position:0%
+prompt, same instruction to use real new
+lines.<00:05:07.320><c> A</c><00:05:07.400><c> smaller,</c><00:05:07.880><c> older</c><00:05:08.160><c> model</c><00:05:08.480><c> gets</c><00:05:08.680><c> it</c>
+
+00:05:08.790 --> 00:05:08.800 align:start position:0%
+lines. A smaller, older model gets it
+ 
+
+00:05:08.800 --> 00:05:10.670 align:start position:0%
+lines. A smaller, older model gets it
+right<00:05:09.360><c> while</c><00:05:09.520><c> a</c><00:05:09.600><c> bigger,</c><00:05:09.960><c> later</c><00:05:10.280><c> one</c><00:05:10.520><c> does</c>
+
+00:05:10.670 --> 00:05:10.680 align:start position:0%
+right while a bigger, later one does
+ 
+
+00:05:10.680 --> 00:05:12.990 align:start position:0%
+right while a bigger, later one does
+not.<00:05:11.400><c> The</c><00:05:11.480><c> paper</c><00:05:11.800><c> calls</c><00:05:12.080><c> that</c><00:05:12.280><c> a</c><00:05:12.360><c> capability</c>
+
+00:05:12.990 --> 00:05:13.000 align:start position:0%
+not. The paper calls that a capability
+ 
+
+00:05:13.000 --> 00:05:15.030 align:start position:0%
+not. The paper calls that a capability
+gap<00:05:13.560><c> and</c><00:05:13.680><c> says</c><00:05:13.880><c> the</c><00:05:14.000><c> cause</c><00:05:14.360><c> is</c><00:05:14.520><c> outside</c><00:05:14.919><c> its</c>
+
+00:05:15.030 --> 00:05:15.040 align:start position:0%
+gap and says the cause is outside its
+ 
+
+00:05:15.040 --> 00:05:16.670 align:start position:0%
+gap and says the cause is outside its
+scope,<00:05:15.640><c> which</c><00:05:15.840><c> is</c><00:05:15.960><c> the</c><00:05:16.080><c> right</c><00:05:16.320><c> amount</c><00:05:16.600><c> of</c>
+
+00:05:16.670 --> 00:05:16.680 align:start position:0%
+scope, which is the right amount of
+ 
+
+00:05:16.680 --> 00:05:19.070 align:start position:0%
+scope, which is the right amount of
+humility.<00:05:17.760><c> Read</c><00:05:17.960><c> it</c><00:05:18.080><c> as</c><00:05:18.240><c> a</c><00:05:18.280><c> buyer,</c><00:05:18.600><c> though,</c>
+
+00:05:19.070 --> 00:05:19.080 align:start position:0%
+humility. Read it as a buyer, though,
+ 
+
+00:05:19.080 --> 00:05:20.990 align:start position:0%
+humility. Read it as a buyer, though,
+and<00:05:19.200><c> it</c><00:05:19.320><c> says</c><00:05:19.520><c> something</c><00:05:20.040><c> sharper.</c><00:05:20.800><c> Three</c>
+
+00:05:20.990 --> 00:05:21.000 align:start position:0%
+and it says something sharper. Three
+ 
+
+00:05:21.000 --> 00:05:22.830 align:start position:0%
+and it says something sharper. Three
+shipped,<00:05:21.520><c> paid</c><00:05:21.960><c> production</c><00:05:22.400><c> models</c><00:05:22.720><c> will</c>
+
+00:05:22.830 --> 00:05:22.840 align:start position:0%
+shipped, paid production models will
+ 
+
+00:05:22.840 --> 00:05:25.030 align:start position:0%
+shipped, paid production models will
+break<00:05:23.160><c> if</c><00:05:23.280><c> you</c><00:05:23.400><c> move</c><00:05:23.600><c> them</c><00:05:23.760><c> to</c><00:05:23.880><c> code</c><00:05:24.160><c> mode</c><00:05:24.720><c> over</c>
+
+00:05:25.030 --> 00:05:25.040 align:start position:0%
+break if you move them to code mode over
+ 
+
+00:05:25.040 --> 00:05:27.110 align:start position:0%
+break if you move them to code mode over
+an<00:05:25.160><c> escaping</c><00:05:25.640><c> bug.</c><00:05:26.160><c> So,</c><00:05:26.360><c> set</c><00:05:26.640><c> those</c><00:05:26.880><c> three</c>
+
+00:05:27.110 --> 00:05:27.120 align:start position:0%
+an escaping bug. So, set those three
+ 
+
+00:05:27.120 --> 00:05:28.990 align:start position:0%
+an escaping bug. So, set those three
+aside<00:05:27.760><c> and</c><00:05:27.919><c> look</c><00:05:28.120><c> at</c><00:05:28.200><c> where</c><00:05:28.360><c> this</c><00:05:28.640><c> earns</c><00:05:28.840><c> its</c>
+
+00:05:28.990 --> 00:05:29.000 align:start position:0%
+aside and look at where this earns its
+ 
+
+00:05:29.000 --> 00:05:30.950 align:start position:0%
+aside and look at where this earns its
+money<00:05:29.680><c> because</c><00:05:29.960><c> what</c><00:05:30.120><c> matters</c><00:05:30.480><c> is</c><00:05:30.600><c> not</c><00:05:30.840><c> the</c>
+
+00:05:30.950 --> 00:05:30.960 align:start position:0%
+money because what matters is not the
+ 
+
+00:05:30.960 --> 00:05:33.510 align:start position:0%
+money because what matters is not the
+average<00:05:31.320><c> case,</c><00:05:31.800><c> but</c><00:05:31.960><c> the</c><00:05:32.080><c> shape</c><00:05:32.400><c> of</c><00:05:32.520><c> the</c><00:05:32.640><c> task.</c>
+
+00:05:33.510 --> 00:05:33.520 align:start position:0%
+average case, but the shape of the task.
+ 
+
+00:05:33.520 --> 00:05:36.110 align:start position:0%
+average case, but the shape of the task.
+Start<00:05:33.720><c> with</c><00:05:33.880><c> chaining.</c><00:05:34.640><c> 52</c><00:05:35.120><c> entries,</c><00:05:35.840><c> chain</c>
+
+00:05:36.110 --> 00:05:36.120 align:start position:0%
+Start with chaining. 52 entries, chain
+ 
+
+00:05:36.120 --> 00:05:38.110 align:start position:0%
+Start with chaining. 52 entries, chain
+lengths<00:05:36.400><c> from</c><00:05:36.560><c> two</c><00:05:36.760><c> calls</c><00:05:37.160><c> up</c><00:05:37.280><c> to</c><00:05:37.400><c> 20,</c>
+
+00:05:38.110 --> 00:05:38.120 align:start position:0%
+lengths from two calls up to 20,
+ 
+
+00:05:38.120 --> 00:05:40.030 align:start position:0%
+lengths from two calls up to 20,
+weighted<00:05:38.480><c> toward</c><00:05:38.720><c> the</c><00:05:38.800><c> long</c><00:05:39.080><c> end.</c><00:05:39.720><c> Claude</c>
+
+00:05:40.030 --> 00:05:40.040 align:start position:0%
+weighted toward the long end. Claude
+ 
+
+00:05:40.040 --> 00:05:44.270 align:start position:0%
+weighted toward the long end. Claude
+Sonnet<00:05:40.360><c> 5</c><00:05:41.000><c> goes</c><00:05:41.200><c> from</c><00:05:41.440><c> 80.8%</c><00:05:42.600><c> to</c><00:05:42.720><c> 96.2.</c>
+
+00:05:44.270 --> 00:05:44.280 align:start position:0%
+Sonnet 5 goes from 80.8% to 96.2.
+ 
+
+00:05:44.280 --> 00:05:48.390 align:start position:0%
+Sonnet 5 goes from 80.8% to 96.2.
+Opus<00:05:44.600><c> 4.8</c><00:05:45.360><c> from</c><00:05:45.600><c> 80.8</c><00:05:46.440><c> to</c><00:05:46.560><c> 94.2.</c><00:05:48.040><c> Though</c><00:05:48.280><c> on</c>
+
+00:05:48.390 --> 00:05:48.400 align:start position:0%
+Opus 4.8 from 80.8 to 94.2. Though on
+ 
+
+00:05:48.400 --> 00:05:50.950 align:start position:0%
+Opus 4.8 from 80.8 to 94.2. Though on
+that<00:05:48.600><c> same</c><00:05:48.840><c> table,</c><00:05:49.480><c> Haiku</c><00:05:49.880><c> 4.5</c><00:05:50.680><c> goes</c><00:05:50.880><c> the</c>
+
+00:05:50.950 --> 00:05:50.960 align:start position:0%
+that same table, Haiku 4.5 goes the
+ 
+
+00:05:50.960 --> 00:05:55.510 align:start position:0%
+that same table, Haiku 4.5 goes the
+other<00:05:51.200><c> way</c><00:05:51.720><c> from</c><00:05:51.960><c> 88.5</c><00:05:53.120><c> down</c><00:05:53.320><c> to</c><00:05:53.440><c> 73.1.</c>
+
+00:05:55.510 --> 00:05:55.520 align:start position:0%
+other way from 88.5 down to 73.1.
+ 
+
+00:05:55.520 --> 00:05:57.310 align:start position:0%
+other way from 88.5 down to 73.1.
+And<00:05:55.640><c> critically,</c><00:05:56.400><c> the</c><00:05:56.520><c> advantage</c><00:05:56.960><c> scales</c>
+
+00:05:57.310 --> 00:05:57.320 align:start position:0%
+And critically, the advantage scales
+ 
+
+00:05:57.320 --> 00:05:59.590 align:start position:0%
+And critically, the advantage scales
+with<00:05:57.480><c> depth.</c><00:05:58.320><c> At</c><00:05:58.480><c> chain</c><00:05:58.760><c> lengths</c><00:05:59.000><c> of</c><00:05:59.160><c> 12</c><00:05:59.520><c> or</c>
+
+00:05:59.590 --> 00:05:59.600 align:start position:0%
+with depth. At chain lengths of 12 or
+ 
+
+00:05:59.600 --> 00:06:01.870 align:start position:0%
+with depth. At chain lengths of 12 or
+more,<00:05:59.920><c> the</c><00:06:00.080><c> paper</c><00:06:00.360><c> measures</c><00:06:00.680><c> an</c><00:06:00.880><c> 18.8</c><00:06:01.680><c> point</c>
+
+00:06:01.870 --> 00:06:01.880 align:start position:0%
+more, the paper measures an 18.8 point
+ 
+
+00:06:01.880 --> 00:06:04.070 align:start position:0%
+more, the paper measures an 18.8 point
+gap,<00:06:02.560><c> and</c><00:06:02.720><c> at</c><00:06:02.840><c> short</c><00:06:03.080><c> chains</c><00:06:03.480><c> that</c><00:06:03.680><c> gap</c><00:06:03.920><c> does</c>
+
+00:06:04.070 --> 00:06:04.080 align:start position:0%
+gap, and at short chains that gap does
+ 
+
+00:06:04.080 --> 00:06:06.510 align:start position:0%
+gap, and at short chains that gap does
+not<00:06:04.320><c> exist</c><00:06:04.680><c> at</c><00:06:04.800><c> all.</c><00:06:05.560><c> JSON</c><00:06:06.000><c> pays</c><00:06:06.280><c> one</c>
+
+00:06:06.510 --> 00:06:06.520 align:start position:0%
+not exist at all. JSON pays one
+ 
+
+00:06:06.520 --> 00:06:08.870 align:start position:0%
+not exist at all. JSON pays one
+inference<00:06:06.920><c> turn</c><00:06:07.200><c> per</c><00:06:07.400><c> link.</c><00:06:08.080><c> The</c><00:06:08.200><c> script</c><00:06:08.600><c> pays</c>
+
+00:06:08.870 --> 00:06:08.880 align:start position:0%
+inference turn per link. The script pays
+ 
+
+00:06:08.880 --> 00:06:10.950 align:start position:0%
+inference turn per link. The script pays
+one<00:06:09.080><c> turn</c><00:06:09.280><c> total,</c><00:06:10.200><c> which</c><00:06:10.400><c> shows</c><00:06:10.640><c> up</c><00:06:10.760><c> on</c><00:06:10.880><c> the</c>
+
+00:06:10.950 --> 00:06:10.960 align:start position:0%
+one turn total, which shows up on the
+ 
+
+00:06:10.960 --> 00:06:13.030 align:start position:0%
+one turn total, which shows up on the
+clock<00:06:11.360><c> as</c><00:06:11.520><c> well</c><00:06:11.680><c> as</c><00:06:11.760><c> the</c><00:06:11.840><c> scoreboard.</c><00:06:12.840><c> Code</c>
+
+00:06:13.030 --> 00:06:13.040 align:start position:0%
+clock as well as the scoreboard. Code
+ 
+
+00:06:13.040 --> 00:06:15.030 align:start position:0%
+clock as well as the scoreboard. Code
+mode<00:06:13.360><c> finishes</c><00:06:13.760><c> chaining</c><00:06:14.080><c> tasks</c><00:06:14.520><c> in</c><00:06:14.680><c> roughly</c>
+
+00:06:15.030 --> 00:06:15.040 align:start position:0%
+mode finishes chaining tasks in roughly
+ 
+
+00:06:15.040 --> 00:06:17.950 align:start position:0%
+mode finishes chaining tasks in roughly
+half<00:06:15.240><c> the</c><00:06:15.360><c> wall</c><00:06:15.560><c> time</c><00:06:16.080><c> for</c><00:06:16.240><c> 13</c><00:06:16.720><c> of</c><00:06:16.840><c> 14</c><00:06:17.240><c> models</c>
+
+00:06:17.950 --> 00:06:17.960 align:start position:0%
+half the wall time for 13 of 14 models
+ 
+
+00:06:17.960 --> 00:06:22.390 align:start position:0%
+half the wall time for 13 of 14 models
+at<00:06:18.160><c> ratios</c><00:06:18.720><c> from</c><00:06:18.880><c> 0.32</c><00:06:20.040><c> to</c><00:06:20.160><c> 0.96</c><00:06:21.240><c> of</c><00:06:21.360><c> baseline.</c>
+
+00:06:22.390 --> 00:06:22.400 align:start position:0%
+at ratios from 0.32 to 0.96 of baseline.
+ 
+
+00:06:22.400 --> 00:06:24.630 align:start position:0%
+at ratios from 0.32 to 0.96 of baseline.
+GPT-5<00:06:23.200><c> is</c><00:06:23.320><c> the</c><00:06:23.400><c> exception,</c><00:06:24.080><c> and</c><00:06:24.200><c> a</c><00:06:24.280><c> useful</c>
+
+00:06:24.630 --> 00:06:24.640 align:start position:0%
+GPT-5 is the exception, and a useful
+ 
+
+00:06:24.640 --> 00:06:25.670 align:start position:0%
+GPT-5 is the exception, and a useful
+one.
+
+00:06:25.670 --> 00:06:25.680 align:start position:0%
+one.
+ 
+
+00:06:25.680 --> 00:06:27.750 align:start position:0%
+one.
+It<00:06:25.840><c> runs</c><00:06:26.080><c> at</c><00:06:26.240><c> 2.8</c><00:06:26.880><c> times</c><00:06:27.200><c> the</c><00:06:27.320><c> baseline</c>
+
+00:06:27.750 --> 00:06:27.760 align:start position:0%
+It runs at 2.8 times the baseline
+ 
+
+00:06:27.760 --> 00:06:30.070 align:start position:0%
+It runs at 2.8 times the baseline
+latency.<00:06:28.640><c> It's</c><00:06:28.800><c> extended</c><00:06:29.320><c> reasoning</c><00:06:29.680><c> output</c>
+
+00:06:30.070 --> 00:06:30.080 align:start position:0%
+latency. It's extended reasoning output
+ 
+
+00:06:30.080 --> 00:06:31.750 align:start position:0%
+latency. It's extended reasoning output
+is<00:06:30.240><c> long</c><00:06:30.480><c> enough</c><00:06:30.880><c> that</c><00:06:31.080><c> writing</c><00:06:31.360><c> the</c><00:06:31.440><c> script</c>
+
+00:06:31.750 --> 00:06:31.760 align:start position:0%
+is long enough that writing the script
+ 
+
+00:06:31.760 --> 00:06:33.430 align:start position:0%
+is long enough that writing the script
+costs<00:06:32.040><c> more</c><00:06:32.280><c> time</c><00:06:32.640><c> than</c><00:06:32.800><c> the</c><00:06:32.880><c> saved</c><00:06:33.200><c> turns</c>
+
+00:06:33.430 --> 00:06:33.440 align:start position:0%
+costs more time than the saved turns
+ 
+
+00:06:33.440 --> 00:06:35.470 align:start position:0%
+costs more time than the saved turns
+give<00:06:33.640><c> back.</c><00:06:34.320><c> Fewer</c><00:06:34.600><c> turns</c><00:06:35.000><c> does</c><00:06:35.200><c> not</c>
+
+00:06:35.470 --> 00:06:35.480 align:start position:0%
+give back. Fewer turns does not
+ 
+
+00:06:35.480 --> 00:06:37.350 align:start position:0%
+give back. Fewer turns does not
+automatically<00:06:36.000><c> mean</c><00:06:36.240><c> faster.</c><00:06:37.080><c> Then</c><00:06:37.240><c> the</c>
+
+00:06:37.350 --> 00:06:37.360 align:start position:0%
+automatically mean faster. Then the
+ 
+
+00:06:37.360 --> 00:06:39.870 align:start position:0%
+automatically mean faster. Then the
+calls<00:06:37.680><c> go</c><00:06:37.840><c> wide</c><00:06:38.200><c> instead</c><00:06:38.520><c> of</c><00:06:38.600><c> deep.</c><00:06:39.520><c> Parallel</c>
+
+00:06:39.870 --> 00:06:39.880 align:start position:0%
+calls go wide instead of deep. Parallel
+ 
+
+00:06:39.880 --> 00:06:42.270 align:start position:0%
+calls go wide instead of deep. Parallel
+fan<00:06:40.160><c> out.</c><00:06:40.600><c> 32</c><00:06:41.080><c> entries</c><00:06:41.760><c> from</c><00:06:41.919><c> seven</c>
+
+00:06:42.270 --> 00:06:42.280 align:start position:0%
+fan out. 32 entries from seven
+ 
+
+00:06:42.280 --> 00:06:45.150 align:start position:0%
+fan out. 32 entries from seven
+simultaneous<00:06:42.880><c> calls</c><00:06:43.320><c> up</c><00:06:43.440><c> to</c><00:06:43.560><c> 48,</c><00:06:44.440><c> and</c><00:06:44.640><c> 13</c><00:06:45.080><c> of</c>
+
+00:06:45.150 --> 00:06:45.160 align:start position:0%
+simultaneous calls up to 48, and 13 of
+ 
+
+00:06:45.160 --> 00:06:48.350 align:start position:0%
+simultaneous calls up to 48, and 13 of
+the<00:06:45.280><c> 14</c><00:06:45.760><c> match</c><00:06:46.160><c> or</c><00:06:46.320><c> beat</c><00:06:46.520><c> baseline.</c><00:06:47.440><c> GPT-5</c>
+
+00:06:48.350 --> 00:06:48.360 align:start position:0%
+the 14 match or beat baseline. GPT-5
+ 
+
+00:06:48.360 --> 00:06:50.550 align:start position:0%
+the 14 match or beat baseline. GPT-5
+jumps<00:06:48.680><c> from</c><00:06:48.840><c> 71.9%</c>
+
+00:06:50.550 --> 00:06:50.560 align:start position:0%
+jumps from 71.9%
+ 
+
+00:06:50.560 --> 00:06:52.430 align:start position:0%
+jumps from 71.9%
+to<00:06:50.680><c> 96.9.</c>
+
+00:06:52.430 --> 00:06:52.440 align:start position:0%
+to 96.9.
+ 
+
+00:06:52.440 --> 00:06:54.590 align:start position:0%
+to 96.9.
+Because<00:06:52.680><c> in</c><00:06:52.800><c> code,</c><00:06:53.440><c> fan</c><00:06:53.680><c> out</c><00:06:53.800><c> is</c><00:06:53.919><c> a</c><00:06:54.000><c> loop</c><00:06:54.400><c> or</c><00:06:54.560><c> a</c>
+
+00:06:54.590 --> 00:06:54.600 align:start position:0%
+Because in code, fan out is a loop or a
+ 
+
+00:06:54.600 --> 00:06:56.990 align:start position:0%
+Because in code, fan out is a loop or a
+parallel<00:06:55.080><c> gather</c><00:06:55.360><c> block</c><00:06:56.040><c> with</c><00:06:56.240><c> no</c><00:06:56.440><c> ceiling</c><00:06:56.840><c> on</c>
+
+00:06:56.990 --> 00:06:57.000 align:start position:0%
+parallel gather block with no ceiling on
+ 
+
+00:06:57.000 --> 00:06:58.990 align:start position:0%
+parallel gather block with no ceiling on
+how<00:06:57.120><c> many</c><00:06:57.280><c> calls</c><00:06:57.600><c> fit,</c><00:06:58.200><c> since</c><00:06:58.440><c> it</c><00:06:58.560><c> is</c><00:06:58.720><c> only</c>
+
+00:06:58.990 --> 00:06:59.000 align:start position:0%
+how many calls fit, since it is only
+ 
+
+00:06:59.000 --> 00:07:01.590 align:start position:0%
+how many calls fit, since it is only
+Python.<00:06:59.880><c> In</c><00:07:00.040><c> JSON,</c><00:07:00.520><c> the</c><00:07:00.640><c> model</c><00:07:01.000><c> must</c><00:07:01.240><c> emit</c>
+
+00:07:01.590 --> 00:07:01.600 align:start position:0%
+Python. In JSON, the model must emit
+ 
+
+00:07:01.600 --> 00:07:03.590 align:start position:0%
+Python. In JSON, the model must emit
+every<00:07:01.840><c> parallel</c><00:07:02.280><c> tool</c><00:07:02.520><c> call</c><00:07:02.800><c> object</c><00:07:03.240><c> inside</c>
+
+00:07:03.590 --> 00:07:03.600 align:start position:0%
+every parallel tool call object inside
+ 
+
+00:07:03.600 --> 00:07:05.909 align:start position:0%
+every parallel tool call object inside
+one<00:07:03.800><c> response,</c><00:07:04.720><c> and</c><00:07:04.880><c> past</c><00:07:05.160><c> a</c><00:07:05.200><c> certain</c><00:07:05.560><c> width,</c>
+
+00:07:05.909 --> 00:07:05.919 align:start position:0%
+one response, and past a certain width,
+ 
+
+00:07:05.919 --> 00:07:07.550 align:start position:0%
+one response, and past a certain width,
+it<00:07:06.040><c> starts</c><00:07:06.320><c> dropping</c><00:07:06.680><c> them.</c>
+
+00:07:07.550 --> 00:07:07.560 align:start position:0%
+it starts dropping them.
+ 
+
+00:07:07.560 --> 00:07:09.470 align:start position:0%
+it starts dropping them.
+So,<00:07:07.680><c> the</c><00:07:07.800><c> paper</c><00:07:08.080><c> goes</c><00:07:08.320><c> hunting</c><00:07:08.600><c> for</c><00:07:08.720><c> the</c><00:07:08.840><c> wall,</c>
+
+00:07:09.470 --> 00:07:09.480 align:start position:0%
+So, the paper goes hunting for the wall,
+ 
+
+00:07:09.480 --> 00:07:12.230 align:start position:0%
+So, the paper goes hunting for the wall,
+probing<00:07:09.880><c> Claude</c><00:07:10.240><c> Sonnet</c><00:07:10.600><c> 5</c><00:07:11.080><c> under</c><00:07:11.320><c> plain</c><00:07:11.600><c> JSON</c>
+
+00:07:12.230 --> 00:07:12.240 align:start position:0%
+probing Claude Sonnet 5 under plain JSON
+ 
+
+00:07:12.240 --> 00:07:16.270 align:start position:0%
+probing Claude Sonnet 5 under plain JSON
+at<00:07:12.440><c> 60,</c><00:07:13.040><c> 70,</c><00:07:13.600><c> 72,</c><00:07:14.600><c> 75,</c><00:07:15.240><c> and</c><00:07:15.400><c> 100</c><00:07:15.880><c> parallel</c>
+
+00:07:16.270 --> 00:07:16.280 align:start position:0%
+at 60, 70, 72, 75, and 100 parallel
+ 
+
+00:07:16.280 --> 00:07:19.870 align:start position:0%
+at 60, 70, 72, 75, and 100 parallel
+calls.<00:07:17.200><c> At</c><00:07:17.360><c> 70</c><00:07:17.720><c> calls,</c><00:07:18.440><c> perfect</c><00:07:18.840><c> enumeration.</c>
+
+00:07:19.870 --> 00:07:19.880 align:start position:0%
+calls. At 70 calls, perfect enumeration.
+ 
+
+00:07:19.880 --> 00:07:23.670 align:start position:0%
+calls. At 70 calls, perfect enumeration.
+At<00:07:20.080><c> 72,</c><00:07:20.720><c> it</c><00:07:20.840><c> drops</c><00:07:21.080><c> to</c><00:07:21.200><c> 75%.</c><00:07:22.520><c> At</c><00:07:22.720><c> 100</c><00:07:23.160><c> calls,</c><00:07:23.560><c> it</c>
+
+00:07:23.670 --> 00:07:23.680 align:start position:0%
+At 72, it drops to 75%. At 100 calls, it
+ 
+
+00:07:23.680 --> 00:07:26.790 align:start position:0%
+At 72, it drops to 75%. At 100 calls, it
+scores<00:07:24.040><c> zero.</c><00:07:24.760><c> Not</c><00:07:25.000><c> degraded.</c><00:07:26.000><c> Zero.</c><00:07:26.680><c> The</c>
+
+00:07:26.790 --> 00:07:26.800 align:start position:0%
+scores zero. Not degraded. Zero. The
+ 
+
+00:07:26.800 --> 00:07:29.030 align:start position:0%
+scores zero. Not degraded. Zero. The
+model<00:07:27.120><c> stops</c><00:07:27.480><c> issuing</c><00:07:27.800><c> calls</c><00:07:28.160><c> altogether,</c>
+
+00:07:29.030 --> 00:07:29.040 align:start position:0%
+model stops issuing calls altogether,
+ 
+
+00:07:29.040 --> 00:07:30.909 align:start position:0%
+model stops issuing calls altogether,
+while<00:07:29.240><c> programmatic</c><00:07:29.880><c> tool</c><00:07:30.080><c> calling</c><00:07:30.440><c> holds</c><00:07:30.800><c> at</c>
+
+00:07:30.909 --> 00:07:30.919 align:start position:0%
+while programmatic tool calling holds at
+ 
+
+00:07:30.919 --> 00:07:33.590 align:start position:0%
+while programmatic tool calling holds at
+100%<00:07:31.760><c> on</c><00:07:31.880><c> the</c><00:07:31.960><c> same</c><00:07:32.240><c> entries.</c><00:07:33.080><c> But</c><00:07:33.240><c> before</c>
+
+00:07:33.590 --> 00:07:33.600 align:start position:0%
+100% on the same entries. But before
+ 
+
+00:07:33.600 --> 00:07:36.030 align:start position:0%
+100% on the same entries. But before
+anyone<00:07:33.919><c> turns</c><00:07:34.200><c> that</c><00:07:34.400><c> into</c><00:07:34.600><c> a</c><00:07:34.680><c> law</c><00:07:34.960><c> about</c><00:07:35.240><c> JSON,</c>
+
+00:07:36.030 --> 00:07:36.040 align:start position:0%
+anyone turns that into a law about JSON,
+ 
+
+00:07:36.040 --> 00:07:40.110 align:start position:0%
+anyone turns that into a law about JSON,
+GPT-5.6<00:07:37.320><c> Soul</c><00:07:37.880><c> holds</c><00:07:38.160><c> 100%</c><00:07:38.880><c> under</c><00:07:39.120><c> plain</c><00:07:39.360><c> JSON</c>
+
+00:07:40.110 --> 00:07:40.120 align:start position:0%
+GPT-5.6 Soul holds 100% under plain JSON
+ 
+
+00:07:40.120 --> 00:07:42.270 align:start position:0%
+GPT-5.6 Soul holds 100% under plain JSON
+all<00:07:40.280><c> the</c><00:07:40.360><c> way</c><00:07:40.560><c> out</c><00:07:40.760><c> to</c><00:07:40.880><c> 100</c><00:07:41.240><c> calls.</c>
+
+00:07:42.270 --> 00:07:42.280 align:start position:0%
+all the way out to 100 calls.
+ 
+
+00:07:42.280 --> 00:07:43.950 align:start position:0%
+all the way out to 100 calls.
+So,<00:07:42.400><c> the</c><00:07:42.560><c> cliff</c><00:07:42.920><c> is</c><00:07:43.040><c> not</c><00:07:43.200><c> a</c><00:07:43.280><c> property</c><00:07:43.760><c> of</c><00:07:43.840><c> the</c>
+
+00:07:43.950 --> 00:07:43.960 align:start position:0%
+So, the cliff is not a property of the
+ 
+
+00:07:43.960 --> 00:07:46.270 align:start position:0%
+So, the cliff is not a property of the
+format.<00:07:44.720><c> It</c><00:07:44.840><c> is</c><00:07:44.960><c> how</c><00:07:45.200><c> one</c><00:07:45.440><c> vendor's</c><00:07:45.760><c> models</c>
+
+00:07:46.270 --> 00:07:46.280 align:start position:0%
+format. It is how one vendor's models
+ 
+
+00:07:46.280 --> 00:07:48.630 align:start position:0%
+format. It is how one vendor's models
+serialize<00:07:46.880><c> a</c><00:07:46.960><c> parallel</c><00:07:47.440><c> tool</c><00:07:47.680><c> call</c><00:07:47.920><c> block.</c>
+
+00:07:48.630 --> 00:07:48.640 align:start position:0%
+serialize a parallel tool call block.
+ 
+
+00:07:48.640 --> 00:07:50.270 align:start position:0%
+serialize a parallel tool call block.
+So,<00:07:48.800><c> what</c><00:07:48.960><c> does</c><00:07:49.120><c> switching</c><00:07:49.600><c> actually</c><00:07:49.960><c> cost</c>
+
+00:07:50.270 --> 00:07:50.280 align:start position:0%
+So, what does switching actually cost
+ 
+
+00:07:50.280 --> 00:07:52.630 align:start position:0%
+So, what does switching actually cost
+you?<00:07:50.880><c> There</c><00:07:51.040><c> is</c><00:07:51.160><c> a</c><00:07:51.240><c> clean</c><00:07:51.600><c> number</c><00:07:51.880><c> for</c><00:07:52.080><c> it,</c><00:07:52.520><c> and</c>
+
+00:07:52.630 --> 00:07:52.640 align:start position:0%
+you? There is a clean number for it, and
+ 
+
+00:07:52.640 --> 00:07:54.190 align:start position:0%
+you? There is a clean number for it, and
+it<00:07:52.760><c> is</c><00:07:52.840><c> the</c><00:07:52.960><c> single</c><00:07:53.280><c> most</c><00:07:53.520><c> useful</c><00:07:53.880><c> thing</c><00:07:54.080><c> in</c>
+
+00:07:54.190 --> 00:07:54.200 align:start position:0%
+it is the single most useful thing in
+ 
+
+00:07:54.200 --> 00:07:56.790 align:start position:0%
+it is the single most useful thing in
+the<00:07:54.280><c> paper.</c><00:07:55.200><c> Token</c><00:07:55.560><c> cost</c><00:07:55.960><c> crosses</c><00:07:56.400><c> over</c><00:07:56.680><c> at</c>
+
+00:07:56.790 --> 00:07:56.800 align:start position:0%
+the paper. Token cost crosses over at
+ 
+
+00:07:56.800 --> 00:08:00.110 align:start position:0%
+the paper. Token cost crosses over at
+about<00:07:57.080><c> 26</c><00:07:57.600><c> tools.</c><00:07:58.480><c> Below</c><00:07:58.760><c> 26,</c><00:07:59.640><c> code</c><00:07:59.920><c> mode</c>
+
+00:08:00.110 --> 00:08:00.120 align:start position:0%
+about 26 tools. Below 26, code mode
+ 
+
+00:08:00.120 --> 00:08:02.110 align:start position:0%
+about 26 tools. Below 26, code mode
+costs<00:08:00.400><c> more</c><00:08:01.040><c> because</c><00:08:01.280><c> the</c><00:08:01.400><c> system</c><00:08:01.760><c> prompt</c>
+
+00:08:02.110 --> 00:08:02.120 align:start position:0%
+costs more because the system prompt
+ 
+
+00:08:02.120 --> 00:08:04.310 align:start position:0%
+costs more because the system prompt
+carries<00:08:02.400><c> the</c><00:08:02.520><c> whole</c><00:08:02.800><c> stub</c><00:08:03.080><c> module</c><00:08:03.440><c> as</c><00:08:03.600><c> prose,</c>
+
+00:08:04.310 --> 00:08:04.320 align:start position:0%
+carries the whole stub module as prose,
+ 
+
+00:08:04.320 --> 00:08:06.030 align:start position:0%
+carries the whole stub module as prose,
+while<00:08:04.520><c> JSON</c><00:08:04.960><c> passes</c><00:08:05.320><c> its</c><00:08:05.480><c> schemas</c><00:08:05.880><c> through</c>
+
+00:08:06.030 --> 00:08:06.040 align:start position:0%
+while JSON passes its schemas through
+ 
+
+00:08:06.040 --> 00:08:09.190 align:start position:0%
+while JSON passes its schemas through
+the<00:08:06.200><c> API's</c><00:08:06.680><c> tools</c><00:08:07.000><c> parameter.</c><00:08:08.000><c> Above</c><00:08:08.400><c> 26,</c>
+
+00:08:09.190 --> 00:08:09.200 align:start position:0%
+the API's tools parameter. Above 26,
+ 
+
+00:08:09.200 --> 00:08:11.310 align:start position:0%
+the API's tools parameter. Above 26,
+JSON<00:08:09.640><c> costs</c><00:08:09.920><c> more</c><00:08:10.320><c> because</c><00:08:10.680><c> the</c><00:08:10.800><c> response</c>
+
+00:08:11.310 --> 00:08:11.320 align:start position:0%
+JSON costs more because the response
+ 
+
+00:08:11.320 --> 00:08:13.790 align:start position:0%
+JSON costs more because the response
+must<00:08:11.560><c> enumerate</c><00:08:12.160><c> every</c><00:08:12.440><c> tool</c><00:08:12.680><c> call</c><00:08:12.880><c> object.</c>
+
+00:08:13.790 --> 00:08:13.800 align:start position:0%
+must enumerate every tool call object.
+ 
+
+00:08:13.800 --> 00:08:16.710 align:start position:0%
+must enumerate every tool call object.
+At<00:08:14.000><c> 30</c><00:08:14.280><c> tools,</c><00:08:14.680><c> it</c><00:08:14.800><c> is</c><00:08:14.919><c> 3,559</c>
+
+00:08:16.710 --> 00:08:16.720 align:start position:0%
+At 30 tools, it is 3,559
+ 
+
+00:08:16.720 --> 00:08:19.430 align:start position:0%
+At 30 tools, it is 3,559
+tokens<00:08:17.160><c> against</c><00:08:17.480><c> 3,380.</c>
+
+00:08:19.430 --> 00:08:19.440 align:start position:0%
+tokens against 3,380.
+ 
+
+00:08:19.440 --> 00:08:24.430 align:start position:0%
+tokens against 3,380.
+At<00:08:19.680><c> 48,</c><00:08:20.440><c> 5,097</c><00:08:21.840><c> against</c><00:08:22.160><c> 3,535.</c>
+
+00:08:24.430 --> 00:08:24.440 align:start position:0%
+At 48, 5,097 against 3,535.
+ 
+
+00:08:24.440 --> 00:08:26.590 align:start position:0%
+At 48, 5,097 against 3,535.
+Code<00:08:24.720><c> mode</c><00:08:25.040><c> barely</c><00:08:25.320><c> moves.</c><00:08:25.880><c> JSON</c><00:08:26.320><c> grows</c>
+
+00:08:26.590 --> 00:08:26.600 align:start position:0%
+Code mode barely moves. JSON grows
+ 
+
+00:08:26.600 --> 00:08:28.470 align:start position:0%
+Code mode barely moves. JSON grows
+linearly.<00:08:27.440><c> Though</c><00:08:27.640><c> on</c><00:08:27.800><c> deep</c><00:08:28.080><c> chains,</c><00:08:28.360><c> it</c>
+
+00:08:28.470 --> 00:08:28.480 align:start position:0%
+linearly. Though on deep chains, it
+ 
+
+00:08:28.480 --> 00:08:30.870 align:start position:0%
+linearly. Though on deep chains, it
+reverses<00:08:29.360><c> where</c><00:08:29.520><c> code</c><00:08:29.800><c> mode</c><00:08:30.080><c> uses</c><00:08:30.360><c> about</c><00:08:30.680><c> half</c>
+
+00:08:30.870 --> 00:08:30.880 align:start position:0%
+reverses where code mode uses about half
+ 
+
+00:08:30.880 --> 00:08:32.950 align:start position:0%
+reverses where code mode uses about half
+again<00:08:31.200><c> the</c><00:08:31.360><c> input</c><00:08:31.720><c> tokens,</c><00:08:32.440><c> and</c><00:08:32.640><c> output</c>
+
+00:08:32.950 --> 00:08:32.960 align:start position:0%
+again the input tokens, and output
+ 
+
+00:08:32.960 --> 00:08:34.790 align:start position:0%
+again the input tokens, and output
+tokens<00:08:33.320><c> do</c><00:08:33.440><c> not</c><00:08:33.719><c> differ</c><00:08:34.000><c> between</c><00:08:34.280><c> the</c><00:08:34.400><c> two</c><00:08:34.640><c> at</c>
+
+00:08:34.790 --> 00:08:34.800 align:start position:0%
+tokens do not differ between the two at
+ 
+
+00:08:34.800 --> 00:08:36.750 align:start position:0%
+tokens do not differ between the two at
+all.<00:08:35.520><c> So,</c><00:08:35.719><c> here</c><00:08:35.960><c> is</c><00:08:36.039><c> the</c><00:08:36.159><c> question</c><00:08:36.560><c> worth</c>
+
+00:08:36.750 --> 00:08:36.760 align:start position:0%
+all. So, here is the question worth
+ 
+
+00:08:36.760 --> 00:08:38.830 align:start position:0%
+all. So, here is the question worth
+stopping<00:08:37.159><c> on.</c><00:08:37.800><c> How</c><00:08:37.919><c> many</c><00:08:38.159><c> tools</c><00:08:38.479><c> does</c><00:08:38.599><c> your</c>
+
+00:08:38.830 --> 00:08:38.840 align:start position:0%
+stopping on. How many tools does your
+ 
+
+00:08:38.840 --> 00:08:40.870 align:start position:0%
+stopping on. How many tools does your
+agent<00:08:39.120><c> have</c><00:08:39.280><c> registered</c><00:08:39.760><c> right</c><00:08:39.960><c> now?</c><00:08:40.560><c> Do</c><00:08:40.800><c> you</c>
+
+00:08:40.870 --> 00:08:40.880 align:start position:0%
+agent have registered right now? Do you
+ 
+
+00:08:40.880 --> 00:08:42.790 align:start position:0%
+agent have registered right now? Do you
+know<00:08:41.039><c> the</c><00:08:41.159><c> number?</c><00:08:41.880><c> Because</c><00:08:42.159><c> that</c><00:08:42.360><c> number</c><00:08:42.640><c> is</c>
+
+00:08:42.790 --> 00:08:42.800 align:start position:0%
+know the number? Because that number is
+ 
+
+00:08:42.800 --> 00:08:45.270 align:start position:0%
+know the number? Because that number is
+the<00:08:42.880><c> entire</c><00:08:43.360><c> decision.</c><00:08:44.240><c> Under</c><00:08:44.480><c> about</c><00:08:44.760><c> 26</c>
+
+00:08:45.270 --> 00:08:45.280 align:start position:0%
+the entire decision. Under about 26
+ 
+
+00:08:45.280 --> 00:08:47.630 align:start position:0%
+the entire decision. Under about 26
+tools<00:08:45.640><c> with</c><00:08:45.839><c> shallow</c><00:08:46.200><c> chains,</c><00:08:46.960><c> JSON</c><00:08:47.480><c> is</c>
+
+00:08:47.630 --> 00:08:47.640 align:start position:0%
+tools with shallow chains, JSON is
+ 
+
+00:08:47.640 --> 00:08:49.150 align:start position:0%
+tools with shallow chains, JSON is
+cheaper<00:08:48.120><c> and</c><00:08:48.280><c> simpler</c><00:08:48.720><c> and</c><00:08:48.920><c> better</c>
+
+00:08:49.150 --> 00:08:49.160 align:start position:0%
+cheaper and simpler and better
+ 
+
+00:08:49.160 --> 00:08:51.790 align:start position:0%
+cheaper and simpler and better
+supported.<00:08:49.960><c> So,</c><00:08:50.160><c> leave</c><00:08:50.400><c> it</c><00:08:50.480><c> alone.</c><00:08:51.320><c> Over</c><00:08:51.560><c> that</c>
+
+00:08:51.790 --> 00:08:51.800 align:start position:0%
+supported. So, leave it alone. Over that
+ 
+
+00:08:51.800 --> 00:08:53.870 align:start position:0%
+supported. So, leave it alone. Over that
+line,<00:08:52.360><c> or</c><00:08:52.520><c> with</c><00:08:52.720><c> chains</c><00:08:53.080><c> more</c><00:08:53.240><c> than</c><00:08:53.400><c> a</c><00:08:53.440><c> handful</c>
+
+00:08:53.870 --> 00:08:53.880 align:start position:0%
+line, or with chains more than a handful
+ 
+
+00:08:53.880 --> 00:08:56.150 align:start position:0%
+line, or with chains more than a handful
+deep,<00:08:54.480><c> you</c><00:08:54.600><c> are</c><00:08:54.720><c> paying</c><00:08:55.000><c> a</c><00:08:55.080><c> tax</c><00:08:55.520><c> on</c><00:08:55.640><c> a</c><00:08:55.720><c> format</c>
+
+00:08:56.150 --> 00:08:56.160 align:start position:0%
+deep, you are paying a tax on a format
+ 
+
+00:08:56.160 --> 00:08:57.750 align:start position:0%
+deep, you are paying a tax on a format
+you<00:08:56.280><c> never</c><00:08:56.560><c> chose.</c>
+
+00:08:57.750 --> 00:08:57.760 align:start position:0%
+you never chose.
+ 
+
+00:08:57.760 --> 00:08:59.350 align:start position:0%
+you never chose.
+Now,<00:08:57.960><c> the</c><00:08:58.080><c> part</c><00:08:58.360><c> most</c><00:08:58.560><c> coverage</c><00:08:58.960><c> will</c><00:08:59.080><c> not</c>
+
+00:08:59.350 --> 00:08:59.360 align:start position:0%
+Now, the part most coverage will not
+ 
+
+00:08:59.360 --> 00:09:01.310 align:start position:0%
+Now, the part most coverage will not
+reach,<00:08:59.960><c> and</c><00:09:00.120><c> the</c><00:09:00.200><c> part</c><00:09:00.440><c> that</c><00:09:00.560><c> decides</c><00:09:01.080><c> whether</c>
+
+00:09:01.310 --> 00:09:01.320 align:start position:0%
+reach, and the part that decides whether
+ 
+
+00:09:01.320 --> 00:09:03.030 align:start position:0%
+reach, and the part that decides whether
+you<00:09:01.480><c> should</c><00:09:01.640><c> believe</c><00:09:01.880><c> the</c><00:09:02.000><c> rest.</c><00:09:02.800><c> Four</c>
+
+00:09:03.030 --> 00:09:03.040 align:start position:0%
+you should believe the rest. Four
+ 
+
+00:09:03.040 --> 00:09:05.070 align:start position:0%
+you should believe the rest. Four
+limitations<00:09:03.640><c> go</c><00:09:03.760><c> in</c><00:09:03.920><c> writing.</c><00:09:04.600><c> You</c><00:09:04.760><c> already</c>
+
+00:09:05.070 --> 00:09:05.080 align:start position:0%
+limitations go in writing. You already
+ 
+
+00:09:05.080 --> 00:09:07.390 align:start position:0%
+limitations go in writing. You already
+heard<00:09:05.320><c> one</c><00:09:05.480><c> of</c><00:09:05.560><c> them,</c><00:09:06.040><c> the</c><00:09:06.200><c> token</c><00:09:06.600><c> overhead,</c>
+
+00:09:07.390 --> 00:09:07.400 align:start position:0%
+heard one of them, the token overhead,
+ 
+
+00:09:07.400 --> 00:09:10.190 align:start position:0%
+heard one of them, the token overhead,
+and<00:09:07.560><c> a</c><00:09:07.600><c> fifth</c><00:09:08.080><c> sits</c><00:09:08.360><c> in</c><00:09:08.480><c> an</c><00:09:08.600><c> appendix.</c><00:09:09.440><c> First,</c>
+
+00:09:10.190 --> 00:09:10.200 align:start position:0%
+and a fifth sits in an appendix. First,
+ 
+
+00:09:10.200 --> 00:09:12.829 align:start position:0%
+and a fifth sits in an appendix. First,
+the<00:09:10.320><c> benchmark</c><00:09:10.839><c> uses</c><00:09:11.160><c> echo</c><00:09:11.400><c> return</c><00:09:11.800><c> stubs.</c>
+
+00:09:12.829 --> 00:09:12.839 align:start position:0%
+the benchmark uses echo return stubs.
+ 
+
+00:09:12.839 --> 00:09:14.670 align:start position:0%
+the benchmark uses echo return stubs.
+Every<00:09:13.120><c> function</c><00:09:13.440><c> returns</c><00:09:13.839><c> its</c><00:09:14.040><c> own</c><00:09:14.240><c> arguments</c>
+
+00:09:14.670 --> 00:09:14.680 align:start position:0%
+Every function returns its own arguments
+ 
+
+00:09:14.680 --> 00:09:17.310 align:start position:0%
+Every function returns its own arguments
+back<00:09:15.240><c> verbatim</c><00:09:16.160><c> instead</c><00:09:16.480><c> of</c><00:09:16.560><c> calling</c><00:09:16.880><c> a</c><00:09:16.960><c> real</c>
+
+00:09:17.310 --> 00:09:17.320 align:start position:0%
+back verbatim instead of calling a real
+ 
+
+00:09:17.320 --> 00:09:19.910 align:start position:0%
+back verbatim instead of calling a real
+API.<00:09:18.280><c> So,</c><00:09:18.480><c> what</c><00:09:18.680><c> is</c><00:09:18.800><c> measured</c><00:09:19.240><c> is</c><00:09:19.480><c> argument</c>
+
+00:09:19.910 --> 00:09:19.920 align:start position:0%
+API. So, what is measured is argument
+ 
+
+00:09:19.920 --> 00:09:22.230 align:start position:0%
+API. So, what is measured is argument
+serialization<00:09:20.640><c> accuracy,</c><00:09:21.480><c> not</c><00:09:21.839><c> end-to-end</c>
+
+00:09:22.230 --> 00:09:22.240 align:start position:0%
+serialization accuracy, not end-to-end
+ 
+
+00:09:22.240 --> 00:09:24.470 align:start position:0%
+serialization accuracy, not end-to-end
+tool<00:09:22.480><c> use.</c><00:09:23.280><c> If</c><00:09:23.440><c> your</c><00:09:23.560><c> tool's</c><00:09:23.839><c> return</c><00:09:24.160><c> value</c>
+
+00:09:24.470 --> 00:09:24.480 align:start position:0%
+tool use. If your tool's return value
+ 
+
+00:09:24.480 --> 00:09:26.630 align:start position:0%
+tool use. If your tool's return value
+feeds<00:09:24.760><c> the</c><00:09:24.839><c> next</c><00:09:25.080><c> call,</c><00:09:25.720><c> this</c><00:09:25.920><c> study</c><00:09:26.200><c> does</c><00:09:26.400><c> not</c>
+
+00:09:26.630 --> 00:09:26.640 align:start position:0%
+feeds the next call, this study does not
+ 
+
+00:09:26.640 --> 00:09:29.030 align:start position:0%
+feeds the next call, this study does not
+cover<00:09:26.880><c> you.</c><00:09:27.440><c> Second,</c><00:09:28.040><c> the</c><00:09:28.160><c> ablation</c><00:09:28.640><c> samples</c>
+
+00:09:29.030 --> 00:09:29.040 align:start position:0%
+cover you. Second, the ablation samples
+ 
+
+00:09:29.040 --> 00:09:31.590 align:start position:0%
+cover you. Second, the ablation samples
+are<00:09:29.160><c> small,</c><00:09:30.040><c> 31</c><00:09:30.480><c> to</c><00:09:30.600><c> 52</c><00:09:31.120><c> entries</c><00:09:31.440><c> per</c>
+
+00:09:31.590 --> 00:09:31.600 align:start position:0%
+are small, 31 to 52 entries per
+ 
+
+00:09:31.600 --> 00:09:33.750 align:start position:0%
+are small, 31 to 52 entries per
+condition.<00:09:32.480><c> The</c><00:09:32.600><c> paper</c><00:09:32.920><c> states</c><00:09:33.200><c> plainly</c><00:09:33.520><c> that</c>
+
+00:09:33.750 --> 00:09:33.760 align:start position:0%
+condition. The paper states plainly that
+ 
+
+00:09:33.760 --> 00:09:35.550 align:start position:0%
+condition. The paper states plainly that
+individual<00:09:34.240><c> model</c><00:09:34.520><c> results</c><00:09:34.920><c> carry</c><00:09:35.240><c> wide</c>
+
+00:09:35.550 --> 00:09:35.560 align:start position:0%
+individual model results carry wide
+ 
+
+00:09:35.560 --> 00:09:37.470 align:start position:0%
+individual model results carry wide
+confidence<00:09:36.000><c> intervals</c><00:09:36.720><c> and</c><00:09:36.880><c> should</c><00:09:37.080><c> be</c><00:09:37.240><c> read</c>
+
+00:09:37.470 --> 00:09:37.480 align:start position:0%
+confidence intervals and should be read
+ 
+
+00:09:37.480 --> 00:09:39.190 align:start position:0%
+confidence intervals and should be read
+as<00:09:37.600><c> directional,</c><00:09:38.520><c> and</c><00:09:38.640><c> that</c><00:09:38.840><c> only</c><00:09:39.040><c> the</c>
+
+00:09:39.190 --> 00:09:39.200 align:start position:0%
+as directional, and that only the
+ 
+
+00:09:39.200 --> 00:09:41.310 align:start position:0%
+as directional, and that only the
+aggregate<00:09:39.600><c> patterns</c><00:09:39.960><c> are</c><00:09:40.080><c> reliable.</c>
+
+00:09:41.310 --> 00:09:41.320 align:start position:0%
+aggregate patterns are reliable.
+ 
+
+00:09:41.320 --> 00:09:43.790 align:start position:0%
+aggregate patterns are reliable.
+So,<00:09:41.520><c> the</c><00:09:41.680><c> 18.8-point</c><00:09:42.840><c> chaining</c><00:09:43.120><c> gap,</c><00:09:43.680><c> the</c>
+
+00:09:43.790 --> 00:09:43.800 align:start position:0%
+So, the 18.8-point chaining gap, the
+ 
+
+00:09:43.800 --> 00:09:46.990 align:start position:0%
+So, the 18.8-point chaining gap, the
+GPT-5<00:09:44.680><c> fan-out</c><00:09:45.080><c> jump,</c><00:09:45.640><c> the</c><00:09:45.760><c> Sonnet-5</c><00:09:46.400><c> cliff,</c>
+
+00:09:46.990 --> 00:09:47.000 align:start position:0%
+GPT-5 fan-out jump, the Sonnet-5 cliff,
+ 
+
+00:09:47.000 --> 00:09:49.430 align:start position:0%
+GPT-5 fan-out jump, the Sonnet-5 cliff,
+treat<00:09:47.280><c> those</c><00:09:47.600><c> as</c><00:09:47.800><c> arrows,</c><00:09:48.400><c> not</c><00:09:48.600><c> measurements.</c>
+
+00:09:49.430 --> 00:09:49.440 align:start position:0%
+treat those as arrows, not measurements.
+ 
+
+00:09:49.440 --> 00:09:51.710 align:start position:0%
+treat those as arrows, not measurements.
+What<00:09:49.600><c> survives</c><00:09:50.160><c> is</c><00:09:50.280><c> the</c><00:09:50.400><c> aggregate.</c><00:09:51.160><c> 11</c><00:09:51.600><c> of</c>
+
+00:09:51.710 --> 00:09:51.720 align:start position:0%
+What survives is the aggregate. 11 of
+ 
+
+00:09:51.720 --> 00:09:54.510 align:start position:0%
+What survives is the aggregate. 11 of
+14,<00:09:52.560><c> 13</c><00:09:52.960><c> of</c><00:09:53.040><c> 14,</c><00:09:53.800><c> and</c><00:09:53.920><c> the</c><00:09:54.000><c> direction</c><00:09:54.440><c> of</c>
+
+00:09:54.510 --> 00:09:54.520 align:start position:0%
+14, 13 of 14, and the direction of
+ 
+
+00:09:54.520 --> 00:09:56.190 align:start position:0%
+14, 13 of 14, and the direction of
+travel<00:09:54.920><c> under</c><00:09:55.120><c> a</c><00:09:55.200><c> flood.</c>
+
+00:09:56.190 --> 00:09:56.200 align:start position:0%
+travel under a flood.
+ 
+
+00:09:56.200 --> 00:09:57.870 align:start position:0%
+travel under a flood.
+Third,<00:09:56.800><c> and</c><00:09:56.960><c> here</c><00:09:57.160><c> they</c><00:09:57.360><c> are</c><00:09:57.520><c> a</c><00:09:57.600><c> little</c>
+
+00:09:57.870 --> 00:09:57.880 align:start position:0%
+Third, and here they are a little
+ 
+
+00:09:57.880 --> 00:09:59.830 align:start position:0%
+Third, and here they are a little
+generous<00:09:58.240><c> to</c><00:09:58.360><c> themselves.</c><00:09:59.160><c> They</c><00:09:59.320><c> cite</c><00:09:59.640><c> an</c>
+
+00:09:59.830 --> 00:09:59.840 align:start position:0%
+generous to themselves. They cite an
+ 
+
+00:09:59.840 --> 00:10:02.350 align:start position:0%
+generous to themselves. They cite an
+outside<00:10:00.280><c> audit</c><00:10:00.600><c> that</c><00:10:00.760><c> found</c><00:10:01.000><c> 20%</c><00:10:01.760><c> evaluator</c>
+
+00:10:02.350 --> 00:10:02.360 align:start position:0%
+outside audit that found 20% evaluator
+ 
+
+00:10:02.360 --> 00:10:04.390 align:start position:0%
+outside audit that found 20% evaluator
+human<00:10:02.720><c> mis-alignment</c><00:10:03.320><c> in</c><00:10:03.440><c> this</c><00:10:03.600><c> benchmark,</c>
+
+00:10:04.390 --> 00:10:04.400 align:start position:0%
+human mis-alignment in this benchmark,
+ 
+
+00:10:04.400 --> 00:10:05.990 align:start position:0%
+human mis-alignment in this benchmark,
+and<00:10:04.560><c> say</c><00:10:04.720><c> their</c><00:10:05.000><c> deterministic</c><00:10:05.640><c> score</c>
+
+00:10:05.990 --> 00:10:06.000 align:start position:0%
+and say their deterministic score
+ 
+
+00:10:06.000 --> 00:10:07.790 align:start position:0%
+and say their deterministic score
+side-steps<00:10:06.640><c> that</c><00:10:06.840><c> path</c><00:10:07.440><c> because</c><00:10:07.720><c> the</c>
+
+00:10:07.790 --> 00:10:07.800 align:start position:0%
+side-steps that path because the
+ 
+
+00:10:07.800 --> 00:10:09.670 align:start position:0%
+side-steps that path because the
+mis-alignment<00:10:08.440><c> sat</c><00:10:08.760><c> in</c><00:10:08.880><c> the</c><00:10:08.960><c> language</c><00:10:09.360><c> model</c>
+
+00:10:09.670 --> 00:10:09.680 align:start position:0%
+mis-alignment sat in the language model
+ 
+
+00:10:09.680 --> 00:10:10.870 align:start position:0%
+mis-alignment sat in the language model
+judge<00:10:09.920><c> mode.</c>
+
+00:10:10.870 --> 00:10:10.880 align:start position:0%
+judge mode.
+ 
+
+00:10:10.880 --> 00:10:12.990 align:start position:0%
+judge mode.
+So,<00:10:11.080><c> I</c><00:10:11.200><c> went</c><00:10:11.440><c> and</c><00:10:11.560><c> read</c><00:10:11.720><c> that</c><00:10:11.920><c> audit.</c><00:10:12.600><c> It</c><00:10:12.720><c> is</c><00:10:12.840><c> by</c>
+
+00:10:12.990 --> 00:10:13.000 align:start position:0%
+So, I went and read that audit. It is by
+ 
+
+00:10:13.000 --> 00:10:15.150 align:start position:0%
+So, I went and read that audit. It is by
+Vishvesh<00:10:13.560><c> Bhatt</c><00:10:13.920><c> and</c><00:10:14.040><c> colleagues,</c><00:10:14.800><c> published</c>
+
+00:10:15.150 --> 00:10:15.160 align:start position:0%
+Vishvesh Bhatt and colleagues, published
+ 
+
+00:10:15.160 --> 00:10:17.430 align:start position:0%
+Vishvesh Bhatt and colleagues, published
+at<00:10:15.240><c> the</c><00:10:15.360><c> end</c><00:10:15.480><c> of</c><00:10:15.600><c> June.</c><00:10:16.320><c> Its</c><00:10:16.560><c> own</c><00:10:16.720><c> table</c><00:10:17.120><c> lists</c>
+
+00:10:17.430 --> 00:10:17.440 align:start position:0%
+at the end of June. Its own table lists
+ 
+
+00:10:17.440 --> 00:10:19.190 align:start position:0%
+at the end of June. Its own table lists
+this<00:10:17.640><c> benchmark's</c><00:10:18.120><c> evaluator</c><00:10:18.840><c> as</c><00:10:19.000><c> an</c>
+
+00:10:19.190 --> 00:10:19.200 align:start position:0%
+this benchmark's evaluator as an
+ 
+
+00:10:19.200 --> 00:10:21.350 align:start position:0%
+this benchmark's evaluator as an
+abstract<00:10:19.760><c> syntax</c><00:10:20.200><c> tree</c><00:10:20.600><c> plus</c><00:10:20.880><c> simulator</c>
+
+00:10:21.350 --> 00:10:21.360 align:start position:0%
+abstract syntax tree plus simulator
+ 
+
+00:10:21.360 --> 00:10:23.870 align:start position:0%
+abstract syntax tree plus simulator
+state,<00:10:22.040><c> which</c><00:10:22.280><c> is</c><00:10:22.360><c> deterministic,</c><00:10:23.560><c> carrying</c>
+
+00:10:23.870 --> 00:10:23.880 align:start position:0%
+state, which is deterministic, carrying
+ 
+
+00:10:23.880 --> 00:10:26.470 align:start position:0%
+state, which is deterministic, carrying
+a<00:10:23.960><c> 20%</c><00:10:24.640><c> error</c><00:10:24.840><c> rate</c><00:10:25.120><c> across</c><00:10:25.520><c> 200</c><00:10:26.080><c> audited</c>
+
+00:10:26.470 --> 00:10:26.480 align:start position:0%
+a 20% error rate across 200 audited
+ 
+
+00:10:26.480 --> 00:10:27.910 align:start position:0%
+a 20% error rate across 200 audited
+tasks.
+
+00:10:27.910 --> 00:10:27.920 align:start position:0%
+tasks.
+ 
+
+00:10:27.920 --> 00:10:29.470 align:start position:0%
+tasks.
+The<00:10:28.040><c> language</c><00:10:28.400><c> model</c><00:10:28.680><c> judge</c><00:10:28.920><c> benchmark</c><00:10:29.400><c> in</c>
+
+00:10:29.470 --> 00:10:29.480 align:start position:0%
+The language model judge benchmark in
+ 
+
+00:10:29.480 --> 00:10:32.830 align:start position:0%
+The language model judge benchmark in
+that<00:10:29.680><c> audit</c><00:10:30.000><c> is</c><00:10:30.120><c> a</c><00:10:30.160><c> different</c><00:10:30.520><c> one</c><00:10:31.120><c> at</c><00:10:31.280><c> 30.5%.</c>
+
+00:10:32.830 --> 00:10:32.840 align:start position:0%
+that audit is a different one at 30.5%.
+ 
+
+00:10:32.840 --> 00:10:34.710 align:start position:0%
+that audit is a different one at 30.5%.
+So,<00:10:33.000><c> the</c><00:10:33.120><c> 20%</c><00:10:33.800><c> is</c><00:10:33.920><c> not</c><00:10:34.160><c> in</c><00:10:34.240><c> the</c><00:10:34.320><c> path</c><00:10:34.600><c> they</c>
+
+00:10:34.710 --> 00:10:34.720 align:start position:0%
+So, the 20% is not in the path they
+ 
+
+00:10:34.720 --> 00:10:36.630 align:start position:0%
+So, the 20% is not in the path they
+side-stepped.<00:10:35.760><c> It</c><00:10:35.880><c> is</c><00:10:36.000><c> in</c><00:10:36.080><c> the</c><00:10:36.200><c> path</c><00:10:36.480><c> they</c>
+
+00:10:36.630 --> 00:10:36.640 align:start position:0%
+side-stepped. It is in the path they
+ 
+
+00:10:36.640 --> 00:10:38.750 align:start position:0%
+side-stepped. It is in the path they
+used.<00:10:37.360><c> To</c><00:10:37.480><c> their</c><00:10:37.640><c> credit,</c><00:10:38.360><c> their</c><00:10:38.520><c> next</c>
+
+00:10:38.750 --> 00:10:38.760 align:start position:0%
+used. To their credit, their next
+ 
+
+00:10:38.760 --> 00:10:40.510 align:start position:0%
+used. To their credit, their next
+sentence<00:10:39.160><c> concedes</c><00:10:39.640><c> the</c><00:10:39.720><c> labels</c><00:10:40.080><c> may</c><00:10:40.280><c> carry</c>
+
+00:10:40.510 --> 00:10:40.520 align:start position:0%
+sentence concedes the labels may carry
+ 
+
+00:10:40.520 --> 00:10:42.550 align:start position:0%
+sentence concedes the labels may carry
+noise.<00:10:41.280><c> And</c><00:10:41.480><c> fifth,</c><00:10:42.080><c> the</c><00:10:42.200><c> one</c><00:10:42.400><c> in</c><00:10:42.480><c> the</c>
+
+00:10:42.550 --> 00:10:42.560 align:start position:0%
+noise. And fifth, the one in the
+ 
+
+00:10:42.560 --> 00:10:44.590 align:start position:0%
+noise. And fifth, the one in the
+appendix.<00:10:43.560><c> Average</c><00:10:43.880><c> the</c><00:10:44.000><c> per</c><00:10:44.200><c> category</c>
+
+00:10:44.590 --> 00:10:44.600 align:start position:0%
+appendix. Average the per category
+ 
+
+00:10:44.600 --> 00:10:47.030 align:start position:0%
+appendix. Average the per category
+scores<00:10:44.960><c> across</c><00:10:45.400><c> all</c><00:10:45.640><c> 14</c><00:10:46.040><c> models,</c><00:10:46.760><c> and</c><00:10:46.920><c> the</c>
+
+00:10:47.030 --> 00:10:47.040 align:start position:0%
+scores across all 14 models, and the
+ 
+
+00:10:47.040 --> 00:10:50.150 align:start position:0%
+scores across all 14 models, and the
+overall<00:10:47.480><c> comes</c><00:10:47.760><c> out</c><00:10:47.920><c> at</c><00:10:48.080><c> 78.6</c><00:10:49.240><c> for</c><00:10:49.400><c> JSON</c>
+
+00:10:50.150 --> 00:10:50.160 align:start position:0%
+overall comes out at 78.6 for JSON
+ 
+
+00:10:50.160 --> 00:10:53.550 align:start position:0%
+overall comes out at 78.6 for JSON
+against<00:10:50.520><c> 77.0</c><00:10:51.720><c> for</c><00:10:51.880><c> code.</c><00:10:52.800><c> On</c><00:10:53.000><c> that</c><00:10:53.240><c> macro</c>
+
+00:10:53.550 --> 00:10:53.560 align:start position:0%
+against 77.0 for code. On that macro
+ 
+
+00:10:53.560 --> 00:10:55.910 align:start position:0%
+against 77.0 for code. On that macro
+average,<00:10:54.200><c> code</c><00:10:54.440><c> mode</c><00:10:54.640><c> is</c><00:10:54.760><c> behind.</c><00:10:55.640><c> On</c><00:10:55.800><c> the</c>
+
+00:10:55.910 --> 00:10:55.920 align:start position:0%
+average, code mode is behind. On the
+ 
+
+00:10:55.920 --> 00:10:58.350 align:start position:0%
+average, code mode is behind. On the
+parallel<00:10:56.280><c> categories,</c><00:10:57.080><c> 14</c><00:10:57.520><c> points</c><00:10:57.800><c> behind.</c>
+
+00:10:58.350 --> 00:10:58.360 align:start position:0%
+parallel categories, 14 points behind.
+ 
+
+00:10:58.360 --> 00:11:00.430 align:start position:0%
+parallel categories, 14 points behind.
+The<00:10:58.480><c> paper</c><00:10:58.760><c> explains</c><00:10:59.240><c> it.</c><00:10:59.760><c> That</c><00:11:00.000><c> gap</c><00:11:00.280><c> is</c>
+
+00:11:00.430 --> 00:11:00.440 align:start position:0%
+The paper explains it. That gap is
+ 
+
+00:11:00.440 --> 00:11:02.630 align:start position:0%
+The paper explains it. That gap is
+largely<00:11:00.920><c> the</c><00:11:01.040><c> three</c><00:11:01.360><c> broken</c><00:11:01.720><c> models</c><00:11:02.440><c> whose</c>
+
+00:11:02.630 --> 00:11:02.640 align:start position:0%
+largely the three broken models whose
+ 
+
+00:11:02.640 --> 00:11:04.870 align:start position:0%
+largely the three broken models whose
+new<00:11:02.880><c> line</c><00:11:03.120><c> bug</c><00:11:03.480><c> hurts</c><00:11:03.800><c> most</c><00:11:04.160><c> on</c><00:11:04.320><c> multi-call</c>
+
+00:11:04.870 --> 00:11:04.880 align:start position:0%
+new line bug hurts most on multi-call
+ 
+
+00:11:04.880 --> 00:11:06.950 align:start position:0%
+new line bug hurts most on multi-call
+scripts,<00:11:05.560><c> which</c><00:11:05.760><c> is</c><00:11:05.880><c> true.</c><00:11:06.480><c> But,</c><00:11:06.640><c> notice</c>
+
+00:11:06.950 --> 00:11:06.960 align:start position:0%
+scripts, which is true. But, notice
+ 
+
+00:11:06.960 --> 00:11:08.590 align:start position:0%
+scripts, which is true. But, notice
+which<00:11:07.160><c> number</c><00:11:07.440><c> went</c><00:11:07.640><c> in</c><00:11:07.720><c> the</c><00:11:07.839><c> abstract</c><00:11:08.480><c> and</c>
+
+00:11:08.590 --> 00:11:08.600 align:start position:0%
+which number went in the abstract and
+ 
+
+00:11:08.600 --> 00:11:11.230 align:start position:0%
+which number went in the abstract and
+which<00:11:08.839><c> went</c><00:11:09.000><c> in</c><00:11:09.120><c> appendix</c><00:11:09.640><c> A.</c><00:11:10.200><c> 11</c><00:11:10.640><c> of</c><00:11:10.760><c> 14</c>
+
+00:11:11.230 --> 00:11:11.240 align:start position:0%
+which went in appendix A. 11 of 14
+ 
+
+00:11:11.240 --> 00:11:14.350 align:start position:0%
+which went in appendix A. 11 of 14
+leads.<00:11:11.880><c> 77</c><00:11:12.560><c> does</c><00:11:12.720><c> not.</c><00:11:13.600><c> And</c><00:11:13.760><c> one</c><00:11:13.960><c> more,</c>
+
+00:11:14.350 --> 00:11:14.360 align:start position:0%
+leads. 77 does not. And one more,
+ 
+
+00:11:14.360 --> 00:11:16.390 align:start position:0%
+leads. 77 does not. And one more,
+because<00:11:14.640><c> I</c><00:11:14.720><c> ran</c><00:11:14.960><c> the</c><00:11:15.040><c> numbers</c><00:11:15.360><c> myself.</c><00:11:16.160><c> That</c>
+
+00:11:16.390 --> 00:11:16.400 align:start position:0%
+because I ran the numbers myself. That
+ 
+
+00:11:16.400 --> 00:11:18.070 align:start position:0%
+because I ran the numbers myself. That
+headline<00:11:16.839><c> plus</c><00:11:17.080><c> five</c><00:11:17.360><c> and</c><00:11:17.480><c> a</c><00:11:17.520><c> half</c><00:11:17.839><c> under</c>
+
+00:11:18.070 --> 00:11:18.080 align:start position:0%
+headline plus five and a half under
+ 
+
+00:11:18.080 --> 00:11:20.270 align:start position:0%
+headline plus five and a half under
+context<00:11:18.560><c> flood,</c><00:11:19.200><c> take</c><00:11:19.440><c> out</c><00:11:19.560><c> the</c><00:11:19.640><c> three</c><00:11:19.880><c> models</c>
+
+00:11:20.270 --> 00:11:20.280 align:start position:0%
+context flood, take out the three models
+ 
+
+00:11:20.280 --> 00:11:22.310 align:start position:0%
+context flood, take out the three models
+with<00:11:20.400><c> the</c><00:11:20.520><c> new</c><00:11:20.720><c> line</c><00:11:20.960><c> bug,</c><00:11:21.560><c> which</c><00:11:21.760><c> scored</c><00:11:22.120><c> so</c>
+
+00:11:22.310 --> 00:11:22.320 align:start position:0%
+with the new line bug, which scored so
+ 
+
+00:11:22.320 --> 00:11:23.990 align:start position:0%
+with the new line bug, which scored so
+badly<00:11:22.720><c> in</c><00:11:22.800><c> the</c><00:11:22.920><c> filtered</c><00:11:23.280><c> condition</c><00:11:23.720><c> they</c><00:11:23.839><c> had</c>
+
+00:11:23.990 --> 00:11:24.000 align:start position:0%
+badly in the filtered condition they had
+ 
+
+00:11:24.000 --> 00:11:25.950 align:start position:0%
+badly in the filtered condition they had
+nowhere<00:11:24.320><c> to</c><00:11:24.440><c> go</c><00:11:24.560><c> but</c><00:11:24.760><c> up,</c><00:11:25.320><c> and</c><00:11:25.440><c> the</c><00:11:25.520><c> remaining</c>
+
+00:11:25.950 --> 00:11:25.960 align:start position:0%
+nowhere to go but up, and the remaining
+ 
+
+00:11:25.960 --> 00:11:29.790 align:start position:0%
+nowhere to go but up, and the remaining
+11<00:11:26.400><c> average</c><00:11:26.920><c> plus</c><00:11:27.160><c> 0.6,</c><00:11:28.240><c> not</c><00:11:28.520><c> negative.</c><00:11:29.560><c> Just</c>
+
+00:11:29.790 --> 00:11:29.800 align:start position:0%
+11 average plus 0.6, not negative. Just
+ 
+
+00:11:29.800 --> 00:11:31.750 align:start position:0%
+11 average plus 0.6, not negative. Just
+nothing<00:11:30.120><c> like</c><00:11:30.320><c> five</c><00:11:30.560><c> and</c><00:11:30.680><c> a</c><00:11:30.720><c> half.</c><00:11:31.360><c> The</c><00:11:31.480><c> claim</c>
+
+00:11:31.750 --> 00:11:31.760 align:start position:0%
+nothing like five and a half. The claim
+ 
+
+00:11:31.760 --> 00:11:34.110 align:start position:0%
+nothing like five and a half. The claim
+that<00:11:31.920><c> survives</c><00:11:32.560><c> is</c><00:11:32.720><c> the</c><00:11:32.800><c> narrower</c><00:11:33.240><c> one.</c><00:11:33.840><c> Under</c>
+
+00:11:34.110 --> 00:11:34.120 align:start position:0%
+that survives is the narrower one. Under
+ 
+
+00:11:34.120 --> 00:11:37.430 align:start position:0%
+that survives is the narrower one. Under
+a<00:11:34.200><c> flood</c><00:11:34.640><c> of</c><00:11:34.760><c> 128</c><00:11:35.840><c> schemas,</c><00:11:36.600><c> code</c><00:11:36.880><c> mode</c><00:11:37.120><c> holds</c>
+
+00:11:37.430 --> 00:11:37.440 align:start position:0%
+a flood of 128 schemas, code mode holds
+ 
+
+00:11:37.440 --> 00:11:39.910 align:start position:0%
+a flood of 128 schemas, code mode holds
+stable<00:11:37.920><c> while</c><00:11:38.080><c> JSON</c><00:11:38.480><c> degrades.</c><00:11:39.200><c> Stability</c><00:11:39.800><c> is</c>
+
+00:11:39.910 --> 00:11:39.920 align:start position:0%
+stable while JSON degrades. Stability is
+ 
+
+00:11:39.920 --> 00:11:41.990 align:start position:0%
+stable while JSON degrades. Stability is
+the<00:11:40.000><c> finding.</c><00:11:40.840><c> The</c><00:11:40.960><c> size</c><00:11:41.280><c> of</c><00:11:41.400><c> the</c><00:11:41.480><c> gain</c><00:11:41.840><c> is</c>
+
+00:11:41.990 --> 00:11:42.000 align:start position:0%
+the finding. The size of the gain is
+ 
+
+00:11:42.000 --> 00:11:44.310 align:start position:0%
+the finding. The size of the gain is
+mostly<00:11:42.400><c> three</c><00:11:42.640><c> broken</c><00:11:43.000><c> models</c><00:11:43.320><c> recovering.</c>
+
+00:11:44.310 --> 00:11:44.320 align:start position:0%
+mostly three broken models recovering.
+ 
+
+00:11:44.320 --> 00:11:47.630 align:start position:0%
+mostly three broken models recovering.
+So,<00:11:44.960><c> a</c><00:11:45.080><c> hedge</c><00:11:45.360><c> paper,</c><00:11:46.040><c> real</c><00:11:46.280><c> caveats,</c><00:11:47.200><c> a</c><00:11:47.280><c> small</c>
+
+00:11:47.630 --> 00:11:47.640 align:start position:0%
+So, a hedge paper, real caveats, a small
+ 
+
+00:11:47.640 --> 00:11:50.110 align:start position:0%
+So, a hedge paper, real caveats, a small
+subset.<00:11:48.480><c> Why</c><00:11:48.680><c> care</c><00:11:48.920><c> at</c><00:11:49.040><c> all?</c><00:11:49.560><c> Because</c><00:11:49.880><c> of</c><00:11:50.000><c> what</c>
+
+00:11:50.110 --> 00:11:50.120 align:start position:0%
+subset. Why care at all? Because of what
+ 
+
+00:11:50.120 --> 00:11:51.630 align:start position:0%
+subset. Why care at all? Because of what
+is<00:11:50.320><c> already</c><00:11:50.600><c> shipped</c><00:11:51.000><c> while</c><00:11:51.160><c> the</c><00:11:51.280><c> measuring</c>
+
+00:11:51.630 --> 00:11:51.640 align:start position:0%
+is already shipped while the measuring
+ 
+
+00:11:51.640 --> 00:11:53.910 align:start position:0%
+is already shipped while the measuring
+was<00:11:51.800><c> not</c><00:11:52.040><c> happening.</c><00:11:52.840><c> The</c><00:11:53.000><c> idea</c><00:11:53.320><c> itself</c><00:11:53.800><c> is</c>
+
+00:11:53.910 --> 00:11:53.920 align:start position:0%
+was not happening. The idea itself is
+ 
+
+00:11:53.920 --> 00:11:56.670 align:start position:0%
+was not happening. The idea itself is
+not<00:11:54.160><c> new.</c><00:11:54.800><c> Code</c><00:11:55.120><c> Act</c><00:11:55.680><c> from</c><00:11:55.840><c> Xingyao</c><00:11:56.240><c> Wang</c><00:11:56.520><c> and</c>
+
+00:11:56.670 --> 00:11:56.680 align:start position:0%
+not new. Code Act from Xingyao Wang and
+ 
+
+00:11:56.680 --> 00:11:59.750 align:start position:0%
+not new. Code Act from Xingyao Wang and
+colleagues<00:11:57.120><c> at</c><00:11:57.280><c> ICML</c><00:11:57.840><c> in</c><00:11:57.960><c> 2024</c><00:11:59.160><c> showed</c><00:11:59.480><c> Code</c>
+
+00:11:59.750 --> 00:11:59.760 align:start position:0%
+colleagues at ICML in 2024 showed Code
+ 
+
+00:11:59.760 --> 00:12:02.910 align:start position:0%
+colleagues at ICML in 2024 showed Code
+Act<00:12:00.040><c> beating</c><00:12:00.520><c> JSON</c><00:12:01.000><c> on</c><00:12:01.160><c> multi-tool</c><00:12:01.680><c> tasks.</c>
+
+00:12:02.910 --> 00:12:02.920 align:start position:0%
+Act beating JSON on multi-tool tasks.
+ 
+
+00:12:02.920 --> 00:12:05.670 align:start position:0%
+Act beating JSON on multi-tool tasks.
+Up<00:12:03.080><c> to</c><00:12:03.200><c> 20%</c><00:12:03.840><c> higher</c><00:12:04.080><c> success</c><00:12:04.560><c> with</c><00:12:04.760><c> up</c><00:12:04.880><c> to</c><00:12:05.000><c> 30%</c>
+
+00:12:05.670 --> 00:12:05.680 align:start position:0%
+Up to 20% higher success with up to 30%
+ 
+
+00:12:05.680 --> 00:12:08.030 align:start position:0%
+Up to 20% higher success with up to 30%
+fewer<00:12:05.960><c> actions,</c><00:12:06.760><c> concentrated</c><00:12:07.480><c> in</c><00:12:07.600><c> exactly</c>
+
+00:12:08.030 --> 00:12:08.040 align:start position:0%
+fewer actions, concentrated in exactly
+ 
+
+00:12:08.040 --> 00:12:09.790 align:start position:0%
+fewer actions, concentrated in exactly
+the<00:12:08.160><c> parallel</c><00:12:08.640><c> and</c><00:12:08.760><c> compositional</c><00:12:09.400><c> cases</c>
+
+00:12:09.790 --> 00:12:09.800 align:start position:0%
+the parallel and compositional cases
+ 
+
+00:12:09.800 --> 00:12:12.110 align:start position:0%
+the parallel and compositional cases
+this<00:12:09.960><c> paper</c><00:12:10.280><c> isolates.</c><00:12:11.240><c> Then,</c><00:12:11.560><c> in</c><00:12:11.680><c> September</c>
+
+00:12:12.110 --> 00:12:12.120 align:start position:0%
+this paper isolates. Then, in September
+ 
+
+00:12:12.120 --> 00:12:15.150 align:start position:0%
+this paper isolates. Then, in September
+2025,<00:12:13.280><c> Cloudflare</c><00:12:13.800><c> shipped</c><00:12:14.160><c> Code</c><00:12:14.400><c> Mode,</c><00:12:15.000><c> and</c>
+
+00:12:15.150 --> 00:12:15.160 align:start position:0%
+2025, Cloudflare shipped Code Mode, and
+ 
+
+00:12:15.160 --> 00:12:17.150 align:start position:0%
+2025, Cloudflare shipped Code Mode, and
+Kenton<00:12:15.520><c> Varda's</c><00:12:15.880><c> framing</c><00:12:16.240><c> of</c><00:12:16.440><c> why</c><00:12:16.760><c> is</c><00:12:16.920><c> still</c>
+
+00:12:17.150 --> 00:12:17.160 align:start position:0%
+Kenton Varda's framing of why is still
+ 
+
+00:12:17.160 --> 00:12:19.070 align:start position:0%
+Kenton Varda's framing of why is still
+the<00:12:17.280><c> best</c><00:12:17.560><c> line</c><00:12:17.800><c> in</c><00:12:17.920><c> the</c><00:12:18.000><c> debate.</c><00:12:18.680><c> "Models</c>
+
+00:12:19.070 --> 00:12:19.080 align:start position:0%
+the best line in the debate. "Models
+ 
+
+00:12:19.080 --> 00:12:20.550 align:start position:0%
+the best line in the debate. "Models
+have<00:12:19.200><c> seen</c><00:12:19.400><c> an</c><00:12:19.520><c> enormous</c><00:12:19.960><c> amount</c><00:12:20.200><c> of</c><00:12:20.280><c> code,"</c>
+
+00:12:20.550 --> 00:12:20.560 align:start position:0%
+have seen an enormous amount of code,"
+ 
+
+00:12:20.560 --> 00:12:23.070 align:start position:0%
+have seen an enormous amount of code,"
+he<00:12:20.720><c> wrote,</c><00:12:21.240><c> "and</c><00:12:21.400><c> almost</c><00:12:21.760><c> no</c><00:12:22.000><c> tool</c><00:12:22.280><c> calls."</c>
+
+00:12:23.070 --> 00:12:23.080 align:start position:0%
+he wrote, "and almost no tool calls."
+ 
+
+00:12:23.080 --> 00:12:24.710 align:start position:0%
+he wrote, "and almost no tool calls."
+Getting<00:12:23.320><c> a</c><00:12:23.400><c> model</c><00:12:23.720><c> to</c><00:12:23.840><c> use</c><00:12:24.040><c> tool</c><00:12:24.280><c> calling,</c><00:12:24.600><c> he</c>
+
+00:12:24.710 --> 00:12:24.720 align:start position:0%
+Getting a model to use tool calling, he
+ 
+
+00:12:24.720 --> 00:12:26.310 align:start position:0%
+Getting a model to use tool calling, he
+said,<00:12:25.320><c> "is</c><00:12:25.480><c> like</c><00:12:25.640><c> putting</c><00:12:25.840><c> Shakespeare</c>
+
+00:12:26.310 --> 00:12:26.320 align:start position:0%
+said, "is like putting Shakespeare
+ 
+
+00:12:26.320 --> 00:12:27.790 align:start position:0%
+said, "is like putting Shakespeare
+through<00:12:26.480><c> a</c><00:12:26.560><c> month</c><00:12:26.840><c> of</c><00:12:26.960><c> Mandarin</c><00:12:27.480><c> and</c><00:12:27.600><c> then</c>
+
+00:12:27.790 --> 00:12:27.800 align:start position:0%
+through a month of Mandarin and then
+ 
+
+00:12:27.800 --> 00:12:29.870 align:start position:0%
+through a month of Mandarin and then
+asking<00:12:28.120><c> him</c><00:12:28.280><c> to</c><00:12:28.400><c> write</c><00:12:28.560><c> a</c><00:12:28.640><c> play</c><00:12:28.880><c> in</c><00:12:29.000><c> it."</c><00:12:29.600><c> Six</c>
+
+00:12:29.870 --> 00:12:29.880 align:start position:0%
+asking him to write a play in it." Six
+ 
+
+00:12:29.880 --> 00:12:31.870 align:start position:0%
+asking him to write a play in it." Six
+weeks<00:12:30.120><c> later,</c><00:12:30.440><c> Anthropic</c><00:12:31.400><c> published</c><00:12:31.640><c> its</c><00:12:31.720><c> own</c>
+
+00:12:31.870 --> 00:12:31.880 align:start position:0%
+weeks later, Anthropic published its own
+ 
+
+00:12:31.880 --> 00:12:33.630 align:start position:0%
+weeks later, Anthropic published its own
+version<00:12:32.160><c> of</c><00:12:32.240><c> the</c><00:12:32.400><c> argument</c><00:12:33.120><c> with</c><00:12:33.280><c> a</c><00:12:33.320><c> number</c>
+
+00:12:33.630 --> 00:12:33.640 align:start position:0%
+version of the argument with a number
+ 
+
+00:12:33.640 --> 00:12:35.870 align:start position:0%
+version of the argument with a number
+attached.<00:12:34.520><c> A</c><00:12:34.640><c> workflow</c><00:12:35.080><c> that</c><00:12:35.280><c> burned</c><00:12:35.560><c> roughly</c>
+
+00:12:35.870 --> 00:12:35.880 align:start position:0%
+attached. A workflow that burned roughly
+ 
+
+00:12:35.880 --> 00:12:38.990 align:start position:0%
+attached. A workflow that burned roughly
+150,000<00:12:37.120><c> tokens</c><00:12:37.800><c> passing</c><00:12:38.160><c> tool</c><00:12:38.400><c> definitions</c>
+
+00:12:38.990 --> 00:12:39.000 align:start position:0%
+150,000 tokens passing tool definitions
+ 
+
+00:12:39.000 --> 00:12:40.350 align:start position:0%
+150,000 tokens passing tool definitions
+and<00:12:39.160><c> intermediate</c><00:12:39.680><c> results</c><00:12:40.040><c> through</c><00:12:40.240><c> the</c>
+
+00:12:40.350 --> 00:12:40.360 align:start position:0%
+and intermediate results through the
+ 
+
+00:12:40.360 --> 00:12:43.070 align:start position:0%
+and intermediate results through the
+model<00:12:40.920><c> got</c><00:12:41.160><c> rebuilt</c><00:12:41.560><c> around</c><00:12:41.880><c> code</c><00:12:42.160><c> execution</c>
+
+00:12:43.070 --> 00:12:43.080 align:start position:0%
+model got rebuilt around code execution
+ 
+
+00:12:43.080 --> 00:12:46.870 align:start position:0%
+model got rebuilt around code execution
+and<00:12:43.240><c> came</c><00:12:43.440><c> back</c><00:12:43.760><c> at</c><00:12:43.839><c> about</c><00:12:44.160><c> 2,000.</c><00:12:45.240><c> 98.7%</c>
+
+00:12:46.870 --> 00:12:46.880 align:start position:0%
+and came back at about 2,000. 98.7%
+ 
+
+00:12:46.880 --> 00:12:50.270 align:start position:0%
+and came back at about 2,000. 98.7%
+less.<00:12:47.680><c> Then,</c><00:12:47.880><c> in</c><00:12:48.000><c> February</c><00:12:48.520><c> 2026,</c><00:12:49.680><c> Cloudflare</c>
+
+00:12:50.270 --> 00:12:50.280 align:start position:0%
+less. Then, in February 2026, Cloudflare
+ 
+
+00:12:50.280 --> 00:12:52.310 align:start position:0%
+less. Then, in February 2026, Cloudflare
+put<00:12:50.440><c> a</c><00:12:50.480><c> number</c><00:12:50.880><c> on</c><00:12:51.000><c> the</c><00:12:51.080><c> schema</c><00:12:51.440><c> problem</c><00:12:52.120><c> that</c>
+
+00:12:52.310 --> 00:12:52.320 align:start position:0%
+put a number on the schema problem that
+ 
+
+00:12:52.320 --> 00:12:54.590 align:start position:0%
+put a number on the schema problem that
+makes<00:12:52.520><c> this</c><00:12:52.680><c> paper's</c><00:12:53.040><c> 128</c><00:12:53.960><c> schemas</c><00:12:54.400><c> look</c>
+
+00:12:54.590 --> 00:12:54.600 align:start position:0%
+makes this paper's 128 schemas look
+ 
+
+00:12:54.600 --> 00:12:57.150 align:start position:0%
+makes this paper's 128 schemas look
+quaint.<00:12:55.480><c> Their</c><00:12:55.680><c> API</c><00:12:56.120><c> has</c><00:12:56.360><c> over</c><00:12:56.600><c> 2</c><00:12:56.800><c> and</c><00:12:56.880><c> 1/2</c>
+
+00:12:57.150 --> 00:12:57.160 align:start position:0%
+quaint. Their API has over 2 and 1/2
+ 
+
+00:12:57.160 --> 00:12:59.350 align:start position:0%
+quaint. Their API has over 2 and 1/2
+thousand<00:12:57.560><c> endpoints,</c><00:12:58.400><c> and</c><00:12:58.520><c> exposing</c><00:12:59.080><c> every</c>
+
+00:12:59.350 --> 00:12:59.360 align:start position:0%
+thousand endpoints, and exposing every
+ 
+
+00:12:59.360 --> 00:13:01.590 align:start position:0%
+thousand endpoints, and exposing every
+one<00:12:59.560><c> as</c><00:12:59.680><c> a</c><00:12:59.760><c> tool</c><00:13:00.440><c> would</c><00:13:00.600><c> cost</c><00:13:00.880><c> more</c><00:13:01.160><c> than</c><00:13:01.360><c> 2</c>
+
+00:13:01.590 --> 00:13:01.600 align:start position:0%
+one as a tool would cost more than 2
+ 
+
+00:13:01.600 --> 00:13:03.790 align:start position:0%
+one as a tool would cost more than 2
+million<00:13:01.920><c> tokens,</c><00:13:02.640><c> more</c><00:13:02.880><c> context</c><00:13:03.400><c> than</c><00:13:03.560><c> any</c>
+
+00:13:03.790 --> 00:13:03.800 align:start position:0%
+million tokens, more context than any
+ 
+
+00:13:03.800 --> 00:13:05.950 align:start position:0%
+million tokens, more context than any
+frontier<00:13:04.200><c> model</c><00:13:04.520><c> has.</c><00:13:05.120><c> Through</c><00:13:05.320><c> Code</c><00:13:05.600><c> Mode,</c>
+
+00:13:05.950 --> 00:13:05.960 align:start position:0%
+frontier model has. Through Code Mode,
+ 
+
+00:13:05.960 --> 00:13:08.590 align:start position:0%
+frontier model has. Through Code Mode,
+that<00:13:06.200><c> same</c><00:13:06.480><c> API</c><00:13:07.280><c> fits</c><00:13:07.520><c> in</c><00:13:07.640><c> roughly</c><00:13:08.000><c> 1,000</c>
+
+00:13:08.590 --> 00:13:08.600 align:start position:0%
+that same API fits in roughly 1,000
+ 
+
+00:13:08.600 --> 00:13:12.150 align:start position:0%
+that same API fits in roughly 1,000
+tokens,<00:13:09.400><c> a</c><00:13:09.480><c> 99.9%</c><00:13:10.880><c> cut.</c><00:13:11.520><c> That</c><00:13:11.720><c> is</c><00:13:11.839><c> not</c><00:13:12.080><c> a</c>
+
+00:13:12.150 --> 00:13:12.160 align:start position:0%
+tokens, a 99.9% cut. That is not a
+ 
+
+00:13:12.160 --> 00:13:13.829 align:start position:0%
+tokens, a 99.9% cut. That is not a
+benchmark<00:13:12.640><c> result,</c><00:13:13.160><c> but</c><00:13:13.280><c> a</c><00:13:13.320><c> production</c>
+
+00:13:13.829 --> 00:13:13.839 align:start position:0%
+benchmark result, but a production
+ 
+
+00:13:13.839 --> 00:13:15.430 align:start position:0%
+benchmark result, but a production
+platform<00:13:14.400><c> saying</c><00:13:14.640><c> the</c><00:13:14.720><c> schema</c><00:13:15.120><c> dumping</c>
+
+00:13:15.430 --> 00:13:15.440 align:start position:0%
+platform saying the schema dumping
+ 
+
+00:13:15.440 --> 00:13:17.150 align:start position:0%
+platform saying the schema dumping
+approach<00:13:16.120><c> does</c><00:13:16.280><c> not</c><00:13:16.560><c> fit</c><00:13:16.760><c> inside</c><00:13:17.120><c> the</c>
+
+00:13:17.150 --> 00:13:17.160 align:start position:0%
+approach does not fit inside the
+ 
+
+00:13:17.160 --> 00:13:19.670 align:start position:0%
+approach does not fit inside the
+machine.<00:13:18.120><c> And</c><00:13:18.240><c> then,</c><00:13:18.360><c> the</c><00:13:18.480><c> 9th</c><00:13:18.800><c> of</c><00:13:18.920><c> July,</c>
+
+00:13:19.670 --> 00:13:19.680 align:start position:0%
+machine. And then, the 9th of July,
+ 
+
+00:13:19.680 --> 00:13:23.829 align:start position:0%
+machine. And then, the 9th of July,
+2026,<00:13:21.120><c> OpenAI</c><00:13:21.680><c> ships</c><00:13:22.040><c> GPT-5.6,</c>
+
+00:13:23.829 --> 00:13:23.839 align:start position:0%
+2026, OpenAI ships GPT-5.6,
+ 
+
+00:13:23.839 --> 00:13:26.150 align:start position:0%
+2026, OpenAI ships GPT-5.6,
+the<00:13:23.960><c> Luna,</c><00:13:24.400><c> Terra,</c><00:13:24.800><c> and</c><00:13:25.000><c> Sol</c><00:13:25.240><c> family</c><00:13:25.960><c> with</c>
+
+00:13:26.150 --> 00:13:26.160 align:start position:0%
+the Luna, Terra, and Sol family with
+ 
+
+00:13:26.160 --> 00:13:28.030 align:start position:0%
+the Luna, Terra, and Sol family with
+programmatic<00:13:26.800><c> tool</c><00:13:27.040><c> calling</c><00:13:27.480><c> built</c><00:13:27.760><c> into</c><00:13:27.960><c> the</c>
+
+00:13:28.030 --> 00:13:28.040 align:start position:0%
+programmatic tool calling built into the
+ 
+
+00:13:28.040 --> 00:13:31.110 align:start position:0%
+programmatic tool calling built into the
+responses<00:13:28.600><c> API</c><00:13:29.360><c> as</c><00:13:29.520><c> a</c><00:13:29.560><c> native</c><00:13:29.920><c> feature.</c><00:13:30.720><c> Model</c>
+
+00:13:31.110 --> 00:13:31.120 align:start position:0%
+responses API as a native feature. Model
+ 
+
+00:13:31.120 --> 00:13:32.990 align:start position:0%
+responses API as a native feature. Model
+written<00:13:31.360><c> JavaScript</c><00:13:32.240><c> in</c><00:13:32.360><c> an</c><00:13:32.520><c> isolated</c>
+
+00:13:32.990 --> 00:13:33.000 align:start position:0%
+written JavaScript in an isolated
+ 
+
+00:13:33.000 --> 00:13:35.030 align:start position:0%
+written JavaScript in an isolated
+runtime<00:13:33.800><c> orchestrating</c><00:13:34.400><c> the</c><00:13:34.520><c> tool</c><00:13:34.800><c> calls</c>
+
+00:13:35.030 --> 00:13:35.040 align:start position:0%
+runtime orchestrating the tool calls
+ 
+
+00:13:35.040 --> 00:13:36.990 align:start position:0%
+runtime orchestrating the tool calls
+itself.<00:13:35.880><c> Now,</c><00:13:36.120><c> hold</c><00:13:36.400><c> that</c><00:13:36.640><c> against</c><00:13:36.920><c> the</c>
+
+00:13:36.990 --> 00:13:37.000 align:start position:0%
+itself. Now, hold that against the
+ 
+
+00:13:37.000 --> 00:13:38.094 align:start position:0%
+itself. Now, hold that against the
+paper's<00:13:37.320><c> table.</c>
+
+00:13:38.094 --> 00:13:38.104 align:start position:0%
+paper's table.
+ 
+
+00:13:38.104 --> 00:13:38.630 align:start position:0%
+paper's table.
+&gt;&gt; [snorts]
+
+00:13:38.630 --> 00:13:38.640 align:start position:0%
+&gt;&gt; [snorts]
+ 
+
+00:13:38.640 --> 00:13:40.270 align:start position:0%
+&gt;&gt; [snorts]
+&gt;&gt; The<00:13:38.760><c> three</c><00:13:39.000><c> models</c><00:13:39.400><c> with</c><00:13:39.520><c> the</c><00:13:39.600><c> largest</c><00:13:40.000><c> gains</c>
+
+00:13:40.270 --> 00:13:40.280 align:start position:0%
+&gt;&gt; The three models with the largest gains
+ 
+
+00:13:40.280 --> 00:13:42.550 align:start position:0%
+&gt;&gt; The three models with the largest gains
+in<00:13:40.360><c> the</c><00:13:40.440><c> study</c><00:13:41.120><c> are</c><00:13:41.240><c> the</c><00:13:41.360><c> three</c><00:13:41.640><c> models</c><00:13:42.120><c> OpenAI</c>
+
+00:13:42.550 --> 00:13:42.560 align:start position:0%
+in the study are the three models OpenAI
+ 
+
+00:13:42.560 --> 00:13:44.470 align:start position:0%
+in the study are the three models OpenAI
+shipped<00:13:42.880><c> that</c><00:13:43.040><c> feature</c><00:13:43.360><c> on.</c><00:13:43.880><c> The</c><00:13:44.000><c> paper</c><00:13:44.280><c> does</c>
+
+00:13:44.470 --> 00:13:44.480 align:start position:0%
+shipped that feature on. The paper does
+ 
+
+00:13:44.480 --> 00:13:46.950 align:start position:0%
+shipped that feature on. The paper does
+not<00:13:44.720><c> draw</c><00:13:44.880><c> that</c><00:13:45.120><c> line.</c><00:13:45.760><c> I</c><00:13:45.880><c> am</c><00:13:46.000><c> drawing</c><00:13:46.400><c> it,</c><00:13:46.840><c> and</c>
+
+00:13:46.950 --> 00:13:46.960 align:start position:0%
+not draw that line. I am drawing it, and
+ 
+
+00:13:46.960 --> 00:13:48.990 align:start position:0%
+not draw that line. I am drawing it, and
+its<00:13:47.120><c> harness</c><00:13:47.480><c> is</c><00:13:47.640><c> its</c><00:13:47.840><c> own</c><00:13:48.040><c> Python</c><00:13:48.440><c> setup</c>
+
+00:13:48.990 --> 00:13:49.000 align:start position:0%
+its harness is its own Python setup
+ 
+
+00:13:49.000 --> 00:13:51.510 align:start position:0%
+its harness is its own Python setup
+rather<00:13:49.280><c> than</c><00:13:49.480><c> OpenAI's</c><00:13:49.960><c> feature.</c><00:13:50.920><c> Anthropic</c>
+
+00:13:51.510 --> 00:13:51.520 align:start position:0%
+rather than OpenAI's feature. Anthropic
+ 
+
+00:13:51.520 --> 00:13:53.430 align:start position:0%
+rather than OpenAI's feature. Anthropic
+ships<00:13:51.760><c> the</c><00:13:51.840><c> same</c><00:13:52.120><c> capability</c><00:13:52.800><c> under</c><00:13:53.040><c> the</c><00:13:53.160><c> very</c>
+
+00:13:53.430 --> 00:13:53.440 align:start position:0%
+ships the same capability under the very
+ 
+
+00:13:53.440 --> 00:13:56.030 align:start position:0%
+ships the same capability under the very
+same<00:13:53.720><c> name,</c><00:13:54.440><c> programmatic</c><00:13:55.080><c> tool</c><00:13:55.280><c> calling,</c>
+
+00:13:56.030 --> 00:13:56.040 align:start position:0%
+same name, programmatic tool calling,
+ 
+
+00:13:56.040 --> 00:13:57.910 align:start position:0%
+same name, programmatic tool calling,
+where<00:13:56.200><c> your</c><00:13:56.320><c> tools</c><00:13:56.640><c> appear</c><00:13:56.920><c> to</c><00:13:57.040><c> Claude's</c><00:13:57.400><c> code</c>
+
+00:13:57.910 --> 00:13:57.920 align:start position:0%
+where your tools appear to Claude's code
+ 
+
+00:13:57.920 --> 00:13:59.990 align:start position:0%
+where your tools appear to Claude's code
+as<00:13:58.200><c> async</c><00:13:58.560><c> Python</c><00:13:59.000><c> functions</c><00:13:59.440><c> it</c><00:13:59.560><c> can</c><00:13:59.720><c> fire</c>
+
+00:13:59.990 --> 00:14:00.000 align:start position:0%
+as async Python functions it can fire
+ 
+
+00:14:00.000 --> 00:14:02.070 align:start position:0%
+as async Python functions it can fire
+off<00:14:00.200><c> in</c><00:14:00.320><c> parallel</c><00:14:00.800><c> with</c><00:14:00.960><c> a</c><00:14:01.000><c> gather</c><00:14:01.360><c> block,</c>
+
+00:14:02.070 --> 00:14:02.080 align:start position:0%
+off in parallel with a gather block,
+ 
+
+00:14:02.080 --> 00:14:04.070 align:start position:0%
+off in parallel with a gather block,
+which<00:14:02.280><c> is</c><00:14:02.640><c> almost</c><00:14:03.000><c> line</c><00:14:03.240><c> for</c><00:14:03.360><c> line</c><00:14:03.960><c> the</c>
+
+00:14:04.070 --> 00:14:04.080 align:start position:0%
+which is almost line for line the
+ 
+
+00:14:04.080 --> 00:14:05.550 align:start position:0%
+which is almost line for line the
+construct<00:14:04.680><c> in</c><00:14:04.800><c> this</c><00:14:04.920><c> paper's</c><00:14:05.360><c> own</c>
+
+00:14:05.550 --> 00:14:05.560 align:start position:0%
+construct in this paper's own
+ 
+
+00:14:05.560 --> 00:14:08.150 align:start position:0%
+construct in this paper's own
+parallelism<00:14:06.280><c> example.</c><00:14:07.280><c> And</c><00:14:07.400><c> today,</c><00:14:07.800><c> as</c><00:14:07.960><c> this</c>
+
+00:14:08.150 --> 00:14:08.160 align:start position:0%
+parallelism example. And today, as this
+ 
+
+00:14:08.160 --> 00:14:10.390 align:start position:0%
+parallelism example. And today, as this
+goes<00:14:08.400><c> out,</c><00:14:08.960><c> Deep</c><00:14:09.200><c> Seek</c><00:14:09.480><c> released</c><00:14:09.840><c> its</c><00:14:10.080><c> agent</c>
+
+00:14:10.390 --> 00:14:10.400 align:start position:0%
+goes out, Deep Seek released its agent
+ 
+
+00:14:10.400 --> 00:14:12.190 align:start position:0%
+goes out, Deep Seek released its agent
+harness<00:14:10.760><c> in</c><00:14:10.920><c> developer</c><00:14:11.400><c> preview</c><00:14:11.840><c> under</c><00:14:12.040><c> an</c>
+
+00:14:12.190 --> 00:14:12.200 align:start position:0%
+harness in developer preview under an
+ 
+
+00:14:12.200 --> 00:14:15.190 align:start position:0%
+harness in developer preview under an
+MIT<00:14:12.680><c> license.</c><00:14:13.520><c> Four</c><00:14:13.840><c> runtime</c><00:14:14.240><c> modes,</c><00:14:14.840><c> and</c><00:14:15.040><c> one</c>
+
+00:14:15.190 --> 00:14:15.200 align:start position:0%
+MIT license. Four runtime modes, and one
+ 
+
+00:14:15.200 --> 00:14:17.230 align:start position:0%
+MIT license. Four runtime modes, and one
+of<00:14:15.280><c> them</c><00:14:15.480><c> is</c><00:14:15.600><c> code</c><00:14:15.920><c> mode,</c><00:14:16.480><c> tools</c><00:14:16.760><c> exposed</c>
+
+00:14:17.230 --> 00:14:17.240 align:start position:0%
+of them is code mode, tools exposed
+ 
+
+00:14:17.240 --> 00:14:19.550 align:start position:0%
+of them is code mode, tools exposed
+through<00:14:17.400><c> an</c><00:14:17.520><c> SDK,</c><00:14:18.400><c> so</c><00:14:18.560><c> the</c><00:14:18.680><c> model</c><00:14:19.040><c> composes</c>
+
+00:14:19.550 --> 00:14:19.560 align:start position:0%
+through an SDK, so the model composes
+ 
+
+00:14:19.560 --> 00:14:21.550 align:start position:0%
+through an SDK, so the model composes
+multi-step<00:14:20.160><c> operations</c><00:14:20.760><c> inside</c><00:14:21.160><c> a</c><00:14:21.200><c> single</c>
+
+00:14:21.550 --> 00:14:21.560 align:start position:0%
+multi-step operations inside a single
+ 
+
+00:14:21.560 --> 00:14:23.630 align:start position:0%
+multi-step operations inside a single
+TypeScript<00:14:22.000><c> program.</c><00:14:22.840><c> So,</c><00:14:23.000><c> the</c><00:14:23.120><c> timeline</c>
+
+00:14:23.630 --> 00:14:23.640 align:start position:0%
+TypeScript program. So, the timeline
+ 
+
+00:14:23.640 --> 00:14:24.950 align:start position:0%
+TypeScript program. So, the timeline
+reads<00:14:23.880><c> like</c><00:14:24.040><c> this.</c>
+
+00:14:24.950 --> 00:14:24.960 align:start position:0%
+reads like this.
+ 
+
+00:14:24.960 --> 00:14:27.350 align:start position:0%
+reads like this.
+A<00:14:25.040><c> 2024</c><00:14:25.880><c> paper</c><00:14:26.200><c> suggests</c><00:14:26.600><c> it.</c><00:14:27.120><c> One</c>
+
+00:14:27.350 --> 00:14:27.360 align:start position:0%
+A 2024 paper suggests it. One
+ 
+
+00:14:27.360 --> 00:14:28.750 align:start position:0%
+A 2024 paper suggests it. One
+infrastructure<00:14:27.880><c> provider</c><00:14:28.360><c> and</c><00:14:28.520><c> three</c>
+
+00:14:28.750 --> 00:14:28.760 align:start position:0%
+infrastructure provider and three
+ 
+
+00:14:28.760 --> 00:14:31.270 align:start position:0%
+infrastructure provider and three
+frontier<00:14:29.160><c> labs</c><00:14:29.560><c> ship</c><00:14:29.760><c> it</c><00:14:29.839><c> across</c><00:14:30.160><c> 2025</c><00:14:31.120><c> and</c>
+
+00:14:31.270 --> 00:14:31.280 align:start position:0%
+frontier labs ship it across 2025 and
+ 
+
+00:14:31.280 --> 00:14:34.990 align:start position:0%
+frontier labs ship it across 2025 and
+2026.<00:14:32.480><c> And</c><00:14:32.720><c> only</c><00:14:32.960><c> now,</c><00:14:33.640><c> 11</c><00:14:34.000><c> days</c><00:14:34.240><c> ago,</c><00:14:34.760><c> does</c>
+
+00:14:34.990 --> 00:14:35.000 align:start position:0%
+2026. And only now, 11 days ago, does
+ 
+
+00:14:35.000 --> 00:14:37.150 align:start position:0%
+2026. And only now, 11 days ago, does
+anybody<00:14:35.360><c> run</c><00:14:35.600><c> a</c><00:14:35.640><c> controlled</c><00:14:36.080><c> comparison.</c><00:14:37.000><c> The</c>
+
+00:14:37.150 --> 00:14:37.160 align:start position:0%
+anybody run a controlled comparison. The
+ 
+
+00:14:37.160 --> 00:14:38.910 align:start position:0%
+anybody run a controlled comparison. The
+industry<00:14:37.600><c> shipped</c><00:14:37.960><c> first</c><00:14:38.440><c> and</c><00:14:38.600><c> measured</c>
+
+00:14:38.910 --> 00:14:38.920 align:start position:0%
+industry shipped first and measured
+ 
+
+00:14:38.920 --> 00:14:41.910 align:start position:0%
+industry shipped first and measured
+second.<00:14:39.680><c> So,</c><00:14:39.880><c> here</c><00:14:40.160><c> is</c><00:14:40.320><c> where</c><00:14:40.520><c> I</c><00:14:40.600><c> land.</c>
+
+00:14:41.910 --> 00:14:41.920 align:start position:0%
+second. So, here is where I land.
+ 
+
+00:14:41.920 --> 00:14:44.070 align:start position:0%
+second. So, here is where I land.
+Programmatic<00:14:42.520><c> tool</c><00:14:42.760><c> calling</c><00:14:43.160><c> wins,</c><00:14:43.839><c> and</c><00:14:43.960><c> it</c>
+
+00:14:44.070 --> 00:14:44.080 align:start position:0%
+Programmatic tool calling wins, and it
+ 
+
+00:14:44.080 --> 00:14:45.670 align:start position:0%
+Programmatic tool calling wins, and it
+wins<00:14:44.320><c> for</c><00:14:44.440><c> most</c><00:14:44.680><c> people</c><00:14:44.960><c> building</c><00:14:45.320><c> agents</c>
+
+00:14:45.670 --> 00:14:45.680 align:start position:0%
+wins for most people building agents
+ 
+
+00:14:45.680 --> 00:14:47.470 align:start position:0%
+wins for most people building agents
+right<00:14:45.839><c> now.</c><00:14:46.560><c> Anyone</c><00:14:47.000><c> on</c><00:14:47.120><c> a</c><00:14:47.160><c> current</c>
+
+00:14:47.470 --> 00:14:47.480 align:start position:0%
+right now. Anyone on a current
+ 
+
+00:14:47.480 --> 00:14:49.910 align:start position:0%
+right now. Anyone on a current
+generation<00:14:47.960><c> model</c><00:14:48.600><c> with</c><00:14:48.800><c> more</c><00:14:49.000><c> than</c><00:14:49.120><c> about</c><00:14:49.400><c> 26</c>
+
+00:14:49.910 --> 00:14:49.920 align:start position:0%
+generation model with more than about 26
+ 
+
+00:14:49.920 --> 00:14:52.150 align:start position:0%
+generation model with more than about 26
+tools<00:14:50.240><c> registered</c><00:14:51.080><c> or</c><00:14:51.240><c> chains</c><00:14:51.640><c> deeper</c><00:14:51.920><c> than</c><00:14:52.080><c> a</c>
+
+00:14:52.150 --> 00:14:52.160 align:start position:0%
+tools registered or chains deeper than a
+ 
+
+00:14:52.160 --> 00:14:54.230 align:start position:0%
+tools registered or chains deeper than a
+handful<00:14:52.560><c> of</c><00:14:52.640><c> steps.</c><00:14:53.360><c> Three</c><00:14:53.600><c> receipts</c><00:14:54.080><c> earn</c>
+
+00:14:54.230 --> 00:14:54.240 align:start position:0%
+handful of steps. Three receipts earn
+ 
+
+00:14:54.240 --> 00:14:56.990 align:start position:0%
+handful of steps. Three receipts earn
+that.<00:14:55.160><c> 11</c><00:14:55.520><c> of</c><00:14:55.600><c> 14</c><00:14:55.960><c> models</c><00:14:56.360><c> match</c><00:14:56.680><c> or</c><00:14:56.800><c> beat</c>
+
+00:14:56.990 --> 00:14:57.000 align:start position:0%
+that. 11 of 14 models match or beat
+ 
+
+00:14:57.000 --> 00:14:58.150 align:start position:0%
+that. 11 of 14 models match or beat
+their<00:14:57.200><c> own</c><00:14:57.320><c> baseline</c><00:14:57.760><c> on</c><00:14:57.880><c> the</c><00:14:57.960><c> main</c>
+
+00:14:58.150 --> 00:14:58.160 align:start position:0%
+their own baseline on the main
+ 
+
+00:14:58.160 --> 00:15:00.590 align:start position:0%
+their own baseline on the main
+benchmark.<00:14:59.000><c> 13</c><00:14:59.400><c> of</c><00:14:59.480><c> 14</c><00:14:59.920><c> under</c><00:15:00.160><c> parallel</c>
+
+00:15:00.590 --> 00:15:00.600 align:start position:0%
+benchmark. 13 of 14 under parallel
+ 
+
+00:15:00.600 --> 00:15:02.630 align:start position:0%
+benchmark. 13 of 14 under parallel
+fanout.<00:15:01.360><c> And</c><00:15:01.560><c> roughly</c><00:15:01.880><c> half</c><00:15:02.080><c> the</c><00:15:02.200><c> wall</c><00:15:02.360><c> clock</c>
+
+00:15:02.630 --> 00:15:02.640 align:start position:0%
+fanout. And roughly half the wall clock
+ 
+
+00:15:02.640 --> 00:15:04.270 align:start position:0%
+fanout. And roughly half the wall clock
+time<00:15:02.920><c> on</c><00:15:03.080><c> chaining.</c><00:15:03.839><c> Those</c><00:15:04.080><c> are</c><00:15:04.160><c> the</c>
+
+00:15:04.270 --> 00:15:04.280 align:start position:0%
+time on chaining. Those are the
+ 
+
+00:15:04.280 --> 00:15:05.870 align:start position:0%
+time on chaining. Those are the
+aggregate<00:15:04.720><c> patterns</c><00:15:05.120><c> the</c><00:15:05.200><c> paper</c><00:15:05.520><c> itself</c>
+
+00:15:05.870 --> 00:15:05.880 align:start position:0%
+aggregate patterns the paper itself
+ 
+
+00:15:05.880 --> 00:15:08.590 align:start position:0%
+aggregate patterns the paper itself
+calls<00:15:06.160><c> reliable.</c><00:15:07.080><c> Who</c><00:15:07.280><c> it</c><00:15:07.360><c> is</c><00:15:07.480><c> not</c><00:15:07.760><c> for.</c><00:15:08.480><c> If</c>
+
+00:15:08.590 --> 00:15:08.600 align:start position:0%
+calls reliable. Who it is not for. If
+ 
+
+00:15:08.600 --> 00:15:10.350 align:start position:0%
+calls reliable. Who it is not for. If
+your<00:15:08.839><c> agent</c><00:15:09.160><c> has</c><00:15:09.400><c> eight</c><00:15:09.600><c> tools</c><00:15:09.960><c> and</c><00:15:10.080><c> calls</c>
+
+00:15:10.350 --> 00:15:10.360 align:start position:0%
+your agent has eight tools and calls
+ 
+
+00:15:10.360 --> 00:15:12.790 align:start position:0%
+your agent has eight tools and calls
+them<00:15:10.520><c> one</c><00:15:10.680><c> at</c><00:15:10.800><c> a</c><00:15:10.839><c> time,</c><00:15:11.560><c> JSON</c><00:15:12.040><c> is</c><00:15:12.200><c> cheaper</c><00:15:12.640><c> and</c>
+
+00:15:12.790 --> 00:15:12.800 align:start position:0%
+them one at a time, JSON is cheaper and
+ 
+
+00:15:12.800 --> 00:15:14.790 align:start position:0%
+them one at a time, JSON is cheaper and
+simpler<00:15:13.240><c> and</c><00:15:13.440><c> better</c><00:15:13.680><c> supported.</c><00:15:14.600><c> And</c><00:15:14.720><c> the</c>
+
+00:15:14.790 --> 00:15:14.800 align:start position:0%
+simpler and better supported. And the
+ 
+
+00:15:14.800 --> 00:15:17.590 align:start position:0%
+simpler and better supported. And the
+paper's<00:15:15.200><c> own</c><00:15:15.360><c> crossover</c><00:15:15.880><c> maths</c><00:15:16.400><c> says</c><00:15:16.680><c> so.</c><00:15:17.440><c> And</c>
+
+00:15:17.590 --> 00:15:17.600 align:start position:0%
+paper's own crossover maths says so. And
+ 
+
+00:15:17.600 --> 00:15:19.310 align:start position:0%
+paper's own crossover maths says so. And
+here<00:15:17.800><c> is</c><00:15:17.920><c> the</c><00:15:18.000><c> concession</c><00:15:18.560><c> I'm</c><00:15:18.760><c> not</c><00:15:19.000><c> going</c><00:15:19.200><c> to</c>
+
+00:15:19.310 --> 00:15:19.320 align:start position:0%
+here is the concession I'm not going to
+ 
+
+00:15:19.320 --> 00:15:22.150 align:start position:0%
+here is the concession I'm not going to
+bury.<00:15:20.080><c> On</c><00:15:20.240><c> the</c><00:15:20.320><c> macro</c><00:15:20.760><c> average</c><00:15:21.120><c> across</c><00:15:21.480><c> all</c><00:15:21.720><c> 14</c>
+
+00:15:22.150 --> 00:15:22.160 align:start position:0%
+bury. On the macro average across all 14
+ 
+
+00:15:22.160 --> 00:15:25.710 align:start position:0%
+bury. On the macro average across all 14
+models,<00:15:22.800><c> code</c><00:15:23.080><c> mode</c><00:15:23.320><c> is</c><00:15:23.440><c> behind.</c><00:15:24.520><c> 77</c><00:15:25.400><c> against</c>
+
+00:15:25.710 --> 00:15:25.720 align:start position:0%
+models, code mode is behind. 77 against
+ 
+
+00:15:25.720 --> 00:15:27.270 align:start position:0%
+models, code mode is behind. 77 against
+78.6.
+
+00:15:27.270 --> 00:15:27.280 align:start position:0%
+78.6.
+ 
+
+00:15:27.280 --> 00:15:28.910 align:start position:0%
+78.6.
+I<00:15:27.400><c> would</c><00:15:27.560><c> still</c><00:15:27.800><c> switch</c><00:15:28.440><c> because</c><00:15:28.720><c> that</c>
+
+00:15:28.910 --> 00:15:28.920 align:start position:0%
+I would still switch because that
+ 
+
+00:15:28.920 --> 00:15:30.750 align:start position:0%
+I would still switch because that
+deficit<00:15:29.440><c> is</c><00:15:29.560><c> three</c><00:15:29.800><c> models</c><00:15:30.240><c> with</c><00:15:30.400><c> a</c><00:15:30.440><c> text</c>
+
+00:15:30.750 --> 00:15:30.760 align:start position:0%
+deficit is three models with a text
+ 
+
+00:15:30.760 --> 00:15:32.550 align:start position:0%
+deficit is three models with a text
+escaping<00:15:31.240><c> bug,</c><00:15:31.840><c> but</c><00:15:32.000><c> you</c><00:15:32.080><c> should</c><00:15:32.240><c> know</c><00:15:32.440><c> the</c>
+
+00:15:32.550 --> 00:15:32.560 align:start position:0%
+escaping bug, but you should know the
+ 
+
+00:15:32.560 --> 00:15:34.630 align:start position:0%
+escaping bug, but you should know the
+number<00:15:32.840><c> exists</c><00:15:33.560><c> because</c><00:15:33.840><c> the</c><00:15:33.960><c> abstract</c><00:15:34.520><c> will</c>
+
+00:15:34.630 --> 00:15:34.640 align:start position:0%
+number exists because the abstract will
+ 
+
+00:15:34.640 --> 00:15:35.950 align:start position:0%
+number exists because the abstract will
+not<00:15:34.920><c> tell</c><00:15:35.120><c> you.</c>
+
+00:15:35.950 --> 00:15:35.960 align:start position:0%
+not tell you.
+ 
+
+00:15:35.960 --> 00:15:37.670 align:start position:0%
+not tell you.
+JSON<00:15:36.400><c> tool</c><00:15:36.600><c> calling</c><00:15:37.000><c> was</c><00:15:37.160><c> designed</c><00:15:37.560><c> for</c>
+
+00:15:37.670 --> 00:15:37.680 align:start position:0%
+JSON tool calling was designed for
+ 
+
+00:15:37.680 --> 00:15:39.230 align:start position:0%
+JSON tool calling was designed for
+models<00:15:38.040><c> that</c><00:15:38.200><c> could</c><00:15:38.360><c> not</c><00:15:38.600><c> be</c><00:15:38.720><c> trusted</c><00:15:39.120><c> to</c>
+
+00:15:39.230 --> 00:15:39.240 align:start position:0%
+models that could not be trusted to
+ 
+
+00:15:39.240 --> 00:15:40.870 align:start position:0%
+models that could not be trusted to
+write<00:15:39.520><c> working</c><00:15:39.800><c> code.</c><00:15:40.480><c> That</c><00:15:40.680><c> was</c><00:15:40.800><c> a</c>
+
+00:15:40.870 --> 00:15:40.880 align:start position:0%
+write working code. That was a
+ 
+
+00:15:40.880 --> 00:15:42.750 align:start position:0%
+write working code. That was a
+reasonable<00:15:41.360><c> decision</c><00:15:41.760><c> at</c><00:15:41.880><c> the</c><00:15:41.960><c> time.</c><00:15:42.640><c> The</c>
+
+00:15:42.750 --> 00:15:42.760 align:start position:0%
+reasonable decision at the time. The
+ 
+
+00:15:42.760 --> 00:15:45.310 align:start position:0%
+reasonable decision at the time. The
+constraint<00:15:43.240><c> expired,</c><00:15:44.000><c> the</c><00:15:44.120><c> format</c><00:15:44.560><c> did</c><00:15:44.680><c> not,</c>
+
+00:15:45.310 --> 00:15:45.320 align:start position:0%
+constraint expired, the format did not,
+ 
+
+00:15:45.320 --> 00:15:47.110 align:start position:0%
+constraint expired, the format did not,
+and<00:15:45.480><c> the</c><00:15:45.560><c> thing</c><00:15:45.800><c> that</c><00:15:45.960><c> made</c><00:15:46.200><c> agents</c><00:15:46.480><c> reliable</c>
+
+00:15:47.110 --> 00:15:47.120 align:start position:0%
+and the thing that made agents reliable
+ 
+
+00:15:47.120 --> 00:15:49.310 align:start position:0%
+and the thing that made agents reliable
+is<00:15:47.320><c> now</c><00:15:47.600><c> the</c><00:15:47.720><c> thing</c><00:15:48.000><c> capping</c><00:15:48.360><c> them.</c>
+
+00:15:49.310 --> 00:15:49.320 align:start position:0%
+is now the thing capping them.
+ 
+
+00:15:49.320 --> 00:15:50.710 align:start position:0%
+is now the thing capping them.
+Which<00:15:49.600><c> leaves</c><00:15:49.800><c> the</c><00:15:49.880><c> question</c><00:15:50.280><c> this</c><00:15:50.440><c> whole</c>
+
+00:15:50.710 --> 00:15:50.720 align:start position:0%
+Which leaves the question this whole
+ 
+
+00:15:50.720 --> 00:15:52.950 align:start position:0%
+Which leaves the question this whole
+result<00:15:51.080><c> raises,</c><00:15:51.800><c> and</c><00:15:52.000><c> I</c><00:15:52.080><c> do</c><00:15:52.240><c> not</c><00:15:52.520><c> think</c><00:15:52.680><c> it</c><00:15:52.800><c> has</c>
+
+00:15:52.950 --> 00:15:52.960 align:start position:0%
+result raises, and I do not think it has
+ 
+
+00:15:52.960 --> 00:15:55.510 align:start position:0%
+result raises, and I do not think it has
+an<00:15:53.120><c> obvious</c><00:15:53.560><c> answer.</c><00:15:54.480><c> If</c><00:15:54.640><c> the</c><00:15:54.760><c> model</c><00:15:55.040><c> composes</c>
+
+00:15:55.510 --> 00:15:55.520 align:start position:0%
+an obvious answer. If the model composes
+ 
+
+00:15:55.520 --> 00:15:56.830 align:start position:0%
+an obvious answer. If the model composes
+tools<00:15:55.880><c> better</c><00:15:56.120><c> than</c><00:15:56.280><c> your</c><00:15:56.400><c> framework</c>
+
+00:15:56.830 --> 00:15:56.840 align:start position:0%
+tools better than your framework
+ 
+
+00:15:56.840 --> 00:15:58.870 align:start position:0%
+tools better than your framework
+orchestrates<00:15:57.400><c> them,</c><00:15:57.920><c> what</c><00:15:58.120><c> exactly</c><00:15:58.640><c> is</c><00:15:58.760><c> the</c>
+
+00:15:58.870 --> 00:15:58.880 align:start position:0%
+orchestrates them, what exactly is the
+ 
+
+00:15:58.880 --> 00:16:02.000 align:start position:0%
+orchestrates them, what exactly is the
+framework<00:15:59.320><c> still</c><00:15:59.600><c> for?</c>
+

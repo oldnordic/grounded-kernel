@@ -58,6 +58,9 @@ jobs:
           done
           test -s "$DB"
 
+      - name: Banned patterns structural lint
+        run: uv run python scripts/banned_patterns_lint.py
+
       - name: Run test gate
         # The repo's only gate (AGENTS.md): full unittest discovery.
         # Environment-dependent tests self-skip (no atheneum DB, no LLM

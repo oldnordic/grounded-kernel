@@ -845,7 +845,7 @@ def run_agent_loop(
     # round-count floor, not a semantic same-condition detector (their own docs
     # disclose the semantic part is model-judgment-only and deferred - verified in
     # packages/goal/tool-goal/src/index.ts, not guessed).
-    MIN_TURNS_BEFORE_UNKNOWN = int(os.environ.get("GKH_MIN_TURNS_UNKNOWN", "3"))
+    MIN_TURNS_BEFORE_UNKNOWN = int(os.environ.get("GKH_MIN_TURNS_UNKNOWN", "8" if is_local_endpoint() else "3"))
     if max_tokens is None:
         max_tokens = int(os.environ.get("GKH_LLM_MAX_TOKENS", "2048"))
     if max_turns is None:

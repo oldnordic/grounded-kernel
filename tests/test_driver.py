@@ -2,6 +2,7 @@ import ast
 import os
 import json
 import unittest
+from unittest.mock import patch
 import threading
 import tempfile
 from pathlib import Path
@@ -194,31 +195,59 @@ class TestDriver(unittest.TestCase):
         # deepseek-harness-style gate (packages/goal/tool-goal/src/index.ts):
         # a bare UNKNOWN with no concrete reason is rejected every turn, even
         # once the minimum-round floor is met, so the loop runs out the clock.
-        res = run_agent_loop(self.k, "test_unknown", max_turns=4)
-        self.assertEqual(res["status"], "max_turns_exhausted")
-        user_msgs = [m["content"] for m in res["messages"] if m["role"] == "user"]
+
+        # 1. Local endpoint branch: minimum 8 rounds required
+        res_local = run_agent_loop(self.k, "test_unknown", max_turns=9)
+        self.assertEqual(res_local["status"], "max_turns_exhausted")
+        user_msgs_local = [m["content"] for m in res_local["messages"] if m["role"] == "user"]
         self.assertTrue(
-            any("minimum" in m and "required before giving up" in m for m in user_msgs),
-            f"no minimum-round rejection injected: {user_msgs}")
+            any("minimum 8 required" in m for m in user_msgs_local),
+            f"no minimum-round 8 rejection injected: {user_msgs_local}")
         self.assertTrue(
-            any("no concrete reason given" in m for m in user_msgs),
-            f"no missing-reason rejection injected: {user_msgs}")
+            any("no concrete reason given" in m for m in user_msgs_local),
+            f"no missing-reason rejection injected on turn 8+: {user_msgs_local}")
+
+        # 2. Cloud / non-local endpoint branch: minimum 3 rounds required
+        with patch("grounded_kernel.driver.is_local_endpoint", return_value=False):
+            res_cloud = run_agent_loop(self.k, "test_unknown", max_turns=4)
+            self.assertEqual(res_cloud["status"], "max_turns_exhausted")
+            user_msgs_cloud = [m["content"] for m in res_cloud["messages"] if m["role"] == "user"]
+            self.assertTrue(
+                any("minimum 3 required" in m for m in user_msgs_cloud),
+                f"no minimum-round 3 rejection injected: {user_msgs_cloud}")
+            self.assertTrue(
+                any("no concrete reason given" in m for m in user_msgs_cloud),
+                f"no missing-reason rejection injected on turn 3+: {user_msgs_cloud}")
 
     def test_unknown_gated_by_minimum_rounds_then_accepted_with_reason(self):
-        # Same deepseek-harness-style floor (default 3), but this time a
-        # concrete reason is present from turn 1 - isolates the round-count
-        # gate from the reason-required gate: rejected on turns 1-2 purely
-        # for being too early, accepted on turn 3 once the floor is met.
-        res = run_agent_loop(self.k, "test_uk_reasoned", max_turns=3)
-        self.assertEqual(res["status"], "UNKNOWN")
-        user_msgs = [m["content"] for m in res["messages"] if m["role"] == "user"]
-        floor_rejections = [m for m in user_msgs if "required before giving up" in m]
-        self.assertEqual(len(floor_rejections), 2, f"expected exactly 2 floor rejections: {user_msgs}")
+        # Concrete reason is present from turn 1 - isolates the round-count
+        # gate from the reason-required gate: rejected on turns 1..(N-1) purely
+        # for being too early, accepted on turn N once the floor is met.
+
+        # 1. Local endpoint branch: floor is 8 rounds
+        res_local = run_agent_loop(self.k, "test_uk_reasoned", max_turns=8)
+        self.assertEqual(res_local["status"], "UNKNOWN")
+        user_msgs_local = [m["content"] for m in res_local["messages"] if m["role"] == "user"]
+        floor_rejections_local = [m for m in user_msgs_local if "required before giving up" in m]
+        self.assertEqual(len(floor_rejections_local), 7, f"expected exactly 7 floor rejections: {user_msgs_local}")
         self.assertFalse(
-            any("no concrete reason given" in m for m in user_msgs),
-            f"reason was present every turn, should never be rejected for missing reason: {user_msgs}")
-        assistant_turns = [m for m in res["messages"] if m["role"] == "assistant"]
-        self.assertEqual(len(assistant_turns), 3, "should accept on exactly the 3rd real turn")
+            any("no concrete reason given" in m for m in user_msgs_local),
+            f"reason was present every turn, should never be rejected for missing reason: {user_msgs_local}")
+        assistant_turns_local = [m for m in res_local["messages"] if m["role"] == "assistant"]
+        self.assertEqual(len(assistant_turns_local), 8, "should accept on exactly the 8th real turn")
+
+        # 2. Cloud / non-local endpoint branch: floor is 3 rounds
+        with patch("grounded_kernel.driver.is_local_endpoint", return_value=False):
+            res_cloud = run_agent_loop(self.k, "test_uk_reasoned", max_turns=3)
+            self.assertEqual(res_cloud["status"], "UNKNOWN")
+            user_msgs_cloud = [m["content"] for m in res_cloud["messages"] if m["role"] == "user"]
+            floor_rejections_cloud = [m for m in user_msgs_cloud if "required before giving up" in m]
+            self.assertEqual(len(floor_rejections_cloud), 2, f"expected exactly 2 floor rejections: {user_msgs_cloud}")
+            self.assertFalse(
+                any("no concrete reason given" in m for m in user_msgs_cloud),
+                f"reason was present every turn: {user_msgs_cloud}")
+            assistant_turns_cloud = [m for m in res_cloud["messages"] if m["role"] == "assistant"]
+            self.assertEqual(len(assistant_turns_cloud), 3, "should accept on exactly the 3rd real turn")
 
     def test_auto_observe_bare_verb_call(self):
         # The model calls a verb as a bare expression and never prints it.

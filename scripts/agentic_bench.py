@@ -80,7 +80,8 @@ def stream_round(round_no, lines, clock=time.monotonic):
         except json.JSONDecodeError:
             continue
         choices = evt.get("choices") or [{}]
-        content = choices[0].get("delta", {}).get("content") or ""
+        delta = choices[0].get("delta", {})
+        content = delta.get("content") or delta.get("reasoning_content") or ""
         if content:
             token_times.append(clock())
             chunks.append(content)

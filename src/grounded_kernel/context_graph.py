@@ -33,6 +33,108 @@ class ThreadStatus(enum.Enum):
     REJECTED = "REJECTED"
 
 
+class TaskLedgerStepStatus(enum.Enum):
+    PENDING = "PENDING"
+    IN_PROGRESS = "IN_PROGRESS"
+    DONE = "DONE"
+
+
+@dataclass
+class TaskLedgerStep:
+    name: str
+    description: str
+    status: TaskLedgerStepStatus = TaskLedgerStepStatus.PENDING
+    detail: Optional[str] = None
+
+
+class MechanicalTaskLedger:
+    """Deterministic, receipt-driven task ledger for GKH.
+
+    Updates task states strictly from CommandReceipt execution facts,
+    never from LLM prose self-reporting.
+    """
+
+    def __init__(self, target_files: Optional[List[str]] = None, verify_cmd: Optional[str] = None):
+        self.target_files = list(target_files or [])
+        self.verify_cmd = verify_cmd or "cargo test"
+        targets_desc = f" ({', '.join(self.target_files)})" if self.target_files else ""
+        self.steps: List[TaskLedgerStep] = [
+            TaskLedgerStep("inspect_target", f"Inspect target{targets_desc}"),
+            TaskLedgerStep("apply_patch", "Apply code changes"),
+            TaskLedgerStep("verify_gate", f"Verify with {self.verify_cmd}"),
+        ]
+
+    def process_receipt(self, receipt: Any) -> None:
+        """Updates ledger step statuses mechanically from a CommandReceipt or verb call."""
+        if receipt is None:
+            return
+        
+        # Extract command representation
+        if hasattr(receipt, "argv") and receipt.argv:
+            cmd = " ".join(str(a) for a in receipt.argv)
+        else:
+            cmd = getattr(receipt, "cmd", "") or str(receipt)
+
+        # Extract returncode / exit_code
+        exit_code = getattr(receipt, "returncode", getattr(receipt, "exit_code", 0))
+
+        # 1. Inspect step
+        if any(v in cmd for v in ("read ", "k.read", "k.investigate", "k.search", "cat ", "grep ", "head ", "tail ")):
+            if self.steps[0].status != TaskLedgerStepStatus.DONE:
+                self.steps[0].status = TaskLedgerStepStatus.DONE
+                if self.steps[1].status == TaskLedgerStepStatus.PENDING:
+                    self.steps[1].status = TaskLedgerStepStatus.IN_PROGRESS
+
+        # 2. Apply patch step
+        if any(v in cmd for v in ("edit ", "patch ", "k.patch", "k.edit", "k.write", "git apply")):
+            if exit_code == 0:
+                self.steps[1].status = TaskLedgerStepStatus.DONE
+                if self.steps[2].status == TaskLedgerStepStatus.PENDING:
+                    self.steps[2].status = TaskLedgerStepStatus.IN_PROGRESS
+
+        # 3. Verify step
+        verify_keywords = ("cargo test", "pytest", "cargo check", "k.verify", "k.ci")
+        if self.verify_cmd and self.verify_cmd in cmd:
+            if exit_code == 0:
+                self.steps[2].status = TaskLedgerStepStatus.DONE
+        elif any(kw in cmd for kw in verify_keywords):
+            if exit_code == 0:
+                self.steps[2].status = TaskLedgerStepStatus.DONE
+
+    def is_ready_for_done(self) -> bool:
+        return self.steps[2].status == TaskLedgerStepStatus.DONE
+
+    def check_done_validity(self) -> tuple[bool, str]:
+        if self.steps[2].status != TaskLedgerStepStatus.DONE:
+            return (
+                False,
+                f"Verification gate has not succeeded (step '{self.steps[2].description}' is {self.steps[2].status.value}). "
+                f"Run '{self.verify_cmd}' to verify before claiming DONE."
+            )
+        return True, "All ledger steps verified complete."
+
+    def render_status_card(self) -> str:
+        lines = ["[GCOT ACTIVE TASK LEDGER]"]
+        for idx, step in enumerate(self.steps, start=1):
+            mark = "x" if step.status == TaskLedgerStepStatus.DONE else " "
+            status_suffix = f" ({step.status.value})" if step.status == TaskLedgerStepStatus.IN_PROGRESS else ""
+            lines.append(f"[{mark}] Step {idx}: {step.description}{status_suffix}")
+
+        # Current focus / steer
+        if self.steps[0].status != TaskLedgerStepStatus.DONE:
+            steer = f"Next focus: {self.steps[0].description}."
+        elif self.steps[1].status != TaskLedgerStepStatus.DONE:
+            steer = f"Step 1 verified. Next focus: {self.steps[1].description}."
+        elif self.steps[2].status != TaskLedgerStepStatus.DONE:
+            steer = f"Code edits completed. Next focus: Run verification gate ({self.verify_cmd})."
+        else:
+            steer = "All steps verified green. Ready to output DONE."
+
+        lines.append(f"Steer: {steer}")
+        return "\n".join(lines)
+
+
+
 
 @dataclass
 class ContextNode:

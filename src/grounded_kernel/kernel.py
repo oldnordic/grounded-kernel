@@ -50,6 +50,7 @@ VOLATILE_JSON_KEYS = frozenset({"execution_id", "timestamp"})
 
 VERBS = {
     "read": "k.read(path, start=1, end=None, budget=400) — read lines from any file in workspace bounded by token budget",
+    "edit": "k.edit(path, search, replace, budget=400) — forgiving search-and-replace edit with whitespace tolerance and fuzzy anchoring",
     "write": "k.write(path, content, overwrite=True, budget=400) — create or overwrite a file in workspace producing CommandReceipt",
     "patch": "k.patch(path, target, replacement, budget=400) — replace exact target text in an existing file with replacement",
     "exec": "k.exec(cmd, timeout=30, budget=400) — execute shell command in workspace producing CommandReceipt",
@@ -811,6 +812,129 @@ class Kernel:
             "occurrences_found": occurrences,
         }
         return make_response("patch", payload, receipts, self._dbs(), self._git_head, budget)
+
+    def edit(
+        self,
+        path: str,
+        search: str = "",
+        replace: str = "",
+        target: str = "",
+        replacement: str = "",
+        budget: int = 400,
+        **kwargs,
+    ) -> Response:
+        """Forgiving search-and-replace edit with whitespace tolerance and fuzzy anchoring."""
+        receipts: list = []
+        search_str = search or target or kwargs.get("search_str", "") or kwargs.get("target_str", "")
+        replace_str = (
+            replace
+            if replace != ""
+            else (
+                replacement
+                if replacement != ""
+                else kwargs.get("replace_str", kwargs.get("replacement_str", ""))
+            )
+        )
+
+        if not str(search_str).strip():
+            payload = {
+                "path": str(path),
+                "patched": False,
+                "error": "refused: search string is empty. edit() requires non-empty search text.",
+            }
+            return make_response("edit", payload, receipts, self._dbs(), self._git_head, budget)
+
+        file_path = self._resolve_write_target(path)
+        if file_path is None or not file_path.is_file():
+            payload = {
+                "path": str(path),
+                "patched": False,
+                "error": f"file not found: {path}",
+            }
+            return make_response("edit", payload, receipts, self._dbs(), self._git_head, budget)
+
+        try:
+            text = file_path.read_text(encoding="utf-8", errors="ignore")
+        except OSError as err:
+            payload = {
+                "path": str(path),
+                "patched": False,
+                "error": f"cannot read {path}: {err}",
+            }
+            return make_response("edit", payload, receipts, self._dbs(), self._git_head, budget)
+
+        matched_span = None
+        # 1. Exact match
+        if search_str in text:
+            matched_span = search_str
+        else:
+            # 2. Whitespace-normalized line matching
+            file_lines = text.splitlines(keepends=True)
+            search_lines = [l.strip() for l in search_str.splitlines() if l.strip()]
+            n_search = len(search_lines)
+
+            if n_search > 0:
+                for i in range(len(file_lines) - n_search + 1):
+                    window = [file_lines[i + j].strip() for j in range(n_search)]
+                    if window == search_lines:
+                        matched_span = "".join(file_lines[i : i + n_search])
+                        # Preserve trailing newline if search_str didn't specify one
+                        if not search_str.endswith("\n") and matched_span.endswith("\n") and not replace_str.endswith("\n"):
+                            replace_str += "\n"
+                        break
+
+        if matched_span is None:
+            # Surgical anchor hint
+            first_line = search_str.splitlines()[0].strip() if search_str.splitlines() else ""
+            found_line = None
+            if first_line:
+                for idx, line in enumerate(text.splitlines(), start=1):
+                    if first_line in line or line.strip() in first_line:
+                        found_line = f"line {idx}: {line.strip()}"
+                        break
+            hint = f" Found near {found_line}." if found_line else ""
+            payload = {
+                "path": str(path),
+                "patched": False,
+                "error": f"target string not found in {path}.{hint} Use k.read('{path}') to inspect lines.",
+            }
+            return make_response("edit", payload, receipts, self._dbs(), self._git_head, budget)
+
+        new_text = text.replace(matched_span, replace_str, 1)
+        try:
+            file_path.write_text(new_text, encoding="utf-8")
+            for rk in list(self._read_counts.keys()):
+                if rk.startswith(str(path)) or rk.startswith(file_path.name):
+                    self._read_counts[rk] = 0
+            keys_to_del = [k for k in self._hot_cache if k[0] == str(path) or k[0] == file_path.name]
+            for k in keys_to_del:
+                del self._hot_cache[k]
+        except OSError as err:
+            payload = {
+                "path": str(path),
+                "patched": False,
+                "error": f"cannot write edit to {path}: {err}",
+            }
+            return make_response("edit", payload, receipts, self._dbs(), self._git_head, budget)
+
+        receipt = CommandReceipt(
+            argv=["edit", str(path)],
+            cwd=self._cwd,
+            returncode=0,
+            stdout=f"edited 1 occurrence in {path}",
+            stderr="",
+            started_at=datetime.now(timezone.utc).isoformat(),
+            duration_ms=1,
+            timed_out=False,
+        )
+        receipts.append(receipt)
+
+        payload = {
+            "path": str(path),
+            "patched": True,
+            "occurrences_found": 1,
+        }
+        return make_response("edit", payload, receipts, self._dbs(), self._git_head, budget)
 
     def exec(self, cmd: str | list[str], timeout: int = 30, budget: int = 400) -> Response:
         """Execute a shell command safely in workspace producing CommandReceipt."""

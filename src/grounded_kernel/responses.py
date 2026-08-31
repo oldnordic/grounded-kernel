@@ -68,6 +68,14 @@ class Response:
     truncated: bool
     estimate_method: str = ESTIMATE_METHOD
 
+    @property
+    def ok(self) -> bool:
+        return not bool(self.payload.get("error"))
+
+    @property
+    def receipts(self) -> list:
+        return self.provenance.commands
+
     def __getitem__(self, key):
         if isinstance(key, slice):
             return str(self)[key]

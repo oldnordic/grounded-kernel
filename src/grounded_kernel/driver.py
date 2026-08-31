@@ -83,6 +83,47 @@ def _parse_tool_args(raw: Any) -> tuple[dict, str | None]:
     return {}, diagnostic
 
 
+KWARG_ALIASES = {
+    "file": "path",
+    "file_path": "path",
+    "filename": "path",
+    "start_line": "start",
+    "end_line": "end",
+    "target": "search",
+    "target_str": "search",
+    "replacement": "replace",
+    "replacement_str": "replace",
+    "command": "cmd",
+}
+
+
+def normalize_verb_kwargs(verb_name: str, kwargs: dict) -> dict:
+    """Normalizes natural parameter aliases across verbs."""
+    normalized = {}
+    for k, v in kwargs.items():
+        if verb_name == "patch" and k in ("search", "replace"):
+            target_key = "target" if k == "search" else "replacement"
+            normalized[target_key] = v
+        elif verb_name == "edit" and k in ("target", "replacement"):
+            target_key = "search" if k == "target" else "replace"
+            normalized[target_key] = v
+        else:
+            normalized[KWARG_ALIASES.get(k, k)] = v
+    return normalized
+
+
+def format_surgical_error_hint(exc: Exception, context: str = "") -> str:
+    """Formats concise, 1-2 line actionable error guidance without stack trace noise."""
+    exc_type = type(exc).__name__
+    exc_msg = str(exc).strip()
+    ctx_str = f" in {context}" if context else ""
+    if isinstance(exc, (KeyError, IndexError, TypeError, AttributeError)):
+        return f"[Surgical Hint] {exc_type}{ctx_str}: {exc_msg}. Check parameter names and types."
+    if isinstance(exc, FileNotFoundError):
+        return f"[Surgical Hint] File not found{ctx_str}: {exc_msg}. Use k.search to verify path."
+    return f"[Surgical Hint] Execution error{ctx_str}: {exc_type}: {exc_msg}"
+
+
 def execute_tool_call(k, verb_name: str, args: Any) -> Any:
     """Executes a single native tool call against the Kernel instance in-process."""
     if not hasattr(k, verb_name):
@@ -91,7 +132,8 @@ def execute_tool_call(k, verb_name: str, args: Any) -> Any:
     parsed, diagnostic = _parse_tool_args(args)
     if diagnostic:
         raise ValueError(diagnostic)
-    return method(**parsed)
+    norm_args = normalize_verb_kwargs(verb_name, parsed)
+    return method(**norm_args)
 
 
 def _ts() -> str:
@@ -1512,9 +1554,9 @@ def run_agent_loop(
         except Exception as e:
             if isinstance(e, SyntaxError):
                 current_segment_tokens = min(4096, current_segment_tokens * 2)
-            res_str = f"Execution failed: {type(e).__name__}: {str(e)}"
+            res_str = format_surgical_error_hint(e, context=f"Python code block (turn {turn + 1})")
             if isinstance(e, (ImportError, NameError)):
-                res_str += "\nGuidance: Do not execute raw 'import' or top-level 'def' in this Python block. To run shell/python scripts in workspace, use k.exec('python3 -c \"...\"'). To patch files, use k.patch('path', target='...', replacement='...')."
+                res_str += "\nGuidance: Do not execute raw 'import' or top-level 'def' in this block. To run scripts, use k.exec('python3 ...'). To edit files, use k.edit('path', search='...', replace='...')."
             print(f"[{_ts()}] [Driver Turn {turn}] Sandbox exception: {res_str}")
             messages.append({"role": "user", "content": res_str})
 

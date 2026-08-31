@@ -80,6 +80,20 @@ class DriverFixtureHandler(BaseHTTPRequestHandler):
             resp_content = "```python\nk.status()\n...\n```"
         elif "test_naked_def" in last_msg:
             resp_content = "```python\ndef my_fix(x):\n    return x + 1\n```"
+        elif "test_truncation_midblock" in last_msg or (len(messages) > 1 and "test_truncation_midblock" in messages[1]["content"]):
+            # Q25: telemetry showed out=2048 exactly, twice in a row - the cut
+            # happened mid code-fence (not mid-<thought> like test_truncation
+            # below), so _extract_code_block finds an opened ```python fence
+            # with no closing fence and syntactically invalid contents,
+            # extraction returns "", and the harness's only reaction used to
+            # be the generic "No executable Python code block found" nudge -
+            # it never told the model its own block was the thing that got
+            # destroyed, so the model kept re-explaining instead of re-emitting.
+            if any("re-emit" in m.get("content", "").lower() for m in messages if m.get("role") == "user"):
+                resp_content = "Understood, re-emitting now.\nDONE"
+            else:
+                resp_content = "```python\nresult = k.read('some_file.py'"
+                finish_reason = "length"
         elif "test_truncation" in last_msg or (len(messages) > 1 and "test_truncation" in messages[1]["content"]):
             # Real bug found 2026-08-28 (phase2d_verb_registry retest):
             # finish_reason was never read anywhere, so a response cut off
@@ -295,6 +309,29 @@ class TestDriver(unittest.TestCase):
             any("HARNESS NOTE" in m for m in assistant_msgs),
             f"harness note leaked into the assistant's own message history: {assistant_msgs}")
 
+    def test_truncated_midblock_with_no_extractable_code_injects_reemit_note(self):
+        # Q25: unlike test_truncation above (cut off mid-<thought>, no fence
+        # ever opened), this simulates the fence opening and then getting cut
+        # mid-statement - _extract_code_block returns "" for it too, but the
+        # harness must tell the model explicitly that ITS OWN block was the
+        # thing destroyed by the token limit, and to re-emit that same action
+        # first, tersely - not just nudge it toward "write a code block" as if
+        # nothing had been attempted yet.
+        DriverFixtureHandler.max_tokens_seen = []
+        res = run_agent_loop(self.k, "test_truncation_midblock", max_turns=3)
+        self.assertEqual(res["status"], "DONE")
+
+        user_msgs = [m["content"] for m in res["messages"] if m["role"] == "user"]
+        reemit_msgs = [m for m in user_msgs if "re-emit" in m.lower()]
+        self.assertTrue(reemit_msgs, f"no re-emit harness note injected: {user_msgs}")
+        self.assertTrue(
+            any("cut" in m.lower() and "token limit" in m.lower() for m in reemit_msgs),
+            f"re-emit note did not explain the block was cut by the token limit: {reemit_msgs}")
+
+        seen = [v for v in DriverFixtureHandler.max_tokens_seen if v is not None]
+        self.assertGreaterEqual(len(seen), 2, f"expected at least 2 requests, got {seen}")
+        self.assertGreater(seen[1], seen[0], f"budget did not grow after mid-block truncation: {seen}")
+
     def test_budget_exhaustion(self):
         res = run_agent_loop(self.k, "test_exhaust", max_turns=2)
         self.assertEqual(res["status"], "max_turns_exhausted")
@@ -443,6 +480,18 @@ class TestDriver(unittest.TestCase):
         self.assertIn("k.map_repo(", sys_msg)
         # DIRECTOR's own PHASE_VERBS list has no "write" entry.
         self.assertNotIn("k.write(", sys_msg)
+
+    def test_system_prompt_renders_exact_kread_signature_from_verbs_table(self):
+        # LLMs guessing k.read's kwargs (e.g. start_line=) burn turns on
+        # TypeErrors. The prompt must state kernel.VERBS["read"] verbatim -
+        # the same string tool_schemas.py and Kernel.read derive from - so
+        # there is exactly one place that can drift.
+        from grounded_kernel.kernel import VERBS
+        res = run_agent_loop(self.k, "test_done", max_turns=1, phase="MUTATOR")
+        self.assertEqual(res["status"], "DONE")
+        sys_msg = next(m["content"] for m in res["messages"] if m["role"] == "system")
+        self.assertIn(f"- {VERBS['read']}\n", sys_msg)
+        self.assertIn("k.read(path, start=1, end=None, budget=400)", sys_msg)
 
     def test_tool_mode_auto_defaults_to_codeblock_without_env_override(self):
         os.environ.pop("GKH_TOOL_CALLING", None)

@@ -283,6 +283,46 @@ class TestEvolution(unittest.TestCase):
         # mutator LLM call, no "Mutated strategy:"/"Fallback"/"Mutation error" text.
         self.assertEqual(org.strategy_summary, org.reflection)
 
+    def test_evolve_solution_carries_escalated_max_tokens_to_next_generation(self):
+        # C5: within a single evolve_solution campaign, a generation that
+        # escalated its LLM budget (length-truncation growth in driver.py)
+        # must hand that budget to the NEXT generation's run_agent_loop call
+        # instead of every generation re-learning it from GKH_LLM_MAX_TOKENS.
+        from grounded_kernel.evolution.supervisor import SupervisorMetaAgent
+        from unittest.mock import MagicMock, patch
+
+        supervisor = SupervisorMetaAgent(self.evo_log, self.log_store, self.novelty)
+        mock_kernel = MagicMock()
+        mock_kernel._cwd = str(self.tmp_dir.name)
+        mock_kernel.verbs = {"patch": "patch usage", "exec": "exec usage"}
+
+        max_tokens_seen = []
+
+        def fake_agent_loop(**kwargs):
+            max_tokens_seen.append(kwargs.get("max_tokens"))
+            return {
+                "status": "max_turns_exhausted",
+                "messages": [],
+                "receipts": [],
+                "usage": {"total_tokens": 50},
+                "max_tokens": 4096,
+            }
+
+        with patch("grounded_kernel.evolution.supervisor.run_agent_loop", side_effect=fake_agent_loop):
+            supervisor.evolve_solution(
+                k=mock_kernel,
+                task_id="budget-inherit-task",
+                problem_statement="Fix the bug",
+                max_generations=2,
+                turns_per_generation=2,
+                verify_fn=lambda: (False, 0, 1, "still failing"),
+                initial_max_tokens=None,
+            )
+
+        self.assertEqual(len(max_tokens_seen), 2)
+        self.assertIsNone(max_tokens_seen[0], "first generation should honor an unset initial_max_tokens (driver default)")
+        self.assertEqual(max_tokens_seen[1], 4096, f"second generation did not inherit generation 1's escalated budget: {max_tokens_seen}")
+
     def test_mutator_strips_thought_tags_and_parses_json_codeblock(self):
         # FIX 2: ReflectiveMutator must strip <thought> tags containing curly braces and parse ```json
         from unittest.mock import patch

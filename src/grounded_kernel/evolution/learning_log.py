@@ -59,6 +59,53 @@ class EpisodeOrganism:
         return self.fitness
 
 
+@dataclass
+class CandidateEvaluation:
+    """Multi-objective candidate representation for OpenEvolve Pareto fronts."""
+    candidate_id: str
+    speedup: float = 1.0
+    memory_mb: float = 0.0
+    lines_deleted: int = 0
+    parent_id: Optional[str] = None
+    diff_sha: str = ""
+
+    def dominates(self, other: "CandidateEvaluation") -> bool:
+        """Pareto dominance: self is >= other in all objectives and > in at least one."""
+        ge_all = (
+            self.speedup >= other.speedup
+            and self.memory_mb <= other.memory_mb
+            and self.lines_deleted >= other.lines_deleted
+        )
+        gt_one = (
+            self.speedup > other.speedup
+            or self.memory_mb < other.memory_mb
+            or self.lines_deleted > other.lines_deleted
+        )
+        return ge_all and gt_one
+
+
+class ParetoTracker:
+    """Tracks non-dominated Pareto frontier candidates across generations."""
+
+    def __init__(self) -> None:
+        self.candidates: list[CandidateEvaluation] = []
+
+    def add_candidate(self, candidate: CandidateEvaluation) -> None:
+        self.candidates.append(candidate)
+
+    def get_pareto_frontier(self) -> list[CandidateEvaluation]:
+        frontier = []
+        for cand in self.candidates:
+            dominated = False
+            for other in self.candidates:
+                if other.candidate_id != cand.candidate_id and other.dominates(cand):
+                    dominated = True
+                    break
+            if not dominated:
+                frontier.append(cand)
+        return frontier
+
+
 class EvolutionaryLog:
     """SQLite-backed persistent lineage tree and graph memory for task strategies."""
 

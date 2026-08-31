@@ -62,6 +62,78 @@ def git_diff_including_untracked(cwd: Path | str) -> str:
         return ""
 
 
+class DarwinianSelectionPolicy:
+    """Implements strict Darwinian selection with instant git rollbacks and stagnation rotation."""
+
+    def __init__(
+        self,
+        workspace: str,
+        targets: list[str],
+        max_stagnation_per_target: int = 3,
+        baseline_metric: float = 0.0,
+        direction: str = "higher",
+    ):
+        self.workspace = workspace
+        self.targets = list(targets or ["src/"])
+        self.max_stagnation_per_target = max_stagnation_per_target
+        self.baseline_metric = baseline_metric
+        self.champion_metric = baseline_metric
+        self.direction = direction
+        self.active_target_idx = 0
+        self.stagnation_counts: dict[str, int] = {t: 0 for t in self.targets}
+
+    @property
+    def active_target(self) -> str:
+        if not self.targets:
+            return "src/"
+        return self.targets[self.active_target_idx % len(self.targets)]
+
+    def evaluate_candidate(
+        self,
+        target: str,
+        metric: float | None,
+        gate_passed: bool,
+        diff: str | None = None,
+    ) -> dict[str, Any]:
+        """Evaluates candidate mutation against selection pressure."""
+        stagnation_rotated = False
+
+        is_improvement = False
+        if gate_passed and metric is not None:
+            if self.direction == "higher" and metric > self.champion_metric:
+                is_improvement = True
+            elif self.direction == "lower" and metric < self.champion_metric:
+                is_improvement = True
+
+        if is_improvement and metric is not None:
+            self.champion_metric = metric
+            self.stagnation_counts[target] = 0
+            return {
+                "status": "KEEP",
+                "metric": metric,
+                "champion_metric": self.champion_metric,
+                "stagnation_rotated": False,
+            }
+
+        # Candidate rejected: instant clean rollback to prevent dirty working tree
+        run_command(["git", "checkout", "--", target], cwd=self.workspace, timeout=15)
+        self.stagnation_counts[target] = self.stagnation_counts.get(target, 0) + 1
+
+        if self.stagnation_counts[target] >= self.max_stagnation_per_target:
+            if len(self.targets) > 1:
+                self.active_target_idx = (self.active_target_idx + 1) % len(self.targets)
+                stagnation_rotated = True
+                self.stagnation_counts[self.active_target] = 0
+
+        return {
+            "status": "DISCARD",
+            "metric": metric,
+            "champion_metric": self.champion_metric,
+            "stagnation_rotated": stagnation_rotated,
+            "active_target": self.active_target,
+        }
+
+
 def diff_touches_gate_files(diff: str, verify_cmd: str) -> bool:
     """True when a diff deletes or modifies any verification-gate or test file.
 

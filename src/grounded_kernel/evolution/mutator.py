@@ -46,6 +46,43 @@ class MutationCandidate:
     metadata: dict[str, Any]
 
 
+class HyperloomHardwareCritic:
+    """Provides hardware-aware generation prompts and critic verification for RDNA and CPU kernels."""
+
+    RDNA_RULES = """
+[RDNA3/3.5 HARDWARE RULES (gfx1100, gfx1151)]:
+- Target Wave32 mode (never Wave64).
+- Use WMMA intrinsics (__builtin_amdgcn_wmma_i32_16x16x16_iu8_w32), NOT CDNA MFMA.
+- Keep VGPR pressure <= 71 registers to maintain full wave occupancy.
+- Align LDS buffers to 16 bytes to prevent bank conflicts.
+- For M <= 8: use MMVQ vector-matrix decode; for M > 8: use MMQ matrix-matrix prefill.
+"""
+
+    CPU_RULES = """
+[CPU ZERO-COPY & CACHE RULES]:
+- Ensure cache-line alignment (64-byte boundaries).
+- Avoid heap allocations inside inner hot loops.
+- Use explicit SIMD vectorization (AVX-512 / AVX2) and iterator combinators.
+"""
+
+    @classmethod
+    def get_prompt_template(cls, target_arch: str = "rdna3") -> str:
+        arch = (target_arch or "").lower()
+        if "rdna" in arch or "gfx11" in arch:
+            return cls.RDNA_RULES
+        return cls.CPU_RULES
+
+    @classmethod
+    def evaluate_critic(cls, candidate_code: str, target_arch: str = "rdna3") -> tuple[bool, str]:
+        arch = (target_arch or "").lower()
+        if "rdna" in arch or "gfx11" in arch:
+            if "__builtin_amdgcn_mfma" in candidate_code:
+                return False, "Refused: CDNA MFMA intrinsic detected on RDNA target. Use WMMA (__builtin_amdgcn_wmma_i32_16x16x16_iu8_w32)."
+            if "wave64" in candidate_code.lower():
+                return False, "Refused: Wave64 detected on RDNA target. RDNA requires Wave32 for full occupancy."
+        return True, "Critic approved."
+
+
 class ReflectiveMutator:
     """Proposes code and recipe mutations grounded in execution traces and invariant violations."""
 

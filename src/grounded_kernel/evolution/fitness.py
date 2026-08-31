@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from pathlib import Path
 
 
 @dataclass(frozen=True)
@@ -76,3 +77,66 @@ class MultiObjectiveFitness:
             complexity_delta=complexity_delta,
             notes=notes,
         )
+
+
+class AutoresearchContract:
+    """Implements Karpathy's Autoresearch immutable evaluation contract."""
+
+    def __init__(
+        self,
+        workspace: str,
+        verify_cmd: str,
+        tsv_path: str | None = None,
+        timeout_seconds: int = 60,
+    ):
+        self.workspace = workspace
+        self.verify_cmd = verify_cmd
+        self.tsv_path = tsv_path or str(Path(workspace) / "results.tsv")
+        self.timeout_seconds = timeout_seconds
+
+        # Identify frozen gate files mentioned in verify_cmd
+        self.frozen_files: set[str] = set()
+        for token in verify_cmd.split():
+            clean = token.strip("\"'")
+            if clean.endswith((".sh", ".py", ".rs", ".toml")):
+                self.frozen_files.add(clean)
+                self.frozen_files.add(Path(clean).name)
+
+    def is_gate_tampered(self, modified_files: list[str]) -> tuple[bool, str]:
+        """Detects any attempt to modify the frozen ground-truth evaluation harness."""
+        for f in modified_files:
+            fname = Path(f).name
+            if f in self.frozen_files or fname in self.frozen_files:
+                return True, f"Refused: candidate modified frozen gate file '{f}' (autoresearch contract violation)."
+        return False, "Gate intact."
+
+    def log_result(
+        self,
+        iteration: int,
+        target: str,
+        diff_sha: str,
+        metric: float | None,
+        direction: str = "higher",
+        status: str = "KEEP",
+        verdict: str = "PASS",
+    ) -> None:
+        """Appends experiment results atomically to the immutable results.tsv ledger."""
+        tsv = Path(self.tsv_path)
+        if not tsv.exists():
+            tsv.parent.mkdir(parents=True, exist_ok=True)
+            tsv.write_text("iteration\ttimestamp\ttarget\tdiff_sha\tmetric\tstatus\tverdict\n", encoding="utf-8")
+
+        from datetime import datetime, timezone
+        ts = datetime.now(timezone.utc).isoformat()
+        metric_str = f"{metric:g}" if isinstance(metric, (float, int)) else "N/A"
+        line = f"{iteration}\t{ts}\t{target}\t{diff_sha}\t{metric_str}\t{status}\t{verdict}\n"
+        with open(tsv, "a", encoding="utf-8") as f:
+            f.write(line)
+
+
+def evaluate_candidate_with_contract(contract: AutoresearchContract, target: str, modified_files: list[str]) -> tuple[bool, str]:
+    """Helper verifying candidate against the frozen contract."""
+    tampered, reason = contract.is_gate_tampered(modified_files)
+    if tampered:
+        return False, reason
+    return True, "Contract verified."

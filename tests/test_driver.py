@@ -444,6 +444,18 @@ class TestDriver(unittest.TestCase):
         # DIRECTOR's own PHASE_VERBS list has no "write" entry.
         self.assertNotIn("k.write(", sys_msg)
 
+    def test_system_prompt_renders_exact_kread_signature_from_verbs_table(self):
+        # LLMs guessing k.read's kwargs (e.g. start_line=) burn turns on
+        # TypeErrors. The prompt must state kernel.VERBS["read"] verbatim -
+        # the same string tool_schemas.py and Kernel.read derive from - so
+        # there is exactly one place that can drift.
+        from grounded_kernel.kernel import VERBS
+        res = run_agent_loop(self.k, "test_done", max_turns=1, phase="MUTATOR")
+        self.assertEqual(res["status"], "DONE")
+        sys_msg = next(m["content"] for m in res["messages"] if m["role"] == "system")
+        self.assertIn(f"- {VERBS['read']}\n", sys_msg)
+        self.assertIn("k.read(path, start=1, end=None, budget=400)", sys_msg)
+
     def test_tool_mode_auto_defaults_to_codeblock_without_env_override(self):
         os.environ.pop("GKH_TOOL_CALLING", None)
         res = run_agent_loop(self.k, "test_done", max_turns=1, tool_mode="auto")

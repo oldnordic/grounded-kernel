@@ -464,8 +464,25 @@ class Kernel:
 
     # -- core universal verbs ----------------------------------------------
 
-    def read(self, path: str, start: int = 1, end: int | None = None, budget: int = 1200) -> Response:
+    def read(
+        self,
+        path: str,
+        start: int | None = None,
+        end: int | None = None,
+        budget: int = 1200,
+        start_line: int | None = None,
+        end_line: int | None = None,
+    ) -> Response:
         """Universal token-budgeted reading of any file in workspace."""
+        if start_line is not None:
+            if start is not None:
+                raise TypeError("k.read() got both 'start' and 'start_line' — pass only one")
+            start = start_line
+        if end_line is not None:
+            if end is not None:
+                raise TypeError("k.read() got both 'end' and 'end_line' — pass only one")
+            end = end_line
+        start = 1 if start is None else start
         receipts: list = []
         target = Path(self._cwd) / path if not Path(path).is_absolute() else Path(path)
         norm_key = str(path)

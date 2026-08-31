@@ -2690,6 +2690,24 @@ class TestStandaloneKernelAndUniversalVerbs(unittest.TestCase):
         self.assertFalse(r.payload["found"])
         self.assertIn("not found", r.payload["error"])
 
+    def test_read_accepts_start_line_end_line_aliases(self):
+        k = connect()
+        r = k.read("pyproject.toml", start_line=1, end_line=5)
+        self.assertEqual(r.verb, "read")
+        self.assertTrue(r.payload["found"])
+        self.assertEqual(r.payload["start_line"], 1)
+        self.assertEqual(r.payload["end_line"], 5)
+
+    def test_read_rejects_both_start_and_start_line(self):
+        k = connect()
+        with self.assertRaises(TypeError):
+            k.read("pyproject.toml", start=1, start_line=1)
+
+    def test_read_rejects_both_end_and_end_line(self):
+        k = connect()
+        with self.assertRaises(TypeError):
+            k.read("pyproject.toml", end=5, end_line=5)
+
     def test_exec_command_success(self):
         k = connect()
         r = k.exec("echo 'hello from gkh'")

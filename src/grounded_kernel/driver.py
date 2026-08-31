@@ -1526,7 +1526,7 @@ def run_agent_loop(
 
         if checkpoint_callback is not None:
             try:
-                checkpoint_callback(turn + 1, messages, all_receipts)
+                checkpoint_callback(turn + 1, messages, all_receipts, max_tokens)
             except Exception as cp_err:
                 print(f"[{_ts()}] [Checkpoint Warning] Failed to invoke checkpoint callback: {cp_err}")
 
@@ -1582,6 +1582,7 @@ def run_agent_loop(
             "gcot_interventions": gcot_interventions,
             "tool_mode": effective_tool_mode,
             "terminal_diagnostic": terminal_diagnostic,
+            "max_tokens": max_tokens,
         }
     else:
         # Settle rule interventions as failed if loop terminated without DONE
@@ -1616,5 +1617,6 @@ def run_agent_loop(
             "gcot_interventions": gcot_interventions,
             "tool_mode": effective_tool_mode,
             "terminal_diagnostic": terminal_diagnostic,
+            "max_tokens": max_tokens,
         }
 

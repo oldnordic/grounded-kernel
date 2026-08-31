@@ -401,6 +401,7 @@ class SupervisorMetaAgent:
         max_stagnation_per_target: int = 3,
         verify_cmd: Optional[str] = None,
         tsv_path: Optional[Path | str] = None,
+        initial_max_tokens: Optional[int] = None,
     ) -> dict[str, Any]:
         """Runs iterative evolutionary generations to solve the problem statement.
 
@@ -409,6 +410,12 @@ class SupervisorMetaAgent:
         feature (evolve_solution_forever); extra targets here are logged, not
         silently dropped. max_stagnation_per_target is accepted for CLI
         signature parity with forever mode.
+
+        initial_max_tokens seeds the per-generation LLM budget (e.g. restored
+        from a prior campaign's checkpoint, C5) so a task that already learned
+        it needs a bigger budget does not re-learn it from GKH_LLM_MAX_TOKENS
+        on every generation - see current_max_tokens below, escalated the same
+        way current_turns already is.
         """
         if turns_per_generation is None:
             turns_per_generation = 25 if is_local_endpoint() else 4
@@ -426,6 +433,7 @@ class SupervisorMetaAgent:
         accumulated_paths: list[str] = []
         accumulated_queries: list[str] = []
         current_turns = turns_per_generation
+        current_max_tokens = initial_max_tokens
         last_turns_used = 0
         last_had_diff = False
         tsv_file = Path(tsv_path) if tsv_path else (Path(k._cwd) / "results.tsv")
@@ -545,12 +553,14 @@ class SupervisorMetaAgent:
                     k=k,
                     task_statement=gen_prompt,
                     max_turns=current_turns,
+                    max_tokens=current_max_tokens,
                     guided=True,
                     phase="EVOLVE_WORKER",
                 )
             finally:
                 if unsub_recall:
                     unsub_recall()
+            current_max_tokens = worker_result.get("max_tokens", current_max_tokens)
 
             # Persist per-generation transcript (FR1)
             try:
@@ -859,6 +869,7 @@ class SupervisorMetaAgent:
                     "turns_used": last_turns_used,
                     "starved": False,
                     "restore_error": restore_error,
+                    "max_tokens": current_max_tokens,
                 }
 
         duration = time.time() - start_time
@@ -885,6 +896,7 @@ class SupervisorMetaAgent:
             "complexity_delta": (last_entry or {}).get("complexity_delta", 0),
             "description": (last_entry or {}).get("description", ""),
             "last_entry": last_entry,
+            "max_tokens": current_max_tokens,
         }
         if campaign_infra_error is not None:
             res_dict["error"] = campaign_infra_error
@@ -906,10 +918,16 @@ class SupervisorMetaAgent:
         max_total_iterations: Optional[int] = None,
         verify_cmd: Optional[str] = None,
         tsv_path: Optional[Path | str] = None,
+        initial_max_tokens: Optional[int] = None,
     ) -> dict[str, Any]:
         """Runs an open-ended, continuous evolution loop with target rotation and iteration bounds.
         Implements Karpathy autoresearch mechanics with stagnation backoff and multi-target rotation.
         NEVER pauses to ask the user whether to continue.
+
+        initial_max_tokens (C5) seeds current_max_tokens, carried forward across
+        outer iterations the same way current_turns already is - so a budget a
+        prior campaign (or process) already escalated to isn't relearned from
+        scratch on the next iteration or resume.
         """
         if turns_per_generation is None:
             turns_per_generation = 25 if is_local_endpoint() else 4
@@ -931,6 +949,7 @@ class SupervisorMetaAgent:
         target_stagnation_count = 0
         target_history: list[str] = []
         current_turns = turns_per_generation
+        current_max_tokens = initial_max_tokens
 
         print(f"\n============================================================")
         print(f"=== [SUPERVISOR] Starting FOREVER Evolution for {task_id} ===")
@@ -973,8 +992,10 @@ class SupervisorMetaAgent:
                     verify_fn=verify_fn,
                     target_file=current_target,
                     verify_cmd=verify_cmd,
+                    initial_max_tokens=current_max_tokens,
                 )
                 total_tokens += res.get("tokens", 0)
+                current_max_tokens = res.get("max_tokens", current_max_tokens)
 
                 # Adaptive turn budget: escalate between iterations when the
                 # generation starved (unresolved, no diff, full budget used).
@@ -1096,6 +1117,7 @@ class SupervisorMetaAgent:
             "tokens": total_tokens,
             "stopped_by_signal": stopped_by_signal,
             "patch_diff": best_organism.patch_diff if best_organism else "",
+            "max_tokens": current_max_tokens,
         }
         if stopped_by_infra_error and infra_error_details is not None:
             res_forever["error"] = infra_error_details

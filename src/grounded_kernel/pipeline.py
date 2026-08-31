@@ -58,6 +58,7 @@ class HandoffManifest:
     metric_direction: str = "higher"
     feature_green_start: bool = False  # feature/port track that started on a green gate — QA must require new test files in the diff
     mock_run: bool = False  # mutator phase was skipped for a mock dry-run — QA summary audit is explicitly skipped, never passed on fake evidence
+    llm_max_tokens: Optional[int] = None  # C5: mutator's last known-good (possibly truncation-escalated) generation budget, carried across phase checkpoints and resumes
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -417,8 +418,11 @@ def run_mutator_phase(
         max_stagnation_per_target=max_stagnation_per_target,
         max_total_iterations=max_iterations,
         verify_cmd=manifest.verify_cmd,
+        initial_max_tokens=manifest.llm_max_tokens,
     )
     manifest.mutations_count = mutations.get("generations_run", 1) if isinstance(mutations, dict) else len(mutations)
+    if isinstance(mutations, dict) and mutations.get("max_tokens") is not None:
+        manifest.llm_max_tokens = mutations["max_tokens"]
     try:
         head_receipt = run_command(["git", "rev-parse", "HEAD"], cwd=str(cwd), timeout=10)
         manifest.git_head = head_receipt.stdout.strip() if head_receipt.returncode == 0 else None

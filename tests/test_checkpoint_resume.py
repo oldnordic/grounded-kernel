@@ -17,6 +17,7 @@ from grounded_kernel.checkpoint import (
 )
 from grounded_kernel.driver import run_agent_loop
 from grounded_kernel.kernel import Kernel
+from grounded_kernel.llm import LLMResult
 from grounded_kernel.pipeline import HandoffManifest, run_gkh_pipeline
 
 
@@ -251,6 +252,97 @@ class TestPipelineResumptionE2E(unittest.TestCase):
 
         self.assertEqual(resumed_manifest.status, "DONE")
         self.assertEqual(resumed_manifest.qa_verdict, "PASS")
+
+
+class TestEscalatedBudgetPersistsAcrossResume(unittest.TestCase):
+    """C5: a length-truncation-escalated max_tokens must survive a checkpoint +
+    resume cycle instead of every new episode re-learning it from GKH_LLM_MAX_TOKENS."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        os.environ.pop("GKH_LLM_BASE_URL", None)
+        os.environ["GKH_LLM_MAX_TOKENS"] = "2048"
+
+        db_path = self.root / "dummy.db"
+        db_path.touch()
+        atheneum_db = self.root / "atheneum.db"
+        atheneum_db.touch()
+        self.k = Kernel(
+            db=db_path,
+            project="dummy",
+            cwd=str(self.root),
+            atheneum_db=atheneum_db,
+            timeout=60,
+            gate_timeout=60,
+        )
+
+    def tearDown(self):
+        os.environ.pop("GKH_LLM_MAX_TOKENS", None)
+        self.tmp.cleanup()
+
+    def _mock_complete_truncate_once(self, calls_seen: list):
+        """First call: cut off mid-thought (finish_reason=length). Second
+        call onward: DONE. Mirrors driver.py's own truncation-escalation
+        fixture behavior in tests/test_driver.py without needing an HTTP
+        server, since this test only cares about the max_tokens value
+        the driver sends on each call, not the transport."""
+        def _fake_complete(messages, max_tokens=None, temperature=None, tools=None, tool_choice=None, reasoning_effort=None):
+            calls_seen.append(max_tokens)
+            if len(calls_seen) == 1:
+                return LLMResult("<thought>\nStill reasoning and got cut off here", None, {}, finish_reason="length")
+            return LLMResult("Done reasoning.\nDONE", None, {})
+        return _fake_complete
+
+    def test_escalated_max_tokens_survives_checkpoint_and_resume(self):
+        first_calls_seen: list = []
+        with patch("grounded_kernel.driver.complete", side_effect=self._mock_complete_truncate_once(first_calls_seen)):
+            interrupted = run_agent_loop(
+                self.k,
+                "solve the bug",
+                max_turns=1,
+                audit_on_done=False,
+            )
+
+        # Turn 1 hit the token limit mid-thought: driver.py doubles max_tokens
+        # (2048 -> 4096) for the *next* turn, but max_turns=1 ends the episode
+        # right there - simulating an interrupted/crashed episode mid-escalation.
+        self.assertEqual(interrupted["status"], "max_turns_exhausted")
+        self.assertEqual(interrupted["max_tokens"], 4096)
+
+        mgr = CheckpointManager("camp_budget_persist", cwd=self.root)
+        mgr.checkpoint_turn(
+            phase="MUTATOR",
+            turn=1,
+            spec_path="spec.md",
+            verify_cmd="pytest",
+            targets=["src/mod.py"],
+            manifest={"task_id": "t1", "spec_path": "spec.md", "verify_cmd": "pytest", "targets": []},
+            messages=interrupted["messages"],
+            receipts=interrupted["receipts"],
+            max_tokens=interrupted["max_tokens"],
+        )
+
+        loaded = EpisodeCheckpoint.load(mgr.checkpoint_path)
+        restored_max_tokens = loaded.metadata.get("llm_max_tokens")
+        self.assertEqual(restored_max_tokens, 4096, f"escalated budget was not persisted in checkpoint metadata: {loaded.metadata}")
+
+        # Resume: a fresh episode must start at the restored budget, not fall
+        # back to the GKH_LLM_MAX_TOKENS default (2048) it started at above.
+        resumed_calls_seen: list = []
+        with patch("grounded_kernel.driver.complete", side_effect=self._mock_complete_truncate_once(resumed_calls_seen)):
+            resumed = run_agent_loop(
+                self.k,
+                "solve the bug",
+                max_turns=3,
+                max_tokens=restored_max_tokens,
+                start_turn=loaded.turn,
+                initial_messages=loaded.messages,
+                initial_receipts=loaded.receipts,
+                audit_on_done=False,
+            )
+
+        self.assertEqual(resumed_calls_seen[0], 4096, f"resumed episode did not inherit the escalated budget: {resumed_calls_seen}")
 
 
 if __name__ == "__main__":

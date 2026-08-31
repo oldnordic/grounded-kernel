@@ -182,9 +182,20 @@ class CheckpointManager:
         messages: List[Dict[str, Any]],
         receipts: List[Dict[str, Any]],
         metadata: Optional[Dict[str, Any]] = None,
+        max_tokens: Optional[int] = None,
     ) -> EpisodeCheckpoint:
-        """Atomically persists a checkpoint after a turn completes."""
+        """Atomically persists a checkpoint after a turn completes.
+
+        max_tokens, when given, is the driver's current (possibly
+        length-truncation-escalated) generation budget. It rides in the
+        free-form `metadata` field rather than a new dataclass field so
+        older checkpoints without it still load under the same contract
+        version - no schema bump needed for an additive, optional value.
+        """
         diff_text, git_head = self.capture_worktree_diff()
+        effective_metadata = dict(metadata or {})
+        if max_tokens is not None:
+            effective_metadata["llm_max_tokens"] = max_tokens
         cp = EpisodeCheckpoint(
             version=CHECKPOINT_CONTRACT_VERSION,
             campaign_id=self.campaign_id,
@@ -201,7 +212,7 @@ class CheckpointManager:
             receipts=receipts,
             worktree_diff=diff_text,
             git_head=git_head,
-            metadata=metadata or {},
+            metadata=effective_metadata,
         )
         cp.save_atomic(self.checkpoint_path)
         return cp

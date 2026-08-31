@@ -18,6 +18,13 @@ PHASE_VERBS: Dict[str, List[str]] = {
     "EVOLVE_WORKER": ["read", "write", "patch", "exec", "investigate", "recall", "navigate"],
 }
 
+# Recovery-only kwarg aliases (e.g. k.read's start_line/end_line -> start/end):
+# accepted at runtime for model self-correction, but excluded from the
+# advertised schema so models learn the canonical names and payload stays lean.
+ALIAS_PARAMS = {
+    "read": {"start_line", "end_line"},
+}
+
 # Concise parameter descriptions
 PARAM_DOCS = {
     "path": "File path in workspace",
@@ -76,9 +83,10 @@ def _build_verb_schema(verb_name: str, kernel_cls: type = Kernel) -> Optional[Di
     sig = inspect.signature(method)
     properties: Dict[str, Any] = {}
     required: List[str] = []
+    alias_params = ALIAS_PARAMS.get(verb_name, frozenset())
 
     for param_name, param in sig.parameters.items():
-        if param_name in ("self", "budget", "kwargs", "args"):
+        if param_name in ("self", "budget", "kwargs", "args") or param_name in alias_params:
             continue
 
         param_type = "string"

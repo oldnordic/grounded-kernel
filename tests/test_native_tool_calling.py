@@ -9,6 +9,7 @@ Covers:
 """
 
 import http.server
+import inspect
 import json
 import os
 import sqlite3
@@ -259,6 +260,22 @@ class TestNativeToolCalling(unittest.TestCase):
             # Total serialized schema payload size <= 3KB (3072 bytes)
             schema_json = json.dumps(tools)
             self.assertLessEqual(len(schema_json.encode("utf-8")), 3072, f"Phase {phase} schema exceeds 3KB")
+
+    def test_fr2_read_aliases_accepted_but_not_advertised(self):
+        """C6: k.read's start_line/end_line recovery aliases stay runtime-only, not in the schema."""
+        from grounded_kernel.tool_schemas import get_phase_tools
+
+        tools = get_phase_tools("EVOLVE_WORKER")
+        read_tool = next(t for t in tools if t["function"]["name"] == "read")
+        properties = read_tool["function"]["parameters"]["properties"]
+        self.assertNotIn("start_line", properties)
+        self.assertNotIn("end_line", properties)
+        self.assertIn("start", properties)
+        self.assertIn("end", properties)
+
+        sig = inspect.signature(Kernel.read)
+        self.assertIn("start_line", sig.parameters)
+        self.assertIn("end_line", sig.parameters)
 
     # -------------------------------------------------------------------------
     # FR3: Execution Bridge (driver.py)

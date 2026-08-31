@@ -11,8 +11,15 @@ import urllib.error
 from typing import Any, Dict, List, Optional, Tuple, Union
 
 class LLMError(Exception):
-    """Honest error payloads."""
-    pass
+    """Structured LLM communication and response error."""
+    def __init__(self, message: str, status_code: Optional[int] = None, payload: Optional[dict] = None):
+        super().__init__(message)
+        self.message = message
+        self.status_code = status_code
+        self.payload = payload or {}
+
+    def to_dict(self) -> dict:
+        return {"error": self.message, "status_code": self.status_code, "payload": self.payload}
 
 
 class LLMResult(tuple):
@@ -67,6 +74,7 @@ def probe_server_context_window(
         try:
             return int(os.environ["GKH_SERVER_N_CTX"])
         except ValueError:
+            # Intentional degradation: non-integer GKH_SERVER_N_CTX falls back to endpoint probe
             pass
 
     base_url = (base_url or os.environ.get("GKH_LLM_BASE_URL", "")).rstrip("/")
@@ -87,7 +95,8 @@ def probe_server_context_window(
                 if n_ctx and isinstance(n_ctx, int):
                     _SERVER_CTX_CACHE[base_url] = n_ctx
                     return n_ctx
-    except Exception:
+    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError):
+        # Intentional degradation: server does not expose /props, fall back to endpoint default
         pass
 
     # Default fallback for local servers: 32768
@@ -150,9 +159,11 @@ def probe_tool_calling_capability(
             _TOOL_CALLING_PROBE_CACHE[cache_key] = verdict
             return verdict
     except urllib.error.HTTPError:
+        # Intentional degradation: HTTP error status indicates tool calling endpoint failure
         _TOOL_CALLING_PROBE_CACHE[cache_key] = False
         return False
-    except Exception:
+    except (urllib.error.URLError, TimeoutError, OSError):
+        # Intentional degradation: connection failure or timeout falls back to False
         _TOOL_CALLING_PROBE_CACHE[cache_key] = False
         return False
 
@@ -491,7 +502,8 @@ def guided_complete(
                             outcome="pending",
                         )
                     )
-                except Exception:
+                except (ImportError, AttributeError, RuntimeError):
+                    # Intentional degradation: event bus delivery failure must not crash inference turn
                     pass
 
             # Interventions get their own ledger entries
@@ -508,7 +520,8 @@ def guided_complete(
                         receipts=[],
                         budget=0,
                     )
-                except Exception:
+                except (AttributeError, RuntimeError, ValueError):
+                    # Intentional degradation: optional ledger logging failure must not interrupt completion
                     pass
 
             assembled_segments.append(content)

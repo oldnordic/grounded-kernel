@@ -231,4 +231,14 @@ class TestLLM(unittest.TestCase):
         self.assertIsNotNone(FixtureHandler.last_request)
         self.assertNotIn("reasoning_effort", FixtureHandler.last_request)
 
+    def test_llm_error_structure(self):
+        err = LLMError("Rate limited", status_code=429, payload={"retry_after": 10})
+        self.assertEqual(str(err), "Rate limited")
+        self.assertEqual(err.status_code, 429)
+        self.assertEqual(err.payload, {"retry_after": 10})
+        d = err.to_dict()
+        self.assertEqual(d["error"], "Rate limited")
+        self.assertEqual(d["status_code"], 429)
+        self.assertEqual(d["payload"], {"retry_after": 10})
+
 

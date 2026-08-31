@@ -57,18 +57,21 @@ def _parse_tool_args(raw: Any) -> tuple[dict, str | None]:
         return {}, None
     try:
         return json.loads(raw), None
-    except Exception:
+    except json.JSONDecodeError:
+        # Intentional degradation: strict JSON decode failed, try non-strict parsing
         pass
     try:
         return json.loads(raw, strict=False), None
-    except Exception:
+    except json.JSONDecodeError:
+        # Intentional degradation: non-strict JSON decode failed, try Python AST literal_eval
         pass
     try:
         import ast
         parsed = ast.literal_eval(raw)
         if isinstance(parsed, dict):
             return parsed, None
-    except Exception:
+    except (ValueError, SyntaxError, MemoryError, RecursionError):
+        # Intentional degradation: all dict parsing attempts failed, proceed to structured diagnostic
         pass
     truncated_hint = (
         "" if raw.rstrip().endswith(("}", "]"))
@@ -128,7 +131,8 @@ def _extract_code_block_raw(text: str) -> str:
             try:
                 ast.parse(candidate)
                 return candidate
-            except Exception:
+            except SyntaxError:
+                # Intentional degradation: whole-block slice not valid Python AST, scan internal fences
                 pass
         pos = start
         while True:
@@ -138,13 +142,15 @@ def _extract_code_block_raw(text: str) -> str:
                 try:
                     ast.parse(candidate)
                     return candidate
-                except Exception:
+                except SyntaxError:
+                    # Intentional degradation: tail text is not valid Python AST
                     break
             candidate = text[start:end].strip()
             try:
                 ast.parse(candidate)
                 return candidate
-            except Exception:
+            except SyntaxError:
+                # Intentional degradation: fence candidate not valid Python AST, advance to next fence
                 pos = end + 3
                 continue
 
@@ -158,7 +164,8 @@ def _extract_code_block_raw(text: str) -> str:
             try:
                 ast.parse(candidate)
                 return candidate
-            except Exception:
+            except SyntaxError:
+                # Intentional degradation: generic fence not valid Python AST, fallback to XML/bare text
                 pass
 
     # 3. Fallback: Parse Hermes/Qwen XML tool_call markup (<tool_call><function=NAME><parameter=KEY>VALUE</parameter></function></tool_call>)
@@ -174,7 +181,8 @@ def _extract_code_block_raw(text: str) -> str:
             # Ensure it contains actual executable statements/calls, not just a bare Name/Constant
             if any(not isinstance(stmt, ast.Expr) or not isinstance(stmt.value, (ast.Name, ast.Constant)) for stmt in parsed.body):
                 return stripped
-        except Exception:
+        except SyntaxError:
+            # Intentional degradation: bare prose is not valid Python AST, proceed to language fence check
             pass
 
     # 5. Fallback: If model wrote a non-python code block targeting a file (e.g. ```rust ... ```)
@@ -256,7 +264,8 @@ def _extract_xml_tool_calls(text: str) -> str:
         try:
             ast.parse(combined)
             return combined
-        except Exception:
+        except SyntaxError:
+            # Intentional degradation: reconstructed XML tool calls not valid Python syntax, fall back
             pass
 
     return ""
@@ -359,7 +368,8 @@ class GCOTPostSteerWatcher:
                         outcome="pending",
                     )
                 )
-            except Exception:
+            except (ImportError, AttributeError, RuntimeError):
+                # Intentional degradation: event bus delivery failure must not abort intervention recording
                 pass
         return entry
 
@@ -518,14 +528,16 @@ class ContextPager:
                 data = None
                 try:
                     data = json.loads(c)
-                except Exception:
+                except json.JSONDecodeError:
+                    # Intentional degradation: user turn is not pure JSON, try extracting embedded JSON object
                     if "{" in c and "}" in c:
                         start_idx = c.find("{")
                         end_idx = c.rfind("}")
                         if end_idx > start_idx:
                             try:
                                 data = json.loads(c[start_idx : end_idx + 1])
-                            except Exception:
+                            except json.JSONDecodeError:
+                                # Intentional degradation: embedded substring is not valid JSON, treat as raw text
                                 pass
 
                 if isinstance(data, dict):
@@ -672,12 +684,14 @@ class RepeatToolReminder:
                     for a in node.args:
                         try:
                             args_repr.append(repr(ast.literal_eval(a)))
-                        except Exception:
+                        except (ValueError, SyntaxError):
+                            # Intentional degradation: dynamic AST node not evaluable as literal, unparse expression
                             args_repr.append(ast.unparse(a))
                     for kw in node.keywords:
                         try:
                             args_repr.append(f"{kw.arg}={repr(ast.literal_eval(kw.value))}")
-                        except Exception:
+                        except (ValueError, SyntaxError):
+                            # Intentional degradation: dynamic keyword AST value not evaluable as literal, unparse expression
                             args_repr.append(f"{kw.arg}={ast.unparse(kw.value)}")
                     calls.append(f"{verb}({', '.join(args_repr)})")
 
@@ -758,14 +772,16 @@ class GateFileTouchReminder:
                         if node.args:
                             try:
                                 path = ast.literal_eval(node.args[0])
-                            except Exception:
+                            except (ValueError, SyntaxError):
+                                # Intentional degradation: dynamic path arg not literal string
                                 pass
                         elif node.keywords:
                             for kw in node.keywords:
                                 if kw.arg == "path":
                                     try:
                                         path = ast.literal_eval(kw.value)
-                                    except Exception:
+                                    except (ValueError, SyntaxError):
+                                        # Intentional degradation: dynamic keyword path arg not literal string
                                         pass
                                     break
                         if isinstance(path, str) and is_test_or_gate_path(path):
@@ -923,7 +939,8 @@ def run_agent_loop(
             r_resp = k.recall_rules(task_statement, top_k=3, origin="driver")
             if r_resp.payload.get("ok"):
                 recalled_rules = r_resp.payload.get("rules", [])
-        except Exception:
+        except (AttributeError, RuntimeError, ValueError, TypeError):
+            # Intentional degradation: rule recall failure is non-fatal for session initiation
             pass
 
     if recalled_rules:
@@ -950,7 +967,8 @@ def run_agent_loop(
                     text = item.get("text", "") or item.get("title", "") or item.get("name", "")
                     if text:
                         atheneum_section += f"- {text.strip()}\n"
-        except Exception:
+        except (AttributeError, RuntimeError, ValueError, TypeError):
+            # Intentional degradation: atheneum memory recall failure falls back to empty knowledge section
             pass
 
     system_prompt = (
@@ -1334,7 +1352,8 @@ def run_agent_loop(
             if actual_verb:
                 current_prompt = messages[-1]["content"] if messages and "content" in messages[-1] else task_statement
                 log_shadow_prediction(k, current_prompt, actual_verb)
-        except Exception:
+        except (AttributeError, RuntimeError, ValueError):
+            # Intentional degradation: shadow router logging is non-blocking and should not interrupt execution
             pass
             
         # Security scan
@@ -1553,7 +1572,8 @@ def run_agent_loop(
                         rid = r.get("id")
                         if rid is not None:
                             k.rule_outcome(rid, helped=False)
-            except Exception:
+            except (AttributeError, RuntimeError, ValueError, TypeError):
+                # Intentional degradation: rule intervention settlement failure at episode conclusion is non-fatal
                 pass
 
         return {
@@ -1579,7 +1599,8 @@ def run_agent_loop(
                     rid = r.get("id")
                     if rid is not None:
                         k.rule_outcome(rid, helped=False)
-            except Exception:
+            except (AttributeError, RuntimeError, ValueError, TypeError):
+                # Intentional degradation: failed episode rule outcome recording is non-fatal
                 pass
 
         if auto_evolve:
@@ -1588,7 +1609,8 @@ def run_agent_loop(
                 t_sum = TrajectoryMiner.mine_from_history(task_statement, messages)
                 if t_sum.status == "failed" or t_sum.failure_point:
                     print(f"[Driver Evolution] Mined trajectory failure: {t_sum.root_cause_hint}")
-            except Exception:
+            except (ImportError, AttributeError, RuntimeError, ValueError):
+                # Intentional degradation: trajectory mining failure during auto-evolve should not crash driver output
                 pass
 
         return {

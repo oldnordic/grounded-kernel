@@ -31,6 +31,7 @@ def _default_turns_per_gen() -> int:
         try:
             return int(os.environ["GKH_TURNS_PER_GEN"])
         except ValueError:
+            # Intentional degradation: non-integer GKH_TURNS_PER_GEN falls back to default turn calculation
             pass
     if is_local_endpoint():
         return 25  # Local models: electricity, not money. Unblock exploration.
@@ -248,7 +249,8 @@ def _feature_mode_new_test_files(cwd) -> list:
         if "#[test]" in diff_text or "#[cfg(test)]" in diff_text:
             return ["(in-module test additions in diff)"]
         return []
-    except Exception:
+    except (subprocess.SubprocessError, OSError):
+        # Intentional degradation: git command failure falls back to empty test files list
         return []
 
 
@@ -261,7 +263,8 @@ def _is_gate_or_test_file(path_str: str, verify_cmd: str) -> bool:
         for token in cmd_tokens:
             if token in (str(p), p.name, str(p.as_posix())):
                 return True
-    except Exception:
+    except ValueError:
+        # Intentional degradation: malformed shell quote in verify_cmd falls back to path pattern checks
         pass
 
     # Check common test directories and prefixes

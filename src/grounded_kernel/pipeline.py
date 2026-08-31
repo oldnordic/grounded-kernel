@@ -20,9 +20,10 @@ from pathlib import Path
 from typing import List, Optional, Dict, Any, Tuple
 
 from .errors import KernelError
-from .kernel import connect
+from .kernel import VERBS, connect
 from .llm import is_local_endpoint
 from .receipts import run_command
+from .tool_schemas import PHASE_VERBS
 
 
 def _default_turns_per_gen() -> int:
@@ -76,8 +77,14 @@ class HandoffManifest:
 
 
 def load_phase_template(phase_name: str, custom_templates_dir: Optional[Path] = None) -> str:
-    """Loads the phase template from pipeline_templates/<phase_name>.md.
-    The file on disk is the source of truth.
+    """Loads the phase template from pipeline_templates/<phase_name>.md and
+    appends the exact sandbox verb signatures scoped to this phase.
+
+    The .md file on disk is the source of truth for phase rules; kernel.VERBS
+    is the source of truth for verb signatures. A model given this prompt
+    guessed k.read(start_line=...) and hit a TypeError because the .md files
+    never carried a verb signature at all - rendering from VERBS here (never
+    hand-copying a signature into the .md text) keeps the two from drifting.
     """
     candidates = []
     if custom_templates_dir is not None:
@@ -91,7 +98,14 @@ def load_phase_template(phase_name: str, custom_templates_dir: Optional[Path] = 
 
     for p in candidates:
         if p.exists():
-            return p.read_text(encoding="utf-8")
+            template_text = p.read_text(encoding="utf-8")
+            phase_key = phase_name.upper().replace("-", "_")
+            scoped_verb_names = PHASE_VERBS.get(phase_key, PHASE_VERBS["MUTATOR"])
+            verb_lines = "\n".join(f"- {VERBS[v]}" for v in scoped_verb_names if v in VERBS)
+            return (
+                f"{template_text}\n"
+                f"Available verbs on `k` (scoped to this phase):\n{verb_lines}\n"
+            )
     raise FileNotFoundError(f"Pipeline phase template '{phase_name}.md' not found in: {candidates}")
 
 

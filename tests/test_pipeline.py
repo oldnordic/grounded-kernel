@@ -20,9 +20,11 @@ from grounded_kernel.pipeline import (
     run_investigator_phase,
     run_mutator_phase,
     run_gkh_pipeline,
+    load_phase_template,
     _provision_magellan_db,
 )
 from grounded_kernel.qa import QAVerdict
+from grounded_kernel.kernel import VERBS
 
 
 class TestPipelineSpine(unittest.TestCase):
@@ -161,6 +163,34 @@ class TestProvisionMagellanDb(unittest.TestCase):
             ok = _provision_magellan_db(self.repo_root, self.target_db, timeout_seconds=5)
         self.assertTrue(ok)
         self.assertTrue(self.target_db.exists())
+
+
+class TestPhasePromptVerbSignatures(unittest.TestCase):
+    """A live model guessed k.read(start_line=...) and hit TypeErrors because
+    the pipeline phase templates (director/investigator/mutator/qa.md) never
+    told it the real sandbox verb signatures. load_phase_template() must
+    append the exact kernel.VERBS signature for every verb it scopes to a
+    phase, never a hand-copied paraphrase."""
+
+    def test_mutator_phase_prompt_contains_exact_kread_signature(self):
+        prompt = load_phase_template("mutator")
+        self.assertIn(VERBS["read"], prompt)
+
+    def test_each_phase_prompt_contains_its_scoped_verb_signatures(self):
+        from grounded_kernel.tool_schemas import PHASE_VERBS
+
+        for phase_name, phase_key in (
+            ("director", "DIRECTOR"),
+            ("investigator", "INVESTIGATOR"),
+            ("mutator", "MUTATOR"),
+            ("qa", "QA"),
+        ):
+            prompt = load_phase_template(phase_name)
+            for verb in PHASE_VERBS[phase_key]:
+                self.assertIn(
+                    VERBS[verb], prompt,
+                    f"{phase_name}.md phase prompt missing exact signature for verb '{verb}'",
+                )
 
 
 if __name__ == "__main__":

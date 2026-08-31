@@ -55,10 +55,14 @@ k = connect(
   `project` to scope both the search and thread-walk to one project.
 
 ### C. Review & Execution
+- **`k.edit(path: str, search: str, replace: str) -> Response`**
+  Applies a surgical string substitution to `path` with whitespace tolerance and sliding-window fuzzy match suggestions if exact target is missed.
+- **`k.patch(patch_str: str, strip: int = 1) -> Response`**
+  Applies unified diff patch to the repository.
 - **`k.review_changes(repo: str | None = None, depth: int = 2) -> Response`**
-  `git diff` $	o$ changed symbols $	o$ blast radius $	o$ minimal read set.
+  `git diff` $\to$ changed symbols $\to$ blast radius $\to$ minimal read set.
 - **`k.verify(scope: str = "narrow", repo: str | None = None) -> Response`**
-  Executes the repository gate (`cargo fmt/check/test` or `pytest`) with raw receipts.
+  Executes the repository gate (`cargo check -j 4`, `cargo test -j 4 -- --test-threads=1` or `pytest`) with raw receipts and resource budgeting.
 - **`k.rerun(receipt: CommandReceipt | dict, budget: int = 400) -> Response`**
   Re-executes a recorded command and diffs the output (subagent verification protocol).
 

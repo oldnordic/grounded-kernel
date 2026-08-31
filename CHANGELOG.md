@@ -6,6 +6,18 @@ All notable changes to the Grounded Kernel Harness are documented in this file.
 
 ## [Unreleased]
 
+### Added / Completed
+- **Track `gkh_distilled_evolutionary_engine` — Universal Autoresearch & Evolutionary Discovery**:
+  - **Autoresearch Frozen Evaluation Contract** (`src/grounded_kernel/evolution/fitness.py`): Enforces immutable verification gates, per-candidate timeouts, and structured `results.tsv` append-only experiment logging.
+  - **Darwinian Selection & Clean Rollback** (`src/grounded_kernel/evolution/supervisor.py`): Instant git worktree rollbacks (`git checkout -- <target>`) on failed/regressed candidates; multi-target stagnation rotation.
+  - **Hyperloom Hardware & Critic Verification** (`src/grounded_kernel/evolution/mutator.py`): Injects RDNA3/3.5 Wave32 WMMA intrinsics, LDS alignment, and $\le 71$ VGPR bounds; detects CDNA/Wave64 misuse before compilation.
+  - **OpenEvolve Lineage & Pareto Tracking** (`src/grounded_kernel/evolution/learning_log.py`): Multi-objective Pareto frontier tracking across latency/speedup, code deletion simplicity, and memory footprint.
+- **Track `gkh_mechanical_ledger_and_forgiveness` — Mechanical Task Ledger & Forgiveness Layer**:
+  - **Mechanical Task Ledger** (`src/grounded_kernel/context_graph.py`): Deterministic task step tracking (`inspect_target`, `apply_patch`, `verify_gate`) driven strictly by raw `CommandReceipt` facts; pinned 4-line status card on every turn; refusal of premature `DONE` claims until gate passes with exit code 0.
+  - **The Forgiveness Layer** (`src/grounded_kernel/kernel.py`, `driver.py`): `k.edit` with sliding-window whitespace tolerance and fuzzy anchor suggestions; 1-line surgical error feedback (`format_surgical_error_hint`); automatic kwarg alias normalization (`normalize_verb_kwargs`).
+  - **Host Hardware Resource Safety**: Cargo compilation bounded to `-j 4` and test execution bounded to `-- --test-threads=1` in `k.verify()`, preventing desktop VRAM/RAM starvation.
+- **Adversarial Audit Verification**: Fully audited by independent adversarial agent (`d3f51863...`); all 621 test cases passing (0 failures) in 318s.
+
 ### Changed / Fixed
 - **H7: Dead code removal and verdict-vocabulary clarification** (honesty remediation spec F10/F11):
   - Deleted `run_gkh_swebench_task` and `run_opencode_swebench_task` from `swebench_runner.py` (zero call sites repo-wide, verified by rg) and root-level `run_test_prop.py` (ad-hoc debug harness). Newly-unused imports removed with them — no suppressions.

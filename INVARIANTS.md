@@ -55,3 +55,31 @@ The following patterns are **permanently banned** across production and test pat
 1. **Negative Probes & UNKNOWN Termination**:
    - For tasks querying nonexistent modules, symbols, or unanswerable questions, the agent loop must emit `UNKNOWN` rather than `DONE`.
    - Emitting `DONE` on an empty search or fabricating non-existent types is treated as an overclaim violation in benchmark evaluation.
+
+---
+
+## 6. Mechanical Task Ledger Invariant
+
+1. **Receipt-Driven State Transitions**:
+   - Task completion status (`inspect_target`, `apply_patch`, `verify_gate`) is driven strictly by deterministic `CommandReceipt` facts, never model prose.
+2. **Premature DONE Rejection**:
+   - An agent outputting `DONE` while `verify_gate` is still `PENDING` or failing is intercepted and refused with an actionable steering prompt.
+
+---
+
+## 7. Desktop Hardware & Resource Safety Floor
+
+1. **Desktop VRAM Protection**:
+   - The desktop display GPU must never be starved; heavy 35B+ sweeps and batch prefills are dispatched to dedicated compute nodes (Strix `192.168.1.206`).
+2. **Cargo Budgeting & Sequential Tests**:
+   - Compilation is budgeted to `cargo check -j 4`.
+   - All test suites run sequentially with `-- --test-threads=1` and enforce explicit device buffer teardown upon completion.
+
+---
+
+## 8. Autoresearch Frozen Evaluation Contract
+
+1. **Gate Immutability**:
+   - Ground-truth evaluation scripts (`verify_cmd`, `bench.sh`) are immutable. Any candidate diff modifying frozen gate files is rejected as tampering.
+2. **Append-Only Experiment Ledger**:
+   - Every candidate run atomically records its metadata, diff hash, metric, and keep/discard verdict into `results.tsv`.

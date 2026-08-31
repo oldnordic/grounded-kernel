@@ -1251,7 +1251,20 @@ def run_agent_loop(
 
         if not code:
             print(f"[{_ts()}] [Driver Turn {turn}] No code block extracted. Raw content:\n{cleaned[:500]}...")
-            if "[HARNESS RULE" in cleaned:
+            if truncation_notice:
+                # Q25: telemetry showed out=2048 exactly, twice in a row - the
+                # cut lands mid code-fence, extraction returns "", and this
+                # branch used to fall through to the generic "write a code
+                # block" nudge below, which never says the model's own block
+                # was the thing destroyed. The model then re-explained itself
+                # from scratch instead of re-emitting the cut-off action,
+                # burning the turn (and the just-raised budget) a second time.
+                messages.append({"role": "user", "content":
+                    "[HARNESS NOTE: the code block above was cut off by the token limit "
+                    "mid-stream, before it could be closed - nothing was extracted, nothing ran. "
+                    "Re-emit the SAME action FIRST, as a complete ```python ... ``` block, before "
+                    "any explanation. Be terse."})
+            elif "[HARNESS RULE" in cleaned:
                 # The model echoed our own injected correction back instead of acting on
                 # it (confirmed live: a defer-work correction repeated verbatim, twice,
                 # with zero code). A second generic "write code" nudge already failed

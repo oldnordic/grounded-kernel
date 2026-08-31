@@ -49,6 +49,8 @@ class QAResult:
     receipt_path: str
     committed_clean: bool
     uncommitted_paths: List[str]
+    wiring_ok: bool = True
+    wiring_orphans: List[str] = field(default_factory=list)
     command_receipts: List[dict] = field(default_factory=list)
 
 
@@ -95,6 +97,50 @@ def scan_banned_patterns(target_files: List[Path]) -> List[BannedViolation]:
     return violations
 
 
+_MOD_DECL_RE = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+([A-Za-z_][A-Za-z0-9_]*)\s*;", re.MULTILINE)
+
+
+def _rust_reachable_from_roots(roots: List[Path]) -> set:
+    """BFS over `mod X;` declarations starting from the given root files.
+
+    Shared by _rust_reachable_files (whole-crate audit) and audit_wiring
+    (single entry-point audit) so both walk module resolution identically.
+
+    Every file in `roots` is itself a crate root (src/lib.rs, src/main.rs,
+    or a src/bin/*.rs — each of the latter is its own binary crate root in
+    real Cargo), so its submodules resolve as siblings, not in a subdir
+    named after the file. Only a non-root file's submodules nest under
+    parent_dir/parent_file.stem/.
+    """
+    root_set = set(roots)
+
+    def module_file(parent_file: Path, mod_name: str) -> Optional[Path]:
+        is_root_like = parent_file in root_set or parent_file.name in ("lib.rs", "main.rs", "mod.rs")
+        parent_dir = parent_file.parent if is_root_like else parent_file.parent / parent_file.stem
+        for cand in (parent_dir / f"{mod_name}.rs", parent_dir / mod_name / "mod.rs"):
+            if cand.is_file():
+                return cand
+        return None
+
+    reachable: set = set()
+    queue = list(roots)
+    while queue:
+        current = queue.pop()
+        if current in reachable:
+            continue
+        reachable.add(current)
+        try:
+            text = current.read_text(encoding="utf-8", errors="ignore")
+        except Exception:
+            continue
+        for mod_name in _MOD_DECL_RE.findall(text):
+            child = module_file(current, mod_name)
+            if child is not None and child not in reachable:
+                queue.append(child)
+
+    return reachable
+
+
 def _rust_reachable_files(root_dir: Path) -> Optional[set]:
     """BFS over `mod X;` declarations from every real Cargo compilation root
     (src/lib.rs, src/main.rs, each src/bin/*.rs) to find which .rs files are
@@ -114,35 +160,12 @@ def _rust_reachable_files(root_dir: Path) -> Optional[set]:
     if not src_dir.is_dir():
         return set()
 
-    mod_decl_re = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+([A-Za-z_][A-Za-z0-9_]*)\s*;", re.MULTILINE)
-
-    def module_file(parent_file: Path, mod_name: str) -> Optional[Path]:
-        parent_dir = parent_file.parent if parent_file.name in ("lib.rs", "main.rs", "mod.rs") else parent_file.parent / parent_file.stem
-        for cand in (parent_dir / f"{mod_name}.rs", parent_dir / mod_name / "mod.rs"):
-            if cand.is_file():
-                return cand
-        return None
-
-    reachable: set = set()
     roots = [p for p in (src_dir / "lib.rs", src_dir / "main.rs") if p.is_file()]
     bin_dir = src_dir / "bin"
     if bin_dir.is_dir():
         roots.extend(bin_dir.glob("*.rs"))
 
-    queue = list(roots)
-    while queue:
-        current = queue.pop()
-        if current in reachable:
-            continue
-        reachable.add(current)
-        try:
-            text = current.read_text(encoding="utf-8", errors="ignore")
-        except Exception:
-            continue
-        for mod_name in mod_decl_re.findall(text):
-            child = module_file(current, mod_name)
-            if child is not None and child not in reachable:
-                queue.append(child)
+    reachable = _rust_reachable_from_roots(roots)
 
     # tests/*.rs are independent Cargo integration-test binaries - each one
     # compiles and runs regardless of any mod declaration anywhere else.
@@ -151,6 +174,52 @@ def _rust_reachable_files(root_dir: Path) -> Optional[set]:
         reachable.update(tests_dir.glob("*.rs"))
 
     return reachable
+
+
+def audit_wiring(root_dir: Path, entry_point: Optional[str] = None) -> Dict:
+    """Wiring audit: which src/**/*.rs modules are reachable from a
+    production entry point (directly or transitively via `mod` declarations).
+
+    entry_point=None audits the whole crate from its real compilation roots
+    (src/lib.rs, src/main.rs, src/bin/*.rs) — same roots _rust_reachable_files
+    uses. A given entry_point audits reachability from that single file only.
+
+    Returns {wired: [...], orphans: [...], status}. status is one of:
+    "clean", "orphans_found", "not_a_cargo_repo", "no_src_dir",
+    "no_entry_points", "entry_point_not_found".
+    """
+    if not (root_dir / "Cargo.toml").exists():
+        return {"wired": [], "orphans": [], "status": "not_a_cargo_repo"}
+
+    src_dir = root_dir / "src"
+    if not src_dir.is_dir():
+        return {"wired": [], "orphans": [], "status": "no_src_dir"}
+
+    if entry_point:
+        ep_path = Path(entry_point)
+        if not ep_path.is_absolute():
+            ep_path = root_dir / ep_path
+        if not ep_path.is_file():
+            return {"wired": [], "orphans": [], "status": "entry_point_not_found", "entry_point": entry_point}
+        roots = [ep_path]
+    else:
+        roots = [p for p in (src_dir / "lib.rs", src_dir / "main.rs") if p.is_file()]
+        bin_dir = src_dir / "bin"
+        if bin_dir.is_dir():
+            roots.extend(bin_dir.glob("*.rs"))
+        if not roots:
+            return {"wired": [], "orphans": [], "status": "no_entry_points"}
+
+    reachable = _rust_reachable_from_roots(roots)
+    all_rs = set(src_dir.rglob("*.rs"))
+    wired = sorted(str(p.relative_to(root_dir)) for p in (all_rs & reachable))
+    orphans = sorted(str(p.relative_to(root_dir)) for p in (all_rs - reachable))
+
+    return {
+        "wired": wired,
+        "orphans": orphans,
+        "status": "orphans_found" if orphans else "clean",
+    }
 
 
 def audit_cited_symbols(
@@ -298,6 +367,36 @@ def run_qa_phase(
     except Exception:
         pass
 
+    # 2c. Wiring Audit: any declared target under src/**/*.rs (a new src
+    # module the task claims to have produced) must be reachable from a
+    # production entry point via `mod` declarations. Reuses the exact BFS
+    # audit_wiring() the k.audit_wiring sandbox verb calls, so QA and the
+    # interactive verb never disagree about what counts as wired. A target
+    # file that exists, even one whose name is cited elsewhere, is not
+    # "delivered" if it compiles into nothing - the "disconnected island"
+    # bug (real incident, 2026-08-28: src/verbs.rs existed, was never `mod
+    # verbs;`-declared, and the old text-only audit called it VERIFIED).
+    new_src_rs: List[str] = []
+    for t in (manifest.targets or []):
+        tp = Path(t)
+        tp = tp if tp.is_absolute() else cwd / tp
+        try:
+            rel = tp.relative_to(cwd)
+        except ValueError:
+            continue
+        rel_str = rel.as_posix()
+        if rel_str.startswith("src/") and rel_str.endswith(".rs"):
+            new_src_rs.append(rel_str)
+    new_src_rs = sorted(set(new_src_rs))
+
+    wiring_ok = True
+    wiring_orphans: List[str] = []
+    if new_src_rs and (cwd / "Cargo.toml").exists():
+        wiring_result = audit_wiring(cwd)
+        orphan_set = set(wiring_result["orphans"])
+        wiring_orphans = [f for f in new_src_rs if f in orphan_set]
+        wiring_ok = len(wiring_orphans) == 0
+
     # 3. Banned Pattern Audit
     violations = scan_banned_patterns(target_paths)
     banned_clean = len(violations) == 0
@@ -363,7 +462,7 @@ def run_qa_phase(
     else:
         summary_ok = has_tsv_lines or has_git_head or has_receipts
         summary_note = "VERIFIED" if summary_ok else "FAILED (Missing results.tsv / git head / receipts)"
-    if gate_passed and banned_clean and symbols_ok and summary_ok and typed_check_ok and committed_clean:
+    if gate_passed and banned_clean and symbols_ok and summary_ok and typed_check_ok and committed_clean and wiring_ok:
         verdict = QAVerdict.PASS
     else:
         verdict = QAVerdict.FAIL
@@ -379,6 +478,7 @@ def run_qa_phase(
         f"- **Stage Check Audit**: {'VERIFIED' if typed_check_ok else f'FAILED ({typed_violation_reason})'}",
         f"- **Summary Audit**: {summary_note}",
         f"- **Commit-State Audit**: {'VERIFIED (working tree clean)' if committed_clean else f'FAILED ({len(uncommitted_paths)} uncommitted path(s) - kept work not committed is not durable)'}",
+        f"- **Wiring Audit**: {'VERIFIED (no new orphan modules)' if wiring_ok else f'FAILED ({len(wiring_orphans)} orphan module(s) - new src/**/*.rs file(s) not reachable from a production entry point)'}",
         "",
         "## Deliverable Checksums",
     ]
@@ -394,6 +494,11 @@ def run_qa_phase(
         receipt_lines.append("\n## Missing Cited Symbols")
         for s in missing_syms:
             receipt_lines.append(f"- Missing: `{s}`")
+
+    if wiring_orphans:
+        receipt_lines.append("\n## Orphan Modules (never `mod`-declared into the crate)")
+        for f in wiring_orphans:
+            receipt_lines.append(f"- Orphan: `{f}`")
 
     if uncommitted_paths:
         receipt_lines.append("\n## Uncommitted Paths (work not durable)")
@@ -420,5 +525,7 @@ def run_qa_phase(
         receipt_path=receipt_path,
         committed_clean=committed_clean,
         uncommitted_paths=uncommitted_paths,
+        wiring_ok=wiring_ok,
+        wiring_orphans=wiring_orphans,
         command_receipts=command_receipts,
     )

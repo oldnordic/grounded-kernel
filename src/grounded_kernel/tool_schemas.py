@@ -14,7 +14,7 @@ PHASE_VERBS: Dict[str, List[str]] = {
     "DIRECTOR": ["read", "investigate", "search", "impact", "map_repo", "exec"],
     "INVESTIGATOR": ["read", "investigate", "search", "impact", "navigate", "exec", "math"],
     "MUTATOR": ["read", "write", "patch", "exec", "investigate", "ci", "git_status", "git_diff"],
-    "QA": ["read", "exec", "audit_deliverables", "verify", "ci"],
+    "QA": ["read", "exec", "audit_deliverables", "verify", "ci", "audit_wiring"],
     "EVOLVE_WORKER": ["read", "write", "patch", "exec", "investigate", "recall", "navigate"],
 }
 
@@ -52,6 +52,7 @@ PARAM_DOCS = {
     "project": "Project name filter",
     "scope": "Verification scope",
     "repo": "Target repository path",
+    "entry_point": "Rust entry-point file to audit reachability from",
 }
 
 

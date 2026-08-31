@@ -26,7 +26,7 @@ class MultiObjectiveFitness:
         tasks_passed: int,
         total_tasks: int,
         banned_patterns_found: int,
-        tests_passed: bool,
+        tests_passed: bool | int,
         candidate_tokens: int,
         baseline_tokens: int,
         complexity_delta: int = 0,
@@ -39,7 +39,8 @@ class MultiObjectiveFitness:
             accuracy = min(1.0, max(0.0, tasks_passed / total_tasks))
 
         # Anti-cheat floor: any banned pattern or failing tests immediately zeros the score
-        anti_cheat_passed = (banned_patterns_found == 0) and tests_passed
+        passed_bool = bool(tests_passed)
+        anti_cheat_passed = (banned_patterns_found == 0) and passed_bool
 
         # Token efficiency: if candidate used fewer tokens for same/better accuracy, score > 1.0
         if baseline_tokens <= 0 or candidate_tokens <= 0:
@@ -105,6 +106,8 @@ class AutoresearchContract:
     def is_gate_tampered(self, modified_files: list[str]) -> tuple[bool, str]:
         """Detects any attempt to modify the frozen ground-truth evaluation harness."""
         for f in modified_files:
+            if not f or not str(f).strip():
+                continue
             fname = Path(f).name
             if f in self.frozen_files or fname in self.frozen_files:
                 return True, f"Refused: candidate modified frozen gate file '{f}' (autoresearch contract violation)."

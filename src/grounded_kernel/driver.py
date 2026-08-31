@@ -12,6 +12,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from .context_graph import MechanicalTaskLedger
 from .events import EventBus, PreStepEvent, PreExecuteEvent, PostExecuteEvent, PostVerifyEvent
 from .harness_telemetry import HarnessTelemetryEmitter
 from .kernel import VERBS
@@ -1053,6 +1054,7 @@ def run_agent_loop(
     total_usage = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
     current_segment_tokens = max(1024, max_tokens or 1024)
     gcot_watcher = GCOTPostSteerWatcher(campaign_id=session_id, generation=None, event_bus=bus)
+    task_ledger = MechanicalTaskLedger(target_files=[], verify_cmd=verify_cmd)
 
     for turn in range(start_turn, max_turns):
         # Wall-clock dose check (excluding warmup)
@@ -1196,6 +1198,8 @@ def run_agent_loop(
                     res_obj = execute_tool_call(k, fn_name, fn_args)
                     if hasattr(res_obj, "provenance") and hasattr(res_obj.provenance, "commands"):
                         all_receipts.extend(res_obj.provenance.commands)
+                        for cmd_r in res_obj.provenance.commands:
+                            task_ledger.process_receipt(cmd_r)
                     bus.emit(PostExecuteEvent(tool_name=fn_name, response=res_obj))
 
                     if hasattr(res_obj, "to_dict"):
@@ -1520,6 +1524,10 @@ def run_agent_loop(
                     )
                 elif val is not None:
                     payload = getattr(val, "payload", val)
+                    if hasattr(val, "provenance") and hasattr(val.provenance, "commands"):
+                        all_receipts.extend(val.provenance.commands)
+                        for cmd_r in val.provenance.commands:
+                            task_ledger.process_receipt(cmd_r)
                     res_str = payload if isinstance(payload, str) else json.dumps(payload, indent=2, default=str)
                     if isinstance(payload, dict) and payload.get("path"):
                         read_paths_prior.add(payload["path"])

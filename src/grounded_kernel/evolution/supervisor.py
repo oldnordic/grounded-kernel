@@ -7,6 +7,7 @@ Manages lineage branching, post-mortem reflection, novelty filtering, and skill 
 from __future__ import annotations
 
 import ast
+import hashlib
 import json
 import re
 import time
@@ -17,9 +18,10 @@ from grounded_kernel.driver import is_test_or_gate_path, run_agent_loop
 from grounded_kernel.errors import KernelError
 from grounded_kernel.events import RecallEvent
 from grounded_kernel.kernel import Kernel
-from grounded_kernel.llm import is_local_endpoint
-from grounded_kernel.evolution.learning_log import EpisodeOrganism, EvolutionaryLog, LearningLogView, append_results_tsv
+from grounded_kernel.evolution.fitness import AutoresearchContract, MultiObjectiveFitness
+from grounded_kernel.evolution.learning_log import CandidateEvaluation, EpisodeOrganism, EvolutionaryLog, LearningLogView, ParetoTracker, append_results_tsv
 from grounded_kernel.evolution.log_store import LogStore
+from grounded_kernel.evolution.mutator import HyperloomHardwareCritic
 from grounded_kernel.evolution.novelty import NoveltyJudge
 from grounded_kernel.receipts import run_command
 
@@ -512,6 +514,18 @@ class SupervisorMetaAgent:
         last_entry: Optional[dict[str, Any]] = None
         campaign_infra_error: Optional[dict[str, Any]] = None
 
+        autoresearch_contract = AutoresearchContract(
+            workspace=str(k._cwd),
+            verify_cmd=verify_cmd or "cargo test",
+            tsv_path=str(tsv_file),
+        )
+        darwinian_policy = DarwinianSelectionPolicy(
+            workspace=str(k._cwd),
+            targets=target_files or ([target_file] if target_file else ["src/"]),
+            max_stagnation_per_target=max_stagnation_per_target,
+        )
+        pareto_tracker = ParetoTracker()
+
         print(f"\n============================================================")
         print(f"=== [SUPERVISOR] Starting Evolutionary Run for {task_id} ===")
         print(f"============================================================")
@@ -787,7 +801,35 @@ class SupervisorMetaAgent:
                     except ValueError:
                         pass
 
-            if resolved:
+            # Evaluate against Hyperloom hardware critic
+            critic_ok, critic_reason = HyperloomHardwareCritic.evaluate_critic(candidate_diff)
+            if not critic_ok:
+                print(f"⚠️ [{_ts()}] [SUPERVISOR] Hyperloom hardware critic refusal: {critic_reason}")
+
+            # Darwinian selection and Autoresearch contract logging
+            diff_sha = hashlib.sha256(candidate_diff.encode()).hexdigest()[:8] if candidate_diff else "none"
+            darwinian_res = darwinian_policy.evaluate_candidate(
+                target=darwinian_policy.active_target,
+                metric=org.fitness,
+                gate_passed=resolved and not gate_violation and critic_ok,
+                diff=candidate_diff,
+            )
+            autoresearch_contract.log_result(
+                iteration=gen + 1,
+                target=darwinian_policy.active_target,
+                diff_sha=diff_sha,
+                metric=org.fitness,
+                status=darwinian_res["status"],
+                verdict="PASS" if (resolved and not gate_violation and critic_ok) else "FAIL",
+            )
+            pareto_tracker.add_candidate(CandidateEvaluation(
+                candidate_id=org.id,
+                speedup=org.fitness,
+                parent_id=current_parent_id,
+                diff_sha=diff_sha,
+            ))
+
+            if resolved and not gate_violation and critic_ok:
                 org.status = "resolved"
                 org.strategy_summary = f"Generation {gen + 1} succeeded"
                 org.reflection = "Tests passed! Solution verified."

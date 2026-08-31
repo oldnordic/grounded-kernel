@@ -6,7 +6,12 @@ All notable changes to the Grounded Kernel Harness are documented in this file.
 
 ## [Unreleased]
 
-### Added / Completed
+- **Track `gkh_distributed_remote_kernel_rpc` — Distributed Remote Kernel RPC & Worker Daemon**:
+  - **Zero-Dependency Worker Daemon** (`src/grounded_kernel/daemon.py`): Built-in HTTP/JSON-RPC server running an in-process Kernel, with Bearer token authentication, path sandboxing, and dynamic verb dispatch via `gkh daemon --port 9090`.
+  - **Transparent Remote Kernel Client Proxy** (`src/grounded_kernel/remote.py`): Reconstructs typed `Response` objects containing verified remote `CommandReceipt` records and duck-types local `Kernel` seamlessly via `connect(remote="http://...", auth_token="...")`.
+  - **Ephemeral Worktree Sandboxing** (`src/grounded_kernel/worktree_manager.py`): Provisions and reliably tears down isolated git worktrees per session/generation with automated stale worktree scavenging.
+  - **Hardware Lock & GPU Mutex Leasing** (`src/grounded_kernel/hardware_lock.py`): Implements non-blocking/timed Linux `flock` leasing (`/tmp/gkh-gpu.lock` / `gpu_lease()`) ensuring serialization on shared GPU hardware.
+  - **Full Distributed Test Verification**: 7 new unit and integration tests (`tests/test_remote_rpc.py`, `tests/test_worktree_manager.py`, `tests/test_hardware_lock.py`, `tests/integration/test_distributed_daemon_e2e.py`) passing 100% green.
 - **Track `gkh_distilled_evolutionary_engine` — Universal Autoresearch & Evolutionary Discovery**:
   - **Autoresearch Frozen Evaluation Contract** (`src/grounded_kernel/evolution/fitness.py`): Enforces immutable verification gates, per-candidate timeouts, and structured `results.tsv` append-only experiment logging.
   - **Darwinian Selection & Clean Rollback** (`src/grounded_kernel/evolution/supervisor.py`): Instant git worktree rollbacks (`git checkout -- <target>`) on failed/regressed candidates; multi-target stagnation rotation.

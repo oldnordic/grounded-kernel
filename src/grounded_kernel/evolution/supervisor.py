@@ -18,6 +18,7 @@ from grounded_kernel.driver import is_test_or_gate_path, run_agent_loop
 from grounded_kernel.errors import KernelError
 from grounded_kernel.events import RecallEvent
 from grounded_kernel.kernel import Kernel
+from grounded_kernel.llm import is_local_endpoint
 from grounded_kernel.evolution.fitness import AutoresearchContract, MultiObjectiveFitness
 from grounded_kernel.evolution.learning_log import CandidateEvaluation, EpisodeOrganism, EvolutionaryLog, LearningLogView, ParetoTracker, append_results_tsv
 from grounded_kernel.evolution.log_store import LogStore

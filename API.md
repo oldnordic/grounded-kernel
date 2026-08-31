@@ -7,6 +7,7 @@
 
 ## 1. Connection & Initialization
 
+### Local Kernel Connection
 ```python
 from grounded_kernel import connect
 
@@ -16,6 +17,18 @@ k = connect(
     atheneum_db=None,               # Optional explicit atheneum DB path
     timeout=60,                     # Command timeout in seconds
     gate_timeout=900,               # Full test gate timeout
+)
+```
+
+### Remote Distributed Kernel Connection
+```python
+from grounded_kernel import connect
+
+# Connect transparently to a remote GKH worker node (e.g. Strix)
+k_remote = connect(
+    remote="http://192.168.1.206:9090",
+    auth_token="<secret_bearer_token>",
+    timeout=120,
 )
 ```
 

@@ -325,6 +325,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p_eval.add_argument("--limit", type=int, default=5, help="Number of tasks to evaluate (default: 5)")
     p_eval.add_argument("--output", default=None, help="Output JSONL path for raw results")
 
+    # 10. gkh daemon
+    p_daemon = subparsers.add_parser("daemon", help="Run distributed GKH worker daemon server")
+    p_daemon.add_argument("--host", default="0.0.0.0", help="Host address to bind (default: 0.0.0.0)")
+    p_daemon.add_argument("--port", type=int, default=9090, help="Port to listen on (default: 9090)")
+    p_daemon.add_argument("--workspace", default=".", help="Workspace directory for in-process kernel (default: .)")
+    p_daemon.add_argument("--auth-token", default=None, help="Optional Bearer auth token for access control")
+
     args = parser.parse_args(argv)
     if hasattr(args, "targets") and isinstance(args.targets, str):
         args.targets = [t.strip() for t in args.targets.split(",") if t.strip()]
@@ -344,6 +351,26 @@ def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     cwd = Path.cwd()
     pid_file = cwd / ".gkh.pid"
+
+    # Daemon command (no pid_file or LLM endpoint check required)
+    if args.command == "daemon":
+        from .daemon import GKHServer
+        print(f"🛰️ [GKH DAEMON] Starting distributed worker daemon on {args.host}:{args.port}")
+        print(f"📁 Workspace: {Path(args.workspace).resolve()}")
+        server = GKHServer(
+            host=args.host,
+            port=args.port,
+            workspace=args.workspace,
+            auth_token=args.auth_token,
+        )
+        try:
+            print(f"✅ GKH Daemon listening at http://{args.host}:{server.server_port}/v1/rpc (Press Ctrl+C to terminate)")
+            server.serve_forever()
+        except KeyboardInterrupt:
+            print("\n🛑 Shutting down GKH Daemon...")
+        finally:
+            server.shutdown()
+        return 0
 
     # Registry commands
     if args.command == "registry":

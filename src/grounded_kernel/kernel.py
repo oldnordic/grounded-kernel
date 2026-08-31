@@ -126,8 +126,14 @@ def connect(
     timeout: int = 60,
     gate_timeout: int = 900,
     spawn_worker_cmd: list[str] | None = None,
+    remote: str | None = None,
+    auth_token: str | None = None,
 ) -> "Kernel":
-    """Resolve a project name, explicit DB path, or standalone workspace directory into a Kernel."""
+    """Resolve a project name, explicit DB path, remote endpoint, or standalone workspace directory into a Kernel."""
+    if remote is not None:
+        from .remote import RemoteKernelProxy
+        return RemoteKernelProxy(endpoint=remote, auth_token=auth_token, timeout=float(timeout))
+
     cwd_str = str(cwd or os.getcwd())
     adb = Path(atheneum_db).expanduser() if atheneum_db else DEFAULT_ATHENEUM_DB
 

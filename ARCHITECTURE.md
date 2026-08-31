@@ -71,6 +71,10 @@ graph TD
 | [`src/grounded_kernel/evolution/learning_log.py`](file:///home/feanor/Projects/grounded-kernel/src/grounded_kernel/evolution/learning_log.py) | Lineage database and OpenEvolve multi-objective Pareto frontier tracking | `EvolutionaryLog`, `ParetoTracker`, `CandidateEvaluation`, `EpisodeOrganism` |
 | [`src/grounded_kernel/evolution/gate.py`](file:///home/feanor/Projects/grounded-kernel/src/grounded_kernel/evolution/gate.py) | Zero-tolerance evolution gate with AST verification and anti-cheat floor | `EvolutionGate`, `GateVerdict` |
 | [`src/grounded_kernel/evolution/dream.py`](file:///home/feanor/Projects/grounded-kernel/src/grounded_kernel/evolution/dream.py) | Continuous memory dream consolidation; deduplicates threads and prunes rotted rules | `MemoryDreamer`, `DreamReport` |
+| [`src/grounded_kernel/daemon.py`](file:///home/feanor/Projects/grounded-kernel/src/grounded_kernel/daemon.py) | Zero-dependency HTTP/JSON-RPC worker daemon with Bearer auth and path sandboxing | `GKHServer`, `GKHServerHandler` |
+| [`src/grounded_kernel/remote.py`](file:///home/feanor/Projects/grounded-kernel/src/grounded_kernel/remote.py) | Transparent remote Kernel client proxy deserializing typed `Response` and `CommandReceipt` | `RemoteKernelProxy` |
+| [`src/grounded_kernel/worktree_manager.py`](file:///home/feanor/Projects/grounded-kernel/src/grounded_kernel/worktree_manager.py) | Ephemeral git worktree sandbox lifecycle manager with auto-scavenging | `EphemeralWorktreeManager` |
+| [`src/grounded_kernel/hardware_lock.py`](file:///home/feanor/Projects/grounded-kernel/src/grounded_kernel/hardware_lock.py) | Timed/non-blocking Linux `flock` hardware mutex for GPU leasing | `HardwareLock`, `gpu_lease` |
 
 
 ---

@@ -300,5 +300,82 @@ class TestQAPhase(unittest.TestCase):
         self.assertEqual(len(missing), 0)
 
 
+class TestWiringAuditGate(unittest.TestCase):
+    """QA-side rule (C10): a track that declares a new src/**/*.rs target
+    MUST have it reachable from a production entry point (mod-declaration
+    BFS, same logic as k.audit_wiring), or QA refuses DONE — the
+    'Disconnected Island' trap: code that exists and is even cited, but is
+    never wired into anything that actually ships."""
+
+    def setUp(self):
+        self.tmp_dir = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp_dir.name)
+        (self.root / "Cargo.toml").write_text("[package]\nname = \"x\"\n", encoding="utf-8")
+        (self.root / "src").mkdir()
+        (self.root / "src" / "lib.rs").write_text("// baseline crate root\n", encoding="utf-8")
+
+    def tearDown(self):
+        self.tmp_dir.cleanup()
+
+    def test_qa_refuses_done_when_new_module_is_orphaned(self):
+        """FAIL-FIRST: new src/orphan.rs exists, is untracked, and is never
+        `mod`-declared anywhere. QA must refuse the DONE verdict for it."""
+        test_script = self.root / "verify.sh"
+        test_script.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        test_script.chmod(0o755)
+
+        orphan = self.root / "src" / "orphan.rs"
+        orphan.write_text("pub fn never_called() -> i32 { 1 }\n", encoding="utf-8")
+
+        manifest = HandoffManifest(
+            task_id="orphan_wiring_task",
+            spec_path="spec.md",
+            verify_cmd=str(test_script),
+            targets=[str(orphan)],
+            cwd=str(self.root),
+            receipt_path=str(self.root / "qa_receipt.md"),
+        )
+
+        result = run_qa_phase(manifest, cited_symbols=["never_called"])
+        self.assertEqual(result.verdict, QAVerdict.FAIL)
+        self.assertFalse(result.wiring_ok)
+        self.assertIn("src/orphan.rs", result.wiring_orphans)
+        self.assertIn("Wiring Audit", Path(manifest.receipt_path).read_text(encoding="utf-8"))
+
+    def test_qa_passes_when_new_module_is_wired(self):
+        """Same new file, but properly `mod`-declared into the crate: the
+        wiring gate must not be the thing blocking a clean track."""
+        test_script = self.root / "verify.sh"
+        test_script.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        test_script.chmod(0o755)
+
+        (self.root / "src" / "lib.rs").write_text("pub mod feature;\n", encoding="utf-8")
+        feature = self.root / "src" / "feature.rs"
+        feature.write_text("pub fn calculate() -> i32 { 10 }\n", encoding="utf-8")
+
+        manifest = HandoffManifest(
+            task_id="wired_task",
+            spec_path="spec.md",
+            verify_cmd=str(test_script),
+            targets=[str(feature)],
+            cwd=str(self.root),
+            receipt_path=str(self.root / "qa_receipt.md"),
+        )
+
+        self._write_results_tsv_at(self.root)
+        result = run_qa_phase(manifest, cited_symbols=["calculate"])
+        self.assertTrue(result.wiring_ok)
+        self.assertEqual(result.wiring_orphans, [])
+        self.assertEqual(result.verdict, QAVerdict.PASS)
+
+    @staticmethod
+    def _write_results_tsv_at(root: Path):
+        (root / "results.tsv").write_text(
+            "commit\tscore\tstatus\tcomplexity_delta\tdescription\n"
+            "unknown\t0.500000\tkeep\t+0\tgeneration 1\n",
+            encoding="utf-8",
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

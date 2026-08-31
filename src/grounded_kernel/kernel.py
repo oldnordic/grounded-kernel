@@ -75,6 +75,7 @@ VERBS = {
     "rerun": "k.rerun(receipt) — re-execute a recorded command and diff the result (subagent-check protocol)",
     "audit_deliverables": "k.audit_deliverables(path, claims=None, budget=1200) — deterministic floor: banned-pattern scan + cargo test re-execution + claim re-execution; PASS/FAIL/INCONCLUSIVE with receipts",
     "audit_security": "k.audit_security(path, budget=1200) — deterministic floor of the security auditor: secret scan (masked, never raw values) + dangerous-call scan + dependency-manifest deltas; PASS/FAIL/INCONCLUSIVE with receipts",
+    "audit_wiring": "k.audit_wiring(entry_point=None, path='.', budget=400) — mod-declaration BFS from entry_point (default src/lib.rs + src/bin/*.rs); returns {wired, orphans, status} flagging src/**/*.rs never wired into the crate",
     "ledger_append": "k.ledger_append(session_id, kind, verdict, payload, receipts, budget=400) — append entry to the hash-chained verdict ledger",
     "ledger_verify": "k.ledger_verify(session_id, budget=400) — verify a session's hash-chained verdict ledger (PASS/FAIL/INCONCLUSIVE)",
     "learn_skill": "k.learn_skill(name, recipe, receipts, budget=400) — capture a novel command sequence as a new callable skill",
@@ -2143,6 +2144,20 @@ def manifest():
         from .audit_security import audit_security as _audit
 
         return _audit(self, path, budget=budget)
+
+    def audit_wiring(self, entry_point: str | None = None, path: str = ".", budget: int = 400) -> Response:
+        """BFS over `mod` declarations from entry_point (default: the crate's
+        real compilation roots — src/lib.rs, src/main.rs, src/bin/*.rs) —
+        flags src/**/*.rs files that exist but are never mod-declared into
+        the crate ('disconnected island' dead code). {wired, orphans, status}.
+        See qa.py."""
+        from .qa import audit_wiring as _audit_wiring
+
+        root = Path(path)
+        if not root.is_absolute():
+            root = Path(self._cwd) / root
+        result = _audit_wiring(root, entry_point=entry_point)
+        return make_response("audit_wiring", result, [], self._dbs(), self._git_head, budget)
 
     def ledger_append(
         self,

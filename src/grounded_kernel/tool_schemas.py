@@ -12,7 +12,7 @@ from .kernel import VERBS, Kernel
 
 PHASE_VERBS: Dict[str, List[str]] = {
     "DIRECTOR": ["read", "investigate", "search", "impact", "map_repo", "exec"],
-    "INVESTIGATOR": ["read", "investigate", "search", "impact", "navigate", "exec"],
+    "INVESTIGATOR": ["read", "investigate", "search", "impact", "navigate", "exec", "math"],
     "MUTATOR": ["read", "write", "patch", "exec", "investigate", "ci", "git_status", "git_diff"],
     "QA": ["read", "exec", "audit_deliverables", "verify", "ci"],
     "EVOLVE_WORKER": ["read", "write", "patch", "exec", "investigate", "recall", "navigate"],
@@ -38,7 +38,7 @@ PARAM_DOCS = {
     "timeout": "Timeout in seconds",
     "symbol": "Symbol identifier",
     "pattern": "Search string or regex",
-    "query": "Associative graph query",
+    "query": "Query text",
     "depth": "Graph traversal depth",
     "k": "Max result count",
     "top_k": "Top-k results count",

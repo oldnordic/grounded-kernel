@@ -24,6 +24,8 @@ import os
 import re
 import sys
 import tempfile
+import urllib.error
+import urllib.request
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -40,6 +42,7 @@ from .responses import Response, make_response
 
 UNIFIED_DB_ROOT = Path.home() / ".magellan"
 DEFAULT_ATHENEUM_DB = Path.home() / ".atheneum" / "atheneum.db"
+DEFAULT_MATH_BASE_URL = "http://127.0.0.1:8081"
 
 # magellan stamps every JSON envelope with these per-run values; they differ
 # on every invocation even when the underlying answer is identical.
@@ -59,6 +62,7 @@ VERBS = {
     "navigate": "k.navigate(query, depth=2, k=8, budget=600) — looking for associative graph connections, mind-map neighborhoods and typed relation paths",
     "serve": "k.serve(prompt, system=None, max_tokens=1024, budget=400) — query the configured LLM endpoint (GKH_LLM_BASE_URL/GKH_LLM_API_KEY/GKH_LLM_MODEL env vars); honest error payload when unconfigured or unreachable",
     "guided_serve": "k.guided_serve(prompt, system=None, max_segments=8, budget=400) — query LLM with rule-guided completion (GCOT); intercepts banned reasoning patterns and steers back to compliance",
+    "math": "k.math(query, budget=400) — POST query to the certified math brain (memoria math_serve, GKH_MATH_BASE_URL) for exact symbolic/algebraic answers; clean error if unreachable",
     "review_changes": "k.review_changes(repo=None, depth=2) — git diff -> changed symbols -> blast radius -> minimal read set",
     "verify": "k.verify(scope='narrow', repo=None) — run the repo's gate (cargo fmt/check/test); raw outputs in receipts",
     "recall": "k.recall(topic, budget=300, project=None) — looking for fuzzy topic search over decisions, discoveries, and history",
@@ -1424,7 +1428,62 @@ def manifest():
             "guided_serve", payload, [], self._dbs(), self._git_head, budget
         )
 
+    def math(self, query: str, budget: int = 400) -> Response:
+        """POST query to the certified math brain (memoria math_serve) for an exact symbolic/algebraic answer."""
+        base_url = os.environ.get("GKH_MATH_BASE_URL", DEFAULT_MATH_BASE_URL)
+        req_url = f"{base_url.rstrip('/')}/v1/calc"
+        req = urllib.request.Request(
+            req_url,
+            headers={"Content-Type": "application/json"},
+            data=json.dumps({"expression": query}).encode("utf-8"),
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=30) as response:
+                body = response.read().decode("utf-8")
+                try:
+                    resp_data = json.loads(body)
+                except json.JSONDecodeError as e:
+                    payload = {
+                        "ok": False,
+                        "query": query[:120],
+                        "error": "Malformed JSON response from math brain",
+                        "details": str(e),
+                    }
+                else:
+                    payload = {
+                        "ok": True,
+                        "query": query[:120],
+                        "certified": bool(resp_data.get("certified", False)),
+                        "abstained": bool(resp_data.get("abstained", False)),
+                        "answer": resp_data.get("answer") or resp_data.get("reason"),
+                    }
+        except urllib.error.HTTPError as e:
+            payload = {
+                "ok": False,
+                "query": query[:120],
+                "error": "HTTP error from math brain",
+                "code": e.code,
+                "reason": e.reason,
+            }
+        except urllib.error.URLError as e:
+            payload = {
+                "ok": False,
+                "query": query[:120],
+                "error": "Unreachable math brain",
+                "reason": str(e.reason),
+                "guidance": f"Ensure memoria math_serve is running at {base_url} (GKH_MATH_BASE_URL to override).",
+            }
+        except Exception as e:
+            payload = {
+                "ok": False,
+                "query": query[:120],
+                "error": "Unexpected error communicating with math brain",
+                "type": type(e).__name__,
+            }
 
+        return make_response(
+            "math", payload, [], self._dbs(), self._git_head, budget
+        )
 
     def map_hunks(self, hunks: dict, repo: str | None = None, depth: int = 2, budget: int = 600) -> Response:
         """Changed-line ranges -> changed symbols -> blast radius -> read set.

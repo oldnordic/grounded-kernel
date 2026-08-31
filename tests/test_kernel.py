@@ -762,6 +762,129 @@ class TestServeVerb(unittest.TestCase):
                     os.environ.pop(k, None)
 
 
+class TestMathVerb(unittest.TestCase):
+    """k.math: certified math brain (memoria math_serve) sandbox verb."""
+
+    def test_math_success_with_stub_server(self):
+        import json
+        import threading
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+
+        class StubHandler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                if self.path == "/v1/calc":
+                    length = int(self.headers.get("Content-Length", 0))
+                    req_body = json.loads(self.rfile.read(length).decode("utf-8"))
+                    assert req_body.get("expression") == "2+2"
+                    body = json.dumps({
+                        "certified": True,
+                        "answer": "4",
+                        "server_version": "0.1.0",
+                        "engine_version": "phase35-certified-v1",
+                    }).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+            def log_message(self, format, *args):
+                pass
+
+        server = HTTPServer(("127.0.0.1", 0), StubHandler)
+        port = server.server_port
+        thread = threading.Thread(target=server.serve_forever)
+        thread.daemon = True
+        thread.start()
+
+        env_backup = os.environ.get("GKH_MATH_BASE_URL")
+        try:
+            os.environ["GKH_MATH_BASE_URL"] = f"http://127.0.0.1:{port}"
+            k = connect("magellan", cwd=str(REPO_ROOT))
+            r = k.math("2+2")
+            self.assertTrue(r["ok"])
+            self.assertTrue(r["certified"])
+            self.assertEqual(r["answer"], "4")
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join()
+            if env_backup is not None:
+                os.environ["GKH_MATH_BASE_URL"] = env_backup
+            else:
+                os.environ.pop("GKH_MATH_BASE_URL", None)
+
+    def test_math_abstained_with_stub_server(self):
+        import json
+        import threading
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+
+        class StubHandler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                if self.path == "/v1/calc":
+                    length = int(self.headers.get("Content-Length", 0))
+                    self.rfile.read(length)
+                    body = json.dumps({
+                        "abstained": True,
+                        "reason": "nothing to compute: no operator",
+                        "server_version": "0.1.0",
+                        "engine_version": "phase35-certified-v1",
+                    }).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+            def log_message(self, format, *args):
+                pass
+
+        server = HTTPServer(("127.0.0.1", 0), StubHandler)
+        port = server.server_port
+        thread = threading.Thread(target=server.serve_forever)
+        thread.daemon = True
+        thread.start()
+
+        env_backup = os.environ.get("GKH_MATH_BASE_URL")
+        try:
+            os.environ["GKH_MATH_BASE_URL"] = f"http://127.0.0.1:{port}"
+            k = connect("magellan", cwd=str(REPO_ROOT))
+            r = k.math("garbage")
+            self.assertTrue(r["ok"])
+            self.assertTrue(r["abstained"])
+            self.assertFalse(r["certified"])
+            self.assertIn("no operator", r["answer"])
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join()
+            if env_backup is not None:
+                os.environ["GKH_MATH_BASE_URL"] = env_backup
+            else:
+                os.environ.pop("GKH_MATH_BASE_URL", None)
+
+    def test_math_server_down_returns_clean_error(self):
+        env_backup = os.environ.get("GKH_MATH_BASE_URL")
+        try:
+            # Port 1 is never a live math_serve; connection is refused immediately.
+            os.environ["GKH_MATH_BASE_URL"] = "http://127.0.0.1:1"
+            k = connect("magellan", cwd=str(REPO_ROOT))
+            r = k.math("2+2")
+            self.assertFalse(r["ok"])
+            self.assertIn("error", r.payload)
+        finally:
+            if env_backup is not None:
+                os.environ["GKH_MATH_BASE_URL"] = env_backup
+            else:
+                os.environ.pop("GKH_MATH_BASE_URL", None)
+
+
 class TestAdversarialReviewVerb(unittest.TestCase):
     """k.adversarial_review: diff-only assume-wrong reviewer."""
 

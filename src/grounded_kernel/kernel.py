@@ -1726,12 +1726,12 @@ def manifest():
             )
         steps = [
             ("fmt", ["cargo", "fmt", "--all", "--", "--check"]),
-            ("check", ["cargo", "check", "--all-targets"]),
+            ("check", ["cargo", "check", "--all-targets", "-j", "4"]),
             (
                 "test",
-                ["cargo", "test", "--lib"]
+                ["cargo", "test", "--lib", "-j", "4", "--", "--test-threads=1"]
                 if scope == "narrow"
-                else ["cargo", "test", "--all-targets"],
+                else ["cargo", "test", "--all-targets", "-j", "4", "--", "--test-threads=1"],
             ),
         ]
         results = []

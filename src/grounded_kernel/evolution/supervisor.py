@@ -21,7 +21,7 @@ from grounded_kernel.events import RecallEvent
 from grounded_kernel.kernel import Kernel
 from grounded_kernel.llm import is_local_endpoint
 from grounded_kernel.evolution.fitness import AutoresearchContract, MultiObjectiveFitness
-from grounded_kernel.evolution.learning_log import CandidateEvaluation, EpisodeOrganism, EvolutionaryLog, LearningLogView, ParetoTracker, append_results_tsv, parse_test_counts
+from grounded_kernel.evolution.learning_log import CandidateEvaluation, EpisodeOrganism, EvolutionaryLog, LearningLogView, ParetoTracker, append_results_tsv, diff_file_paths, parse_test_counts, strip_harness_artifact_hunks, target_paths_match
 from grounded_kernel.evolution.log_store import LogStore
 from grounded_kernel.evolution.mutator import HyperloomHardwareCritic
 from grounded_kernel.evolution.novelty import NoveltyJudge
@@ -34,10 +34,46 @@ def _ts() -> str:
     return time.strftime("%H:%M:%S")
 
 
+_SPEC_REF_RE = re.compile(r"according to spec (\S+)")
+_SPEC_INLINE_CAP = 3000
+
+
+def _inline_spec_section(problem_statement: str, workspace_root: str | None) -> str:
+    """Render the referenced spec file's content as a prompt section.
+
+    Extracts the spec path from the problem statement's fixed pipeline
+    phrasing ("Implement changes according to spec <path>"), resolves it
+    absolute-then-workspace-relative, and inlines the content capped at
+    _SPEC_INLINE_CAP chars with an explicit truncation marker. Returns ""
+    when no spec is referenced or the file is missing/unreadable — the
+    path-only form is the honest degradation.
+    """
+    m = _SPEC_REF_RE.search(problem_statement or "")
+    if not m:
+        return ""
+    spec_path = Path(m.group(1))
+    candidates = [spec_path] if spec_path.is_absolute() else (
+        [Path(workspace_root) / spec_path] if workspace_root else [spec_path]
+    )
+    for cand in candidates:
+        try:
+            if cand.is_file():
+                content = cand.read_text(encoding="utf-8", errors="replace")
+                if len(content) > _SPEC_INLINE_CAP:
+                    content = content[:_SPEC_INLINE_CAP] + "\n... [spec truncated]"
+                return (
+                    f"## SPEC CONTENT (inline from `{m.group(1)}`):\n"
+                    f"```markdown\n{content}\n```"
+                )
+        except OSError:
+            continue
+    return ""
+
+
 TURN_ESCALATION_CAP = 40
 
 
-def git_diff_including_untracked(cwd: Path | str) -> str:
+def git_diff_including_untracked(cwd: Path | str, targets: Optional[list[str]] = None) -> str:
     """git diff that also covers NEW (untracked) files via intent-to-add.
 
     Plain `git diff` is blind to untracked files — which are exactly the
@@ -56,14 +92,23 @@ def git_diff_including_untracked(cwd: Path | str) -> str:
     a legitimate Python fix was refused on both generations, then the
     campaign ended ELITISM_RESTORE_FAILED).
     Harness telemetry written into the workspace cwd during episodes
-    (data/harness_health/, data/traces/) is excluded the same way:
-    gkh-rust phase2d (2026-09-02) died at elitism restore with
+    (data/harness_health/, data/traces/, data/episodes/) is excluded the
+    same way: gkh-rust phase2d (2026-09-02) died at elitism restore with
     "data/harness_health/default_session.jsonl: No such file or directory".
+
+    When `targets` is given the diff is SCOPED to those declared campaign
+    target paths: stray untracked files elsewhere in the workspace (the
+    2026-09-02 calc.py immortality loop — swept in by `git add -N .` and
+    re-created by every elitism restore) can no longer enter the candidate
+    patch. When `targets` is None the whole tree is diffed: SWE-bench-style
+    episodes declare no targets and their deliverable paths are unknown up
+    front, so scoping would amputate the actual fix.
     """
+    pathspec = list(targets) if targets else ["."]
     try:
         run_command(["git", "add", "-N", "."], cwd=str(cwd), timeout=15)
         out = run_command(
-            ["git", "diff", "--", ".",
+            ["git", "diff", "--", *pathspec,
              ":(exclude)conductor/", ":(exclude)results.tsv", ":(exclude)transcripts/",
              ":(exclude)handoff_manifest.json", ":(exclude)*qa_receipt*",
              ":(exclude)*.db", ":(exclude)*.db-shm", ":(exclude)*.db-wal",
@@ -71,7 +116,8 @@ def git_diff_including_untracked(cwd: Path | str) -> str:
              ":(exclude)__pycache__/", ":(exclude)*.pyc",
              ":(exclude).pytest_cache/",
              ":(exclude)node_modules/", ":(exclude)target/",
-             ":(exclude)data/harness_health/", ":(exclude)data/traces/"],
+             ":(exclude)data/harness_health/", ":(exclude)data/traces/",
+             ":(exclude)data/episodes/"],
             cwd=str(cwd), timeout=15)
         # Unstage the intent-to-add marks — they were only needed for the diff;
         # leaving them in the index breaks later checkout/clean/apply cycles.
@@ -707,10 +753,14 @@ class SupervisorMetaAgent:
             total_tokens += worker_result.get("usage", {}).get("total_tokens", 0)
 
             # 4. Extract diff and test results (untracked files included —
-            # new deliverables ARE the candidate)
+            # new deliverables ARE the candidate). Scoped to the campaign's
+            # declared targets when present: stray workspace files (the
+            # 2026-09-02 calc.py immortality loop) must not enter the patch.
             candidate_diff = ""
             try:
-                candidate_diff = git_diff_including_untracked(k._cwd)
+                candidate_diff = git_diff_including_untracked(
+                    k._cwd, targets=target_files or ([target_file] if target_file else None)
+                )
             except Exception as e:
                 print(f"⚠️ [SUPERVISOR] git diff failed: {e}")
 
@@ -1005,17 +1055,43 @@ class SupervisorMetaAgent:
         # Restore best organism's patch to physical workspace on disk (Elitism workspace restoration)
         if best_organism is not None and best_organism.patch_diff:
             restore_error: Optional[str] = None
+            campaign_targets = target_files or ([target_file] if target_file else None)
+            # Apply-time sanitization (2026-09-02 immortality-loop forensics):
+            # legacy DB rows carry patch bodies creating stray files
+            # (calc.py) or harness telemetry; `git clean -fd` + raw `git
+            # apply` re-created them at every campaign end. Strip artifact
+            # hunks with the same helper used at record/render time, then
+            # require the surviving patch to touch at least one campaign
+            # target — a patch that touches none is not this campaign's work.
+            patch_to_apply = strip_harness_artifact_hunks(best_organism.patch_diff)
+            # git apply needs the trailing newline intact — test emptiness on
+            # the stripped form but apply the verbatim text.
+            if not patch_to_apply.strip():
+                restore_error = (
+                    "best organism's patch contained only harness telemetry artifacts — "
+                    "nothing to restore"
+                )
+            elif campaign_targets:
+                touched = diff_file_paths(patch_to_apply)
+                if not any(target_paths_match(p, t) for p in touched for t in campaign_targets):
+                    restore_error = (
+                        f"elitism restore refused: best organism's patch touches no campaign "
+                        f"target (touched: {touched}, targets: {campaign_targets})"
+                    )
             try:
                 run_command(["git", "checkout", "."], cwd=k._cwd, timeout=15)
                 run_command(["git", "clean", "-fd"], cwd=k._cwd, timeout=15)
-                apply_receipt = run_command(
-                    ["git", "apply", "-"],
-                    cwd=k._cwd,
-                    timeout=15,
-                    input_text=best_organism.patch_diff,
-                )
-                if apply_receipt.returncode != 0:
-                    restore_error = apply_receipt.stderr
+                if restore_error is None:
+                    apply_receipt = run_command(
+                        ["git", "apply", "-"],
+                        cwd=k._cwd,
+                        timeout=15,
+                        input_text=patch_to_apply,
+                    )
+                    if apply_receipt.returncode != 0:
+                        restore_error = apply_receipt.stderr
+                else:
+                    print(f"🚫 [{_ts()}] [SUPERVISOR] {restore_error}")
             except KernelError as e:
                 restore_error = str(e)
             if restore_error is not None:
@@ -1354,6 +1430,15 @@ class SupervisorMetaAgent:
                 "## PROBLEM STATEMENT:",
                 problem_statement,
             ])
+        # Inline the referenced spec's content (2026-09-02 d1 campaign
+        # forensics: the prompt named conductor/tracks/.../spec.md but the
+        # live model never opened it — 40 source reads, zero spec reads).
+        # The path reference stays in the problem statement; the content is
+        # appended, capped, with an explicit truncation marker. A missing or
+        # unreadable spec degrades to the path-only form — nothing fabricated.
+        spec_section = _inline_spec_section(problem_statement, workspace_root)
+        if spec_section:
+            parts.extend(["", spec_section])
         if lineage_context:
             parts.extend(["", "## LINEAGE MEMORY & LESSONS LEARNED:", lineage_context])
         if skills_context:

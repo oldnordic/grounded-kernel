@@ -663,6 +663,16 @@ def target_paths_match(a: str, b: str) -> bool:
     return pa.rsplit("/", 1)[-1] == pb.rsplit("/", 1)[-1]
 
 
+def diff_file_paths(diff: str) -> list[str]:
+    """Ordered, de-duplicated list of file paths touched by a unified diff."""
+    seen: list[str] = []
+    for m in re.finditer(r"^diff --git a/(\S+) b/(\S+)", diff or "", flags=re.MULTILINE):
+        for p in (m.group(1), m.group(2)):
+            if p != "/dev/null" and p not in seen:
+                seen.append(p)
+    return seen
+
+
 def _filter_diff_hunks(diff: str, drop: "Callable[[str], bool]") -> str:
     """Drop per-file hunks whose path satisfies `drop`. Non-diff preamble
     content is preserved verbatim; returns "" when every hunk was dropped."""

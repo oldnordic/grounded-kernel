@@ -60,6 +60,7 @@ class HandoffManifest:
     feature_green_start: bool = False  # feature/port track that started on a green gate — QA must require new test files in the diff
     mock_run: bool = False  # mutator phase was skipped for a mock dry-run — QA summary audit is explicitly skipped, never passed on fake evidence
     llm_max_tokens: Optional[int] = None  # C5: mutator's last known-good (possibly truncation-escalated) generation budget, carried across phase checkpoints and resumes
+    scope_contract: Dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -110,6 +111,56 @@ def load_phase_template(phase_name: str, custom_templates_dir: Optional[Path] = 
     raise FileNotFoundError(f"Pipeline phase template '{phase_name}.md' not found in: {candidates}")
 
 
+def _read_gitignore_patterns(cwd: Path) -> List[str]:
+    gitignore = cwd / ".gitignore"
+    if not gitignore.exists():
+        return []
+    patterns: List[str] = []
+    for raw in gitignore.read_text(encoding="utf-8", errors="replace").splitlines():
+        line = raw.strip()
+        if line and not line.startswith("#"):
+            patterns.append(line)
+    return patterns
+
+
+def derive_scope_contract(cwd: Path | str, verify_cmd: str, targets: List[str]) -> Dict[str, Any]:
+    """Capture repo-declared scope and baseline git state before mutation."""
+    root = Path(cwd)
+    baseline_status = ""
+    baseline_untracked: List[str] = []
+
+    try:
+        status_receipt = run_command(["git", "status", "--porcelain"], cwd=str(root), timeout=30)
+        if status_receipt.returncode == 0:
+            baseline_status = status_receipt.stdout
+    except Exception:
+        baseline_status = ""
+
+    try:
+        untracked_receipt = run_command(
+            ["git", "ls-files", "--others", "--exclude-standard"],
+            cwd=str(root),
+            timeout=30,
+        )
+        if untracked_receipt.returncode == 0:
+            baseline_untracked = [
+                line.strip()
+                for line in untracked_receipt.stdout.splitlines()
+                if line.strip()
+            ]
+    except Exception:
+        baseline_untracked = []
+
+    return {
+        "version": 1,
+        "targets": list(targets or []),
+        "verify_cmd": verify_cmd,
+        "gitignore_patterns": _read_gitignore_patterns(root),
+        "baseline_status_porcelain": baseline_status,
+        "baseline_untracked": baseline_untracked,
+    }
+
+
 def run_director_phase(
     manifest: HandoffManifest,
     task_text: Optional[str] = None,
@@ -145,6 +196,7 @@ def run_investigator_phase(
     """
     _ = load_phase_template("investigator", custom_templates_dir=templates_dir)
     cwd = Path(manifest.cwd) if manifest.cwd else Path.cwd()
+    manifest.scope_contract = derive_scope_contract(cwd, manifest.verify_cmd or "", manifest.targets)
 
     # 1. Refusal check: verify_cmd must be present and parseable
     if not manifest.verify_cmd or not manifest.verify_cmd.strip():
@@ -433,6 +485,7 @@ def run_mutator_phase(
         max_total_iterations=max_iterations,
         verify_cmd=manifest.verify_cmd,
         initial_max_tokens=manifest.llm_max_tokens,
+        scope_contract=manifest.scope_contract,
     )
     manifest.mutations_count = mutations.get("generations_run", 1) if isinstance(mutations, dict) else len(mutations)
     if isinstance(mutations, dict) and mutations.get("max_tokens") is not None:

@@ -32,6 +32,9 @@ class TestRemoteRPC(unittest.TestCase):
         cls.server.shutdown()
         cls.tmpdir.cleanup()
 
+    def setUp(self):
+        (self.workspace / "sample.txt").write_text("hello world from remote\n", encoding="utf-8")
+
     def test_remote_read_and_exec(self):
         client = RemoteKernelProxy(
             endpoint=self.endpoint,
@@ -49,6 +52,17 @@ class TestRemoteRPC(unittest.TestCase):
         self.assertEqual(resp_exec.payload.get("returncode"), 0)
         self.assertIn("RPC LIVE", resp_exec.payload.get("stdout", ""))
         self.assertTrue(len(resp_exec.receipts) > 0)
+
+    def test_remote_patch_matches_local_kernel_signature(self):
+        client = RemoteKernelProxy(
+            endpoint=self.endpoint,
+            auth_token=self.auth_token,
+            timeout=5
+        )
+        resp = client.patch("sample.txt", target="hello world", replacement="patched world")
+        self.assertTrue(resp.ok)
+        self.assertTrue(resp.payload.get("patched"))
+        self.assertIn("patched world", (self.workspace / "sample.txt").read_text(encoding="utf-8"))
 
     def test_auth_rejection(self):
         bad_client = RemoteKernelProxy(

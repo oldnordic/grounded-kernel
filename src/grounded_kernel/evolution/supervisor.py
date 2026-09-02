@@ -36,7 +36,7 @@ def _ts() -> str:
 TURN_ESCALATION_CAP = 40
 
 
-def git_diff_including_untracked(cwd: Path | str) -> str:
+def git_diff_including_untracked(cwd: Path | str, scope_contract: dict[str, Any] | None = None) -> str:
     """git diff that also covers NEW (untracked) files via intent-to-add.
 
     Plain `git diff` is blind to untracked files — which are exactly the
@@ -50,12 +50,23 @@ def git_diff_including_untracked(cwd: Path | str) -> str:
     """
     try:
         run_command(["git", "add", "-N", "."], cwd=str(cwd), timeout=15)
+        excludes = [
+            ":(exclude)conductor/",
+            ":(exclude)results.tsv",
+            ":(exclude)transcripts/",
+            ":(exclude)handoff_manifest.json",
+            ":(exclude)*qa_receipt*",
+            ":(exclude)*.db",
+            ":(exclude)*.db-shm",
+            ":(exclude)*.db-wal",
+            ":(exclude).gkh/",
+        ]
+        if scope_contract:
+            for path in scope_contract.get("baseline_untracked", []):
+                if isinstance(path, str) and path.strip():
+                    excludes.append(f":(exclude){path.strip()}")
         out = run_command(
-            ["git", "diff", "--", ".",
-             ":(exclude)conductor/", ":(exclude)results.tsv", ":(exclude)transcripts/",
-             ":(exclude)handoff_manifest.json", ":(exclude)*qa_receipt*",
-             ":(exclude)*.db", ":(exclude)*.db-shm", ":(exclude)*.db-wal",
-             ":(exclude).gkh/"],
+            ["git", "diff", "--", ".", *excludes],
             cwd=str(cwd), timeout=15)
         # Unstage the intent-to-add marks — they were only needed for the diff;
         # leaving them in the index breaks later checkout/clean/apply cycles.
@@ -477,6 +488,7 @@ class SupervisorMetaAgent:
         verify_cmd: Optional[str] = None,
         tsv_path: Optional[Path | str] = None,
         initial_max_tokens: Optional[int] = None,
+        scope_contract: Optional[dict[str, Any]] = None,
     ) -> dict[str, Any]:
         """Runs iterative evolutionary generations to solve the problem statement.
 
@@ -669,7 +681,7 @@ class SupervisorMetaAgent:
             # new deliverables ARE the candidate)
             candidate_diff = ""
             try:
-                candidate_diff = git_diff_including_untracked(k._cwd)
+                candidate_diff = git_diff_including_untracked(k._cwd, scope_contract=scope_contract)
             except Exception as e:
                 print(f"⚠️ [SUPERVISOR] git diff failed: {e}")
 
@@ -1034,6 +1046,7 @@ class SupervisorMetaAgent:
         verify_cmd: Optional[str] = None,
         tsv_path: Optional[Path | str] = None,
         initial_max_tokens: Optional[int] = None,
+        scope_contract: Optional[dict[str, Any]] = None,
     ) -> dict[str, Any]:
         """Runs an open-ended, continuous evolution loop with target rotation and iteration bounds.
         Implements Karpathy autoresearch mechanics with stagnation backoff and multi-target rotation.
@@ -1108,6 +1121,7 @@ class SupervisorMetaAgent:
                     target_file=current_target,
                     verify_cmd=verify_cmd,
                     initial_max_tokens=current_max_tokens,
+                    scope_contract=scope_contract,
                 )
                 total_tokens += res.get("tokens", 0)
                 current_max_tokens = res.get("max_tokens", current_max_tokens)
@@ -1302,4 +1316,3 @@ class SupervisorMetaAgent:
         if skills_context:
             parts.extend(["", "## REUSABLE SKILLS:", skills_context])
         return "\n".join(parts)
-

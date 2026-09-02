@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import time
 import urllib.error
 import urllib.request
 import uuid
@@ -42,8 +43,10 @@ class RemoteKernelProxy:
 
         req = urllib.request.Request(url, data=payload, headers=headers, method="POST")
 
+        # Dynamically scale HTTP socket timeout if the specific RPC call has a longer execution timeout
+        req_timeout = max(self.timeout, (params.get("timeout") or 0) + 15)
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+            with urllib.request.urlopen(req, timeout=req_timeout) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
         except urllib.error.HTTPError as e:
             if e.code == 401:
@@ -107,8 +110,14 @@ class RemoteKernelProxy:
         params = {"path": path, "search": search, "replace": replace, **kwargs}
         return self._rpc_call("edit", params)
 
-    def patch(self, patch_str: str, strip: int = 1, **kwargs: Any) -> Response:
-        params = {"patch_str": patch_str, "strip": strip, **kwargs}
+    def patch(self, path: str, target: str, replacement: str, budget: int = 400, **kwargs: Any) -> Response:
+        params = {
+            "path": path,
+            "target": target,
+            "replacement": replacement,
+            "budget": budget,
+            **kwargs,
+        }
         return self._rpc_call("patch", params)
 
     def exec(self, cmd: str, budget: int = 1200, **kwargs: Any) -> Response:
@@ -126,6 +135,22 @@ class RemoteKernelProxy:
     def investigate(self, symbol: str, path: str | None = None, **kwargs: Any) -> Response:
         params = {"symbol": symbol, "path": path, **kwargs}
         return self._rpc_call("investigate", params)
+
+    def ping(self, timeout: float = 5.0) -> dict:
+        """Measure round-trip network ping latency and retrieve remote host load telemetry."""
+        url = f"{self.endpoint}/ping"
+        req = urllib.request.Request(url, headers={"User-Agent": "grounded-kernel/1.0"})
+        if self.auth_token:
+            req.add_header("Authorization", f"Bearer {self.auth_token}")
+        t0 = time.perf_counter()
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+        except Exception as ex:
+            return {"status": "error", "error": str(ex), "rtt_ms": -1.0}
+        t1 = time.perf_counter()
+        data["rtt_ms"] = round((t1 - t0) * 1000.0, 2)
+        return data
 
     def __getattr__(self, name: str) -> Any:
         """Dynamic forwarding for any other Kernel verb."""

@@ -18,6 +18,7 @@ from grounded_kernel.evolution.learning_log import EvolutionaryLog
 from grounded_kernel.evolution.log_store import LogStore
 from grounded_kernel.evolution.novelty import NoveltyJudge
 from grounded_kernel.evolution.supervisor import SupervisorMetaAgent, git_diff_including_untracked
+from grounded_kernel.pipeline import derive_scope_contract
 from grounded_kernel.receipts import run_command
 
 
@@ -53,6 +54,18 @@ class TestDiffWorkspaceExclusions(unittest.TestCase):
         self.assertNotIn("wal.db-wal", diff)
         self.assertNotIn("archive.db", diff)
         self.assertNotIn("Binary", diff)
+
+    def test_baseline_untracked_files_are_quarantined_by_scope_contract(self):
+        (self.repo / "calc.py").write_text("scratch before campaign\n", encoding="utf-8")
+        scope = derive_scope_contract(self.repo, verify_cmd="python test_gate.py", targets=["src.py"])
+
+        (self.repo / "src.py").write_text("x = 3\n", encoding="utf-8")
+        (self.repo / "solution.py").write_text("created by mutator\n", encoding="utf-8")
+
+        diff = git_diff_including_untracked(self.repo, scope_contract=scope)
+        self.assertIn("src.py", diff)
+        self.assertIn("solution.py", diff)
+        self.assertNotIn("calc.py", diff)
 
 
 class TestElitismRestoreFailure(unittest.TestCase):

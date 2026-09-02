@@ -80,6 +80,25 @@ class TestPipelineSpine(unittest.TestCase):
         self.assertIsNotNone(updated.fail_first_receipt)
         self.assertIn("FAIL_FIRST_ERROR", updated.fail_first_receipt)
 
+    def test_investigator_records_repo_derived_scope_contract(self):
+        """Investigator freezes .gitignore and baseline untracked files before mutation."""
+        (self.root / ".gitignore").write_text("data/traces/\n*.pyc\n", encoding="utf-8")
+        (self.root / "calc.py").write_text("scratch before campaign\n", encoding="utf-8")
+        manifest = HandoffManifest(
+            task_id="scope_contract",
+            spec_path="spec.md",
+            verify_cmd="python3 -c 'import sys; sys.exit(1)'",
+            targets=["dummy.py"],
+            cwd=str(self.root),
+        )
+
+        updated = run_investigator_phase(manifest, auto_scaffold=False)
+
+        self.assertEqual(updated.scope_contract["targets"], ["dummy.py"])
+        self.assertIn("data/traces/", updated.scope_contract["gitignore_patterns"])
+        self.assertIn("*.pyc", updated.scope_contract["gitignore_patterns"])
+        self.assertIn("calc.py", updated.scope_contract["baseline_untracked"])
+
     def test_e2e_synthetic_pipeline_run(self):
         """End-to-end synthetic task: Director -> Investigator -> Mutator -> QA."""
         target = self.root / "toy_calc.py"

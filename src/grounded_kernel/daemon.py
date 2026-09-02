@@ -37,8 +37,15 @@ class GKHServerHandler(BaseHTTPRequestHandler):
         return auth_header == expected
 
     def do_GET(self) -> None:
-        if self.path == "/health":
-            self._send_json(200, {"status": "ok", "workspace": self.server.workspace})
+        if self.path in ("/health", "/ping"):
+            import os, time
+            load = os.getloadavg() if hasattr(os, "getloadavg") else (0.0, 0.0, 0.0)
+            self._send_json(200, {
+                "status": "ok",
+                "workspace": self.server.workspace,
+                "timestamp": time.time(),
+                "load_avg": list(load),
+            })
         else:
             self._send_json(404, {"error": "Not Found"})
 

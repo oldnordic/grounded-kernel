@@ -151,7 +151,6 @@ def compute_efficiency_receipt(
 ) -> EfficiencyReceipt:
     """Computes campaign efficiency metrics from results.tsv and evolutionary SQLite DB."""
     base_dir = Path(cwd) if cwd else Path.cwd()
-    tsv_p = Path(results_tsv_path) if results_tsv_path else base_dir / "results.tsv"
     
     if db_path:
         db_p = Path(db_path)
@@ -159,6 +158,13 @@ def compute_efficiency_receipt(
         local_db = base_dir / "evolution_log.db"
         ath_db = Path.home() / ".atheneum" / "evolution_log.db"
         db_p = local_db if local_db.exists() else ath_db
+
+    if results_tsv_path:
+        tsv_p = Path(results_tsv_path)
+    elif db_path and not cwd:
+        tsv_p = db_p.parent / "results.tsv"
+    else:
+        tsv_p = base_dir / "results.tsv"
 
     # 1. Parse results.tsv for keeps
     keeps = 0

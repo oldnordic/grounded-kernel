@@ -14,6 +14,7 @@ run_test_prop.py
 results.tsv
 .stop_evolution
 transcripts/
+.env
 
 
 

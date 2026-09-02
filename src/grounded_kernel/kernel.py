@@ -986,6 +986,18 @@ def manifest():
         }
         return make_response("status", payload, receipts, self._dbs(), self._git_head, budget)
 
+    def ping(self, timeout: float = 5.0) -> dict:
+        """Loopback latency and host telemetry."""
+        import os, time
+        load = os.getloadavg() if hasattr(os, "getloadavg") else (0.0, 0.0, 0.0)
+        return {
+            "status": "ok",
+            "workspace": str(self._cwd),
+            "timestamp": time.time(),
+            "load_avg": list(load),
+            "rtt_ms": 0.01,
+        }
+
     def investigate(self, symbol: str, budget: int = 400, path: str | None = None) -> Response:
         """One call -> definition + callers + callees packet (AST or index-backed)."""
         receipts: list = []

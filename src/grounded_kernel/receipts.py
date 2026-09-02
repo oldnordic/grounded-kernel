@@ -74,7 +74,7 @@ def run_command(
     t0 = time.monotonic()
     try:
         proc = subprocess.run(
-            argv, cwd=cwd, env=env, capture_output=True, text=True,
+            argv, cwd=cwd, env=env, capture_output=True, text=True, errors="replace",
             timeout=timeout, input=input_text,
         )
         return CommandReceipt(
@@ -101,14 +101,15 @@ def run_command(
             stdin=input_text or "",
         )
     except FileNotFoundError as exc:
+        cmd_name = argv[0] if argv else ""
         hint = ""
-        if any(ch in str(argv[0]) for ch in ("|", ">", ";", "&", "'", '"', "(", ")")):
+        if cmd_name and any(ch in str(cmd_name) for ch in ("|", ">", ";", "&", "'", '"', "(", ")")):
             hint = (
                 " The command contains shell syntax (pipes/redirects/quotes) — k.exec does NOT run a shell. "
                 "Either pass an argv array (['find', path, '-name', pattern]) or wrap in ['sh', '-c', 'your shell line']."
             )
         raise KernelError(
-            f"required CLI not found on PATH: {argv[0]!r} ({exc}). "
+            f"required CLI not found on PATH: {cmd_name!r} ({exc}). "
             "The kernel orchestrates real local CLIs; install it or fix PATH." + hint
         ) from exc
     except OSError as exc:

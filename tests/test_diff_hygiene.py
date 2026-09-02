@@ -154,6 +154,15 @@ class TestPythonArtifactHygiene(unittest.TestCase):
         pytest_cache = self.repo / ".pytest_cache"
         pytest_cache.mkdir(exist_ok=True)
         (pytest_cache / "README.md").write_text("pytest cache\n", encoding="utf-8")
+        # Harness telemetry written into the workspace cwd during episodes
+        # (gkh-rust phase2d, 2026-09-02: elitism restore died on
+        # "data/harness_health/default_session.jsonl: No such file").
+        hh = self.repo / "data" / "harness_health"
+        hh.mkdir(parents=True, exist_ok=True)
+        (hh / "default_session.jsonl").write_text('{"turn": 1}\n', encoding="utf-8")
+        tr = self.repo / "data" / "traces"
+        tr.mkdir(parents=True, exist_ok=True)
+        (tr / "abc123.json").write_text('{"trace": true}\n', encoding="utf-8")
 
     def test_python_artifacts_excluded_from_candidate_diff(self):
         self._write_episode_artifacts()
@@ -163,6 +172,8 @@ class TestPythonArtifactHygiene(unittest.TestCase):
         self.assertNotIn(".pyc", diff)
         self.assertNotIn(".pytest_cache", diff)
         self.assertNotIn("Binary", diff)
+        self.assertNotIn("harness_health", diff)
+        self.assertNotIn("data/traces", diff)
 
     def test_legit_fix_with_pyc_survives_gate_and_elitism(self):
         """Supervisor-level reproduction of the live failure chain: a fully

@@ -272,7 +272,9 @@ class TestRecallLineageAndMistakes(unittest.TestCase):
 
     def _seed(self, **kwargs) -> None:
         from grounded_kernel.evolution.learning_log import EvolutionaryLog, EpisodeOrganism
-        log = EvolutionaryLog()
+        # Explicit db_path under the fake-HOME tmp dir: never the global
+        # default (test isolation, see tests/test_evolution_isolation.py).
+        log = EvolutionaryLog(Path(self._tmp.name) / ".atheneum" / "evolution_log.db")
         log.add_organism(EpisodeOrganism(**kwargs))
 
     def test_recall_lineage_returns_honest_empty_for_unknown_task(self):

@@ -8,6 +8,7 @@ patches, fitness scores, and post-mortem reflections.
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 import time
 import uuid
@@ -51,11 +52,40 @@ class EpisodeOrganism:
     tool_mode: str = "codeblock"
 
     def compute_fitness(self, tests_passed: int = 0, total_tests: int = 1) -> float:
-        """Computes fitness: 0.3 * repro + 0.3 * patch + 0.4 * (passed/total)."""
-        repro_score = 0.3 if self.reproduction_passed else 0.0
-        patch_score = 0.3 if bool(self.patch_diff and self.patch_diff.strip()) else 0.0
-        test_ratio = (tests_passed / max(1, total_tests)) * 0.4
-        self.fitness = round(repro_score + patch_score + test_ratio, 4)
+        """Computes fitness as a graded composite, not a flat per-patch score.
+
+        Formula (2026-09-02, replaces flat 0.3-per-patch scoring — every
+        failed generation in gkh-rust phase2d scored exactly 0.3):
+
+          0.0                                        when anti-cheat fired
+            (test_output carries a GATE VIOLATION refusal)
+          else
+          0.15 * patch_present
+        + 0.15 * reproduction_passed
+        + 0.10 * compiled_and_ran   (test counts parseable from test_output,
+            or caller counts show a real verify run: passed>0 or total>1)
+        + 0.60 * (passed / total)   (gate ratio; 0 when counts unknown)
+
+        Gate counts are parsed from self.test_output via parse_test_counts
+        (cargo multi-binary sums, unittest Ran/FAILED/OK); the caller's
+        tests_passed/total_tests are the fallback when the output has no
+        recognizable summary. A no-diff failure scores 0.0, compiles-but-
+        gate-red scores 0.25 + 0.6*ratio, gate-green scores 0.85+ — the
+        gradient is monotone in how much of the gate actually went green.
+        """
+        if self.test_output.strip().startswith("GATE VIOLATION"):
+            self.fitness = 0.0
+            return self.fitness
+        parsed = parse_test_counts(self.test_output)
+        if parsed is not None:
+            passed, total = parsed
+        else:
+            passed, total = tests_passed, total_tests
+        repro_score = 0.15 if self.reproduction_passed else 0.0
+        patch_score = 0.15 if bool(self.patch_diff and self.patch_diff.strip()) else 0.0
+        compiled_score = 0.10 if (parsed is not None or tests_passed > 0 or total_tests > 1) else 0.0
+        gate_score = (passed / total) * 0.6 if total > 0 else 0.0
+        self.fitness = round(repro_score + patch_score + compiled_score + gate_score, 4)
         return self.fitness
 
 
@@ -533,6 +563,50 @@ def _sanitize_reflection(text: str) -> str:
     return text
 
 
+_CARGO_RESULT_RE = re.compile(r"test result: (?:ok|FAILED)\. (\d+) passed; (\d+) failed;")
+_UNITTEST_RAN_RE = re.compile(r"Ran (\d+) tests? in")
+_UNITTEST_FAILED_RE = re.compile(r"FAILED \(([^)]+)\)")
+
+
+def parse_test_counts(test_output: str) -> Optional[tuple[int, int]]:
+    """Parse (passed, total) test counts from verify/test output.
+
+    Supports:
+    - cargo test, summed across MULTIPLE binaries: every
+      'test result: ok. N passed; M failed; ...' /
+      'test result: FAILED. N passed; M failed; ...' line contributes
+      (N, N+M) — a multi-binary run emits one line per binary, and only
+      the sum is truthful (2026-09-02 live evidence: the last line alone
+      read 'test result: ok. 1 passed' for a run whose other binary failed).
+    - unittest/pytest: 'Ran N tests in ...' followed by 'OK' (N/N) or
+      'FAILED (failures=F[, errors=E])' (N-F-E / N).
+
+    Returns None when no recognizable summary is present — callers must say
+    'test counts unavailable' rather than invent counts.
+    """
+    if not test_output or not test_output.strip():
+        return None
+    cargo = _CARGO_RESULT_RE.findall(test_output)
+    if cargo:
+        passed = sum(int(p) for p, _ in cargo)
+        total = sum(int(p) + int(f) for p, f in cargo)
+        return (passed, total)
+    m_ran = _UNITTEST_RAN_RE.search(test_output)
+    if m_ran:
+        total = int(m_ran.group(1))
+        m_failed = _UNITTEST_FAILED_RE.search(test_output)
+        if m_failed:
+            failed = 0
+            for part in m_failed.group(1).split(","):
+                m_num = re.search(r"(\d+)", part)
+                if m_num:
+                    failed += int(m_num.group(1))
+            return (max(0, total - failed), total)
+        if re.search(r"^OK\b", test_output, re.MULTILINE):
+            return (total, total)
+    return None
+
+
 def _age_seconds(created_at: str) -> Optional[float]:
     """Seconds elapsed since an ISO-8601 created_at, or None if unparsable."""
     try:
@@ -567,8 +641,53 @@ class LearningLogView:
     def __init__(self, log: EvolutionaryLog) -> None:
         self.log = log
 
-    def render_context(self, task_id: str, current_parent_id: Optional[str] = None, max_chars: int = 5000) -> str:
-        """Renders bounded graph-walk context including current lineage and related lineages sharing targets."""
+    #: Unit-test / toy campaigns write organisms with task_ids of the shape
+    #: 'gkh_<epoch>'; their lessons must never be recalled into real campaigns.
+    _TOY_TASK_ID_RE = re.compile(r"gkh_\d+")
+
+    def _in_recall_scope(
+        self,
+        org: EpisodeOrganism,
+        task_id: str,
+        scope_targets: set[str],
+    ) -> bool:
+        """Recall scoping rule (2026-09-02, gkh-rust phase2d poisoning):
+        an organism is in scope for a campaign's lineage context iff
+
+        - it belongs to the campaign's own task (same task_id), or
+        - it shares at least one target path with the campaign's scope
+          targets (same repo/task family, inferred from target paths since
+          organisms carry no repo field),
+
+        and its task_id is not a unit-test/toy shape ('gkh_<epoch>'), which
+        is excluded unconditionally regardless of target overlap.
+        """
+        if self._TOY_TASK_ID_RE.fullmatch(org.task_id or ""):
+            return False
+        if org.task_id == task_id:
+            return True
+        return bool(scope_targets) and bool(set(org.target_files) & scope_targets)
+
+    def render_context(
+        self,
+        task_id: str,
+        current_parent_id: Optional[str] = None,
+        max_chars: int = 5000,
+        campaign_targets: Optional[list[str]] = None,
+    ) -> str:
+        """Renders bounded graph-walk context including current lineage and related lineages sharing targets.
+
+        Recall is scoped to the campaign's repo/task family: cross-task
+        organisms (related lineages, their reflections and reproductions)
+        are included only when their target paths overlap the campaign scope
+        — campaign_targets when given, otherwise the current lineage's own
+        targets (legacy behavior). Organisms from toy/test task_ids
+        ('gkh_<epoch>') are always excluded. When campaign_targets is given,
+        the CONFIRMED TARGET FILES section is also restricted to in-scope
+        targets so a wandered ancestor cannot advertise out-of-repo files
+        (live evidence: a calc.py toy lesson pulled a Rust port campaign
+        onto calc.py instead of src/verb_registry.rs).
+        """
         if current_parent_id:
             walk = self.log.graph_walk_lineage(current_parent_id)
             pop = walk["lineage"]
@@ -585,6 +704,17 @@ class LearningLogView:
             all_targets = walk["all_targets"]
             failures = walk["reflections"]
             repros = walk["reproductions"]
+
+        scope_targets = (
+            set(campaign_targets)
+            if campaign_targets
+            else {t for o in pop for t in o.target_files}
+        )
+        related = [o for o in related if self._in_recall_scope(o, task_id, scope_targets)]
+        failures = [o for o in failures if self._in_recall_scope(o, task_id, scope_targets)]
+        repros = [o for o in repros if self._in_recall_scope(o, task_id, scope_targets)]
+        if campaign_targets:
+            all_targets = sorted(t for t in all_targets if t in scope_targets)
 
         if not pop and not related:
             return ""

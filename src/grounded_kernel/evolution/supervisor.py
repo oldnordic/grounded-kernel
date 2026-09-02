@@ -21,7 +21,7 @@ from grounded_kernel.events import RecallEvent
 from grounded_kernel.kernel import Kernel
 from grounded_kernel.llm import is_local_endpoint
 from grounded_kernel.evolution.fitness import AutoresearchContract, MultiObjectiveFitness
-from grounded_kernel.evolution.learning_log import CandidateEvaluation, EpisodeOrganism, EvolutionaryLog, LearningLogView, ParetoTracker, append_results_tsv
+from grounded_kernel.evolution.learning_log import CandidateEvaluation, EpisodeOrganism, EvolutionaryLog, LearningLogView, ParetoTracker, append_results_tsv, parse_test_counts
 from grounded_kernel.evolution.log_store import LogStore
 from grounded_kernel.evolution.mutator import HyperloomHardwareCritic
 from grounded_kernel.evolution.novelty import NoveltyJudge
@@ -55,6 +55,10 @@ def git_diff_including_untracked(cwd: Path | str) -> str:
     names false-positive the gate-gaming guard (2026-09-02 live evidence:
     a legitimate Python fix was refused on both generations, then the
     campaign ended ELITISM_RESTORE_FAILED).
+    Harness telemetry written into the workspace cwd during episodes
+    (data/harness_health/, data/traces/) is excluded the same way:
+    gkh-rust phase2d (2026-09-02) died at elitism restore with
+    "data/harness_health/default_session.jsonl: No such file or directory".
     """
     try:
         run_command(["git", "add", "-N", "."], cwd=str(cwd), timeout=15)
@@ -66,7 +70,8 @@ def git_diff_including_untracked(cwd: Path | str) -> str:
              ":(exclude).gkh/",
              ":(exclude)__pycache__/", ":(exclude)*.pyc",
              ":(exclude).pytest_cache/",
-             ":(exclude)node_modules/", ":(exclude)target/"],
+             ":(exclude)node_modules/", ":(exclude)target/",
+             ":(exclude)data/harness_health/", ":(exclude)data/traces/"],
             cwd=str(cwd), timeout=15)
         # Unstage the intent-to-add marks — they were only needed for the diff;
         # leaving them in the index breaks later checkout/clean/apply cycles.
@@ -192,9 +197,28 @@ def next_turn_budget(
 
 
 def _extract_failure_reflection(test_output: str, tests_passed: int, total_tests: int) -> str:
-    """Extract a concrete failure summary (failing test name, exception class, error message) from test output."""
+    """Extract a concrete failure summary (failing test name, exception class, error message) from test output.
+
+    Test counts are PARSED from the output itself (cargo multi-binary sums,
+    unittest 'Ran N ... FAILED (failures=M)'/OK) via parse_test_counts; the
+    tests_passed/total_tests arguments are only a fallback for callers whose
+    verify_fn already produced real counts. When the output is unparseable
+    and no real counts were supplied, the reflection says 'test counts
+    unavailable' — never an invented 0/1 (2026-09-02 live evidence:
+    "Tests failed (0/1): test result: ok. 1 passed" recorded in a campaign
+    whose cargo run had actually compiled and partially passed).
+    """
+    parsed = parse_test_counts(test_output)
+    if parsed is not None:
+        counts_label = f"({parsed[0]}/{parsed[1]})"
+    elif total_tests > 1 or tests_passed > 0:
+        # Caller supplied real counts from verify_fn; output lacked a
+        # recognizable summary line.
+        counts_label = f"({tests_passed}/{total_tests})"
+    else:
+        counts_label = "(test counts unavailable)"
     if not test_output or not test_output.strip():
-        return f"Tests failed ({tests_passed}/{total_tests}). No test output captured."
+        return f"Tests failed {counts_label}. No test output captured."
 
     lines = [line.strip() for line in test_output.strip().splitlines() if line.strip()]
     failing_test = ""
@@ -221,19 +245,19 @@ def _extract_failure_reflection(test_output: str, tests_passed: int, total_tests
 
     if failing_test and exception_line:
         if exception_line in failing_test:
-            return f"Tests failed ({tests_passed}/{total_tests}): {failing_test}"
-        return f"Tests failed ({tests_passed}/{total_tests}): {failing_test} -> {exception_line}"
+            return f"Tests failed {counts_label}: {failing_test}"
+        return f"Tests failed {counts_label}: {failing_test} -> {exception_line}"
     elif failing_test:
-        return f"Tests failed ({tests_passed}/{total_tests}): {failing_test}"
+        return f"Tests failed {counts_label}: {failing_test}"
     elif exception_line:
-        return f"Tests failed ({tests_passed}/{total_tests}): {exception_line}"
+        return f"Tests failed {counts_label}: {exception_line}"
 
     for line in lines:
         lower = line.lower()
         if "error" in lower or "fail" in lower or "exception" in lower:
-            return f"Tests failed ({tests_passed}/{total_tests}): {line[:120]}"
+            return f"Tests failed {counts_label}: {line[:120]}"
 
-    return f"Tests failed ({tests_passed}/{total_tests}). Extracted error output: {lines[-1][:120]}"
+    return f"Tests failed {counts_label}. Extracted error output: {lines[-1][:120]}"
 
 
 def _extract_recipe_from_history(messages: list[dict[str, Any]], available_verbs: set[str]) -> list[dict[str, Any]]:
@@ -545,8 +569,14 @@ class SupervisorMetaAgent:
         for gen in range(max_generations):
             print(f"\n--- [{_ts()}] [SUPERVISOR] Generation {gen + 1}/{max_generations} (Parent: {current_parent_id or 'ROOT'}) ---")
 
-            # 1. Gather evolutionary context and past lineage
-            lineage_context = self.log_view.render_context(task_id, current_parent_id)
+            # 1. Gather evolutionary context and past lineage — scoped to
+            # this campaign's targets so cross-repo lineages (e.g. toy
+            # calc.py campaigns in a shared DB) cannot leak in.
+            lineage_context = self.log_view.render_context(
+                task_id,
+                current_parent_id,
+                campaign_targets=target_files or ([target_file] if target_file else None),
+            )
 
             # Accumulate discovered file paths + successful search/context queries from prior generations
             extra_lineage = []
@@ -791,7 +821,10 @@ class SupervisorMetaAgent:
                 reproduction_passed=repro_passed,
                 target_files=list(dict.fromkeys(gen_paths))[:10],
                 patch_diff=candidate_diff,
-                test_output=test_output[:1000],
+                # Keep the TAIL: cargo/unittest summary lines (which
+                # parse_test_counts and compute_fitness read) sit at the
+                # end of the output — head-truncation would amputate them.
+                test_output=test_output[-1000:],
                 tokens_used=worker_result.get("usage", {}).get("total_tokens", 0),
                 prompt_tokens=worker_result.get("usage", {}).get("prompt_tokens", 0),
                 completion_tokens=worker_result.get("usage", {}).get("completion_tokens", 0),

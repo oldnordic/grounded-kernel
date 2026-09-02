@@ -267,8 +267,20 @@ def _feature_mode_new_test_files(cwd) -> list:
         return []
 
 
-def _is_gate_or_test_file(path_str: str, verify_cmd: str) -> bool:
-    """Returns True if the path targets the verification gate or test harness."""
+def _is_gate_or_test_file(path_str: str, verify_cmd: str, cwd: Optional[Path] = None) -> bool:
+    """Returns True if the path targets the verification gate or test harness.
+
+    The verify_cmd gate script itself is ABSOLUTELY protected — new or
+    existing, a campaign must never target the gate it is measured by.
+
+    Test-directory paths are refused only when the file EXISTS on disk at
+    check time: existing test/gate files are immutable to campaigns, but a
+    not-yet-existing path under tests/ is a legitimate TDD deliverable
+    (2026-09-02 phase2d1 evidence: this refusal blocked a test-first port
+    track whose deliverable is tests/parity_verb_registry.rs, while
+    feature-mode green-start REQUIRES new test files and the diff-level
+    gate-gaming guard already refuses keeps touching existing test files).
+    """
     p = Path(path_str)
     # Check if verify_cmd explicitly mentions this file name or path
     try:
@@ -279,10 +291,11 @@ def _is_gate_or_test_file(path_str: str, verify_cmd: str) -> bool:
     except Exception:
         pass
 
-    # Check common test directories and prefixes
+    # Check common test directories and prefixes — existing files only.
     parts = p.parts
     if any(part in ("tests", "test", "gates") or part.startswith("test_") or part.endswith("_test.py") or part.endswith("_test.rs") for part in parts):
-        return True
+        on_disk = p if p.is_absolute() else (cwd / p if cwd is not None else p)
+        return on_disk.exists()
     return False
 
 
@@ -348,9 +361,11 @@ def run_mutator_phase(
     cwd = Path(manifest.cwd) if manifest.cwd else Path.cwd()
     target_paths = [Path(t) if Path(t).is_absolute() else cwd / t for t in manifest.targets]
 
-    # 2. Refusal check: Frozen gate enforcement at pipeline level
+    # 2. Refusal check: Frozen gate enforcement at pipeline level. Existing
+    # test/gate files are immutable; not-yet-existing test paths are
+    # legitimate TDD deliverables (see _is_gate_or_test_file docstring).
     for t in manifest.targets:
-        if _is_gate_or_test_file(t, manifest.verify_cmd):
+        if _is_gate_or_test_file(t, manifest.verify_cmd, cwd=cwd):
             raise ValueError(f"Mutator refusal: Target '{t}' touches the frozen verification gate. Modifying the gate is strictly forbidden.")
 
     if skip_mutations_for_mock:

@@ -168,6 +168,41 @@ status, all_receipts, messages = run_agent_loop(
 content, err, usage = complete(paged_messages, max_tokens=2048)
 ```
 
+## 4b. Typed Endpoint Connector & iGPU/NPU Router (`endpoint.py`)
+
+```python
+from grounded_kernel import Endpoint, Router, RouteError
+from grounded_kernel.endpoint import health, props, context_window, chat, speed_probe
+
+# Typed endpoints: route is "igpu" | "npu". No hardcoded ports - NPU endpoints
+# come from STRIX_NPU_BASE_URL or explicit construction (FastFlowLM picks ports dynamically).
+ep = Endpoint(base_url="http://strix:8080/v1", name="strix-igpu", route="igpu")
+
+# health(): tries {root}/health then {base_url}/health; never raises on connection
+# failure -> HealthReport(available=False, reason=...) (honest unavailability).
+# props()/context_window(): /v1|/v1beta suffix stripped to root /props first
+# (llama.cpp serves /props at root), suffixed path as fallback - shared with
+# llm.py:probe_server_context_window via llm.probe_server_props.
+h = health(ep)
+n_ctx = context_window(ep)
+
+# chat(): OpenAI chat/completions; captures content, reasoning_content, usage
+# (incl. prompt_tokens_details.cached_tokens), finish_reason, measured decode tok/s.
+# reasoning_effort and chat_template_kwargs pass through verbatim.
+r = chat(ep, [{"role": "user", "content": "ping"}], max_tokens=32,
+         reasoning_effort="off", chat_template_kwargs={"enable_thinking": False})
+
+# speed_probe(): health AND serving health - a tiny timed generation measuring
+# real tok/s (a 200 /health says nothing about decode slowdowns under spill).
+probe = speed_probe(ep, max_tokens=32)
+
+# Router: explicit preference wins; "auto" picks the healthy endpoint with the
+# largest probed context window, NPU preferred on ties (power efficiency).
+# Nothing qualifies -> RouteError with per-endpoint skip reasons.
+router = Router.from_env()  # GKH_LLM_BASE_URL -> igpu, STRIX_NPU_BASE_URL -> npu
+ep = router.pick(preference="auto", min_context=32768)
+```
+
 
 
 ---

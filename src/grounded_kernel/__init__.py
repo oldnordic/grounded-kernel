@@ -5,6 +5,7 @@ callers that need to pass receipts to k.rerun().
 """
 
 from .checkpoint import CheckpointError, CheckpointIncompatibleError, CheckpointManager, EpisodeCheckpoint
+from .endpoint import ChatResult, Endpoint, HealthReport, ProbeResult, RouteError, Router
 from .errors import KernelError, UnknownVerbError
 from .kernel import VERBS, Kernel, connect
 from .pipeline import HandoffManifest, run_gkh_pipeline
@@ -33,6 +34,12 @@ __all__ = [
     "CommandReceipt",
     "KernelError",
     "UnknownVerbError",
+    "Endpoint",
+    "HealthReport",
+    "ChatResult",
+    "ProbeResult",
+    "RouteError",
+    "Router",
     "HandoffManifest",
     "EpisodeCheckpoint",
     "CheckpointManager",

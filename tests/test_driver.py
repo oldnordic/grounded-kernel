@@ -13,6 +13,7 @@ from grounded_kernel.driver import ContextPager, GateFileTouchReminder, RepeatTo
 class DriverFixtureHandler(BaseHTTPRequestHandler):
     last_request = None
     max_tokens_seen = []
+    seen_contents = []
 
     def do_GET(self):
         if self.path.endswith("/props"):
@@ -34,6 +35,7 @@ class DriverFixtureHandler(BaseHTTPRequestHandler):
         DriverFixtureHandler.last_request = req_data
         DriverFixtureHandler.max_tokens_seen.append(req_data.get("max_tokens"))
         messages = req_data.get("messages", [])
+        DriverFixtureHandler.seen_contents.extend(str(m.get("content", "")) for m in messages)
         last_msg = messages[-1]["content"] if messages else ""
         finish_reason = None
 
@@ -140,6 +142,38 @@ class DriverFixtureHandler(BaseHTTPRequestHandler):
                 resp_content = "```python\nk.exec('false')\n```"
             else:
                 resp_content = "Still investigating."
+        elif any("test_ledgercard" in m.get("content", "") for m in messages):
+            # W1 (orphan: render_status_card was never injected into prompts):
+            # a normal read -> patch -> DONE episode; the test asserts the
+            # ledger card actually reached the model's context.
+            cnt = getattr(DriverFixtureHandler, "_ledgercard_cnt", 0) + 1
+            DriverFixtureHandler._ledgercard_cnt = cnt
+            if cnt == 1:
+                resp_content = "```python\nk.read('fixme.py')\n```"
+            elif cnt == 2:
+                resp_content = "```python\nk.patch('fixme.py', 'broken', 'fixed')\n```"
+            else:
+                resp_content = "All verified.\nDONE"
+        elif any("test_ledgergate" in m.get("content", "") for m in messages):
+            # W1 (orphan: check_done_validity was never consulted): turn 0 the
+            # model claims DONE with zero receipts - the ledger must reject it.
+            cnt = getattr(DriverFixtureHandler, "_ledgergate_cnt", 0) + 1
+            DriverFixtureHandler._ledgergate_cnt = cnt
+            if cnt == 1:
+                resp_content = "Nothing left to do.\nDONE"
+            elif cnt == 2:
+                resp_content = "```python\nk.read('fixme.py')\nk.patch('fixme.py', 'broken', 'fixed')\nk.exec('echo pytest')\n```"
+            else:
+                resp_content = "Verified now.\nDONE"
+        elif any("test_ctxinspect_live" in m.get("content", "") for m in messages):
+            # W2 (orphan: context_manage answered from a hardcoded demo map):
+            # the model inspects its own live episode session mid-run.
+            cnt = getattr(DriverFixtureHandler, "_ctxinspect_cnt", 0) + 1
+            DriverFixtureHandler._ctxinspect_cnt = cnt
+            if cnt == 1:
+                resp_content = "```python\nk.context_inspect(session='default_session')\n```"
+            else:
+                resp_content = "Context inspected.\nDONE"
         elif "test_verifygap_green" in last_msg or "test_verifygap_red" in last_msg:
             # F-B (live battery 2026-09-02, E5): the model claims DONE on a
             # message whose code block is a naked local def (rejected by the
@@ -538,6 +572,77 @@ class TestDriver(unittest.TestCase):
         self.assertFalse(_commands_equivalent("pytest", "pytest -q"))
         self.assertFalse(_commands_equivalent("python script.py", "python3 script.py"))
         self.assertFalse(_commands_equivalent("pytest", "true"))
+
+    def test_ledger_status_card_reaches_model_context(self):
+        # W1 (orphan evidence: docs/research/2026-09-01-pi-compaction-vs-gkh-context-pager.md
+        # section 6 - render_status_card was spec'd but never injected into any
+        # prompt; it only ran in tests). With a declared target_file the ledger
+        # exists and its 4-line card must ride along on each turn's observation.
+        (Path(self.tmp.name) / "fixme.py").write_text("broken\n", encoding="utf-8")
+        DriverFixtureHandler._ledgercard_cnt = 0
+        DriverFixtureHandler.seen_contents = []
+        res = run_agent_loop(self.k, "test_ledgercard", max_turns=6, verify_cmd="true", target_file="fixme.py")
+        self.assertEqual(res["status"], "DONE")
+
+        user_msgs = [m["content"] for m in res["messages"] if m["role"] == "user"]
+        card_msgs = [m for m in user_msgs if "[GCOT ACTIVE TASK LEDGER]" in m]
+        self.assertTrue(card_msgs, f"ledger status card never appended to any observation: {user_msgs}")
+        # After the k.read turn, step 1 must be mechanically checked off.
+        self.assertTrue(
+            any("[x] Step 1: Inspect target (fixme.py)" in m for m in card_msgs),
+            f"card did not reflect the read receipt: {card_msgs}")
+        # And the card must actually have been sent to the LLM, not just
+        # recorded driver-side.
+        self.assertTrue(
+            any("[GCOT ACTIVE TASK LEDGER]" in c for c in DriverFixtureHandler.seen_contents),
+            "ledger status card never reached the model's context")
+
+    def test_done_claim_rejected_by_ledger_when_gate_not_green(self):
+        # W1: with a ledgered episode (target_file set) and no verify_cmd, a
+        # DONE claim with zero receipts behind it must be refused with
+        # check_done_validity()'s message - the ledger, not the model's prose,
+        # decides readiness.
+        (Path(self.tmp.name) / "fixme.py").write_text("broken\n", encoding="utf-8")
+        DriverFixtureHandler._ledgergate_cnt = 0
+        res = run_agent_loop(self.k, "test_ledgergate", max_turns=6, target_file="fixme.py")
+        self.assertEqual(res["status"], "DONE")
+
+        user_msgs = [m["content"] for m in res["messages"] if m["role"] == "user"]
+        self.assertTrue(
+            any("Verification gate has not succeeded" in m for m in user_msgs),
+            f"ledger never rejected the premature DONE claim: {user_msgs}")
+        assistant_turns = [m for m in res["messages"] if m["role"] == "assistant"]
+        self.assertEqual(len(assistant_turns), 3,
+                         "turn-0 DONE must be refused, work turn, then re-claim accepted")
+
+    def test_f4_autoclose_composes_with_ledger_ordering(self):
+        # W1+F4 composition: receipts from the recorder must be processed into
+        # the ledger BEFORE the auto-close decision, so when F4 closes the
+        # episode on a green verify receipt the ledger already shows step 3
+        # DONE. The result dict exposes the ledger card for exactly this audit.
+        (Path(self.tmp.name) / "fixme.py").write_text("broken\n", encoding="utf-8")
+        DriverFixtureHandler._autoclose_green_cnt = 0
+        res = run_agent_loop(self.k, "test_autoclose_green", max_turns=6, verify_cmd="true", target_file="fixme.py")
+        self.assertEqual(res["status"], "DONE")
+        ledger_card = res.get("task_ledger")
+        self.assertIsNotNone(ledger_card, "result dict must expose the ledger card for ledgered episodes")
+        self.assertIn("[x] Step 3", ledger_card,
+                      f"verify receipt was not ledgered before auto-close: {ledger_card}")
+
+    def test_context_inspect_answers_from_live_episode_session(self):
+        # W2 (orphan: plugins/context_manage.py answered from the hardcoded
+        # _SESSION_SEGMENTS demo map). Mid-episode, the model inspecting its own
+        # session must see the real pager structure (pinned system prompt etc.),
+        # and the registry entry must be gone once the episode ends.
+        DriverFixtureHandler._ctxinspect_cnt = 0
+        res = run_agent_loop(self.k, "test_ctxinspect_live", max_turns=3)
+        self.assertEqual(res["status"], "DONE")
+        user_msgs = [m["content"] for m in res["messages"] if m["role"] == "user"]
+        self.assertTrue(
+            any("system_prompt" in m and '"pinned": true' in m for m in user_msgs),
+            f"context_inspect did not answer from live pager state: {user_msgs}")
+        self.assertNotIn("default_session", self.k._context_sessions,
+                         "session view was not unregistered at episode end")
 
     def test_budget_exhaustion(self):
         res = run_agent_loop(self.k, "test_exhaust", max_turns=2)

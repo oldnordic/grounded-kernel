@@ -9,6 +9,17 @@ Implements model-callable context management for GKH:
 3. Backend Adapter Seam: KV-tier execution (hot/warm/cold llama-rs backend) and summarizer backend
    are defined as interfaces via ContextBackendAdapter. When unconfigured/missing, verbs return an
    honest unavailability payload (never fake success, no-op backend is banned).
+
+Session state source (W2, 2026-09-02; orphan evidence:
+docs/research/2026-09-01-pi-compaction-vs-gkh-context-pager.md section 6): the
+plugin reads the kernel's live episode registry (`kernel._context_sessions`,
+session id -> PagerSessionView), which run_agent_loop populates at episode
+start and clears at episode end. The previous hardcoded `_SESSION_SEGMENTS`
+demo map was removed entirely: answering from demo data violates the zero-fake
+contract the moment anyone calls the verb. Where ContextPager has no real
+mechanism for a requested action (pinning a compacted card, per-segment budget
+caps, tier demotion), the verb refuses honestly with an explicit payload -
+it never simulates a state change.
 """
 
 from __future__ import annotations
@@ -77,34 +88,25 @@ class ContextBackendAdapter:
         return None
 
 
-# Default in-memory session policy & store seam for GKH harness-side context management policy.
-# In a real environment, session state lives harness-side and policy checks enforce constraints.
-_SESSION_SEGMENTS: Dict[str, Dict[str, ContextSegment]] = {
-    "session-1": {
-        "seg-1": ContextSegment(
-            segment_id="seg-1",
-            session_id="session-1",
-            size_tokens=250,
-            pinned=False,
-            tier="hot",
-            budget_cap=1000,
-        ),
-        "seg-2": ContextSegment(
-            segment_id="seg-2",
-            session_id="session-1",
-            size_tokens=500,
-            pinned=True,
-            tier="hot",
-            budget_cap=2000,
-        ),
-    }
-}
-
-
 def _get_backend(ctx) -> ContextBackendAdapter:
     # Look up backend configuration in ctx.config
     endpoint = ctx.config.get("backend_url")
     return ContextBackendAdapter(endpoint_url=endpoint)
+
+
+def _live_registry(ctx) -> dict:
+    """The kernel's live episode session registry (session id -> PagerSessionView)."""
+    return getattr(ctx.kernel, "_context_sessions", None) or {}
+
+
+def _find_segment_in_other_session(registry: dict, session: str, target: str) -> Optional[str]:
+    """Return the other live session id owning `target`, or None."""
+    for s_id, view in registry.items():
+        if s_id == session:
+            continue
+        if any(seg["segment_id"] == target for seg in view.segment_dicts()):
+            return s_id
+    return None
 
 
 def context_inspect(ctx, session: str = "default", budget: int = 400):
@@ -115,17 +117,45 @@ def context_inspect(ctx, session: str = "default", budget: int = 400):
     backend = _get_backend(ctx)
     if backend.endpoint_url:
         segments = backend.get_segments(session)
-    else:
-        # Fallback to harness-side session segment store if session known
-        session_store = _SESSION_SEGMENTS.get(session, {})
-        segments = [seg.to_dict() for seg in session_store.values()]
+        if segments is None:
+            payload = {
+                "available": False,
+                "session": session,
+                "reason": "backend endpoint is configured but returned no segment data; refusing to answer from anything else",
+            }
+            return ctx.respond(payload, receipts, budget)
+        seg_dicts = [s.to_dict() for s in segments]
+        payload = {
+            "available": True,
+            "session": session,
+            "segment_count": len(seg_dicts),
+            "segments": seg_dicts,
+            "total_tokens": sum(s["size_tokens"] for s in seg_dicts),
+        }
+        return ctx.respond(payload, receipts, budget)
 
+    view = _live_registry(ctx).get(session)
+    if view is None:
+        payload = {
+            "available": False,
+            "session": session,
+            "reason": (
+                f"no live episode session {session!r} is registered on this kernel. "
+                "context_inspect answers from a running episode's real pager state, "
+                "never from static demo data."
+            ),
+        }
+        return ctx.respond(payload, receipts, budget)
+
+    seg_dicts = view.segment_dicts()
     payload = {
         "available": True,
         "session": session,
-        "segment_count": len(segments),
-        "segments": segments,
-        "total_tokens": sum(s["size_tokens"] for s in segments),
+        "segment_count": len(seg_dicts),
+        "segments": seg_dicts,
+        "total_tokens": sum(s["size_tokens"] for s in seg_dicts),
+        "cold_store_nodes": view.cold_store_node_count(),
+        "max_prompt_tokens": view.pager.max_prompt_tokens,
     }
     return ctx.respond(payload, receipts, budget)
 
@@ -153,17 +183,12 @@ def context_manage(
         }
         return ctx.respond(payload, receipts, budget)
 
-    # 1. Policy check: Check session ownership & scope
-    session_store = _SESSION_SEGMENTS.get(session, {})
-    if target not in session_store:
-        # Check if target exists in any other session
-        other_session = None
-        for s_id, s_store in _SESSION_SEGMENTS.items():
-            if target in s_store:
-                other_session = s_id
-                break
-
-        if other_session and other_session != session:
+    # 1. Session resolution against the live registry.
+    registry = _live_registry(ctx)
+    view = registry.get(session)
+    if view is None:
+        other_session = _find_segment_in_other_session(registry, session, target)
+        if other_session is not None:
             payload = {
                 "available": True,
                 "allowed": False,
@@ -173,20 +198,43 @@ def context_manage(
                 "policy_refusal": f"target segment {target!r} belongs to session {other_session!r}, not {session!r}. Model cannot touch another session's context.",
             }
             return ctx.respond(payload, receipts, budget)
-        elif action != "widen_budget":
-            # If target not found at all
+        payload = {
+            "available": True,
+            "allowed": False,
+            "session": session,
+            "action": action,
+            "target": target,
+            "policy_refusal": f"no live episode session {session!r} is registered on this kernel; there is no real session state to manage",
+        }
+        return ctx.respond(payload, receipts, budget)
+
+    segments = {seg["segment_id"]: seg for seg in view.segment_dicts()}
+    if target not in segments:
+        other_session = _find_segment_in_other_session(registry, session, target)
+        if other_session is not None:
             payload = {
                 "available": True,
                 "allowed": False,
                 "session": session,
                 "action": action,
                 "target": target,
-                "policy_refusal": f"target segment {target!r} not found in session {session!r}",
+                "policy_refusal": f"target segment {target!r} belongs to session {other_session!r}, not {session!r}. Model cannot touch another session's context.",
             }
             return ctx.respond(payload, receipts, budget)
+        payload = {
+            "available": True,
+            "allowed": False,
+            "session": session,
+            "action": action,
+            "target": target,
+            "policy_refusal": f"target segment {target!r} not found in live session {session!r}",
+        }
+        return ctx.respond(payload, receipts, budget)
 
-    # 2. Policy check: Model can NEVER widen budgets or raise caps
-    if action == "widen_budget" or (new_budget is not None and new_budget > session_store[target].budget_cap):
+    seg = segments[target]
+
+    # 2. Policy check: Model can NEVER widen budgets or raise caps.
+    if new_budget is not None and new_budget > seg["budget_cap"]:
         payload = {
             "available": True,
             "allowed": False,
@@ -197,7 +245,7 @@ def context_manage(
         }
         return ctx.respond(payload, receipts, budget)
 
-    # 3. Backend Adapter Seam check: for summarize-request or KV tier actions requiring backend execution
+    # 3. Backend Adapter Seam check: summarize-request requires a summarizer backend.
     backend = _get_backend(ctx)
     if action == "summarize-request":
         if not backend.endpoint_url:
@@ -210,48 +258,80 @@ def context_manage(
             }
             return ctx.respond(payload, receipts, budget)
 
-    # Execute allowed action on harness state
-    seg = session_store[target]
-    before_state = seg.to_dict()
-
-    if action == "pin":
-        seg.pinned = True
-    elif action == "unpin":
-        seg.pinned = False
-    elif action == "demote":
-        if seg.tier == "cold":
-            payload = {
-                "available": True,
-                "allowed": False,
-                "session": session,
-                "action": action,
-                "target": target,
-                "policy_refusal": f"segment {target!r} is already at the coldest tier; demote cannot promote or no-op silently",
-            }
-            return ctx.respond(payload, receipts, budget)
-        seg.tier = "warm" if seg.tier == "hot" else "cold"
-
-    # A narrowing budget request is allowed (policy check above refused
-    # widening) and must be APPLIED — an accepted-but-unwired parameter is
-    # a silent no-op, which is banned.
+    # 4. Honest mechanism check. ContextPager manages segments by construction
+    # (system+task pinned, tail verbatim, compacted turns rebuilt per call) and
+    # exposes no pin/unpin/demote/per-segment-budget mutation API. Any action
+    # without a real pager mechanism is refused explicitly - a simulated
+    # before/after state would be a fake success, which is banned.
     if new_budget is not None:
-        seg.budget_cap = new_budget
-
-    after_state = seg.to_dict()
-
-    payload = {
-        "available": True,
-        "allowed": True,
-        "session": session,
-        "action": action,
-        "target": target,
-        "before_state": before_state,
-        "after_state": after_state,
-        "decision_receipt": {
+        payload = {
+            "available": False,
             "session": session,
             "action": action,
             "target": target,
-            "policy_check": "PASS",
-        },
+            "reason": (
+                "per-segment budget caps do not exist in ContextPager: the only real cap is the "
+                "episode-wide max_prompt_tokens, which the model may not change. No narrowing was applied."
+            ),
+        }
+        return ctx.respond(payload, receipts, budget)
+
+    if action == "pin":
+        if seg["pinned"]:
+            reason = (
+                f"segment {target!r} is pinned by construction in ContextPager; "
+                "executing a pin would be a no-op reported as success, which is banned"
+            )
+        else:
+            reason = (
+                f"ContextPager has no mechanism to pin segment {target!r}: "
+                "pinned state is derived from message position (system/task), not settable per segment"
+            )
+    elif action == "unpin":
+        reason = (
+            f"ContextPager has no mechanism to unpin segment {target!r}: "
+            "pinned state is derived from message position (system/task), not settable per segment"
+        )
+    elif action == "demote":
+        reason = (
+            f"ContextPager has no tier mechanism for live segments to demote {target!r}: "
+            "hot/cold in this view describe where content lives (in-context vs cold store), "
+            "not a settable tier"
+        )
+    else:
+        # summarize-request with a configured backend: the adapter seam exists
+        # but apply_action is only real once a backend implements it.
+        result = backend.apply_action(action, ContextSegment(**seg), {"new_budget": new_budget})
+        if result is None:
+            payload = {
+                "available": False,
+                "session": session,
+                "action": action,
+                "target": target,
+                "reason": "summarizer backend did not execute the request (adapter returned no result)",
+            }
+            return ctx.respond(payload, receipts, budget)
+        payload = {
+            "available": True,
+            "allowed": True,
+            "session": session,
+            "action": action,
+            "target": target,
+            "backend_result": result,
+            "decision_receipt": {
+                "session": session,
+                "action": action,
+                "target": target,
+                "policy_check": "PASS",
+            },
+        }
+        return ctx.respond(payload, receipts, budget)
+
+    payload = {
+        "available": False,
+        "session": session,
+        "action": action,
+        "target": target,
+        "reason": reason,
     }
     return ctx.respond(payload, receipts, budget)

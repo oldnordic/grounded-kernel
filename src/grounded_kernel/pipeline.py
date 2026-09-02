@@ -228,11 +228,20 @@ def run_investigator_phase(
     return manifest
 
 
-def _feature_mode_new_test_files(cwd) -> list:
+def _feature_mode_new_test_files(cwd, baseline: Optional[str] = None) -> list:
     """New/modified test artifacts vs HEAD. Accepts both new test FILES and
     in-module Rust tests (#[test]/#[cfg(test)] additions in src files — the
     Rust idiom; phase2a evidence: model wrote in-module tests and the
-    file-only check refused a real deliverable)."""
+    file-only check refused a real deliverable).
+
+    When `baseline` (the campaign's starting commit, manifest.git_head) is
+    given, test files ADDED in `git diff --name-status <baseline>..HEAD` are
+    unioned in: after a keep-commit the worktree is clean, and a
+    worktree-only check false-fails a campaign whose TDD deliverable was
+    already committed (2026-09-02 phase2d1 evidence: QA FAILed a track whose
+    keep committed tests/parity_verb_registry.rs, 3 tests green). Without a
+    baseline the worktree-only behavior is unchanged.
+    """
     try:
         r_diff_names = run_command(["git", "diff", "--name-only"], cwd=str(cwd), timeout=15)
         if r_diff_names.returncode != 0:
@@ -241,6 +250,16 @@ def _feature_mode_new_test_files(cwd) -> list:
         if r_untracked.returncode != 0:
             raise KernelError(f"git ls-files failed (rc={r_untracked.returncode}): {r_untracked.stderr.strip()}")
         changed = set(r_diff_names.stdout.split()) | set(r_untracked.stdout.split())
+        if baseline and baseline.strip():
+            r_since = run_command(
+                ["git", "diff", "--name-status", f"{baseline.strip()}..HEAD"],
+                cwd=str(cwd), timeout=15,
+            )
+            if r_since.returncode == 0:
+                for line in r_since.stdout.splitlines():
+                    parts = line.split("\t")
+                    if len(parts) >= 2 and parts[0].startswith("A"):
+                        changed.add(parts[-1].strip())
         test_files = [f for f in changed if f.startswith(("tests/", "test/", "gates/")) or f.split("/")[-1].startswith("test_")]
         if test_files:
             return test_files

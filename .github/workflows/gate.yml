@@ -27,13 +27,18 @@ jobs:
       # the dev machine instead of stubbing the index away.
       - uses: dtolnay/rust-toolchain@stable
 
+      # Clone BEFORE rust-cache: the cache key reads magellan/Cargo.toml, which
+      # does not exist until the clone lands (CI failure 2026-09-02, run
+      # 33617065797: "cwd: .../magellan does not exist").
+      - name: Clone magellan
+        run: git clone --depth 1 https://github.com/oldnordic/magellan.git magellan
+
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: magellan
 
       - name: Build magellan CLI
         run: |
-          git clone --depth 1 https://github.com/oldnordic/magellan.git magellan
           cargo build --release --manifest-path magellan/Cargo.toml
           echo "$PWD/magellan/target/release" >> "$GITHUB_PATH"
 

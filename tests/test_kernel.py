@@ -2992,6 +2992,80 @@ def execute(ctx, x: int, y: int, budget: int = 400):
             self.assertIn("value = 2", k.read("real_file.py").payload["content"])
 
 
+class TestAuditWiringVerb(unittest.TestCase):
+    """k.audit_wiring: BFS mod-reachability audit — the 'disconnected island'
+    gate. A file that exists on disk and even compiles-looking is not wired
+    unless a real `mod` chain from a production entry point reaches it."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self._home_patch = mock.patch.dict(os.environ, {"HOME": self._tmp.name})
+        self._home_patch.start()
+        self._cwd_dir = tempfile.TemporaryDirectory()
+        self.root = Path(self._cwd_dir.name)
+        self.k = connect(cwd=str(self.root))
+
+    def tearDown(self):
+        self._home_patch.stop()
+        self._tmp.cleanup()
+        self._cwd_dir.cleanup()
+
+    def _write(self, rel: str, content: str) -> None:
+        p = self.root / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(content, encoding="utf-8")
+
+    def test_flags_orphan_module_not_mod_declared(self):
+        self._write("Cargo.toml", "[package]\nname = \"x\"\n")
+        self._write("src/lib.rs", "pub mod exec;\n")
+        self._write("src/exec.rs", "pub fn run() {}\n")
+        self._write("src/verbs.rs", "pub const VERBS: &str = \"registry\";\n")
+
+        r = self.k.audit_wiring()
+        self.assertEqual(r["status"], "orphans_found")
+        self.assertIn("src/verbs.rs", r["orphans"])
+        self.assertIn("src/lib.rs", r["wired"])
+        self.assertIn("src/exec.rs", r["wired"])
+        self.assertNotIn("src/verbs.rs", r["wired"])
+
+    def test_accepts_module_wired_via_mod_declaration(self):
+        self._write("Cargo.toml", "[package]\nname = \"x\"\n")
+        self._write("src/lib.rs", "pub mod verbs;\n")
+        self._write("src/verbs.rs", "pub const VERBS: &str = \"registry\";\n")
+
+        r = self.k.audit_wiring()
+        self.assertEqual(r["status"], "clean")
+        self.assertEqual(r["orphans"], [])
+        self.assertIn("src/verbs.rs", r["wired"])
+
+    def test_transitive_reachability_through_nested_mod_chain(self):
+        self._write("Cargo.toml", "[package]\nname = \"x\"\n")
+        self._write("src/lib.rs", "pub mod a;\n")
+        self._write("src/a.rs", "pub mod b;\n")
+        self._write("src/a/b.rs", "pub fn deep() {}\n")
+
+        r = self.k.audit_wiring()
+        self.assertEqual(r["status"], "clean")
+        self.assertIn("src/a/b.rs", r["wired"])
+
+    def test_explicit_entry_point_scopes_reachability_to_that_root(self):
+        self._write("Cargo.toml", "[package]\nname = \"x\"\n")
+        self._write("src/lib.rs", "pub mod wired_from_lib;\n")
+        self._write("src/wired_from_lib.rs", "pub fn f() {}\n")
+        self._write("src/bin/tool.rs", "mod only_from_bin;\nfn main() {}\n")
+        self._write("src/bin/only_from_bin.rs", "pub fn g() {}\n")
+
+        r = self.k.audit_wiring(entry_point="src/bin/tool.rs")
+        self.assertIn("src/bin/only_from_bin.rs", r["wired"])
+        self.assertIn("src/lib.rs", r["orphans"])
+        self.assertIn("src/wired_from_lib.rs", r["orphans"])
+
+    def test_non_cargo_repo_reports_status_without_crashing(self):
+        r = self.k.audit_wiring()
+        self.assertEqual(r["status"], "not_a_cargo_repo")
+        self.assertEqual(r["orphans"], [])
+
+
 if __name__ == "__main__":
     unittest.main()
 

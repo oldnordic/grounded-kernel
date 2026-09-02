@@ -225,7 +225,12 @@ def scan_tracks(tracks_dir: Path) -> List[Tuple[Path, TrackMetadata]]:
             # targets) must surface as ERROR at load time — named on the
             # board, never executed — instead of crashing the queue after a
             # campaign (FileNotFoundError writing metadata.json post-run).
-            if meta.status != "ERROR":
+            # DONE tracks are exempt: they are historical records that never
+            # run again, and legacy DONE metadata predating the slug/targets
+            # schema is a history-format note, not an error (same-day live
+            # evidence: the board showed ERROR: 6 for legitimately-DONE
+            # legacy tracks, corrupting the DONE count).
+            if meta.status not in ("ERROR", "DONE"):
                 spec_present = (entry / meta.spec_path).exists() or (entry / "spec.md").exists()
                 meta_missing = not (entry / "metadata.json").exists()
                 if spec_present and meta_missing:

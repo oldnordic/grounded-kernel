@@ -76,6 +76,39 @@ class TestFailFastTrackValidation(unittest.TestCase):
         meta_map = {m.slug: m for _, m in tracks}
         self.assertEqual(meta_map["scaffold_track"].status, "READY")
 
+    def test_legacy_schema_done_track_stays_done(self):
+        """Legacy DONE tracks (metadata predates the slug-bearing schema: no
+        'slug' key, no 'targets' key) are historical records, never executed
+        again — fail-fast validation must not rewrite them to ERROR and lie
+        about history (live evidence: gkh queue --status on gkh-rust showed
+        ERROR: 6 for legitimately-DONE legacy tracks, 2026-09-02)."""
+        import json as _json
+
+        legacy = self.tracks_dir / "phase1_legacy_done"
+        legacy.mkdir()
+        (legacy / "spec.md").write_text("# Legacy spec\n", encoding="utf-8")
+        (legacy / "metadata.json").write_text(
+            _json.dumps({
+                # Pre-slug schema: no 'slug', no 'targets', no 'depends_on'.
+                "status": "DONE",
+                "spec_path": "spec.md",
+                "verify_cmd": "cargo test --lib",
+                "receipts_path": "receipts/phase1.md",
+            }),
+            encoding="utf-8",
+        )
+        tracks = scan_tracks(self.tracks_dir)
+        meta_map = {m.slug: m for _, m in tracks}
+        self.assertEqual(meta_map["phase1_legacy_done"].status, "DONE")
+        self.assertIsNone(meta_map["phase1_legacy_done"].failure_reason)
+
+    def test_non_done_track_with_missing_metadata_still_errors(self):
+        """The fail-fast rule still applies to anything that could RUN."""
+        self._mk_track("runnable_spec_only", with_meta=False)
+        tracks = scan_tracks(self.tracks_dir)
+        meta_map = {m.slug: m for _, m in tracks}
+        self.assertEqual(meta_map["runnable_spec_only"].status, "ERROR")
+
 
 class TestFailedTrackDependencySemantics(unittest.TestCase):
     def setUp(self):

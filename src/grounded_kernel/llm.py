@@ -44,6 +44,19 @@ _TOOL_CALLING_PROBE_CACHE: Dict[str, bool] = {}
 _SERVER_CTX_CACHE: Dict[str, Optional[int]] = {}
 
 
+def _wants_thinking_disabled(reasoning_effort: Optional[str]) -> bool:
+    """Maps reasoning_effort "off"/"none" to llama.cpp's hard no-think knob.
+
+    Live probe 2026-09-02 (llama.cpp server, Qwen3.6-35B-A3B):
+    reasoning_effort="low" is accepted but does NOT stop reasoning spirals on
+    hard prompts, while chat_template_kwargs.enable_thinking=false stops
+    reasoning entirely (3 completion tokens vs 6+ on a trivial prompt). Both
+    fields are sent together; servers that don't know chat_template_kwargs
+    ignore it. low/medium/high behavior is unchanged.
+    """
+    return (reasoning_effort or "").strip().lower() in ("off", "none")
+
+
 def is_local_endpoint(base_url: Optional[str] = None) -> bool:
     """Detects whether the configured LLM endpoint is running on local hardware or a LAN node."""
     url = (base_url or os.environ.get("GKH_LLM_BASE_URL", "")).strip().lower()
@@ -200,6 +213,8 @@ def complete(
         }
         if reasoning_effort is not None:
             data["reasoning_effort"] = reasoning_effort
+        if _wants_thinking_disabled(reasoning_effort):
+            data["chat_template_kwargs"] = {"enable_thinking": False}
         if tools:
             data["tools"] = tools
             data["tool_choice"] = tool_choice if tool_choice is not None else "auto"
@@ -246,6 +261,8 @@ def complete(
     }
     if reasoning_effort is not None:
         data["reasoning_effort"] = reasoning_effort
+    if _wants_thinking_disabled(reasoning_effort):
+        data["chat_template_kwargs"] = {"enable_thinking": False}
     if tools:
         data["tools"] = tools
         data["tool_choice"] = tool_choice if tool_choice is not None else "auto"

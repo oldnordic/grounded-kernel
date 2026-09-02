@@ -139,7 +139,7 @@ class TestLLM(unittest.TestCase):
         os.environ["GKH_LLM_MODEL"] = "test-model"
 
     def tearDown(self):
-        for k in ["GKH_LLM_BASE_URL", "GKH_LLM_API_KEY", "GKH_LLM_MODEL", "GKH_LLM_TEMPERATURE", "GKH_LLM_STREAM"]:
+        for k in ["GKH_LLM_BASE_URL", "GKH_LLM_API_KEY", "GKH_LLM_MODEL", "GKH_LLM_TEMPERATURE", "GKH_LLM_STREAM", "GKH_LLM_REASONING_EFFORT"]:
             os.environ.pop(k, None)
 
     def test_happy_path(self):
@@ -230,5 +230,43 @@ class TestLLM(unittest.TestCase):
         self.assertIsNone(err)
         self.assertIsNotNone(FixtureHandler.last_request)
         self.assertNotIn("reasoning_effort", FixtureHandler.last_request)
+
+    def test_reasoning_effort_off_sends_enable_thinking_false(self):
+        # Server probe 2026-09-02 (llama.cpp, Qwen3.6-35B-A3B): reasoning_effort
+        # is accepted but does not stop reasoning spirals; the hard knob is
+        # chat_template_kwargs.enable_thinking=false. "off" must send BOTH.
+        os.environ["GKH_LLM_REASONING_EFFORT"] = "off"
+        content, err, usage = complete([{"role": "user", "content": "hi"}])
+        self.assertIsNone(err)
+        self.assertEqual(FixtureHandler.last_request.get("reasoning_effort"), "off")
+        self.assertEqual(FixtureHandler.last_request.get("chat_template_kwargs"), {"enable_thinking": False})
+
+    def test_reasoning_effort_none_sends_enable_thinking_false(self):
+        os.environ["GKH_LLM_REASONING_EFFORT"] = "none"
+        content, err, usage = complete([{"role": "user", "content": "hi"}])
+        self.assertIsNone(err)
+        self.assertEqual(FixtureHandler.last_request.get("reasoning_effort"), "none")
+        self.assertEqual(FixtureHandler.last_request.get("chat_template_kwargs"), {"enable_thinking": False})
+
+    def test_reasoning_effort_off_sends_enable_thinking_false_nonstreaming(self):
+        os.environ["GKH_LLM_REASONING_EFFORT"] = "off"
+        os.environ["GKH_LLM_STREAM"] = "0"
+        content, err, usage = complete([{"role": "user", "content": "hi"}])
+        self.assertIsNone(err)
+        self.assertEqual(FixtureHandler.last_request.get("reasoning_effort"), "off")
+        self.assertEqual(FixtureHandler.last_request.get("chat_template_kwargs"), {"enable_thinking": False})
+
+    def test_reasoning_effort_low_no_chat_template_kwargs(self):
+        os.environ["GKH_LLM_REASONING_EFFORT"] = "low"
+        content, err, usage = complete([{"role": "user", "content": "hi"}])
+        self.assertIsNone(err)
+        self.assertEqual(FixtureHandler.last_request.get("reasoning_effort"), "low")
+        self.assertNotIn("chat_template_kwargs", FixtureHandler.last_request)
+
+    def test_reasoning_effort_unset_no_chat_template_kwargs(self):
+        os.environ.pop("GKH_LLM_REASONING_EFFORT", None)
+        content, err, usage = complete([{"role": "user", "content": "hi"}])
+        self.assertIsNone(err)
+        self.assertNotIn("chat_template_kwargs", FixtureHandler.last_request)
 
 

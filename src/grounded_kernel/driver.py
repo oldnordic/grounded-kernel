@@ -143,6 +143,73 @@ def _ts() -> str:
     file mtimes by hand."""
     return datetime.now().strftime("%H:%M:%S")
 
+
+def _commands_equivalent(a: str, b: str) -> bool:
+    """Loose equality for matching a model-run k.exec command against the
+    episode's verify_cmd: all whitespace runs collapse, and `python` /
+    `python3` are treated as interchangeable ONLY when directly followed by
+    `-m` (module invocation, where both names resolve to the same interpreter
+    family). Deliberately no path canonicalization or flag reordering: a
+    missed match just means no auto-close, never a wrong one.
+    """
+    def _norm(cmd: str) -> str:
+        tokens = cmd.split()
+        if len(tokens) >= 2 and tokens[0] in ("python", "python3") and tokens[1] == "-m":
+            tokens[0] = "python"
+        return " ".join(tokens)
+    return _norm(a) == _norm(b)
+
+
+class _RecordingKernelProxy:
+    """Sandbox proxy around the Kernel: delegates every attribute and records
+    (verb_name, response) for each call, so the driver can ground episode
+    completion on verb receipts (payloads) instead of the model's prose -
+    the same receipts-over-prose philosophy as verify-on-DONE.
+    """
+    def __init__(self, kernel):
+        self._kernel = kernel
+        self.calls = []
+
+    def __getattr__(self, name):
+        attr = getattr(self._kernel, name)
+        if not callable(attr):
+            return attr
+        def _recorded(*args, **kwargs):
+            resp = attr(*args, **kwargs)
+            self.calls.append((name, resp))
+            return resp
+        return _recorded
+
+
+def _observe_verb_result(verb_name, payload, verify_cmd, workspace_modified):
+    """F4 receipt-grounded auto-close tracking. Returns (workspace_modified, auto_close).
+
+    In `gkh run --verify-cmd X` the episode contract IS "make X pass", so when
+    the model itself runs the verify command via k.exec and it exits 0 AFTER a
+    workspace-modifying verb (k.patch/k.edit/k.write) succeeded, the episode is
+    done: the green receipt is stronger evidence than a prose DONE claim, and
+    the DONE claim becomes optional ceremony rather than the only close path.
+    The workspace-modification requirement is the do-nothing-generation guard
+    (cf. commit da0a22cb51): on an already-green workspace a green run proves
+    nothing about the episode's work. verify_cmd is never re-run by the driver
+    here - we only react when the model runs the verify command itself.
+    """
+    if not isinstance(payload, dict):
+        return workspace_modified, False
+    if verb_name in ("patch", "edit") and payload.get("patched") is True:
+        return True, False
+    if verb_name == "write" and payload.get("written") is True:
+        return True, False
+    if (
+        verb_name == "exec"
+        and verify_cmd
+        and workspace_modified
+        and payload.get("returncode") == 0
+        and _commands_equivalent(str(payload.get("command") or ""), verify_cmd)
+    ):
+        return workspace_modified, True
+    return workspace_modified, False
+
 os.environ.setdefault("GKH_LLM_BASE_URL", "http://127.0.0.1:8080/v1")
 os.environ.setdefault("GKH_LLM_API_KEY", "none")
 os.environ.setdefault("GKH_LLM_MODEL", "/home/feanor/Projects/models/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf")
@@ -1049,6 +1116,17 @@ def run_agent_loop(
     terminal_diagnostic = None
     executed_code = {}  # code block -> turn number, for repetition detection
     duplicate_code_strikes = 0
+    # F-A (live battery 2026-09-02, E1/E2): consecutive turns cut off at the
+    # max_tokens cap with nothing executed refill each doubled budget with more
+    # reasoning until the wall-clock dose dies (DOSE_EXCEEDED - the coroner,
+    # not the diagnosis). Track consecutive length-truncated, no-execution
+    # turns: strike 2 injects a forced minimal directive, strike 3 terminates
+    # with TRUNCATION_LOOP. Any successful code execution resets the counter.
+    truncation_strikes = 0
+    truncation_pending = False
+    # F4: True once a workspace-modifying verb (k.patch/k.edit/k.write) has a
+    # success receipt this episode - gates receipt-grounded auto-close.
+    workspace_modified = False
     read_paths_prior: set[str] = set()
     amnesia_steers = 0
     total_usage = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
@@ -1065,12 +1143,31 @@ def run_agent_loop(
             status = "DOSE_EXCEEDED"
             break
 
+        # Truncation-loop breaker: the previous turn hit the token cap and
+        # executed nothing. Strike 2 forces a minimal-output directive into
+        # this turn's prompt (affirmative phrasing per the negation research:
+        # say what to emit, not what to suppress); strike 3 terminates the
+        # episode instead of burning the remaining dose on the spiral.
+        if truncation_pending:
+            truncation_pending = False
+            truncation_strikes += 1
+            if truncation_strikes >= 3:
+                print(f"[{_ts()}] [Driver Turn {turn}] Truncation loop: 3 consecutive token-cap turns with no code execution. Terminating episode.")
+                status = "TRUNCATION_LOOP"
+                break
+            if truncation_strikes == 2:
+                print(f"[{_ts()}] [Driver Turn {turn}] Truncation loop strike 2/3: injecting forced minimal directive.")
+                messages.append({"role": "user", "content":
+                    "[HARNESS DIRECTIVE: your last two responses hit the token limit before any code could run. "
+                    "Output only a single minimal ```python block that applies the fix. Code first, as short as possible.]"})
+
         paged_messages = pager.page_messages(messages, current_turn=turn)
         bus.emit(PreStepEvent(turn=turn + 1, max_turns=max_turns, state={"paged_messages_count": len(paged_messages)}))
         
         current_tools = phase_tools if effective_tool_mode == "native" else None
         tool_calls = None
         truncation_notice = None
+        auto_close_done = False
 
         phase_reasoning_effort = get_phase_reasoning_effort(phase)
         if guided:
@@ -1123,6 +1220,7 @@ def run_agent_loop(
             # recorded message - it did not say this, the harness did).
             truncation_notice = None
             if getattr(res, "finish_reason", None) == "length":
+                truncation_pending = True
                 max_tokens = min(8192, max(max_tokens or 2048, 1) * 2)
                 truncation_notice = (
                     f"[HARNESS NOTE: your previous response was cut off by hitting the token "
@@ -1196,6 +1294,12 @@ def run_agent_loop(
                     if parse_diagnostic:
                         raise ValueError(parse_diagnostic)
                     res_obj = execute_tool_call(k, fn_name, fn_args)
+                    truncation_strikes = 0
+                    truncation_pending = False
+                    workspace_modified, fired = _observe_verb_result(
+                        fn_name, getattr(res_obj, "payload", None), verify_cmd, workspace_modified)
+                    if fired:
+                        auto_close_done = True
                     if hasattr(res_obj, "provenance") and hasattr(res_obj.provenance, "commands"):
                         all_receipts.extend(res_obj.provenance.commands)
                         for cmd_r in res_obj.provenance.commands:
@@ -1226,6 +1330,15 @@ def run_agent_loop(
             directive = gcot_watcher.check_stage3_directive(turn=turn + 1)
             if directive:
                 messages.append({"role": "user", "content": directive})
+
+            if auto_close_done:
+                print(f"[{_ts()}] [Driver Turn {turn}] Auto-close: model ran the episode verify command green after a successful workspace modification. Accepting the receipt as DONE proof.")
+                messages.append({"role": "user", "content":
+                    "[HARNESS AUTO-CLOSE: your k.exec run matched this episode's verify command and exited with "
+                    "returncode 0 after a successful k.patch/k.edit/k.write. The episode contract - make the verify "
+                    "command pass - is met, so the episode is DONE. The receipt is the proof; no DONE claim needed.]"})
+                status = "DONE"
+                break
 
             cleaned = _strip_think(content or "")
             lines = [ln.strip() for ln in cleaned.splitlines() if ln.strip()]
@@ -1414,8 +1527,9 @@ def run_agent_loop(
                 
         # Sandboxed execution
         out = io.StringIO()
+        verb_recorder = _RecordingKernelProxy(k)
         namespace = {
-            "k": k,
+            "k": verb_recorder,
             "print": print,
             "len": len,
             "range": range,
@@ -1501,6 +1615,9 @@ def run_agent_loop(
             with contextlib.redirect_stdout(out):
                 exec(compile(tree, "<turn>", "exec"), {"__builtins__": {}}, namespace)
 
+            truncation_strikes = 0
+            truncation_pending = False
+
             # Record read paths for amnesia detection
             for rm in re.findall(r"k\.read\s*\(\s*['\"]([^'\"]+)['\"]", code):
                 read_paths_prior.add(rm)
@@ -1559,6 +1676,25 @@ def run_agent_loop(
 
             print(f"[{_ts()}] [Driver Turn {turn}] Sandbox result: {res_str[:160]}...")
             messages.append({"role": "user", "content": res_str})
+
+            # F4: receipt-grounded auto-close. If this block ran the episode's
+            # verify_cmd green after a successful workspace modification (this
+            # turn or an earlier one), the episode contract is met - close DONE
+            # on the receipt instead of waiting for a prose DONE claim.
+            if verify_cmd:
+                for verb_name, resp in verb_recorder.calls:
+                    workspace_modified, fired = _observe_verb_result(
+                        verb_name, getattr(resp, "payload", None), verify_cmd, workspace_modified)
+                    if fired:
+                        auto_close_done = True
+                if auto_close_done:
+                    print(f"[{_ts()}] [Driver Turn {turn}] Auto-close: model ran the episode verify command green after a successful workspace modification. Accepting the receipt as DONE proof.")
+                    messages.append({"role": "user", "content":
+                        "[HARNESS AUTO-CLOSE: your k.exec run matched this episode's verify command and exited with "
+                        "returncode 0 after a successful k.patch/k.edit/k.write. The episode contract - make the verify "
+                        "command pass - is met, so the episode is DONE. The receipt is the proof; no DONE claim needed.]"})
+                    status = "DONE"
+                    break
         except Exception as e:
             if isinstance(e, SyntaxError):
                 current_segment_tokens = min(4096, current_segment_tokens * 2)
@@ -1573,6 +1709,25 @@ def run_agent_loop(
             messages.append({"role": "user", "content":
                 "Your DONE claim was rejected this turn because the same message contained an executable code block. "
                 "The code was executed and its result is above. Inspect the result, and claim DONE only after confirming it."})
+            # F-B (live battery 2026-09-02, E5): when the riding block itself
+            # failed, the model kept re-emitting it into the duplicate-strike
+            # breaker (stalled_repetition) even though the real fix had landed
+            # earlier and verify_cmd was green - the episode never reached DONE
+            # because the model never re-claimed on a clean turn. The
+            # DONE-before-execute rule exists to stop completion-WITHOUT-
+            # execution; once the block has been processed AND verify_cmd
+            # passes, the work is verified done, so accept the claim here
+            # instead of depending on the model's re-claim behavior.
+            if verify_cmd:
+                v_resp = k.exec(verify_cmd, budget=1200)
+                all_receipts.extend(v_resp.provenance.commands)
+                rc = v_resp.payload.get("returncode", -1)
+                if rc == 0:
+                    print(f"[{_ts()}] [Driver Turn {turn}] Verification passed after DONE-riding block was processed. Accepting DONE.")
+                    status = "DONE"
+                    break
+                err_output = v_resp.payload.get("stderr") or v_resp.payload.get("stdout") or "Command failed with non-zero exit code."
+                messages.append({"role": "user", "content": f"Verification after your rejected DONE claim failed (exit code {rc}):\n{err_output}\nFix the failures, then claim DONE on a message with no code block."})
 
         if checkpoint_callback is not None:
             try:
@@ -1581,6 +1736,10 @@ def run_agent_loop(
                 print(f"[{_ts()}] [Checkpoint Warning] Failed to invoke checkpoint callback: {cp_err}")
 
     # Post-loop
+    # If the loop ran out of turns on a truncated, no-execution turn, the
+    # breaker never got its next-iteration evaluation - settle it here.
+    if truncation_pending and truncation_strikes >= 2 and status == "max_turns_exhausted":
+        status = "TRUNCATION_LOOP"
     gcot_interventions = gcot_watcher.finalize()
 
     if status == "DONE":

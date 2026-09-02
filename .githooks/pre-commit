@@ -1,0 +1,91 @@
+#!/bin/bash
+# GKH completion-claim / wiring / stub gate. Port of llama-rs .githooks/pre-commit
+# to the Python harness. Tool-agnostic: runs at the git commit choke point, so it
+# covers human commits, agent commits, AND evolution-campaign keep commits
+# (supervisor.git_commit_candidate uses plain `git commit`, no --no-verify —
+# verified 2026-09-02 at supervisor.py:446-455).
+#
+# Tiers:
+#   1. Fast (always when src/*.py staged): banned-pattern lint + wiring tier
+#      + empty-source-file check. Sub-second; safe per campaign keep.
+#   2. Heavy (staged conductor track marked COMPLETED): full unittest gate,
+#      run NOW. Narrating a green gate does not satisfy this. Reference incident:
+#      llama-rs conductor/AUDIT_STATUS_REPORT_2026-09-01.md (16 fabricated
+#      COMPLETEDs) and GKH 2026-09-01 cross-read (ledger card + context_manage
+#      shipped unwired — docs/research/2026-09-01-pi-compaction-vs-gkh-context-pager.md §6).
+set -euo pipefail
+
+# Git exports GIT_DIR/GIT_INDEX_FILE/GIT_WORK_TREE (and quarantine paths) into
+# hook processes. Tests that shell out to git (worktree manager, keep
+# persistence, feature-green-start) then read the WRONG repo state and fail
+# (reproduced 2026-09-02: test_worktree_manager errors=2 under GIT_* env, OK
+# clean). So: read ALL staged state first (needs the real index env), then
+# sanitize the git env before running any gate.
+repo_root=$(git rev-parse --show-toplevel)
+cd "$repo_root"
+
+PY=python3
+[ -x ".venv/bin/python" ] && PY=.venv/bin/python
+
+staged=$(git diff --cached --name-only --diff-filter=ACM || true)
+[ -z "$staged" ] && exit 0
+
+# COMPLETED-claim detection needs `git show :<file>` — reads the staged index,
+# so it must happen BEFORE sanitizing the git env.
+completed_hit=0
+while IFS= read -r f; do
+  [[ -z "$f" ]] && continue
+  case "$f" in
+    conductor/tracks.md|conductor/tracks/*/plan.md|conductor/tracks/*/spec.md)
+      if git show ":$f" 2>/dev/null | grep -qE 'COMPLETED'; then
+        completed_hit=1
+        break
+      fi
+      ;;
+  esac
+done <<< "$staged"
+
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY \
+      GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_PREFIX GIT_QUARANTINE_PATH || true
+
+fail() {
+  echo "======================================================================"
+  echo "BLOCKED: $1"
+  echo "======================================================================"
+  exit 1
+}
+
+# --- Tier 1a: empty/near-empty source files (gkh-rust contamination class) ---
+while IFS= read -r f; do
+  [[ -z "$f" ]] && continue
+  case "$f" in
+    src/*.py)
+      # __init__.py may legitimately be empty; everything else must have content
+      if [[ "$(basename "$f")" != "__init__.py" ]] && ! grep -q '[^[:space:]]' "$f"; then
+        fail "staged source file $f is an empty placeholder module — implement it or delete it."
+      fi
+      ;;
+  esac
+done <<< "$staged"
+
+# --- Tier 1b: fast structural gates when production source is staged ---
+if grep -qE '^src/.*\.py$' <<< "$staged"; then
+  echo "pre-commit: src/ change staged — running banned-pattern lint + wiring tier"
+  $PY scripts/banned_patterns_lint.py || fail "banned-pattern lint found violations (stubs/todos/suppressions). Fix, don't narrate."
+  $PY -m unittest discover -s tests/wiring > /dev/null 2>&1 || fail "wiring tier (tests/wiring) failed — a production entry point or plugin registration is broken."
+  echo "pre-commit: fast gates green."
+fi
+
+# --- Tier 2: COMPLETED track claim → full gate, right now ---
+if [[ "$completed_hit" -eq 1 ]]; then
+  echo "======================================================================"
+  echo "pre-commit: staged change marks a conductor track COMPLETED."
+  echo "Running the real gate now — this cannot be satisfied by narration."
+  echo "======================================================================"
+  if ! $PY -m unittest discover -s tests; then
+    fail "full unittest gate failed. Set status to PENDING_VERIFICATION, fix the real problem, and let a separate verification pass confirm before COMPLETED."
+  fi
+  echo "pre-commit: full gate genuinely green, just now. Commit allowed."
+fi
+
+exit 0

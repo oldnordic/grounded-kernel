@@ -160,7 +160,7 @@ status, all_receipts, messages = run_agent_loop(
     guided=True,
     temperature=0.0,
 )
-# status: "DONE" | "UNKNOWN" | "max_turns_exhausted" | "llm_error"
+# status: "DONE" | "UNKNOWN" | "max_turns_exhausted" | "DOSE_EXCEEDED" | "INFRA_ERROR" | "stalled_repetition" | "TRUNCATION_LOOP" | "llm_error"
 
 # LLM complete() uses Server-Sent Events (SSE) streaming by default (stream: true, stream_options: {"include_usage": true})
 # Disconnects survive with partial tokens and usage["stream_interrupted"] = True (llm.py:72-168)

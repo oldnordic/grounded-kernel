@@ -80,6 +80,72 @@ class DriverFixtureHandler(BaseHTTPRequestHandler):
             resp_content = "```python\nk.status()\n...\n```"
         elif "test_naked_def" in last_msg:
             resp_content = "```python\ndef my_fix(x):\n    return x + 1\n```"
+        elif any("test_truncloop_terminal" in m.get("content", "") for m in messages):
+            # F-A (live battery 2026-09-02, E1): every turn hits the token cap
+            # with no extractable code, forever - the breaker must terminate.
+            resp_content = "<thought>\nStill reasoning and got cut off here"
+            finish_reason = "length"
+        elif any("test_truncloop_directive" in m.get("content", "") for m in messages):
+            # Two consecutive truncated no-code turns, then the model complies
+            # once the forced minimal directive lands as the latest message.
+            # (Marker matched with any() and compliance keyed off the directive
+            # itself: the ContextPager may compact older messages out of the
+            # request, so positional/message-count sequencing is not stable.)
+            if "Output only a single minimal" in last_msg:
+                resp_content = "Complying with the directive.\nDONE"
+            else:
+                resp_content = "<thought>\nStill reasoning and got cut off here"
+                finish_reason = "length"
+        elif any("test_truncloop_reset" in m.get("content", "") for m in messages):
+            # truncated, successful execution, truncated, truncated, DONE:
+            # the successful execution must reset the strike counter, so the
+            # episode reaches the directive (strike 2) instead of terminating.
+            # Sequenced by a handler-side request counter, not message history,
+            # for the same compaction reason as above; tests reset the counter.
+            cnt = getattr(DriverFixtureHandler, "_truncloop_reset_cnt", 0) + 1
+            DriverFixtureHandler._truncloop_reset_cnt = cnt
+            if cnt == 2:
+                resp_content = "```python\nprint('reset_marker_ok')\n```"
+            elif cnt >= 5:
+                resp_content = "Complying with the directive.\nDONE"
+            else:
+                resp_content = "<thought>\nStill reasoning and got cut off here"
+                finish_reason = "length"
+        elif any("test_autoclose_green" in m.get("content", "") for m in messages):
+            # F4 (live battery re-run 2026-09-02, E2 with effort=off): the model
+            # patches the target and runs the episode's verify_cmd green itself,
+            # but never says the word DONE - without receipt-grounded auto-close
+            # the episode burns to max_turns_exhausted while the work is done.
+            # Handler-side counter (compaction-safe, same as truncloop above);
+            # tests reset it.
+            cnt = getattr(DriverFixtureHandler, "_autoclose_green_cnt", 0) + 1
+            DriverFixtureHandler._autoclose_green_cnt = cnt
+            if cnt == 1:
+                resp_content = "```python\nk.patch('fixme.py', 'broken', 'fixed')\n```"
+            elif cnt == 2:
+                resp_content = "```python\nk.exec('true')\n```"
+            else:
+                resp_content = "Let me double-check some more before concluding."
+        elif any("test_autoclose_nomod" in m.get("content", "") for m in messages):
+            # Do-nothing guard (cf. commit da0a22cb51): verify green but the
+            # workspace was never modified - auto-close must NOT fire.
+            resp_content = "```python\nk.exec('true')\n```"
+        elif any("test_autoclose_red" in m.get("content", "") for m in messages):
+            # Patch succeeded but the model's own verify run is red - no close.
+            cnt = getattr(DriverFixtureHandler, "_autoclose_red_cnt", 0) + 1
+            DriverFixtureHandler._autoclose_red_cnt = cnt
+            if cnt == 1:
+                resp_content = "```python\nk.patch('fixme.py', 'broken', 'fixed')\n```"
+            elif cnt == 2:
+                resp_content = "```python\nk.exec('false')\n```"
+            else:
+                resp_content = "Still investigating."
+        elif "test_verifygap_green" in last_msg or "test_verifygap_red" in last_msg:
+            # F-B (live battery 2026-09-02, E5): the model claims DONE on a
+            # message whose code block is a naked local def (rejected by the
+            # sandbox) - the DONE claim rides the block and is rejected, but
+            # the real fix already landed earlier and verify_cmd is green.
+            resp_content = "```python\ndef greet():\n    return 'fixed'\n```\nI applied the fix.\nDONE"
         elif "test_truncation_midblock" in last_msg or (len(messages) > 1 and "test_truncation_midblock" in messages[1]["content"]):
             # Q25: telemetry showed out=2048 exactly, twice in a row - the cut
             # happened mid code-fence (not mid-<thought> like test_truncation
@@ -331,6 +397,147 @@ class TestDriver(unittest.TestCase):
         seen = [v for v in DriverFixtureHandler.max_tokens_seen if v is not None]
         self.assertGreaterEqual(len(seen), 2, f"expected at least 2 requests, got {seen}")
         self.assertGreater(seen[1], seen[0], f"budget did not grow after mid-block truncation: {seen}")
+
+    def test_truncation_loop_directive_injected_at_two_strikes(self):
+        # F-A (live battery 2026-09-02, E1/E2): consecutive turns cut off at the
+        # max_tokens cap with nothing executed spiral until the wall-clock dose
+        # dies. After 2 such consecutive turns the driver must inject a forced
+        # minimal directive (affirmative phrasing per the negation research).
+        res = run_agent_loop(self.k, "test_truncloop_directive", max_turns=6)
+        self.assertEqual(res["status"], "DONE")
+        user_msgs = [m["content"] for m in res["messages"] if m["role"] == "user"]
+        directive_msgs = [m for m in user_msgs if "Output only a single minimal ```python block" in m]
+        self.assertEqual(len(directive_msgs), 1,
+                         f"expected exactly one forced minimal directive after 2 truncated turns: {user_msgs}")
+
+    def test_truncation_loop_terminates_at_three_strikes(self):
+        # After 3 consecutive token-cap turns with no code execution the episode
+        # must terminate with the distinct TRUNCATION_LOOP status, not burn the
+        # whole wall-clock budget into DOSE_EXCEEDED.
+        res = run_agent_loop(self.k, "test_truncloop_terminal", max_turns=10)
+        self.assertEqual(res["status"], "TRUNCATION_LOOP")
+        assistant_turns = [m for m in res["messages"] if m["role"] == "assistant"]
+        self.assertEqual(len(assistant_turns), 3,
+                         f"breaker should terminate right after the 3rd truncated turn: {len(assistant_turns)} assistant turns")
+        user_msgs = [m["content"] for m in res["messages"] if m["role"] == "user"]
+        self.assertTrue(
+            any("Output only a single minimal ```python block" in m for m in user_msgs),
+            f"directive should still have been injected at strike 2 before termination: {user_msgs}")
+
+    def test_truncation_loop_counter_resets_on_successful_execution(self):
+        # Sequence: truncated, successful code execution, truncated, truncated.
+        # The execution must reset the counter, so the episode sees the strike-2
+        # directive (and survives to DONE) instead of terminating at strike 3.
+        DriverFixtureHandler._truncloop_reset_cnt = 0
+        res = run_agent_loop(self.k, "test_truncloop_reset", max_turns=8)
+        self.assertEqual(res["status"], "DONE")
+        user_msgs = [m["content"] for m in res["messages"] if m["role"] == "user"]
+        self.assertTrue(
+            any("reset_marker_ok" in m for m in user_msgs),
+            f"the code block between truncated turns never executed: {user_msgs}")
+        directive_msgs = [m for m in user_msgs if "Output only a single minimal ```python block" in m]
+        self.assertEqual(len(directive_msgs), 1,
+                         f"counter did not reset on successful execution (expected directive exactly once): {user_msgs}")
+
+    def test_done_claim_riding_failed_block_accepted_when_verify_green(self):
+        # F-B (live battery 2026-09-02, E5): the model claimed DONE on a message
+        # whose code block was a naked local def (sandbox-rejected). The claim
+        # rode the block, so it was rejected for the turn - but the real fix had
+        # landed turns earlier and verify_cmd was green. The model then repeated
+        # the failed block into the duplicate-strike breaker (stalled_repetition)
+        # instead of re-claiming DONE. Once the riding block has been processed
+        # and verify_cmd passes, the episode must reach DONE immediately.
+        res = run_agent_loop(self.k, "test_verifygap_green", max_turns=4, verify_cmd="true")
+        self.assertEqual(res["status"], "DONE")
+        assistant_turns = [m for m in res["messages"] if m["role"] == "assistant"]
+        self.assertEqual(len(assistant_turns), 1,
+                         "green verify after the rejected DONE-riding block should end the episode without a re-claim turn")
+        user_msgs = [m["content"] for m in res["messages"] if m["role"] == "user"]
+        self.assertTrue(
+            any("DONE claim was rejected" in m for m in user_msgs),
+            f"the DONE-before-execute rejection notice should still be recorded: {user_msgs}")
+
+    def test_done_claim_riding_block_stays_rejected_when_verify_red(self):
+        # The F-B escape hatch must not weaken the gate: if verify_cmd fails
+        # after the rejected DONE-riding block, the claim stays rejected and
+        # the model is told why.
+        res = run_agent_loop(self.k, "test_verifygap_red", max_turns=1, verify_cmd="false")
+        self.assertNotEqual(res["status"], "DONE")
+        user_msgs = [m["content"] for m in res["messages"] if m["role"] == "user"]
+        self.assertTrue(
+            any("DONE claim was rejected" in m for m in user_msgs),
+            f"no DONE-rejection corrective injected: {user_msgs}")
+        self.assertTrue(
+            any("Verification after your rejected DONE claim failed" in m for m in user_msgs),
+            f"verify failure was not surfaced to the model: {user_msgs}")
+
+    def test_auto_close_on_model_run_green_verify_after_patch(self):
+        # F4 (live battery re-run 2026-09-02, E2 with effort=off): model patches
+        # the target file, runs the episode's verify_cmd itself via k.exec, gets
+        # a green receipt, and never claims DONE. In `gkh run --verify-cmd X`
+        # the episode contract IS "make X pass" - a green receipt is stronger
+        # evidence than a prose DONE claim, so the episode closes DONE with the
+        # receipt as proof instead of exhausting the turn budget.
+        (Path(self.tmp.name) / "fixme.py").write_text("broken\n", encoding="utf-8")
+        DriverFixtureHandler._autoclose_green_cnt = 0
+        res = run_agent_loop(self.k, "test_autoclose_green", max_turns=6, verify_cmd="true")
+        self.assertEqual(res["status"], "DONE")
+
+        # (a) The patch really landed (receipts-over-prose: side effect on disk).
+        self.assertEqual((Path(self.tmp.name) / "fixme.py").read_text(encoding="utf-8"), "fixed\n")
+
+        # (b) The episode closed right after the green verify run - exactly two
+        # assistant turns (patch, exec), no hedging turns, no DONE claim needed.
+        assistant_turns = [m for m in res["messages"] if m["role"] == "assistant"]
+        self.assertEqual(len(assistant_turns), 2,
+                         f"auto-close should fire on the green verify turn: {len(assistant_turns)} assistant turns")
+        self.assertFalse(
+            any(m["content"].strip().endswith("DONE") for m in assistant_turns),
+            "model never claimed DONE - auto-close must not depend on a prose claim")
+
+        # (c) The close is announced as harness feedback with the receipt cited.
+        user_msgs = [m["content"] for m in res["messages"] if m["role"] == "user"]
+        self.assertTrue(
+            any("auto-close" in m.lower() and "returncode" in m for m in user_msgs),
+            f"no auto-close harness note citing the green receipt: {user_msgs}")
+
+    def test_no_auto_close_without_workspace_modification(self):
+        # Do-nothing guard (cf. commit da0a22cb51): the model runs the verify
+        # command green on an untouched workspace - nothing was fixed, so a
+        # green run proves nothing about the episode's work. Must NOT close.
+        DriverFixtureHandler._autoclose_green_cnt = 0
+        res = run_agent_loop(self.k, "test_autoclose_nomod", max_turns=2, verify_cmd="true")
+        self.assertNotEqual(res["status"], "DONE")
+        user_msgs = [m["content"] for m in res["messages"] if m["role"] == "user"]
+        self.assertFalse(
+            any("auto-close" in m.lower() for m in user_msgs),
+            f"auto-close fired without a prior workspace modification: {user_msgs}")
+
+    def test_no_auto_close_when_model_verify_run_is_red(self):
+        # Patch landed but the model's own verify run exits non-zero - the
+        # receipt says the contract is not met, so the episode must continue.
+        (Path(self.tmp.name) / "fixme.py").write_text("broken\n", encoding="utf-8")
+        DriverFixtureHandler._autoclose_red_cnt = 0
+        res = run_agent_loop(self.k, "test_autoclose_red", max_turns=3, verify_cmd="false")
+        self.assertNotEqual(res["status"], "DONE")
+        user_msgs = [m["content"] for m in res["messages"] if m["role"] == "user"]
+        self.assertFalse(
+            any("auto-close" in m.lower() for m in user_msgs),
+            f"auto-close fired on a red verify receipt: {user_msgs}")
+
+    def test_commands_equivalent_normalization(self):
+        # F4 command matching: loose-whitespace equality, plus the one
+        # trivially safe interpreter alias (python/python3 before `-m`, where
+        # both resolve to a module invocation). Anything beyond that is
+        # intentionally NOT matched - a missed match just means no auto-close.
+        from grounded_kernel.driver import _commands_equivalent
+        self.assertTrue(_commands_equivalent("pytest -q", "pytest  -q"))
+        self.assertTrue(_commands_equivalent("  pytest -q\n", "pytest -q"))
+        self.assertTrue(_commands_equivalent("python -m unittest", "python3 -m unittest"))
+        self.assertTrue(_commands_equivalent("python3  -m  unittest discover", "python -m unittest discover"))
+        self.assertFalse(_commands_equivalent("pytest", "pytest -q"))
+        self.assertFalse(_commands_equivalent("python script.py", "python3 script.py"))
+        self.assertFalse(_commands_equivalent("pytest", "true"))
 
     def test_budget_exhaustion(self):
         res = run_agent_loop(self.k, "test_exhaust", max_turns=2)

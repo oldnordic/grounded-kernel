@@ -879,6 +879,10 @@ class SupervisorMetaAgent:
                 org.status = "stalled_repetition"
                 org.reflection = worker_result.get("terminal_diagnostic") or "Stalled on 3 duplicate code executions (Circuit breaker)."
                 print(f"🛑 [{_ts()}] [SUPERVISOR] Generation {gen + 1} stalled (Circuit breaker). Terminal diagnostic: {org.reflection[:120]}...")
+            elif worker_result.get("status") == "TRUNCATION_LOOP":
+                org.status = "truncation_loop"
+                org.reflection = worker_result.get("terminal_diagnostic") or "Truncation loop: 3 consecutive token-cap turns with no code execution."
+                print(f"🛑 [{_ts()}] [SUPERVISOR] Generation {gen + 1} terminated on truncation loop (token-cap spiral without code execution).")
             else:
                 org.status = "failed"
                 org.reflection = worker_result.get("terminal_diagnostic") or _extract_failure_reflection(test_output, tests_passed, total_tests)

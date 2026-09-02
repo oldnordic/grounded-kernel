@@ -1,10 +1,11 @@
 # Track: gkh_enforcement_hooks — git-level real-results gates
 
-**Status:** COMPLETED_PENDING_USER_COMMIT (worktree files only; per AGENTS.md the
-parent agent/user commits)
+**Status:** COMPLETED 2026-09-02 (hooks live in both repos, fail-first verified;
+the full gate runs at commit time by design — current gate state:
+`Ran 705 tests / OK (skipped=2)`)
 **Date:** 2026-09-02 · **Owner:** kimi
 
-## What landed (uncommitted, in worktrees)
+## What landed
 
 - `grounded-kernel-wt-lean/.githooks/pre-commit` + `core.hooksPath=.githooks`
 - `gkh-rust/.githooks/pre-commit` + `core.hooksPath=.githooks`

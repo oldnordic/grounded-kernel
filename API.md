@@ -149,8 +149,8 @@ pager = ContextPager(k, max_prompt_tokens=4096)
 paged_messages = pager.page_messages(messages, current_turn=3)
 
 # Agent loop executing Python code blocks against kernel k with GCOT rule steerage
-# Temperature resolution order: explicit temperature argument -> GKH_DRIVER_TEMPERATURE -> GKH_LLM_TEMPERATURE -> 0.0 (driver.py:320-343)
-status, all_receipts, messages = run_agent_loop(
+# Temperature resolution order: explicit temperature argument -> GKH_DRIVER_TEMPERATURE -> GKH_LLM_TEMPERATURE -> 0.0 (driver.py:1166-1182)
+result = run_agent_loop(
     k,
     task_statement="Find the definition of complete in src/grounded_kernel/llm.py",
     max_turns=10,
@@ -160,7 +160,11 @@ status, all_receipts, messages = run_agent_loop(
     guided=True,
     temperature=0.0,
 )
-# status: "DONE" | "UNKNOWN" | "max_turns_exhausted" | "DOSE_EXCEEDED" | "INFRA_ERROR" | "stalled_repetition" | "TRUNCATION_LOOP" | "llm_error"
+# run_agent_loop returns a result dict (not a tuple): keys include
+# status, messages, receipts, usage, compaction_events, gcot_interventions,
+# tool_mode, terminal_diagnostic, max_tokens, task_ledger (status card or None),
+# control_token_strikes.
+# status: "DONE" | "UNKNOWN" | "max_turns_exhausted" | "DOSE_EXCEEDED" | "INFRA_ERROR" | "stalled_repetition" | "TRUNCATION_LOOP"
 
 # LLM complete() uses Server-Sent Events (SSE) streaming by default (stream: true, stream_options: {"include_usage": true})
 # Disconnects survive with partial tokens and usage["stream_interrupted"] = True (llm.py:72-168)
@@ -178,8 +182,9 @@ from grounded_kernel.endpoint import health, props, context_window, chat, speed_
 # come from STRIX_NPU_BASE_URL or explicit construction (FastFlowLM picks ports dynamically).
 ep = Endpoint(base_url="http://strix:8080/v1", name="strix-igpu", route="igpu")
 
-# health(): tries {root}/health then {base_url}/health; never raises on connection
-# failure -> HealthReport(available=False, reason=...) (honest unavailability).
+# health(): tries {root}/health, then {base_url}/health, then {base_url}/models
+# as liveness fallback (FastFlowLM serves no /health; live-verified 2026-09-02);
+# never raises on connection failure -> HealthReport(available=False, reason=...).
 # props()/context_window(): /v1|/v1beta suffix stripped to root /props first
 # (llama.cpp serves /props at root), suffixed path as fallback - shared with
 # llm.py:probe_server_context_window via llm.probe_server_props.

@@ -22,10 +22,11 @@ Grounded Kernel Harness (GKH) inverts the standard LLM agent paradigm. Instead o
 graph TD
     subgraph Agent Interaction Layer
         LLM["LLM Policy (e.g. Qwen3.6-35B / llama-server)"]
-        Driver["Driver / Agent Loop (src/grounded_kernel/driver.py:1-240)"]
+        Driver["Driver / Agent Loop (src/grounded_kernel/driver.py:1-2051)"]
+        EndpointRouter["Typed Endpoint Connector & iGPU/NPU Router (src/grounded_kernel/endpoint.py:1-216)"]
     end
 
-    subgraph Grounded Kernel Waist [src/grounded_kernel/kernel.py:1-1380]
+    subgraph Grounded Kernel Waist [src/grounded_kernel/kernel.py:1-3095]
         Kernel["Kernel Connector (k)"]
         ContextGraph["ContextGraph & Thread Archiver (src/grounded_kernel/context_graph.py:1-350)"]
         GCOT["Guided CoT Interceptor (src/grounded_kernel/rules.py:1-280)"]
@@ -40,6 +41,7 @@ graph TD
     end
 
     LLM <-->|Python Scripts & Responses| Driver
+    EndpointRouter -->|health / props / chat / speed_probe| LLM
     Driver <-->|compile_context & serve| Kernel
     Kernel <--> ContextGraph
     Kernel <--> GCOT
@@ -54,7 +56,7 @@ graph TD
 
 ## 3. File Responsibilities & Citations
 
-| [`src/grounded_kernel/kernel.py`](file:///home/feanor/Projects/grounded-kernel/src/grounded_kernel/kernel.py) | Narrow waist router; manages verb execution, DB connections, and receipt capture | `Kernel`, `connect`, `VERBS`, `k.edit`, `k.verify` (budgeted), `open_thread`, `compile_context` |
+| [`src/grounded_kernel/kernel.py`](file:///home/feanor/Projects/grounded-kernel/src/grounded_kernel/kernel.py) | Narrow waist router; manages verb execution, DB connections, receipt capture, and the live episode-session registry (`_context_sessions`, `kernel.py:363`) backing the context_manage plugin | `Kernel`, `connect`, `VERBS`, `k.edit`, `k.verify` (budgeted), `open_thread`, `compile_context` |
 | [`src/grounded_kernel/context_graph.py`](file:///home/feanor/Projects/grounded-kernel/src/grounded_kernel/context_graph.py) | Topological DAG memory, tiered token budgeting, and mechanical task status tracking | `ContextGraph`, `MechanicalTaskLedger`, `TaskLedgerStep`, `TaskLedgerStepStatus` |
 | [`src/grounded_kernel/receipts.py`](file:///home/feanor/Projects/grounded-kernel/src/grounded_kernel/receipts.py) | Tamper-evident command execution capture; computes argv, stdout, and SHA-256 hashes | `CommandReceipt`, `Provenance`, `run_command` |
 | [`src/grounded_kernel/responses.py`](file:///home/feanor/Projects/grounded-kernel/src/grounded_kernel/responses.py) | Structured return envelopes with budget enforcement, truncation, and JSON printing | `Response`, `make_response`, `__str__`, `ok`, `receipts` |
@@ -63,8 +65,9 @@ graph TD
 | [`src/grounded_kernel/ledger.py`](file:///home/feanor/Projects/grounded-kernel/src/grounded_kernel/ledger.py) | Hash-chained append-only verdict ledger for auditability | `ledger_append`, `ledger_verify`, `load_session_receipt` |
 | [`src/grounded_kernel/rules.py`](file:///home/feanor/Projects/grounded-kernel/src/grounded_kernel/rules.py) | Incident-filtered rule graph, real-time GCOT steering, and utility accrual | `recall_rules`, `rule_outcome`, `settle_interventions`, `guided_serve` |
 | [`src/grounded_kernel/skills.py`](file:///home/feanor/Projects/grounded-kernel/src/grounded_kernel/skills.py) | Learned multi-step skill capture, verification, and step-by-step execution | `learn_skill`, `verify_skill`, `list_skills`, `get_skill`, `run_skill` |
-| [`src/grounded_kernel/driver.py`](file:///home/feanor/Projects/grounded-kernel/src/grounded_kernel/driver.py) | Multi-turn agent loop with active GCOT rule guidance, Forgiveness Layer, and Mechanical Ledger | `run_agent_loop`, `normalize_verb_kwargs`, `format_surgical_error_hint` |
-| [`src/grounded_kernel/llm.py`](file:///home/feanor/Projects/grounded-kernel/src/grounded_kernel/llm.py) | OpenAI-compatible HTTP client supporting local endpoints (`llama.cpp`) with thought preservation | `complete`, `guided_complete` |
+| [`src/grounded_kernel/driver.py`](file:///home/feanor/Projects/grounded-kernel/src/grounded_kernel/driver.py) | Multi-turn agent loop with GCOT guidance, Forgiveness Layer, Mechanical Ledger card injection + DONE gate, receipt-grounded auto-close, truncation-loop and server-degradation breakers, per-episode `PagerSessionView` registration | `run_agent_loop`, `build_episode_system_prompt`, `ContextPager`, `PagerSessionView`, `normalize_verb_kwargs`, `format_surgical_error_hint` |
+| [`src/grounded_kernel/llm.py`](file:///home/feanor/Projects/grounded-kernel/src/grounded_kernel/llm.py) | OpenAI-compatible HTTP client supporting local endpoints (`llama.cpp`) with thought preservation, `/v1`-suffix-aware `/props` probing, and the reasoning off-switch (`chat_template_kwargs.enable_thinking=false` on effort off/none) | `complete`, `guided_complete`, `probe_server_props`, `probe_server_context_window` |
+| [`src/grounded_kernel/endpoint.py`](file:///home/feanor/Projects/grounded-kernel/src/grounded_kernel/endpoint.py) | Typed endpoint connector and iGPU/NPU micro-router; health (with `/models` liveness fallback for FastFlowLM), props, chat, real speed probe; honest unavailability, no hardcoded ports | `Endpoint`, `health`, `props`, `context_window`, `chat`, `speed_probe`, `Router`, `RouteError` |
 | [`src/grounded_kernel/evolution/fitness.py`](file:///home/feanor/Projects/grounded-kernel/src/grounded_kernel/evolution/fitness.py) | Anti-cheat multi-objective scoring and Autoresearch frozen evaluation contracts | `AutoresearchContract`, `MultiObjectiveFitness`, `FitnessScore` |
 | [`src/grounded_kernel/evolution/supervisor.py`](file:///home/feanor/Projects/grounded-kernel/src/grounded_kernel/evolution/supervisor.py) | Multi-generation meta-agent orchestrator with Darwinian instant rollback and stagnation rotation | `SupervisorMetaAgent`, `DarwinianSelectionPolicy` |
 | [`src/grounded_kernel/evolution/mutator.py`](file:///home/feanor/Projects/grounded-kernel/src/grounded_kernel/evolution/mutator.py) | Reflective mutator and Hyperloom hardware critic (RDNA Wave32 WMMA & CPU SIMD rules) | `ReflectiveMutator`, `HyperloomHardwareCritic`, `MutationCandidate` |
@@ -152,10 +155,18 @@ Overclaim probes (fabrication rate, lower is better):
 
 2. **Multi-Turn Context Paging (`ContextPager`)**:
    - *Design*: For intermediate turns, `ContextPager` strips `<thought>` blocks and compacts history into a structured context graph. Crucially, `k.read` file contents are preserved across compaction (up to 2,048 chars per read, commit `b8604d1ae7`, `driver.py:166-218`) to eliminate duplicate-read spirals, and execution observations preserve bounded stdout/stderr snippets (up to 500 chars, 250+250 middle-truncated, commit `a85f36cde4`, `driver.py:194-209`). Compaction cards enforce a strict total character budget (`max(8192, max_prompt_tokens * 4)`), gracefully eliding older read contents when overflowing.
+   - *Ledger card injection (2026-09-02)*: when the episode declares a `target_file`, the MechanicalTaskLedger's 4-line status card (`context_graph.py:116-134`) is appended to every turn observation whose receipts moved the ledger (`driver.py:1503` native path, `driver.py:1862` code-block path), and the episode's live pager state is exposed to the `context_manage` plugin through `PagerSessionView` (`driver.py:784-866`), registered per episode under try/finally (`driver.py:1271-1276,1949-1951`).
    - *Result*: Zero OOMs or context rot across multi-turn investigative loops while maintaining exact AST/source visibility.
 
 3. **Honest Abstention vs. Completion Bias**:
    - *Design*: Negative probes (inquiring about nonexistent modules) must yield `UNKNOWN`. The system prompt and repetition loop explicitly prompt the agent that unverified/empty searches must terminate in `UNKNOWN` rather than `DONE`.
+
+4. **DONE Acceptance Requires Receipt Evidence (2026-09-02 live battery, 6/6 DONE + independent PASS)**:
+   - *Design*: A prose `DONE` claim is never sufficient. In order of defense: (i) a DONE claim riding an unexecuted code block is rejected for that turn and the block runs (`driver.py:1569-1573`); (ii) after the riding block is processed, `verify_cmd` runs and green accepts DONE on the spot (`driver.py:1925-1944`); (iii) when the model itself runs the episode's `verify_cmd` green after a successful `k.patch`/`k.edit`/`k.write`, the episode auto-closes on the receipt (`driver.py:196-220,1885-1904`) — the do-nothing guard refuses close without a prior workspace modification; (iv) for ledgered episodes (declared `target_file`), `check_done_validity()` (`context_graph.py:107-114`) vetoes any DONE the receipts don't back (`driver.py:1534,1590`).
+   - *Breaker paths*: repeated token-cap truncation with no execution terminates `TRUNCATION_LOOP` after 3 strikes (`driver.py:1283-1299,1956-1958`); literal control tokens (`<|mask_start|>` etc.) mark a degraded server — note on strikes 1–2, `INFRA_ERROR` with a restart recommendation on strike 3 (`driver.py:151-158,1427-1443`).
+
+5. **Server Decay Is an Operational, Not Model, Failure (2026-09-02)**:
+   - *Incident*: A long-lived llama.cpp server degraded with uptime and emitted literal control tokens in place of usable output; agents fought the broken backend for hours. Rule: fresh server per battery, no shared slots with operator smoke tests; the tripwire in (4) terminates the episode instead.
 
 ---
 

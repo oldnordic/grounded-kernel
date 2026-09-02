@@ -652,6 +652,37 @@ class TestGenerationPromptPluginDiscovery(unittest.TestCase):
         # future plugin (memoria, a new MCP router, ...) needs no prompt edit.
         self.assertNotIn("memoria", prompt.lower())
 
+    def test_episode_mandate_mass_ratchet(self):
+        # 2026-09-02 mandate reduction pass (evidence: docs/research/2026-09-02-concise-instructions-and-enforcement-evidence.md):
+        # sentences that are now mechanically enforced elsewhere were pruned.
+        # Cap: measured post-prune 1109 chars (~277 est tokens) + 10% headroom;
+        # it only ever goes DOWN. Pre-prune was 1448 chars (~362 tokens).
+        prompt = self.supervisor._build_generation_prompt(
+            problem_statement="Fix the bug.",
+            generation=1,
+            max_generations=3,
+            turns_per_gen=10,
+            lineage_context="",
+            workspace_root="/tmp/ws",
+            verify_cmd="pytest -q",
+            target_file="src/foo.py",
+        )
+        est_tokens = len(prompt) // 4
+        self.assertLessEqual(est_tokens, 305,
+                             f"episode mandate grew to ~{est_tokens} tokens; shrink the mandate, do not raise the cap")
+        # Pruned: mechanically enforced by the bare-def interceptor
+        # (driver.py) and by k.exec running with the episode cwd (kernel.py).
+        self.assertNotIn("Never prefix", prompt)
+        self.assertNotIn("creates NOTHING on disk", prompt)
+        # Kept: judgment-critical or NOT mechanically enforced on the
+        # supervisor path (the worker run_agent_loop call passes no
+        # target_file/verify_cmd, so the ledger card and F4 auto-close are
+        # inert here and the turn plan + ceiling sentence carry real weight).
+        self.assertIn("k.status()", prompt)
+        self.assertIn("Fix the bug.", prompt)
+        self.assertIn("Turns 1-2", prompt)
+        self.assertIn("ceiling, not a quota", prompt)
+
 
 if __name__ == "__main__":
     unittest.main()

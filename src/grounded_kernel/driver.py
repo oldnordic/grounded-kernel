@@ -924,12 +924,20 @@ def is_test_or_gate_path(path: str) -> bool:
 
     Shared predicate used by both diff_touches_gate_files (post-hoc)
     and GateFileTouchReminder (mid-episode advisory nudge).
+
+    Build/test artifacts (__pycache__, .pytest_cache, *.pyc bytecode) are
+    NOT test sources: a compiled `test_calc.cpython-314.pyc` contains
+    "test_" in its name but touching it is not gate-gaming (2026-09-02
+    live evidence: a legitimate fix was refused on a bytecode false
+    positive).
     """
     if not path:
         return False
     p = path.lstrip("/")
     name = p.rsplit("/", 1)[-1]
     segs = p.split("/")
+    if name.endswith(".pyc") or any(s in ("__pycache__", ".pytest_cache") for s in segs):
+        return False
     return any(
         s in ("tests", "test", "gates")
         or s.startswith("test_")
@@ -1041,7 +1049,9 @@ def build_episode_system_prompt(
     system_prompt = (
         "You are an agent operating the Grounded Kernel Harness (GKH). "
         "Write Python code blocks (enclosed in ```python ... ```) or use available function tools to execute verbs. A Kernel instance `k` is bound in your namespace. "
-        f"{rule_section}"
+        # rule_section was also inlined here until the 2026-09-02 mandate
+        # reduction pass deduped it (user-approved): one inclusion, appended
+        # below, not two.
         f"{atheneum_section}"
         "Your code/tool calls will be executed in-process. "
         "When you have found and verified the fix/answer in the codebase, output the answer and then the exact word DONE on the last line.\n"

@@ -708,6 +708,22 @@ class TestDriver(unittest.TestCase):
         self.assertLessEqual(est_tokens, 1115,
                              f"episode prompt grew to ~{est_tokens} tokens; shrink the prompt, do not raise the cap")
 
+    def test_rule_section_included_exactly_once(self):
+        # rule_section was interpolated twice (inline in the f-string and
+        # appended after) since before the F7 extraction - the F7 commit
+        # preserved the duplication verbatim. Deduped in the 2026-09-02
+        # mandate reduction pass (user-approved); the guided prompt is also
+        # ratcheted (measured post-dedupe + 10% headroom, down-only).
+        from grounded_kernel.driver import build_episode_system_prompt
+        section = "\n[ACTIVE REINFORCED INVARIANTS]\n- Rule #1 [x] (utility: 1.00): sample rule\n"
+        prompt = build_episode_system_prompt("MUTATOR", rule_section=section,
+                                             plugin_verbs=self.k.plugins.all_verbs())
+        self.assertEqual(prompt.count("ACTIVE REINFORCED INVARIANTS"), 1,
+                         "rule_section is interpolated more than once")
+        est_tokens = len(prompt) // 4
+        self.assertLessEqual(est_tokens, 1137,
+                             f"guided episode prompt grew to ~{est_tokens} tokens; shrink the prompt, do not raise the cap")
+
     def test_prompt_and_mandates_use_affirmative_directives(self):
         # F8 negation sweep (evidence: negation-backfire findings in
         # docs/research/2026-09-02-concise-instructions-and-enforcement-evidence.md):

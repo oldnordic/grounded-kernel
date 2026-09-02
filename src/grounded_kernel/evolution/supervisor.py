@@ -9,6 +9,7 @@ from __future__ import annotations
 import ast
 import hashlib
 import json
+import os
 import re
 import time
 from pathlib import Path
@@ -47,6 +48,13 @@ def git_diff_including_untracked(cwd: Path | str) -> str:
     Database files (*.db, *.db-shm, *.db-wal) and .gkh/ are EXCLUDED too:
     binary DB content in a patch makes the elitism `git apply` fail
     (phase38-test evidence: atheneum.db embedded in candidate diffs).
+    Python/JS/Rust build-and-test artifacts (__pycache__/, *.pyc,
+    .pytest_cache/, node_modules/, target/) are EXCLUDED likewise: running
+    the gate inside the workspace drops bytecode next to the fix, whose
+    binary patches break the elitism `git apply` and whose `test_*.pyc`
+    names false-positive the gate-gaming guard (2026-09-02 live evidence:
+    a legitimate Python fix was refused on both generations, then the
+    campaign ended ELITISM_RESTORE_FAILED).
     """
     try:
         run_command(["git", "add", "-N", "."], cwd=str(cwd), timeout=15)
@@ -55,7 +63,10 @@ def git_diff_including_untracked(cwd: Path | str) -> str:
              ":(exclude)conductor/", ":(exclude)results.tsv", ":(exclude)transcripts/",
              ":(exclude)handoff_manifest.json", ":(exclude)*qa_receipt*",
              ":(exclude)*.db", ":(exclude)*.db-shm", ":(exclude)*.db-wal",
-             ":(exclude).gkh/"],
+             ":(exclude).gkh/",
+             ":(exclude)__pycache__/", ":(exclude)*.pyc",
+             ":(exclude).pytest_cache/",
+             ":(exclude)node_modules/", ":(exclude)target/"],
             cwd=str(cwd), timeout=15)
         # Unstage the intent-to-add marks — they were only needed for the diff;
         # leaving them in the index breaks later checkout/clean/apply cycles.
@@ -681,7 +692,11 @@ class SupervisorMetaAgent:
                 if rp.exists():
                     repro_code = rp.read_text(encoding="utf-8", errors="replace")
                     try:
-                        repro_receipt = run_command(["python3", str(rp)], cwd=k._cwd, timeout=15)
+                        # Don't let the supervisor's own repro run drop
+                        # __pycache__/*.pyc into the candidate workspace —
+                        # second layer under the diff-hygiene exclusions.
+                        repro_env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
+                        repro_receipt = run_command(["python3", str(rp)], cwd=k._cwd, timeout=15, env=repro_env)
                         repro_passed = (repro_receipt.returncode == 0)
                         if repro_receipt.timed_out:
                             print(f"⚠️ [SUPERVISOR] reproduction script timed out after 15s")
@@ -1260,17 +1275,22 @@ class SupervisorMetaAgent:
             f"You have a strict budget of {turns_per_gen} turns for this episode.",
             "The budget is a ceiling, not a quota: when the gate passes, end with DONE immediately.",
             "Batch independent `k.read()` calls into ONE code block — a single turn can read several files.",
-            "Files are created/modified ONLY via `k.write(path, content)` or `k.patch(...)` inside a ```python block — code written in ```rust/```toml/any other fenced block is PROSE and creates NOTHING on disk.",
+            # Pruned 2026-09-02 (mandate reduction pass): "files are modified ONLY
+            # via k.write/k.patch, other fences are PROSE" - mechanically enforced
+            # by the unconditional bare-def interceptor (driver.py:1789 raises with
+            # k.patch guidance) and by extraction only executing ```python blocks.
             "Call `k.status()` before reasoning through anything a plugin might already certify (e.g. arithmetic, "
             "recall). It lists every loaded plugin and its verbs — invoke one via `k.plugin(NAME).VERB(...)`. "
             "Never compute or assert something inline that a plugin verb already covers.",
             "",
         ]
         if workspace_root:
+            # Pruned 2026-09-02: "Never prefix commands with cd /home/user..." -
+            # k.exec already runs with the episode cwd (kernel.py:457), and a
+            # stray cd to a nonexistent path fails with an honest bash error
+            # receipt, no side effects. The affirmative form below suffices.
             parts.extend([
                 f"## WORKSPACE: `k.exec()` already runs with cwd={workspace_root!r}. "
-                "Never prefix commands with `cd /home/user` or any other path from the "
-                "problem statement's own example text — that path does not exist here. "
                 "Run commands directly, no `cd` needed.",
                 "",
             ])

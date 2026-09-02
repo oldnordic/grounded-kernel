@@ -142,6 +142,25 @@ class DriverFixtureHandler(BaseHTTPRequestHandler):
                 resp_content = "```python\nk.exec('false')\n```"
             else:
                 resp_content = "Still investigating."
+        elif any("test_degraded_once" in m.get("content", "") for m in messages):
+            # F6 (live incident 2026-09-02): one degraded response leaking a
+            # literal control token, then clean output again.
+            cnt = getattr(DriverFixtureHandler, "_degraded_once_cnt", 0) + 1
+            DriverFixtureHandler._degraded_once_cnt = cnt
+            if cnt == 1:
+                resp_content = "<|mask_start|>thinking out loud\n```python\nk.patch('fixme.py', 'broken', 'fixed')\n```"
+            else:
+                resp_content = "Fix applied.\nDONE"
+        elif any("test_degraded_tripwire" in m.get("content", "") for m in messages):
+            # F6: every response leaks a control token - the server is degraded
+            # and the episode must terminate INFRA_ERROR at the 3rd occurrence.
+            resp_content = "<|mask_start|>still thinking"
+        elif any("test_mandate_affirmative" in m.get("content", "") for m in messages):
+            # F8: unique harmless blocks each turn, never a patch, so the
+            # commit mandate fires at 60% of the turn budget.
+            cnt = getattr(DriverFixtureHandler, "_mandate_cnt", 0) + 1
+            DriverFixtureHandler._mandate_cnt = cnt
+            resp_content = f"```python\nprint('mandate_step_{cnt}')\n```"
         elif any("test_ledgercard" in m.get("content", "") for m in messages):
             # W1 (orphan: render_status_card was never injected into prompts):
             # a normal read -> patch -> DONE episode; the test asserts the
@@ -643,6 +662,96 @@ class TestDriver(unittest.TestCase):
             f"context_inspect did not answer from live pager state: {user_msgs}")
         self.assertNotIn("default_session", self.k._context_sessions,
                          "session view was not unregistered at episode end")
+
+    def test_control_token_leak_once_injects_note_and_continues(self):
+        # F6 (live incident 2026-09-02): a degraded llama.cpp server emitted a
+        # literal <|mask_start|> in place of usable output. First occurrence in
+        # an episode: harness note flags it, work continues.
+        (Path(self.tmp.name) / "fixme.py").write_text("broken\n", encoding="utf-8")
+        DriverFixtureHandler._degraded_once_cnt = 0
+        res = run_agent_loop(self.k, "test_degraded_once", max_turns=4)
+        self.assertEqual(res["status"], "DONE")
+        self.assertEqual(res.get("control_token_strikes"), 1,
+                         "leak count must be exposed in episode telemetry")
+        user_msgs = [m["content"] for m in res["messages"] if m["role"] == "user"]
+        self.assertTrue(
+            any("control token" in m and "<|mask_start|>" in m for m in user_msgs),
+            f"no degradation note injected after the leaked control token: {user_msgs}")
+        # The leaked turn's code still executed - the detector warns, it does
+        # not block work.
+        self.assertEqual((Path(self.tmp.name) / "fixme.py").read_text(encoding="utf-8"), "fixed\n")
+
+    def test_control_token_tripwire_terminates_infra_error_at_three(self):
+        # F6: three leaked control tokens in one episode means the backend is
+        # degraded - terminate INFRA_ERROR naming the degradation and
+        # recommending a server restart, instead of fighting it for hours.
+        DriverFixtureHandler._degraded_once_cnt = 0
+        res = run_agent_loop(self.k, "test_degraded_tripwire", max_turns=8)
+        self.assertEqual(res["status"], "INFRA_ERROR")
+        self.assertEqual(res.get("control_token_strikes"), 3)
+        err = res.get("error") or {}
+        self.assertIn("degraded", err.get("error", "").lower())
+        self.assertIn("restart", err.get("recommendation", "").lower())
+        assistant_turns = [m for m in res["messages"] if m["role"] == "assistant"]
+        self.assertEqual(len(assistant_turns), 3, "tripwire must fire on the 3rd leaked response")
+
+    def test_episode_system_prompt_mass_ratchet(self):
+        # F7 prompt-mass ratchet (evidence: docs/research/2026-09-02-concise-instructions-and-enforcement-evidence.md
+        # - Chroma context-rot + lost-in-middle). The standard MUTATOR episode
+        # prompt must stay under this cap. Measured 2026-09-02: 4059 chars
+        # (~1014 est tokens); cap = measured + 10% headroom. Target class: Pi's
+        # ~1.3KB system prompt (pi-mono system-prompt.ts). This cap only ever
+        # goes DOWN.
+        from grounded_kernel.driver import build_episode_system_prompt
+        prompt = build_episode_system_prompt("MUTATOR", plugin_verbs=self.k.plugins.all_verbs())
+        est_tokens = len(prompt) // 4
+        self.assertLessEqual(est_tokens, 1115,
+                             f"episode prompt grew to ~{est_tokens} tokens; shrink the prompt, do not raise the cap")
+
+    def test_prompt_and_mandates_use_affirmative_directives(self):
+        # F8 negation sweep (evidence: negation-backfire findings in
+        # docs/research/2026-09-02-concise-instructions-and-enforcement-evidence.md):
+        # prohibitions become affirmative redirects. Bracket tags stay stable
+        # (tests and tooling match on them); only the directive phrasing moves.
+        import ast as _ast
+        from grounded_kernel.driver import (
+            build_episode_system_prompt, GCOTPostSteerWatcher, RepeatToolReminder,
+        )
+
+        prompt = build_episode_system_prompt("MUTATOR", plugin_verbs=self.k.plugins.all_verbs())
+        self.assertNotIn("is not a valid reason", prompt)
+        self.assertIn("UNKNOWN stands on concrete evidence", prompt)
+
+        watcher = GCOTPostSteerWatcher()
+        watcher.interventions = [{"outcome": "ignored"}, {"outcome": "ignored"}]
+        directive = watcher.check_stage3_directive(turn=9)
+        self.assertIsNotNone(directive)
+        self.assertIn("HARNESS HARD DIRECTIVE", directive)
+        self.assertNotIn("Do not issue further", directive)
+        self.assertIn("Spend every remaining step on the patch", directive)
+
+        reminder = RepeatToolReminder()
+        notice = reminder.observe(_ast.parse('k.read("a")\nk.read("b")\nk.read("b")\nk.read("b")'))
+        self.assertIsNotNone(notice)
+        self.assertIn("REPEATED TOOL CALL INTERVENTION", notice)
+        self.assertNotIn("Do not repeat this query", notice)
+        self.assertIn("Move to a different query", notice)
+
+    def test_commit_mandate_phrased_affirmatively(self):
+        # F8: the commit mandate (fires at 60% of the turn budget when no patch
+        # has landed) must lead with the construction redirect, not a "Do NOT"
+        # prohibition.
+        DriverFixtureHandler._mandate_cnt = 0
+        res = run_agent_loop(self.k, "test_mandate_affirmative", max_turns=8)
+        user_msgs = [m["content"] for m in res["messages"] if m["role"] == "user"]
+        mandate_msgs = [m for m in user_msgs if "HARNESS COMMIT MANDATE" in m]
+        self.assertTrue(mandate_msgs, f"commit mandate never fired: {user_msgs}")
+        self.assertTrue(
+            any("Switch fully to construction" in m for m in mandate_msgs),
+            f"mandate lacks the affirmative redirect: {mandate_msgs}")
+        self.assertFalse(
+            any("Do NOT issue more" in m for m in mandate_msgs),
+            f"mandate still leads with a prohibition: {mandate_msgs}")
 
     def test_budget_exhaustion(self):
         res = run_agent_loop(self.k, "test_exhaust", max_turns=2)

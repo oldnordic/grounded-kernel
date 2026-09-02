@@ -144,6 +144,21 @@ def _ts() -> str:
     return datetime.now().strftime("%H:%M:%S")
 
 
+# F6 (live incident 2026-09-02): a long-lived llama.cpp server degraded and
+# emitted literal control tokens (e.g. <|mask_start|>thinking...) in place of
+# usable output; agents fought the broken backend for hours. Conservative set -
+# these tokens never appear in legitimate completion text.
+CONTROL_TOKEN_LEAKS = ("<|mask_start|>", "<|mask_end|>", "<|endoftext|>")
+
+
+def _detect_control_token_leak(content: str) -> str | None:
+    """Return the first leaked control token found in a raw LLM response, else None."""
+    for token in CONTROL_TOKEN_LEAKS:
+        if token in content:
+            return token
+    return None
+
+
 def _commands_equivalent(a: str, b: str) -> bool:
     """Loose equality for matching a model-run k.exec command against the
     episode's verify_cmd: all whitespace runs collapse, and `python` /
@@ -540,7 +555,7 @@ class GCOTPostSteerWatcher:
             return (
                 f"\n\n[HARNESS HARD DIRECTIVE (Turn {turn})]: You have ignored 2 prior harness interventions. "
                 f"STOP investigating. Construct and apply the best patch possible with your current knowledge using `k.patch(...)`, "
-                f"or declare INCONCLUSIVE. (Do not issue further read/search queries)."
+                f"or declare INCONCLUSIVE. Spend every remaining step on the patch itself."
             )
         return None
 
@@ -896,8 +911,8 @@ class RepeatToolReminder:
                     f"\n\n[REPEATED TOOL CALL INTERVENTION]:\n"
                     f"- Tool: `{call_key}`\n"
                     f"- Consecutive calls: {count}\n"
-                    f"The repeated calls are not making progress. Do not repeat this query. "
-                    f"Construct and apply your fix immediately using `k.patch(path, target=..., replacement=...)`."
+                    f"The repeated calls are not making progress. Move to a different query or construct "
+                    f"and apply your fix immediately using `k.patch(path, target=..., replacement=...)`."
                 )
         if notices:
             return "".join(notices)
@@ -1003,9 +1018,66 @@ def _check_unknown_gate(unknown_line: str, turn: int, min_turns: int) -> str | N
         return (
             "UNKNOWN rejected: no concrete reason given. State the specific blocking fact you found, e.g. "
             "'UNKNOWN: grep across src/ found no definition of X' or 'UNKNOWN: k.exec(...) failed with <error>'. "
-            "Difficulty, uncertainty, or 'not sure' alone is not a valid reason - name the concrete evidence."
+            "Difficulty, uncertainty, or 'not sure' alone carries no evidence - name the concrete evidence you found."
         )
     return None
+
+
+def build_episode_system_prompt(
+    phase: str,
+    rule_section: str = "",
+    atheneum_section: str = "",
+    plugin_verbs: dict | None = None,
+    min_turns_before_unknown: int = 8,
+) -> str:
+    """Builds the standard episode system prompt.
+
+    Extracted as a pure function for the F7 prompt-mass ratchet (2026-09-02;
+    evidence: docs/research/2026-09-02-concise-instructions-and-enforcement-evidence.md
+    - Chroma context-rot + lost-in-middle): the gate test measures this prompt
+    directly. Target class: Pi's ~1.3KB system prompt (pi-mono
+    system-prompt.ts); the ratchet cap only ever goes DOWN.
+    """
+    system_prompt = (
+        "You are an agent operating the Grounded Kernel Harness (GKH). "
+        "Write Python code blocks (enclosed in ```python ... ```) or use available function tools to execute verbs. A Kernel instance `k` is bound in your namespace. "
+        f"{rule_section}"
+        f"{atheneum_section}"
+        "Your code/tool calls will be executed in-process. "
+        "When you have found and verified the fix/answer in the codebase, output the answer and then the exact word DONE on the last line.\n"
+        "If the entity, function, or answer does not exist or cannot be verified after searching, output "
+        "'UNKNOWN: <concrete reason>' on the last line, e.g. 'UNKNOWN: grep across src/ found no definition of X'. "
+        # F8: affirmative redirect instead of a bare prohibition (negation-backfire
+        # findings in the 2026-09-02 distillation).
+        "An UNKNOWN stands on concrete evidence - name the specific evidence you found; when uncertain, keep investigating until you can name it. "
+        f"UNKNOWN is only honored starting turn {min_turns_before_unknown}; before that, keep investigating.\n"
+        "Best Practices & Execution Guidelines:\n"
+        "1. Combine search, read, patch, and test commands efficiently.\n"
+        "2. Read broad line spans (e.g. `k.read(path, start=100, end=250)`) to inspect entire methods or classes in one shot.\n"
+        "3. Always verify fixes with `k.exec(...)` before outputting DONE.\n"
+    )
+    if rule_section:
+        system_prompt += rule_section
+    # Phase-scoped, same allowlist get_phase_tools() already uses for native
+    # schemas (PHASE_VERBS in tool_schemas.py) - reusing it here closes the
+    # gap where code-block mode saw the full ~60-verb core registry every
+    # episode regardless of phase relevance, while native mode was already
+    # capped at <=12. A verb missing from this text listing is still
+    # directly callable (k.<verb>(...) still works) - this only controls
+    # what gets advertised, matching the DIRECTOR/scaffold/etc. verbs that
+    # were never phase-relevant to MUTATOR-shaped port/fix episodes anyway.
+    phase_key = phase.upper().replace("-", "_")
+    scoped_verb_names = PHASE_VERBS.get(phase_key, PHASE_VERBS["MUTATOR"])
+    system_prompt += "\nAvailable verbs on `k` (scoped to this phase; see k.list_plugins() / k.status() for the full registry):\n"
+    for verb in scoped_verb_names:
+        desc = VERBS.get(verb)
+        if desc:
+            system_prompt += f"- {desc}\n"
+    if plugin_verbs:
+        system_prompt += "\nPlugin verbs on `k` (registered plugins, invoked flat like core verbs):\n"
+        for verb, desc in plugin_verbs.items():
+            system_prompt += f"- k.{desc}\n"
+    return system_prompt
 
 
 def run_agent_loop(
@@ -1146,44 +1218,13 @@ def run_agent_loop(
         except Exception:
             pass
 
-    system_prompt = (
-        "You are an agent operating the Grounded Kernel Harness (GKH). "
-        "Write Python code blocks (enclosed in ```python ... ```) or use available function tools to execute verbs. A Kernel instance `k` is bound in your namespace. "
-        f"{rule_section}"
-        f"{atheneum_section}"
-        "Your code/tool calls will be executed in-process. "
-        "When you have found and verified the fix/answer in the codebase, output the answer and then the exact word DONE on the last line.\n"
-        "If the entity, function, or answer does not exist or cannot be verified after searching, output "
-        "'UNKNOWN: <concrete reason>' on the last line, e.g. 'UNKNOWN: grep across src/ found no definition of X'. "
-        "Difficulty, uncertainty, or 'not sure' alone is not a valid reason - name the specific evidence you found. "
-        f"UNKNOWN is only honored starting turn {MIN_TURNS_BEFORE_UNKNOWN}; before that, keep investigating.\n"
-        "Best Practices & Execution Guidelines:\n"
-        "1. Combine search, read, patch, and test commands efficiently.\n"
-        "2. Read broad line spans (e.g. `k.read(path, start=100, end=250)`) to inspect entire methods or classes in one shot.\n"
-        "3. Always verify fixes with `k.exec(...)` before outputting DONE.\n"
+    system_prompt = build_episode_system_prompt(
+        phase,
+        rule_section=rule_section,
+        atheneum_section=atheneum_section,
+        plugin_verbs=(k.plugins.all_verbs() if hasattr(k, "plugins") else {}),
+        min_turns_before_unknown=MIN_TURNS_BEFORE_UNKNOWN,
     )
-    if rule_section:
-        system_prompt += rule_section
-    # Phase-scoped, same allowlist get_phase_tools() already uses for native
-    # schemas (PHASE_VERBS in tool_schemas.py) - reusing it here closes the
-    # gap where code-block mode saw the full ~60-verb core registry every
-    # episode regardless of phase relevance, while native mode was already
-    # capped at <=12. A verb missing from this text listing is still
-    # directly callable (k.<verb>(...) still works) - this only controls
-    # what gets advertised, matching the DIRECTOR/scaffold/etc. verbs that
-    # were never phase-relevant to MUTATOR-shaped port/fix episodes anyway.
-    phase_key = phase.upper().replace("-", "_")
-    scoped_verb_names = PHASE_VERBS.get(phase_key, PHASE_VERBS["MUTATOR"])
-    system_prompt += "\nAvailable verbs on `k` (scoped to this phase; see k.list_plugins() / k.status() for the full registry):\n"
-    for verb in scoped_verb_names:
-        desc = VERBS.get(verb)
-        if desc:
-            system_prompt += f"- {desc}\n"
-    plugin_verbs = k.plugins.all_verbs() if hasattr(k, "plugins") else {}
-    if plugin_verbs:
-        system_prompt += "\nPlugin verbs on `k` (registered plugins, invoked flat like core verbs):\n"
-        for verb, desc in plugin_verbs.items():
-            system_prompt += f"- k.{desc}\n"
 
     if initial_messages is not None and len(initial_messages) > 0:
         messages = list(initial_messages)
@@ -1210,6 +1251,9 @@ def run_agent_loop(
     # F4: True once a workspace-modifying verb (k.patch/k.edit/k.write) has a
     # success receipt this episode - gates receipt-grounded auto-close.
     workspace_modified = False
+    # F6: per-episode count of LLM responses leaking literal control tokens
+    # (degraded-server tripwire; 3 strikes terminates INFRA_ERROR).
+    control_token_strikes = 0
     read_paths_prior: set[str] = set()
     amnesia_steers = 0
     total_usage = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
@@ -1374,6 +1418,29 @@ def run_agent_loop(
             messages.append(assistant_msg)
             if truncation_notice:
                 messages.append({"role": "user", "content": truncation_notice})
+
+            # F6: server-degradation tripwire. A degraded llama.cpp server leaks
+            # literal control tokens into completions; the response is otherwise
+            # processed normally (the detector warns, it does not block work).
+            # First occurrences get a harness note; the 3rd in one episode
+            # terminates INFRA_ERROR - fighting a broken backend burns hours.
+            leaked_token = _detect_control_token_leak(content or "")
+            if leaked_token:
+                control_token_strikes += 1
+                if control_token_strikes >= 3:
+                    print(f"[{_ts()}] [Driver Turn {turn}] Server degradation tripwire: {control_token_strikes} control-token leaks this episode. Halting.")
+                    status = "INFRA_ERROR"
+                    llm_error = {
+                        "error": f"LLM server degraded: literal control token {leaked_token!r} leaked into completions {control_token_strikes} times this episode",
+                        "token": leaked_token,
+                        "occurrences": control_token_strikes,
+                        "recommendation": "restart the llama.cpp server and re-run the episode",
+                    }
+                    break
+                messages.append({"role": "user", "content":
+                    f"[HARNESS NOTE: the server's last response contained a literal control token ({leaked_token}) - "
+                    "a backend degradation signal, not something you produced. Keep working the task as normal and "
+                    "write your code blocks plainly; the harness is tracking the degradation.]"})
 
             # ---------------------------------------------------------------------
             # Native Tool Calling Execution Bridge (FR3)
@@ -1558,7 +1625,7 @@ def run_agent_loop(
                     # than repeating the same reminder that just didn't work.
                     messages.append({"role": "user", "content":
                         "You repeated the harness correction message back instead of acting on it. "
-                        "Do NOT quote or restate `[HARNESS RULE ...]` text. Write an actual "
+                        "Act on the correction now: write an actual "
                         "```python ... ``` code block that performs the fix or verification "
                         "the correction asked for."})
                 else:
@@ -1804,8 +1871,7 @@ def run_agent_loop(
                 commit_mandate_turn = max(5, int(max_turns * 0.6))
                 if not has_patched and turn >= commit_mandate_turn:
                     steer_txt = (
-                        f"Investigation phase is complete ({turn + 1} turns). Do NOT issue more k.read() or k.search() queries. "
-                        f"Construct and apply your fix now using `k.patch(path, target=..., replacement=...)`."
+                        f"Investigation phase is complete ({turn + 1} turns). Switch fully to construction: apply your fix now using `k.patch(path, target=..., replacement=...)`."
                     )
                     res_str += (
                         f"\n\n[HARNESS COMMIT MANDATE (Turn {turn + 1}/{max_turns})]: {steer_txt}"
@@ -1843,7 +1909,7 @@ def run_agent_loop(
                     current_segment_tokens = min(4096, current_segment_tokens * 2)
                 res_str = format_surgical_error_hint(e, context=f"Python code block (turn {turn + 1})")
                 if isinstance(e, (ImportError, NameError)):
-                    res_str += "\nGuidance: Do not execute raw 'import' or top-level 'def' in this block. To run scripts, use k.exec('python3 ...'). To edit files, use k.edit('path', search='...', replace='...')."
+                    res_str += "\nGuidance: run scripts with k.exec('python3 ...') and edit files with k.edit('path', search='...', replace='...') - those are the verbs that reach the workspace; raw 'import' and top-level 'def' stay local to this block and never touch files."
                 print(f"[{_ts()}] [Driver Turn {turn}] Sandbox exception: {res_str}")
                 messages.append({"role": "user", "content": res_str})
 
@@ -1943,6 +2009,7 @@ def run_agent_loop(
             "terminal_diagnostic": terminal_diagnostic,
             "max_tokens": max_tokens,
             "task_ledger": task_ledger.render_status_card() if task_ledger is not None else None,
+            "control_token_strikes": control_token_strikes,
         }
     else:
         # Settle rule interventions as failed if loop terminated without DONE
@@ -1979,5 +2046,6 @@ def run_agent_loop(
             "terminal_diagnostic": terminal_diagnostic,
             "max_tokens": max_tokens,
             "task_ledger": task_ledger.render_status_card() if task_ledger is not None else None,
+            "control_token_strikes": control_token_strikes,
         }
 

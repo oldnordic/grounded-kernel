@@ -270,3 +270,80 @@ class TestLLM(unittest.TestCase):
         self.assertNotIn("chat_template_kwargs", FixtureHandler.last_request)
 
 
+
+
+class PropsFixtureHandler(BaseHTTPRequestHandler):
+    """F5 fixture: llama.cpp serves /props at the server ROOT, not under /v1.
+
+    Live evidence 2026-09-02: GKH_LLM_BASE_URL conventionally ends in /v1, and
+    probing f"{base_url}/props" requested /v1/props (404 on llama.cpp), so the
+    probe silently fell back to 32768 against a server launched with -c 131072.
+    `mode` selects which path exists: "root" (only /props), "v1" (only
+    /v1/props), "none" (neither).
+    """
+    mode = "root"
+    n_ctx = 131072
+
+    def do_GET(self):
+        ok = (
+            (self.path == "/props" and PropsFixtureHandler.mode == "root")
+            or (self.path == "/v1/props" and PropsFixtureHandler.mode == "v1")
+        )
+        if not ok:
+            self.send_response(404)
+            self.send_header("Connection", "close")
+            self.end_headers()
+            return
+        body = json.dumps({"default_generation_settings": {"n_ctx": PropsFixtureHandler.n_ctx}}).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *args):
+        pass
+
+
+class TestPropsProbe(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.server = HTTPServer(('127.0.0.1', 0), PropsFixtureHandler)
+        cls.port = cls.server.server_address[1]
+        cls.server_thread = threading.Thread(target=cls.server.serve_forever)
+        cls.server_thread.daemon = True
+        cls.server_thread.start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+        cls.server.server_close()
+        cls.server_thread.join()
+
+    def setUp(self):
+        import grounded_kernel.llm as llm_mod
+        llm_mod._SERVER_CTX_CACHE.clear()
+        os.environ.pop("GKH_SERVER_N_CTX", None)
+
+    def tearDown(self):
+        import grounded_kernel.llm as llm_mod
+        llm_mod._SERVER_CTX_CACHE.clear()
+
+    def test_v1_base_url_probes_root_level_props(self):
+        from grounded_kernel.llm import probe_server_context_window
+        PropsFixtureHandler.mode = "root"
+        n_ctx = probe_server_context_window(f"http://127.0.0.1:{self.port}/v1")
+        self.assertEqual(n_ctx, 131072)
+
+    def test_v1_props_path_still_works_as_fallback(self):
+        from grounded_kernel.llm import probe_server_context_window
+        PropsFixtureHandler.mode = "v1"
+        n_ctx = probe_server_context_window(f"http://127.0.0.1:{self.port}/v1")
+        self.assertEqual(n_ctx, 131072)
+
+    def test_no_props_anywhere_keeps_local_fallback(self):
+        from grounded_kernel.llm import probe_server_context_window
+        PropsFixtureHandler.mode = "none"
+        n_ctx = probe_server_context_window(f"http://127.0.0.1:{self.port}/v1")
+        self.assertEqual(n_ctx, 32768)

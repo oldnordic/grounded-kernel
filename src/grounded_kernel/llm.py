@@ -89,19 +89,32 @@ def probe_server_context_window(
     if base_url in _SERVER_CTX_CACHE:
         return _SERVER_CTX_CACHE[base_url]
 
-    # Try probing /props endpoint (standard llama.cpp / llama-rs server)
-    req_url = f"{base_url}/props"
-    try:
-        req = urllib.request.Request(req_url, headers={"User-Agent": "grounded-kernel/1.0"})
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            if resp.status == 200:
-                data = json.loads(resp.read().decode("utf-8"))
-                n_ctx = data.get("default_generation_settings", {}).get("n_ctx") or data.get("n_ctx")
-                if n_ctx and isinstance(n_ctx, int):
-                    _SERVER_CTX_CACHE[base_url] = n_ctx
-                    return n_ctx
-    except Exception:
-        pass
+    # Try probing /props endpoint (standard llama.cpp / llama-rs server).
+    # F5 (live evidence 2026-09-02): GKH_LLM_BASE_URL conventionally ends in
+    # /v1, and llama.cpp serves /props at the server ROOT - probing
+    # /v1/props 404s and the probe silently fell back to 32768 against a
+    # server launched with -c 131072. Probe the root-level /props first when
+    # the base URL carries an API-version suffix, keeping the suffixed path
+    # as fallback for servers that do mount it there.
+    probe_urls = []
+    for suffix in ("/v1beta", "/v1"):
+        if base_url.lower().endswith(suffix):
+            probe_urls.append(f"{base_url[: -len(suffix)]}/props")
+            break
+    probe_urls.append(f"{base_url}/props")
+
+    for req_url in probe_urls:
+        try:
+            req = urllib.request.Request(req_url, headers={"User-Agent": "grounded-kernel/1.0"})
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                if resp.status == 200:
+                    data = json.loads(resp.read().decode("utf-8"))
+                    n_ctx = data.get("default_generation_settings", {}).get("n_ctx") or data.get("n_ctx")
+                    if n_ctx and isinstance(n_ctx, int):
+                        _SERVER_CTX_CACHE[base_url] = n_ctx
+                        return n_ctx
+        except Exception:
+            pass
 
     # Default fallback for local servers: 32768
     if is_local_endpoint(base_url):

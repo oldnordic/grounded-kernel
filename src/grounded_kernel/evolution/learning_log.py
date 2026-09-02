@@ -15,7 +15,7 @@ import uuid
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 
 @dataclass
@@ -232,6 +232,15 @@ class EvolutionaryLog:
             conn.execute("CREATE INDEX IF NOT EXISTS idx_edge_rel ON lineage_edges(relation)")
 
     def add_organism(self, org: EpisodeOrganism) -> None:
+        # Record-time hygiene (2026-09-02 transcript forensics): episode
+        # diffs include harness telemetry (data/traces, data/episodes,
+        # data/harness_health, __pycache__) which must never be persisted as
+        # targets or patch content — such rows later leak into other
+        # campaigns' lineage prompts. The organism is sanitized in place so
+        # the in-memory object (elitism restore source) and the DB row agree;
+        # a patch that is entirely telemetry is refused (stored empty).
+        org.target_files = [t for t in org.target_files if not is_harness_artifact_path(t)]
+        org.patch_diff = strip_harness_artifact_hunks(org.patch_diff)
         now_ts = time.time()
         with sqlite3.connect(self.db_path) as conn:
             conn.execute("""
@@ -607,6 +616,80 @@ def parse_test_counts(test_output: str) -> Optional[tuple[int, int]]:
     return None
 
 
+#: Harness telemetry directories that must never be recorded or recalled as
+#: organism targets / patch content (2026-09-02 transcript forensics:
+#: gkh-rust/transcripts/track_phase2d_verb_registry_iter_5/gen_001.jsonl —
+#: a data/traces/*.json body with 181 lines of another episode's <thought>
+#: content was inlined into a campaign prompt and the model followed it).
+_HARNESS_ARTIFACT_DIR_PAIRS = frozenset({("data", "traces"), ("data", "episodes"), ("data", "harness_health")})
+
+
+def _normalize_target_path(path: str) -> str:
+    """Normalize a recorded target path for comparison: strip leading
+    './' and '/' decorations so './src/x.rs', '/src/x.rs' and 'src/x.rs'
+    compare equal."""
+    return path.strip().lstrip("./").lstrip("/")
+
+
+def is_harness_artifact_path(path: str) -> bool:
+    """True for harness telemetry/build artifacts (data/traces, data/episodes,
+    data/harness_health at any depth, __pycache__, .pytest_cache, *.pyc)."""
+    p = _normalize_target_path(path)
+    if p.endswith(".pyc"):
+        return True
+    segs = p.split("/")
+    if "__pycache__" in segs or ".pytest_cache" in segs:
+        return True
+    return any(
+        segs[i] == "data" and (segs[i], segs[i + 1]) in _HARNESS_ARTIFACT_DIR_PAIRS
+        for i in range(len(segs) - 1)
+    )
+
+
+def target_paths_match(a: str, b: str) -> bool:
+    """Scope overlap between two target paths: normalized exact equality, or
+    an identical filename component ('src/verb_registry.rs' ~ 'verb_registry.rs').
+
+    NEVER raw substring matching — 'data/episodes/campaign_track_phase2d_
+    verb_registry_1788349134.json' substring-matches 'src/verb_registry.rs'
+    via 'verb_registry' but is not the same file (2026-09-02 evidence).
+    Sharing only a directory component ('src/') is not a match either.
+    """
+    pa, pb = _normalize_target_path(a), _normalize_target_path(b)
+    if not pa or not pb:
+        return False
+    if pa == pb:
+        return True
+    return pa.rsplit("/", 1)[-1] == pb.rsplit("/", 1)[-1]
+
+
+def _filter_diff_hunks(diff: str, drop: "Callable[[str], bool]") -> str:
+    """Drop per-file hunks whose path satisfies `drop`. Non-diff preamble
+    content is preserved verbatim; returns "" when every hunk was dropped."""
+    if not diff or not diff.strip():
+        return diff
+    parts = re.split(r"(?=^diff --git )", diff, flags=re.MULTILINE)
+    kept = []
+    for part in parts:
+        if not part.strip():
+            continue
+        m = re.match(r"diff --git a/(\S+) b/(\S+)", part)
+        if m and (drop(m.group(1)) or drop(m.group(2))):
+            continue
+        kept.append(part)
+    return "".join(kept)
+
+
+def strip_harness_artifact_hunks(diff: str) -> str:
+    """Drop per-file hunks whose path is a harness telemetry/build artifact.
+
+    Used at organism record time (add_organism) and at render time
+    (render_context) so pre-fix rows already in the DB are also defended.
+    Returns "" when every hunk was an artifact (the patch is refused).
+    """
+    return _filter_diff_hunks(diff, is_harness_artifact_path)
+
+
 def _age_seconds(created_at: str) -> Optional[float]:
     """Seconds elapsed since an ISO-8601 created_at, or None if unparsable."""
     try:
@@ -661,12 +744,18 @@ class LearningLogView:
 
         and its task_id is not a unit-test/toy shape ('gkh_<epoch>'), which
         is excluded unconditionally regardless of target overlap.
+
+        Target overlap is decided by target_paths_match (normalized exact
+        path or identical filename component) — never raw substring, which
+        matched telemetry episode filenames against source targets.
         """
         if self._TOY_TASK_ID_RE.fullmatch(org.task_id or ""):
             return False
         if org.task_id == task_id:
             return True
-        return bool(scope_targets) and bool(set(org.target_files) & scope_targets)
+        return bool(scope_targets) and any(
+            target_paths_match(t, s) for t in org.target_files for s in scope_targets
+        )
 
     def render_context(
         self,
@@ -768,11 +857,46 @@ class LearningLogView:
                     f"```\n{test_tail}\n```"
                 )
             if recent_failed.patch_diff and recent_failed.patch_diff.strip():
-                diff_sample = recent_failed.patch_diff.strip()[:2000]
-                sections.append(
-                    f"### [MOST RECENT FAILED PATCH (Attempt {recent_failed.iteration})]:\n"
-                    f"```diff\n{diff_sample}\n```"
-                )
+                # Never inline harness telemetry bodies (data/traces,
+                # data/episodes, data/harness_health) — a captured trace
+                # JSON diff once embedded 181 lines of another episode's
+                # <thought> content into a campaign prompt and the model
+                # followed it (2026-09-02 transcript forensics). Pre-fix
+                # rows still in the DB are sanitized here at render time.
+                sanitized = strip_harness_artifact_hunks(recent_failed.patch_diff).strip()
+                if not sanitized:
+                    sections.append(
+                        f"### [MOST RECENT FAILED PATCH (Attempt {recent_failed.iteration})]: "
+                        "[patch contained only harness telemetry artifacts — excluded]"
+                    )
+                else:
+                    # Scope the inlined patch to the campaign's own targets:
+                    # a wandered same-task generation recorded a calc.py
+                    # patch into a verb_registry campaign (live DB evidence,
+                    # 2026-09-02) — out-of-scope hunks must not be advertised.
+                    if campaign_targets:
+                        scoped = _filter_diff_hunks(
+                            sanitized,
+                            lambda p: not any(target_paths_match(p, s) for s in scope_targets),
+                        ).strip()
+                    else:
+                        scoped = sanitized
+                    if not scoped:
+                        sections.append(
+                            f"### [MOST RECENT FAILED PATCH (Attempt {recent_failed.iteration})]: "
+                            "[patch touched no campaign target — excluded]"
+                        )
+                    else:
+                        diff_lines = scoped.splitlines()
+                        truncated = len(diff_lines) > 60
+                        head = "\n".join(diff_lines[:60])
+                        diff_sample = head[:2000]
+                        if truncated or len(head) > 2000:
+                            diff_sample += "\n... [truncated]"
+                        sections.append(
+                            f"### [MOST RECENT FAILED PATCH (Attempt {recent_failed.iteration})]:\n"
+                            f"```diff\n{diff_sample}\n```"
+                        )
 
         out = "\n\n".join(sections)
         return out[:max_chars]

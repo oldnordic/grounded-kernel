@@ -314,23 +314,6 @@ def run_work_order_queue(
         if meta.slug not in meta_by_slug:
             continue
         track_dir, _ = meta_by_slug[meta.slug]
-        
-        unmet = [dep for dep in meta.depends_on if dep not in phases_done]
-        if unmet:
-            meta.status = "BLOCKED"
-            meta.blocked_by = unmet
-            write_track_metadata(track_dir, meta)
-            phases_blocked.append(meta.slug)
-            per_phase_metrics[meta.slug] = {
-                "type": meta.track_type,
-                "status": "BLOCKED",
-                "tokens": 0,
-                "wall_time_s": 0.0,
-                "verdict": f"BLOCKED by {unmet}",
-            }
-            if halt_on_failure and failed_phase_name:
-                results.append(meta)
-                continue
 
         if meta.status == "FAILED" and meta.failure_reason and "dependency cycle" in meta.failure_reason.lower():
             phases_failed.append(meta.slug)
@@ -351,6 +334,8 @@ def run_work_order_queue(
         if meta.status == "ERROR":
             # Corrupt/unreadable metadata: never execute, never halt the
             # rest of the plan, but the plan as a whole is not clean.
+            # Checked BEFORE the unmet-dependency branch so a scan-time ERROR
+            # is never re-marked BLOCKED (2026-09-02 fall-through forensics).
             phases_failed.append(meta.slug)
             per_phase_metrics[meta.slug] = {
                 "type": meta.track_type,
@@ -361,6 +346,27 @@ def run_work_order_queue(
             }
             results.append(meta)
             all_passed = False
+            continue
+
+        unmet = [dep for dep in meta.depends_on if dep not in phases_done]
+        if unmet:
+            # A track with unmet dependencies is parked and NEVER executed —
+            # the missing `continue` here once fell through to pickup and ran
+            # just-blocked tracks (three live runs, 2026-09-02), halting the
+            # queue ahead of genuinely READY tracks.
+            meta.status = "BLOCKED"
+            meta.blocked_by = unmet
+            write_track_metadata(track_dir, meta)
+            phases_blocked.append(meta.slug)
+            per_phase_metrics[meta.slug] = {
+                "type": meta.track_type,
+                "status": "BLOCKED",
+                "tokens": 0,
+                "wall_time_s": 0.0,
+                "verdict": f"BLOCKED by {unmet}",
+            }
+            if halt_on_failure and failed_phase_name:
+                results.append(meta)
             continue
 
         if meta.status == "DONE":

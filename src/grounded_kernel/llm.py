@@ -168,6 +168,9 @@ def complete(
     base_url = os.environ.get("GKH_LLM_BASE_URL")
     api_key = os.environ.get("GKH_LLM_API_KEY")
     model = os.environ.get("GKH_LLM_MODEL")
+    if not base_url or not api_key or not model:
+        return LLMResult(None, {"error": "Missing required LLM environment variables (GKH_LLM_BASE_URL, GKH_LLM_API_KEY, GKH_LLM_MODEL)"}, None)
+
     timeout = int(os.environ.get("GKH_LLM_TIMEOUT", "300"))
     if max_tokens is None:
         max_tokens = int(os.environ.get("GKH_LLM_MAX_TOKENS", "2048"))
@@ -176,9 +179,6 @@ def complete(
             temperature = float(os.environ.get("GKH_LLM_TEMPERATURE", "0.0"))
         except (ValueError, TypeError):
             temperature = 0.0
-    
-    if not base_url or not api_key or not model:
-        return LLMResult(None, {"error": "Missing required LLM environment variables (GKH_LLM_BASE_URL, GKH_LLM_API_KEY, GKH_LLM_MODEL)"}, None)
 
     req_url = f"{base_url.rstrip('/')}/chat/completions"
     headers = {

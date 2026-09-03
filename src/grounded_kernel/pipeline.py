@@ -294,11 +294,20 @@ def run_investigator_phase(
     return manifest
 
 
-def _feature_mode_new_test_files(cwd) -> list:
+def _feature_mode_new_test_files(cwd, baseline: Optional[str] = None) -> list:
     """New/modified test artifacts vs HEAD. Accepts both new test FILES and
     in-module Rust tests (#[test]/#[cfg(test)] additions in src files — the
     Rust idiom; phase2a evidence: model wrote in-module tests and the
-    file-only check refused a real deliverable)."""
+    file-only check refused a real deliverable).
+
+    When `baseline` (the campaign's starting commit, manifest.git_head) is
+    given, test files ADDED in `git diff --name-status <baseline>..HEAD` are
+    unioned in: after a keep-commit the worktree is clean, and a
+    worktree-only check false-fails a campaign whose TDD deliverable was
+    already committed (2026-09-02 phase2d1 evidence: QA FAILed a track whose
+    keep committed tests/parity_verb_registry.rs, 3 tests green). Without a
+    baseline the worktree-only behavior is unchanged.
+    """
     try:
         r_diff_names = run_command(["git", "diff", "--name-only"], cwd=str(cwd), timeout=15)
         if r_diff_names.returncode != 0:
@@ -307,6 +316,16 @@ def _feature_mode_new_test_files(cwd) -> list:
         if r_untracked.returncode != 0:
             raise KernelError(f"git ls-files failed (rc={r_untracked.returncode}): {r_untracked.stderr.strip()}")
         changed = set(r_diff_names.stdout.split()) | set(r_untracked.stdout.split())
+        if baseline and baseline.strip():
+            r_since = run_command(
+                ["git", "diff", "--name-status", f"{baseline.strip()}..HEAD"],
+                cwd=str(cwd), timeout=15,
+            )
+            if r_since.returncode == 0:
+                for line in r_since.stdout.splitlines():
+                    parts = line.split("\t")
+                    if len(parts) >= 2 and parts[0].startswith("A"):
+                        changed.add(parts[-1].strip())
         test_files = [f for f in changed if f.startswith(("tests/", "test/", "gates/")) or f.split("/")[-1].startswith("test_")]
         if test_files:
             return test_files
@@ -333,8 +352,20 @@ def _feature_mode_new_test_files(cwd) -> list:
         return []
 
 
-def _is_gate_or_test_file(path_str: str, verify_cmd: str) -> bool:
-    """Returns True if the path targets the verification gate or test harness."""
+def _is_gate_or_test_file(path_str: str, verify_cmd: str, cwd: Optional[Path] = None) -> bool:
+    """Returns True if the path targets the verification gate or test harness.
+
+    The verify_cmd gate script itself is ABSOLUTELY protected — new or
+    existing, a campaign must never target the gate it is measured by.
+
+    Test-directory paths are refused only when the file EXISTS on disk at
+    check time: existing test/gate files are immutable to campaigns, but a
+    not-yet-existing path under tests/ is a legitimate TDD deliverable
+    (2026-09-02 phase2d1 evidence: this refusal blocked a test-first port
+    track whose deliverable is tests/parity_verb_registry.rs, while
+    feature-mode green-start REQUIRES new test files and the diff-level
+    gate-gaming guard already refuses keeps touching existing test files).
+    """
     p = Path(path_str)
     # Check if verify_cmd explicitly mentions this file name or path
     try:
@@ -345,10 +376,11 @@ def _is_gate_or_test_file(path_str: str, verify_cmd: str) -> bool:
     except Exception:
         pass
 
-    # Check common test directories and prefixes
+    # Check common test directories and prefixes — existing files only.
     parts = p.parts
     if any(part in ("tests", "test", "gates") or part.startswith("test_") or part.endswith("_test.py") or part.endswith("_test.rs") for part in parts):
-        return True
+        on_disk = p if p.is_absolute() else (cwd / p if cwd is not None else p)
+        return on_disk.exists()
     return False
 
 
@@ -414,9 +446,11 @@ def run_mutator_phase(
     cwd = Path(manifest.cwd) if manifest.cwd else Path.cwd()
     target_paths = [Path(t) if Path(t).is_absolute() else cwd / t for t in manifest.targets]
 
-    # 2. Refusal check: Frozen gate enforcement at pipeline level
+    # 2. Refusal check: Frozen gate enforcement at pipeline level. Existing
+    # test/gate files are immutable; not-yet-existing test paths are
+    # legitimate TDD deliverables (see _is_gate_or_test_file docstring).
     for t in manifest.targets:
-        if _is_gate_or_test_file(t, manifest.verify_cmd):
+        if _is_gate_or_test_file(t, manifest.verify_cmd, cwd=cwd):
             raise ValueError(f"Mutator refusal: Target '{t}' touches the frozen verification gate. Modifying the gate is strictly forbidden.")
 
     if skip_mutations_for_mock:

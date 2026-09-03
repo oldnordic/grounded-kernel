@@ -356,6 +356,11 @@ class Kernel:
         self._search_counts: dict[str, int] = {}
         self._read_cache: dict[str, dict] = {}
         self._cold_store = ColdStore()
+        # Live episode session views (PagerSessionView), keyed by session id.
+        # run_agent_loop registers its episode at start and unregisters at end;
+        # the context_manage plugin answers context_inspect/context_manage from
+        # this registry, never from static demo data (W2, 2026-09-02).
+        self._context_sessions: dict = {}
         self._hot_cache: OrderedDict[tuple[str, int, int | None], dict] = OrderedDict()
         self._max_hot_cache_entries = 8
 

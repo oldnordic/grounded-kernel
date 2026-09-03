@@ -1,7 +1,7 @@
 # Grounded Kernel Harness (GKH) Invariants
 
 **Authoritative Invariants & Zero-Tolerance Contract**
-*Last updated: 2026-08-20*
+*Last updated: 2026-09-02*
 
 ---
 
@@ -61,9 +61,14 @@ The following patterns are **permanently banned** across production and test pat
 ## 6. Mechanical Task Ledger Invariant
 
 1. **Receipt-Driven State Transitions**:
-   - Task completion status (`inspect_target`, `apply_patch`, `verify_gate`) is driven strictly by deterministic `CommandReceipt` facts, never model prose.
-2. **Premature DONE Rejection**:
-   - An agent outputting `DONE` while `verify_gate` is still `PENDING` or failing is intercepted and refused with an actionable steering prompt.
+   - Task completion status (`inspect_target`, `apply_patch`, `verify_gate`) is driven strictly by deterministic `CommandReceipt` facts, never model prose (`context_graph.py:67-102`).
+2. **Ledger State Is Visible to the Model** (wired 2026-09-02):
+   - For episodes with a declared `target_file`, the 4-line status card (`context_graph.py:116-134`) is appended to every turn observation whose receipts moved the ledger (`driver.py:1503` native path, `driver.py:1862` code-block path). With no `target_file` the ledger does not exist and behavior is unchanged (`driver.py:1264-1267`).
+3. **Premature DONE Rejection**:
+   - An agent outputting `DONE` while `verify_gate` is still `PENDING` or failing is intercepted and refused with an actionable steering prompt (`context_graph.py:107-114` consulted at `driver.py:1534,1590`).
+4. **DONE Acceptance Requires Receipt Evidence** (2026-09-02 live battery, 6/6 DONE + independent PASS):
+   - A DONE claim riding an unexecuted code block is rejected for that turn; the block executes (`driver.py:1569-1573`), then `verify_cmd` runs — green accepts DONE on receipt (`driver.py:1925-1944`).
+   - When the model itself runs the episode's `verify_cmd` green via `k.exec` after a successful `k.patch`/`k.edit`/`k.write`, the episode auto-closes DONE on that receipt (`driver.py:196-220,1885-1904`). Without a prior successful workspace modification, no close — the do-nothing-generation guard.
 
 ---
 
@@ -83,3 +88,21 @@ The following patterns are **permanently banned** across production and test pat
    - Ground-truth evaluation scripts (`verify_cmd`, `bench.sh`) are immutable. Any candidate diff modifying frozen gate files is rejected as tampering.
 2. **Append-Only Experiment Ledger**:
    - Every candidate run atomically records its metadata, diff hash, metric, and keep/discard verdict into `results.tsv`.
+
+---
+
+## 9. Server-Degradation Tripwire (2026-09-02)
+
+1. **Control-Token Leak = Infrastructure Signal**:
+   - A literal `<|mask_start|>`, `<|mask_end|>`, or `<|endoftext|>` in a raw LLM response marks a degraded server, never model intent (`driver.py:151-158`). Occurrences 1–2 inject a harness note and work continues; the 3rd in one episode terminates `INFRA_ERROR` with a server-restart recommendation (`driver.py:1427-1443`). The count rides the episode result as `control_token_strikes` (`driver.py:2012,2049`).
+2. **Repeated Token-Cap Truncation Is a Terminal Condition**:
+   - Consecutive `finish_reason=="length"` turns with no code execution escalate: directive at strike 2, `TRUNCATION_LOOP` termination at strike 3 (`driver.py:1283-1299,1956-1958`), instead of burning the wall-clock dose.
+
+---
+
+## 10. Prompt-Mass Ratchet (2026-09-02)
+
+1. **Down-Only Cap**:
+   - The episode system prompt is built by the pure `build_episode_system_prompt()` (`driver.py:1026-1080`) and pinned by gate test at 1115 est. tokens — measured 1014 (4059 chars) plus 10% headroom, target class Pi's ~1.3KB (`tests/test_driver.py:698-710`). The cap only ever goes DOWN; a failure means shrink the prompt, not raise the cap.
+2. **Affirmative Mandates**:
+   - Mandate/directive text injected into the model's context leads with the action to take, not a prohibition (negation-backfire evidence: `docs/research/2026-09-02-concise-instructions-and-enforcement-evidence.md`).

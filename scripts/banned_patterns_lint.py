@@ -27,6 +27,10 @@ EXCLUDE_PARTS = frozenset({
     ".venv",
     "evals",
     "data",
+    # CI clones the magellan repo into the repo root for the test gate
+    # (.github/workflows/gate.yml); it is a vendored tool, not our production
+    # code — scanning it produced 125 false violations on run 33617333151.
+    "magellan",
 })
 
 # Modules that define detector data tables or AST rule definitions

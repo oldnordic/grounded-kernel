@@ -425,8 +425,11 @@ def run_qa_phase(
     if getattr(manifest, "feature_green_start", False):
         # Feature-mode TDD proof: track started on a green gate, so the diff
         # MUST add at least one new test file — otherwise nothing was TDD'd.
+        # Baseline-aware: after a keep-commit the worktree is clean, so the
+        # check must look at commits since the campaign baseline too
+        # (2026-09-02 phase2d1 false-fail).
         from .pipeline import _feature_mode_new_test_files
-        test_files = _feature_mode_new_test_files(cwd)
+        test_files = _feature_mode_new_test_files(cwd, baseline=manifest.git_head)
         if not test_files:
             typed_check_ok = False
             typed_violation_reason = "Feature-mode track (green start) produced no new test files — TDD fail-first artifact missing"

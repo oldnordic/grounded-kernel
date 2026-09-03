@@ -226,6 +226,31 @@ def scan_tracks(tracks_dir: Path) -> List[Tuple[Path, TrackMetadata]]:
     for entry in sorted(tracks_dir.iterdir()):
         if entry.is_dir() and not entry.name.startswith("."):
             meta = read_track_metadata(entry)
+            # Fail-fast track validation (2026-09-02, phase2d1 forensics): a
+            # track with a spec but missing/invalid metadata (or no declared
+            # targets) must surface as ERROR at load time — named on the
+            # board, never executed — instead of crashing the queue after a
+            # campaign (FileNotFoundError writing metadata.json post-run).
+            # DONE tracks are exempt: they are historical records that never
+            # run again, and legacy DONE metadata predating the slug/targets
+            # schema is a history-format note, not an error (same-day live
+            # evidence: the board showed ERROR: 6 for legitimately-DONE
+            # legacy tracks, corrupting the DONE count).
+            if meta.status not in ("ERROR", "DONE"):
+                spec_present = (entry / meta.spec_path).exists() or (entry / "spec.md").exists()
+                meta_missing = not (entry / "metadata.json").exists()
+                if spec_present and meta_missing:
+                    meta.status = "ERROR"
+                    meta.failure_reason = (
+                        f"track '{meta.slug}' has spec.md but no metadata.json — "
+                        "track setup incomplete; create metadata.json before queueing"
+                    )
+                elif spec_present and not meta.targets:
+                    meta.status = "ERROR"
+                    meta.failure_reason = (
+                        f"track '{meta.slug}' metadata.json declares no targets — "
+                        "a campaign without targets cannot be scoped or verified"
+                    )
             items.append((entry, meta))
 
     metas = [m for _, m in items]
@@ -243,7 +268,12 @@ def scan_tracks(tracks_dir: Path) -> List[Tuple[Path, TrackMetadata]]:
                     unmet.append(dep)
             meta.blocked_by = unmet
             if unmet:
-                if meta.status not in ("DONE", "FAILED", "IN_PROGRESS", "ERROR"):
+                # FAILED is NOT exempt (2026-09-02 queue forensics): a stale
+                # FAILED track with unmet deps was retried ahead of READY
+                # tracks and halt_on_failure stopped the queue early. Park it
+                # as BLOCKED; a FAILED track whose deps are all DONE keeps its
+                # FAILED status and stays retry-eligible by design.
+                if meta.status not in ("DONE", "IN_PROGRESS", "ERROR"):
                     meta.status = "BLOCKED"
             else:
                 if meta.status == "BLOCKED":
@@ -290,23 +320,6 @@ def run_work_order_queue(
         if meta.slug not in meta_by_slug:
             continue
         track_dir, _ = meta_by_slug[meta.slug]
-        
-        unmet = [dep for dep in meta.depends_on if dep not in phases_done]
-        if unmet:
-            meta.status = "BLOCKED"
-            meta.blocked_by = unmet
-            write_track_metadata(track_dir, meta)
-            phases_blocked.append(meta.slug)
-            per_phase_metrics[meta.slug] = {
-                "type": meta.track_type,
-                "status": "BLOCKED",
-                "tokens": 0,
-                "wall_time_s": 0.0,
-                "verdict": f"BLOCKED by {unmet}",
-            }
-            if halt_on_failure and failed_phase_name:
-                results.append(meta)
-                continue
 
         if meta.status == "FAILED" and meta.failure_reason and "dependency cycle" in meta.failure_reason.lower():
             phases_failed.append(meta.slug)
@@ -327,6 +340,8 @@ def run_work_order_queue(
         if meta.status == "ERROR":
             # Corrupt/unreadable metadata: never execute, never halt the
             # rest of the plan, but the plan as a whole is not clean.
+            # Checked BEFORE the unmet-dependency branch so a scan-time ERROR
+            # is never re-marked BLOCKED (2026-09-02 fall-through forensics).
             phases_failed.append(meta.slug)
             per_phase_metrics[meta.slug] = {
                 "type": meta.track_type,
@@ -337,6 +352,27 @@ def run_work_order_queue(
             }
             results.append(meta)
             all_passed = False
+            continue
+
+        unmet = [dep for dep in meta.depends_on if dep not in phases_done]
+        if unmet:
+            # A track with unmet dependencies is parked and NEVER executed —
+            # the missing `continue` here once fell through to pickup and ran
+            # just-blocked tracks (three live runs, 2026-09-02), halting the
+            # queue ahead of genuinely READY tracks.
+            meta.status = "BLOCKED"
+            meta.blocked_by = unmet
+            write_track_metadata(track_dir, meta)
+            phases_blocked.append(meta.slug)
+            per_phase_metrics[meta.slug] = {
+                "type": meta.track_type,
+                "status": "BLOCKED",
+                "tokens": 0,
+                "wall_time_s": 0.0,
+                "verdict": f"BLOCKED by {unmet}",
+            }
+            if halt_on_failure and failed_phase_name:
+                results.append(meta)
             continue
 
         if meta.status == "DONE":

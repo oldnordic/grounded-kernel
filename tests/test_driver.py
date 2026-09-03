@@ -13,6 +13,7 @@ from grounded_kernel.driver import ContextPager, GateFileTouchReminder, RepeatTo
 class DriverFixtureHandler(BaseHTTPRequestHandler):
     last_request = None
     max_tokens_seen = []
+    seen_contents = []
 
     def do_GET(self):
         if self.path.endswith("/props"):
@@ -34,6 +35,7 @@ class DriverFixtureHandler(BaseHTTPRequestHandler):
         DriverFixtureHandler.last_request = req_data
         DriverFixtureHandler.max_tokens_seen.append(req_data.get("max_tokens"))
         messages = req_data.get("messages", [])
+        DriverFixtureHandler.seen_contents.extend(str(m.get("content", "")) for m in messages)
         last_msg = messages[-1]["content"] if messages else ""
         finish_reason = None
 
@@ -80,6 +82,123 @@ class DriverFixtureHandler(BaseHTTPRequestHandler):
             resp_content = "```python\nk.status()\n...\n```"
         elif "test_naked_def" in last_msg:
             resp_content = "```python\ndef my_fix(x):\n    return x + 1\n```"
+        elif any("test_truncloop_terminal" in m.get("content", "") for m in messages):
+            # F-A (live battery 2026-09-02, E1): every turn hits the token cap
+            # with no extractable code, forever - the breaker must terminate.
+            resp_content = "<thought>\nStill reasoning and got cut off here"
+            finish_reason = "length"
+        elif any("test_truncloop_directive" in m.get("content", "") for m in messages):
+            # Two consecutive truncated no-code turns, then the model complies
+            # once the forced minimal directive lands as the latest message.
+            # (Marker matched with any() and compliance keyed off the directive
+            # itself: the ContextPager may compact older messages out of the
+            # request, so positional/message-count sequencing is not stable.)
+            if "Output only a single minimal" in last_msg:
+                resp_content = "Complying with the directive.\nDONE"
+            else:
+                resp_content = "<thought>\nStill reasoning and got cut off here"
+                finish_reason = "length"
+        elif any("test_truncloop_reset" in m.get("content", "") for m in messages):
+            # truncated, successful execution, truncated, truncated, DONE:
+            # the successful execution must reset the strike counter, so the
+            # episode reaches the directive (strike 2) instead of terminating.
+            # Sequenced by a handler-side request counter, not message history,
+            # for the same compaction reason as above; tests reset the counter.
+            cnt = getattr(DriverFixtureHandler, "_truncloop_reset_cnt", 0) + 1
+            DriverFixtureHandler._truncloop_reset_cnt = cnt
+            if cnt == 2:
+                resp_content = "```python\nprint('reset_marker_ok')\n```"
+            elif cnt >= 5:
+                resp_content = "Complying with the directive.\nDONE"
+            else:
+                resp_content = "<thought>\nStill reasoning and got cut off here"
+                finish_reason = "length"
+        elif any("test_autoclose_green" in m.get("content", "") for m in messages):
+            # F4 (live battery re-run 2026-09-02, E2 with effort=off): the model
+            # patches the target and runs the episode's verify_cmd green itself,
+            # but never says the word DONE - without receipt-grounded auto-close
+            # the episode burns to max_turns_exhausted while the work is done.
+            # Handler-side counter (compaction-safe, same as truncloop above);
+            # tests reset it.
+            cnt = getattr(DriverFixtureHandler, "_autoclose_green_cnt", 0) + 1
+            DriverFixtureHandler._autoclose_green_cnt = cnt
+            if cnt == 1:
+                resp_content = "```python\nk.patch('fixme.py', 'broken', 'fixed')\n```"
+            elif cnt == 2:
+                resp_content = "```python\nk.exec('true')\n```"
+            else:
+                resp_content = "Let me double-check some more before concluding."
+        elif any("test_autoclose_nomod" in m.get("content", "") for m in messages):
+            # Do-nothing guard (cf. commit da0a22cb51): verify green but the
+            # workspace was never modified - auto-close must NOT fire.
+            resp_content = "```python\nk.exec('true')\n```"
+        elif any("test_autoclose_red" in m.get("content", "") for m in messages):
+            # Patch succeeded but the model's own verify run is red - no close.
+            cnt = getattr(DriverFixtureHandler, "_autoclose_red_cnt", 0) + 1
+            DriverFixtureHandler._autoclose_red_cnt = cnt
+            if cnt == 1:
+                resp_content = "```python\nk.patch('fixme.py', 'broken', 'fixed')\n```"
+            elif cnt == 2:
+                resp_content = "```python\nk.exec('false')\n```"
+            else:
+                resp_content = "Still investigating."
+        elif any("test_degraded_once" in m.get("content", "") for m in messages):
+            # F6 (live incident 2026-09-02): one degraded response leaking a
+            # literal control token, then clean output again.
+            cnt = getattr(DriverFixtureHandler, "_degraded_once_cnt", 0) + 1
+            DriverFixtureHandler._degraded_once_cnt = cnt
+            if cnt == 1:
+                resp_content = "<|mask_start|>thinking out loud\n```python\nk.patch('fixme.py', 'broken', 'fixed')\n```"
+            else:
+                resp_content = "Fix applied.\nDONE"
+        elif any("test_degraded_tripwire" in m.get("content", "") for m in messages):
+            # F6: every response leaks a control token - the server is degraded
+            # and the episode must terminate INFRA_ERROR at the 3rd occurrence.
+            resp_content = "<|mask_start|>still thinking"
+        elif any("test_mandate_affirmative" in m.get("content", "") for m in messages):
+            # F8: unique harmless blocks each turn, never a patch, so the
+            # commit mandate fires at 60% of the turn budget.
+            cnt = getattr(DriverFixtureHandler, "_mandate_cnt", 0) + 1
+            DriverFixtureHandler._mandate_cnt = cnt
+            resp_content = f"```python\nprint('mandate_step_{cnt}')\n```"
+        elif any("test_ledgercard" in m.get("content", "") for m in messages):
+            # W1 (orphan: render_status_card was never injected into prompts):
+            # a normal read -> patch -> DONE episode; the test asserts the
+            # ledger card actually reached the model's context.
+            cnt = getattr(DriverFixtureHandler, "_ledgercard_cnt", 0) + 1
+            DriverFixtureHandler._ledgercard_cnt = cnt
+            if cnt == 1:
+                resp_content = "```python\nk.read('fixme.py')\n```"
+            elif cnt == 2:
+                resp_content = "```python\nk.patch('fixme.py', 'broken', 'fixed')\n```"
+            else:
+                resp_content = "All verified.\nDONE"
+        elif any("test_ledgergate" in m.get("content", "") for m in messages):
+            # W1 (orphan: check_done_validity was never consulted): turn 0 the
+            # model claims DONE with zero receipts - the ledger must reject it.
+            cnt = getattr(DriverFixtureHandler, "_ledgergate_cnt", 0) + 1
+            DriverFixtureHandler._ledgergate_cnt = cnt
+            if cnt == 1:
+                resp_content = "Nothing left to do.\nDONE"
+            elif cnt == 2:
+                resp_content = "```python\nk.read('fixme.py')\nk.patch('fixme.py', 'broken', 'fixed')\nk.exec('echo pytest')\n```"
+            else:
+                resp_content = "Verified now.\nDONE"
+        elif any("test_ctxinspect_live" in m.get("content", "") for m in messages):
+            # W2 (orphan: context_manage answered from a hardcoded demo map):
+            # the model inspects its own live episode session mid-run.
+            cnt = getattr(DriverFixtureHandler, "_ctxinspect_cnt", 0) + 1
+            DriverFixtureHandler._ctxinspect_cnt = cnt
+            if cnt == 1:
+                resp_content = "```python\nk.context_inspect(session='default_session')\n```"
+            else:
+                resp_content = "Context inspected.\nDONE"
+        elif "test_verifygap_green" in last_msg or "test_verifygap_red" in last_msg:
+            # F-B (live battery 2026-09-02, E5): the model claims DONE on a
+            # message whose code block is a naked local def (rejected by the
+            # sandbox) - the DONE claim rides the block and is rejected, but
+            # the real fix already landed earlier and verify_cmd is green.
+            resp_content = "```python\ndef greet():\n    return 'fixed'\n```\nI applied the fix.\nDONE"
         elif "test_truncation_midblock" in last_msg or (len(messages) > 1 and "test_truncation_midblock" in messages[1]["content"]):
             # Q25: telemetry showed out=2048 exactly, twice in a row - the cut
             # happened mid code-fence (not mid-<thought> like test_truncation
@@ -331,6 +450,324 @@ class TestDriver(unittest.TestCase):
         seen = [v for v in DriverFixtureHandler.max_tokens_seen if v is not None]
         self.assertGreaterEqual(len(seen), 2, f"expected at least 2 requests, got {seen}")
         self.assertGreater(seen[1], seen[0], f"budget did not grow after mid-block truncation: {seen}")
+
+    def test_truncation_loop_directive_injected_at_two_strikes(self):
+        # F-A (live battery 2026-09-02, E1/E2): consecutive turns cut off at the
+        # max_tokens cap with nothing executed spiral until the wall-clock dose
+        # dies. After 2 such consecutive turns the driver must inject a forced
+        # minimal directive (affirmative phrasing per the negation research).
+        res = run_agent_loop(self.k, "test_truncloop_directive", max_turns=6)
+        self.assertEqual(res["status"], "DONE")
+        user_msgs = [m["content"] for m in res["messages"] if m["role"] == "user"]
+        directive_msgs = [m for m in user_msgs if "Output only a single minimal ```python block" in m]
+        self.assertEqual(len(directive_msgs), 1,
+                         f"expected exactly one forced minimal directive after 2 truncated turns: {user_msgs}")
+
+    def test_truncation_loop_terminates_at_three_strikes(self):
+        # After 3 consecutive token-cap turns with no code execution the episode
+        # must terminate with the distinct TRUNCATION_LOOP status, not burn the
+        # whole wall-clock budget into DOSE_EXCEEDED.
+        res = run_agent_loop(self.k, "test_truncloop_terminal", max_turns=10)
+        self.assertEqual(res["status"], "TRUNCATION_LOOP")
+        assistant_turns = [m for m in res["messages"] if m["role"] == "assistant"]
+        self.assertEqual(len(assistant_turns), 3,
+                         f"breaker should terminate right after the 3rd truncated turn: {len(assistant_turns)} assistant turns")
+        user_msgs = [m["content"] for m in res["messages"] if m["role"] == "user"]
+        self.assertTrue(
+            any("Output only a single minimal ```python block" in m for m in user_msgs),
+            f"directive should still have been injected at strike 2 before termination: {user_msgs}")
+
+    def test_truncation_loop_counter_resets_on_successful_execution(self):
+        # Sequence: truncated, successful code execution, truncated, truncated.
+        # The execution must reset the counter, so the episode sees the strike-2
+        # directive (and survives to DONE) instead of terminating at strike 3.
+        DriverFixtureHandler._truncloop_reset_cnt = 0
+        res = run_agent_loop(self.k, "test_truncloop_reset", max_turns=8)
+        self.assertEqual(res["status"], "DONE")
+        user_msgs = [m["content"] for m in res["messages"] if m["role"] == "user"]
+        self.assertTrue(
+            any("reset_marker_ok" in m for m in user_msgs),
+            f"the code block between truncated turns never executed: {user_msgs}")
+        directive_msgs = [m for m in user_msgs if "Output only a single minimal ```python block" in m]
+        self.assertEqual(len(directive_msgs), 1,
+                         f"counter did not reset on successful execution (expected directive exactly once): {user_msgs}")
+
+    def test_done_claim_riding_failed_block_accepted_when_verify_green(self):
+        # F-B (live battery 2026-09-02, E5): the model claimed DONE on a message
+        # whose code block was a naked local def (sandbox-rejected). The claim
+        # rode the block, so it was rejected for the turn - but the real fix had
+        # landed turns earlier and verify_cmd was green. The model then repeated
+        # the failed block into the duplicate-strike breaker (stalled_repetition)
+        # instead of re-claiming DONE. Once the riding block has been processed
+        # and verify_cmd passes, the episode must reach DONE immediately.
+        res = run_agent_loop(self.k, "test_verifygap_green", max_turns=4, verify_cmd="true")
+        self.assertEqual(res["status"], "DONE")
+        assistant_turns = [m for m in res["messages"] if m["role"] == "assistant"]
+        self.assertEqual(len(assistant_turns), 1,
+                         "green verify after the rejected DONE-riding block should end the episode without a re-claim turn")
+        user_msgs = [m["content"] for m in res["messages"] if m["role"] == "user"]
+        self.assertTrue(
+            any("DONE claim was rejected" in m for m in user_msgs),
+            f"the DONE-before-execute rejection notice should still be recorded: {user_msgs}")
+
+    def test_done_claim_riding_block_stays_rejected_when_verify_red(self):
+        # The F-B escape hatch must not weaken the gate: if verify_cmd fails
+        # after the rejected DONE-riding block, the claim stays rejected and
+        # the model is told why.
+        res = run_agent_loop(self.k, "test_verifygap_red", max_turns=1, verify_cmd="false")
+        self.assertNotEqual(res["status"], "DONE")
+        user_msgs = [m["content"] for m in res["messages"] if m["role"] == "user"]
+        self.assertTrue(
+            any("DONE claim was rejected" in m for m in user_msgs),
+            f"no DONE-rejection corrective injected: {user_msgs}")
+        self.assertTrue(
+            any("Verification after your rejected DONE claim failed" in m for m in user_msgs),
+            f"verify failure was not surfaced to the model: {user_msgs}")
+
+    def test_auto_close_on_model_run_green_verify_after_patch(self):
+        # F4 (live battery re-run 2026-09-02, E2 with effort=off): model patches
+        # the target file, runs the episode's verify_cmd itself via k.exec, gets
+        # a green receipt, and never claims DONE. In `gkh run --verify-cmd X`
+        # the episode contract IS "make X pass" - a green receipt is stronger
+        # evidence than a prose DONE claim, so the episode closes DONE with the
+        # receipt as proof instead of exhausting the turn budget.
+        (Path(self.tmp.name) / "fixme.py").write_text("broken\n", encoding="utf-8")
+        DriverFixtureHandler._autoclose_green_cnt = 0
+        res = run_agent_loop(self.k, "test_autoclose_green", max_turns=6, verify_cmd="true")
+        self.assertEqual(res["status"], "DONE")
+
+        # (a) The patch really landed (receipts-over-prose: side effect on disk).
+        self.assertEqual((Path(self.tmp.name) / "fixme.py").read_text(encoding="utf-8"), "fixed\n")
+
+        # (b) The episode closed right after the green verify run - exactly two
+        # assistant turns (patch, exec), no hedging turns, no DONE claim needed.
+        assistant_turns = [m for m in res["messages"] if m["role"] == "assistant"]
+        self.assertEqual(len(assistant_turns), 2,
+                         f"auto-close should fire on the green verify turn: {len(assistant_turns)} assistant turns")
+        self.assertFalse(
+            any(m["content"].strip().endswith("DONE") for m in assistant_turns),
+            "model never claimed DONE - auto-close must not depend on a prose claim")
+
+        # (c) The close is announced as harness feedback with the receipt cited.
+        user_msgs = [m["content"] for m in res["messages"] if m["role"] == "user"]
+        self.assertTrue(
+            any("auto-close" in m.lower() and "returncode" in m for m in user_msgs),
+            f"no auto-close harness note citing the green receipt: {user_msgs}")
+
+    def test_no_auto_close_without_workspace_modification(self):
+        # Do-nothing guard (cf. commit da0a22cb51): the model runs the verify
+        # command green on an untouched workspace - nothing was fixed, so a
+        # green run proves nothing about the episode's work. Must NOT close.
+        DriverFixtureHandler._autoclose_green_cnt = 0
+        res = run_agent_loop(self.k, "test_autoclose_nomod", max_turns=2, verify_cmd="true")
+        self.assertNotEqual(res["status"], "DONE")
+        user_msgs = [m["content"] for m in res["messages"] if m["role"] == "user"]
+        self.assertFalse(
+            any("auto-close" in m.lower() for m in user_msgs),
+            f"auto-close fired without a prior workspace modification: {user_msgs}")
+
+    def test_no_auto_close_when_model_verify_run_is_red(self):
+        # Patch landed but the model's own verify run exits non-zero - the
+        # receipt says the contract is not met, so the episode must continue.
+        (Path(self.tmp.name) / "fixme.py").write_text("broken\n", encoding="utf-8")
+        DriverFixtureHandler._autoclose_red_cnt = 0
+        res = run_agent_loop(self.k, "test_autoclose_red", max_turns=3, verify_cmd="false")
+        self.assertNotEqual(res["status"], "DONE")
+        user_msgs = [m["content"] for m in res["messages"] if m["role"] == "user"]
+        self.assertFalse(
+            any("auto-close" in m.lower() for m in user_msgs),
+            f"auto-close fired on a red verify receipt: {user_msgs}")
+
+    def test_commands_equivalent_normalization(self):
+        # F4 command matching: loose-whitespace equality, plus the one
+        # trivially safe interpreter alias (python/python3 before `-m`, where
+        # both resolve to a module invocation). Anything beyond that is
+        # intentionally NOT matched - a missed match just means no auto-close.
+        from grounded_kernel.driver import _commands_equivalent
+        self.assertTrue(_commands_equivalent("pytest -q", "pytest  -q"))
+        self.assertTrue(_commands_equivalent("  pytest -q\n", "pytest -q"))
+        self.assertTrue(_commands_equivalent("python -m unittest", "python3 -m unittest"))
+        self.assertTrue(_commands_equivalent("python3  -m  unittest discover", "python -m unittest discover"))
+        self.assertFalse(_commands_equivalent("pytest", "pytest -q"))
+        self.assertFalse(_commands_equivalent("python script.py", "python3 script.py"))
+        self.assertFalse(_commands_equivalent("pytest", "true"))
+
+    def test_ledger_status_card_reaches_model_context(self):
+        # W1 (orphan evidence: docs/research/2026-09-01-pi-compaction-vs-gkh-context-pager.md
+        # section 6 - render_status_card was spec'd but never injected into any
+        # prompt; it only ran in tests). With a declared target_file the ledger
+        # exists and its 4-line card must ride along on each turn's observation.
+        (Path(self.tmp.name) / "fixme.py").write_text("broken\n", encoding="utf-8")
+        DriverFixtureHandler._ledgercard_cnt = 0
+        DriverFixtureHandler.seen_contents = []
+        res = run_agent_loop(self.k, "test_ledgercard", max_turns=6, verify_cmd="true", target_file="fixme.py")
+        self.assertEqual(res["status"], "DONE")
+
+        user_msgs = [m["content"] for m in res["messages"] if m["role"] == "user"]
+        card_msgs = [m for m in user_msgs if "[GCOT ACTIVE TASK LEDGER]" in m]
+        self.assertTrue(card_msgs, f"ledger status card never appended to any observation: {user_msgs}")
+        # After the k.read turn, step 1 must be mechanically checked off.
+        self.assertTrue(
+            any("[x] Step 1: Inspect target (fixme.py)" in m for m in card_msgs),
+            f"card did not reflect the read receipt: {card_msgs}")
+        # And the card must actually have been sent to the LLM, not just
+        # recorded driver-side.
+        self.assertTrue(
+            any("[GCOT ACTIVE TASK LEDGER]" in c for c in DriverFixtureHandler.seen_contents),
+            "ledger status card never reached the model's context")
+
+    def test_done_claim_rejected_by_ledger_when_gate_not_green(self):
+        # W1: with a ledgered episode (target_file set) and no verify_cmd, a
+        # DONE claim with zero receipts behind it must be refused with
+        # check_done_validity()'s message - the ledger, not the model's prose,
+        # decides readiness.
+        (Path(self.tmp.name) / "fixme.py").write_text("broken\n", encoding="utf-8")
+        DriverFixtureHandler._ledgergate_cnt = 0
+        res = run_agent_loop(self.k, "test_ledgergate", max_turns=6, target_file="fixme.py")
+        self.assertEqual(res["status"], "DONE")
+
+        user_msgs = [m["content"] for m in res["messages"] if m["role"] == "user"]
+        self.assertTrue(
+            any("Verification gate has not succeeded" in m for m in user_msgs),
+            f"ledger never rejected the premature DONE claim: {user_msgs}")
+        assistant_turns = [m for m in res["messages"] if m["role"] == "assistant"]
+        self.assertEqual(len(assistant_turns), 3,
+                         "turn-0 DONE must be refused, work turn, then re-claim accepted")
+
+    def test_f4_autoclose_composes_with_ledger_ordering(self):
+        # W1+F4 composition: receipts from the recorder must be processed into
+        # the ledger BEFORE the auto-close decision, so when F4 closes the
+        # episode on a green verify receipt the ledger already shows step 3
+        # DONE. The result dict exposes the ledger card for exactly this audit.
+        (Path(self.tmp.name) / "fixme.py").write_text("broken\n", encoding="utf-8")
+        DriverFixtureHandler._autoclose_green_cnt = 0
+        res = run_agent_loop(self.k, "test_autoclose_green", max_turns=6, verify_cmd="true", target_file="fixme.py")
+        self.assertEqual(res["status"], "DONE")
+        ledger_card = res.get("task_ledger")
+        self.assertIsNotNone(ledger_card, "result dict must expose the ledger card for ledgered episodes")
+        self.assertIn("[x] Step 3", ledger_card,
+                      f"verify receipt was not ledgered before auto-close: {ledger_card}")
+
+    def test_context_inspect_answers_from_live_episode_session(self):
+        # W2 (orphan: plugins/context_manage.py answered from the hardcoded
+        # _SESSION_SEGMENTS demo map). Mid-episode, the model inspecting its own
+        # session must see the real pager structure (pinned system prompt etc.),
+        # and the registry entry must be gone once the episode ends.
+        DriverFixtureHandler._ctxinspect_cnt = 0
+        res = run_agent_loop(self.k, "test_ctxinspect_live", max_turns=3)
+        self.assertEqual(res["status"], "DONE")
+        user_msgs = [m["content"] for m in res["messages"] if m["role"] == "user"]
+        self.assertTrue(
+            any("system_prompt" in m and '"pinned": true' in m for m in user_msgs),
+            f"context_inspect did not answer from live pager state: {user_msgs}")
+        self.assertNotIn("default_session", self.k._context_sessions,
+                         "session view was not unregistered at episode end")
+
+    def test_control_token_leak_once_injects_note_and_continues(self):
+        # F6 (live incident 2026-09-02): a degraded llama.cpp server emitted a
+        # literal <|mask_start|> in place of usable output. First occurrence in
+        # an episode: harness note flags it, work continues.
+        (Path(self.tmp.name) / "fixme.py").write_text("broken\n", encoding="utf-8")
+        DriverFixtureHandler._degraded_once_cnt = 0
+        res = run_agent_loop(self.k, "test_degraded_once", max_turns=4)
+        self.assertEqual(res["status"], "DONE")
+        self.assertEqual(res.get("control_token_strikes"), 1,
+                         "leak count must be exposed in episode telemetry")
+        user_msgs = [m["content"] for m in res["messages"] if m["role"] == "user"]
+        self.assertTrue(
+            any("control token" in m and "<|mask_start|>" in m for m in user_msgs),
+            f"no degradation note injected after the leaked control token: {user_msgs}")
+        # The leaked turn's code still executed - the detector warns, it does
+        # not block work.
+        self.assertEqual((Path(self.tmp.name) / "fixme.py").read_text(encoding="utf-8"), "fixed\n")
+
+    def test_control_token_tripwire_terminates_infra_error_at_three(self):
+        # F6: three leaked control tokens in one episode means the backend is
+        # degraded - terminate INFRA_ERROR naming the degradation and
+        # recommending a server restart, instead of fighting it for hours.
+        DriverFixtureHandler._degraded_once_cnt = 0
+        res = run_agent_loop(self.k, "test_degraded_tripwire", max_turns=8)
+        self.assertEqual(res["status"], "INFRA_ERROR")
+        self.assertEqual(res.get("control_token_strikes"), 3)
+        err = res.get("error") or {}
+        self.assertIn("degraded", err.get("error", "").lower())
+        self.assertIn("restart", err.get("recommendation", "").lower())
+        assistant_turns = [m for m in res["messages"] if m["role"] == "assistant"]
+        self.assertEqual(len(assistant_turns), 3, "tripwire must fire on the 3rd leaked response")
+
+    def test_episode_system_prompt_mass_ratchet(self):
+        # F7 prompt-mass ratchet (evidence: docs/research/2026-09-02-concise-instructions-and-enforcement-evidence.md
+        # - Chroma context-rot + lost-in-middle). The standard MUTATOR episode
+        # prompt must stay under this cap. Measured 2026-09-02: 4059 chars
+        # (~1014 est tokens); cap = measured + 10% headroom. Target class: Pi's
+        # ~1.3KB system prompt (pi-mono system-prompt.ts). This cap only ever
+        # goes DOWN.
+        from grounded_kernel.driver import build_episode_system_prompt
+        prompt = build_episode_system_prompt("MUTATOR", plugin_verbs=self.k.plugins.all_verbs())
+        est_tokens = len(prompt) // 4
+        self.assertLessEqual(est_tokens, 1115,
+                             f"episode prompt grew to ~{est_tokens} tokens; shrink the prompt, do not raise the cap")
+
+    def test_rule_section_included_exactly_once(self):
+        # rule_section was interpolated twice (inline in the f-string and
+        # appended after) since before the F7 extraction - the F7 commit
+        # preserved the duplication verbatim. Deduped in the 2026-09-02
+        # mandate reduction pass (user-approved); the guided prompt is also
+        # ratcheted (measured post-dedupe + 10% headroom, down-only).
+        from grounded_kernel.driver import build_episode_system_prompt
+        section = "\n[ACTIVE REINFORCED INVARIANTS]\n- Rule #1 [x] (utility: 1.00): sample rule\n"
+        prompt = build_episode_system_prompt("MUTATOR", rule_section=section,
+                                             plugin_verbs=self.k.plugins.all_verbs())
+        self.assertEqual(prompt.count("ACTIVE REINFORCED INVARIANTS"), 1,
+                         "rule_section is interpolated more than once")
+        est_tokens = len(prompt) // 4
+        self.assertLessEqual(est_tokens, 1137,
+                             f"guided episode prompt grew to ~{est_tokens} tokens; shrink the prompt, do not raise the cap")
+
+    def test_prompt_and_mandates_use_affirmative_directives(self):
+        # F8 negation sweep (evidence: negation-backfire findings in
+        # docs/research/2026-09-02-concise-instructions-and-enforcement-evidence.md):
+        # prohibitions become affirmative redirects. Bracket tags stay stable
+        # (tests and tooling match on them); only the directive phrasing moves.
+        import ast as _ast
+        from grounded_kernel.driver import (
+            build_episode_system_prompt, GCOTPostSteerWatcher, RepeatToolReminder,
+        )
+
+        prompt = build_episode_system_prompt("MUTATOR", plugin_verbs=self.k.plugins.all_verbs())
+        self.assertNotIn("is not a valid reason", prompt)
+        self.assertIn("UNKNOWN stands on concrete evidence", prompt)
+
+        watcher = GCOTPostSteerWatcher()
+        watcher.interventions = [{"outcome": "ignored"}, {"outcome": "ignored"}]
+        directive = watcher.check_stage3_directive(turn=9)
+        self.assertIsNotNone(directive)
+        self.assertIn("HARNESS HARD DIRECTIVE", directive)
+        self.assertNotIn("Do not issue further", directive)
+        self.assertIn("Spend every remaining step on the patch", directive)
+
+        reminder = RepeatToolReminder()
+        notice = reminder.observe(_ast.parse('k.read("a")\nk.read("b")\nk.read("b")\nk.read("b")'))
+        self.assertIsNotNone(notice)
+        self.assertIn("REPEATED TOOL CALL INTERVENTION", notice)
+        self.assertNotIn("Do not repeat this query", notice)
+        self.assertIn("Move to a different query", notice)
+
+    def test_commit_mandate_phrased_affirmatively(self):
+        # F8: the commit mandate (fires at 60% of the turn budget when no patch
+        # has landed) must lead with the construction redirect, not a "Do NOT"
+        # prohibition.
+        DriverFixtureHandler._mandate_cnt = 0
+        res = run_agent_loop(self.k, "test_mandate_affirmative", max_turns=8)
+        user_msgs = [m["content"] for m in res["messages"] if m["role"] == "user"]
+        mandate_msgs = [m for m in user_msgs if "HARNESS COMMIT MANDATE" in m]
+        self.assertTrue(mandate_msgs, f"commit mandate never fired: {user_msgs}")
+        self.assertTrue(
+            any("Switch fully to construction" in m for m in mandate_msgs),
+            f"mandate lacks the affirmative redirect: {mandate_msgs}")
+        self.assertFalse(
+            any("Do NOT issue more" in m for m in mandate_msgs),
+            f"mandate still leads with a prohibition: {mandate_msgs}")
 
     def test_budget_exhaustion(self):
         res = run_agent_loop(self.k, "test_exhaust", max_turns=2)

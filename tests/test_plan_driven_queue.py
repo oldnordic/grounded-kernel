@@ -262,12 +262,12 @@ class TestPlanDrivenQueue(unittest.TestCase):
         t1_dir = self.tracks_dir / "step1"
         t1_dir.mkdir()
         (t1_dir / "spec.md").write_text("# Spec 1\n", encoding="utf-8")
-        write_track_metadata(t1_dir, TrackMetadata(slug="step1", status="READY"))
+        write_track_metadata(t1_dir, TrackMetadata(slug="step1", status="READY", targets=["src/lib.rs"]))
 
         t2_dir = self.tracks_dir / "step2"
         t2_dir.mkdir()
         (t2_dir / "spec.md").write_text("# Spec 2\n", encoding="utf-8")
-        write_track_metadata(t2_dir, TrackMetadata(slug="step2", status="READY", depends_on=["step1"]))
+        write_track_metadata(t2_dir, TrackMetadata(slug="step2", status="READY", targets=["src/lib.rs"], depends_on=["step1"]))
 
         # Mock pipeline: step1 fails
         with patch("grounded_kernel.queue.run_gkh_pipeline") as mock_pipe:

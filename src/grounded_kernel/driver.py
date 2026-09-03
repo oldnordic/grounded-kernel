@@ -143,6 +143,88 @@ def _ts() -> str:
     file mtimes by hand."""
     return datetime.now().strftime("%H:%M:%S")
 
+
+# F6 (live incident 2026-09-02): a long-lived llama.cpp server degraded and
+# emitted literal control tokens (e.g. <|mask_start|>thinking...) in place of
+# usable output; agents fought the broken backend for hours. Conservative set -
+# these tokens never appear in legitimate completion text.
+CONTROL_TOKEN_LEAKS = ("<|mask_start|>", "<|mask_end|>", "<|endoftext|>")
+
+
+def _detect_control_token_leak(content: str) -> str | None:
+    """Return the first leaked control token found in a raw LLM response, else None."""
+    for token in CONTROL_TOKEN_LEAKS:
+        if token in content:
+            return token
+    return None
+
+
+def _commands_equivalent(a: str, b: str) -> bool:
+    """Loose equality for matching a model-run k.exec command against the
+    episode's verify_cmd: all whitespace runs collapse, and `python` /
+    `python3` are treated as interchangeable ONLY when directly followed by
+    `-m` (module invocation, where both names resolve to the same interpreter
+    family). Deliberately no path canonicalization or flag reordering: a
+    missed match just means no auto-close, never a wrong one.
+    """
+    def _norm(cmd: str) -> str:
+        tokens = cmd.split()
+        if len(tokens) >= 2 and tokens[0] in ("python", "python3") and tokens[1] == "-m":
+            tokens[0] = "python"
+        return " ".join(tokens)
+    return _norm(a) == _norm(b)
+
+
+class _RecordingKernelProxy:
+    """Sandbox proxy around the Kernel: delegates every attribute and records
+    (verb_name, response) for each call, so the driver can ground episode
+    completion on verb receipts (payloads) instead of the model's prose -
+    the same receipts-over-prose philosophy as verify-on-DONE.
+    """
+    def __init__(self, kernel):
+        self._kernel = kernel
+        self.calls = []
+
+    def __getattr__(self, name):
+        attr = getattr(self._kernel, name)
+        if not callable(attr):
+            return attr
+        def _recorded(*args, **kwargs):
+            resp = attr(*args, **kwargs)
+            self.calls.append((name, resp))
+            return resp
+        return _recorded
+
+
+def _observe_verb_result(verb_name, payload, verify_cmd, workspace_modified):
+    """F4 receipt-grounded auto-close tracking. Returns (workspace_modified, auto_close).
+
+    In `gkh run --verify-cmd X` the episode contract IS "make X pass", so when
+    the model itself runs the verify command via k.exec and it exits 0 AFTER a
+    workspace-modifying verb (k.patch/k.edit/k.write) succeeded, the episode is
+    done: the green receipt is stronger evidence than a prose DONE claim, and
+    the DONE claim becomes optional ceremony rather than the only close path.
+    The workspace-modification requirement is the do-nothing-generation guard
+    (cf. commit da0a22cb51): on an already-green workspace a green run proves
+    nothing about the episode's work. verify_cmd is never re-run by the driver
+    here - we only react when the model runs the verify command itself.
+    """
+    if not isinstance(payload, dict):
+        return workspace_modified, False
+    if verb_name in ("patch", "edit") and payload.get("patched") is True:
+        return True, False
+    if verb_name == "write" and payload.get("written") is True:
+        return True, False
+    if (
+        verb_name == "exec"
+        and verify_cmd
+        and workspace_modified
+        and payload.get("returncode") == 0
+        and _commands_equivalent(str(payload.get("command") or ""), verify_cmd)
+    ):
+        return workspace_modified, True
+    return workspace_modified, False
+
 os.environ.setdefault("GKH_LLM_BASE_URL", "http://127.0.0.1:8080/v1")
 os.environ.setdefault("GKH_LLM_API_KEY", "none")
 os.environ.setdefault("GKH_LLM_MODEL", "/home/feanor/Projects/models/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf")
@@ -473,7 +555,7 @@ class GCOTPostSteerWatcher:
             return (
                 f"\n\n[HARNESS HARD DIRECTIVE (Turn {turn})]: You have ignored 2 prior harness interventions. "
                 f"STOP investigating. Construct and apply the best patch possible with your current knowledge using `k.patch(...)`, "
-                f"or declare INCONCLUSIVE. (Do not issue further read/search queries)."
+                f"or declare INCONCLUSIVE. Spend every remaining step on the patch itself."
             )
         return None
 
@@ -699,6 +781,89 @@ class ContextPager:
         return text.strip()
 
 
+class PagerSessionView:
+    """Live, read-only view over one running episode's context state.
+
+    W2 (orphan wiring, docs/research/2026-09-01-pi-compaction-vs-gkh-context-pager.md
+    section 6): the context_manage plugin was spec'd against real session state
+    but shipped answering from a hardcoded demo map. This view exposes the real
+    segment structure of ContextPager: the pinned system+task pair, compacted
+    turns, the verbatim tail, the cold-store node count, and the prompt budget
+    cap. `messages` is the driver's live message list (mutated in place, never
+    rebound), so the view tracks the episode as it runs.
+    """
+
+    def __init__(self, session_id: str, pager: "ContextPager", messages: list[dict], kernel):
+        self.session_id = session_id
+        self.pager = pager
+        self.messages = messages
+        self.kernel = kernel
+
+    @staticmethod
+    def _est_tokens(text) -> int:
+        # Same estimator ContextPager.page_messages uses (chars // 4).
+        return len(str(text)) // 4
+
+    def segment_dicts(self) -> list[dict]:
+        cap = self.pager.max_prompt_tokens
+        msgs = self.messages
+        segs = []
+        if msgs:
+            segs.append({
+                "segment_id": "system_prompt",
+                "session_id": self.session_id,
+                "size_tokens": self._est_tokens(msgs[0].get("content", "")),
+                "pinned": True,
+                "tier": "hot",
+                "budget_cap": cap,
+                "summary": "system prompt (pinned by construction)",
+            })
+        if len(msgs) > 1:
+            segs.append({
+                "segment_id": "task_statement",
+                "session_id": self.session_id,
+                "size_tokens": self._est_tokens(msgs[1].get("content", "")),
+                "pinned": True,
+                "tier": "hot",
+                "budget_cap": cap,
+                "summary": "task statement (pinned by construction)",
+            })
+        if self.pager.compaction_events:
+            turns_moved = sum(e.get("turns_moved", 0) for e in self.pager.compaction_events)
+            segs.append({
+                "segment_id": "compacted_turns",
+                "session_id": self.session_id,
+                # Card text is rebuilt per page_messages call and not retained;
+                # 0 means "not tracked", spelled out in the summary.
+                "size_tokens": 0,
+                "pinned": False,
+                "tier": "cold",
+                "budget_cap": cap,
+                "summary": (
+                    f"{len(self.pager.compaction_events)} compaction event(s), "
+                    f"{turns_moved} turn(s) moved to cold store; card text is not "
+                    "retained by the pager"
+                ),
+            })
+        tail = msgs[2:]
+        if tail:
+            segs.append({
+                "segment_id": "verbatim_tail",
+                "session_id": self.session_id,
+                "size_tokens": sum(self._est_tokens(m.get("content", "")) for m in tail),
+                "pinned": False,
+                "tier": "hot",
+                "budget_cap": cap,
+                "summary": f"{len(tail)} uncompacted message(s) held verbatim",
+            })
+        return segs
+
+    def cold_store_node_count(self) -> int:
+        store = getattr(self.kernel, "cold_store", None)
+        nodes = getattr(store, "nodes", None)
+        return len(nodes) if nodes is not None else 0
+
+
 class RepeatToolReminder:
     """Advisory repeat-call detector matching @deepseek-ai/dsh-repeat-tool-reminder."""
     def __init__(self, thresholds: list[int] | None = None):
@@ -746,8 +911,8 @@ class RepeatToolReminder:
                     f"\n\n[REPEATED TOOL CALL INTERVENTION]:\n"
                     f"- Tool: `{call_key}`\n"
                     f"- Consecutive calls: {count}\n"
-                    f"The repeated calls are not making progress. Do not repeat this query. "
-                    f"Construct and apply your fix immediately using `k.patch(path, target=..., replacement=...)`."
+                    f"The repeated calls are not making progress. Move to a different query or construct "
+                    f"and apply your fix immediately using `k.patch(path, target=..., replacement=...)`."
                 )
         if notices:
             return "".join(notices)
@@ -759,12 +924,20 @@ def is_test_or_gate_path(path: str) -> bool:
 
     Shared predicate used by both diff_touches_gate_files (post-hoc)
     and GateFileTouchReminder (mid-episode advisory nudge).
+
+    Build/test artifacts (__pycache__, .pytest_cache, *.pyc bytecode) are
+    NOT test sources: a compiled `test_calc.cpython-314.pyc` contains
+    "test_" in its name but touching it is not gate-gaming (2026-09-02
+    live evidence: a legitimate fix was refused on a bytecode false
+    positive).
     """
     if not path:
         return False
     p = path.lstrip("/")
     name = p.rsplit("/", 1)[-1]
     segs = p.split("/")
+    if name.endswith(".pyc") or any(s in ("__pycache__", ".pytest_cache") for s in segs):
+        return False
     return any(
         s in ("tests", "test", "gates")
         or s.startswith("test_")
@@ -853,9 +1026,68 @@ def _check_unknown_gate(unknown_line: str, turn: int, min_turns: int) -> str | N
         return (
             "UNKNOWN rejected: no concrete reason given. State the specific blocking fact you found, e.g. "
             "'UNKNOWN: grep across src/ found no definition of X' or 'UNKNOWN: k.exec(...) failed with <error>'. "
-            "Difficulty, uncertainty, or 'not sure' alone is not a valid reason - name the concrete evidence."
+            "Difficulty, uncertainty, or 'not sure' alone carries no evidence - name the concrete evidence you found."
         )
     return None
+
+
+def build_episode_system_prompt(
+    phase: str,
+    rule_section: str = "",
+    atheneum_section: str = "",
+    plugin_verbs: dict | None = None,
+    min_turns_before_unknown: int = 8,
+) -> str:
+    """Builds the standard episode system prompt.
+
+    Extracted as a pure function for the F7 prompt-mass ratchet (2026-09-02;
+    evidence: docs/research/2026-09-02-concise-instructions-and-enforcement-evidence.md
+    - Chroma context-rot + lost-in-middle): the gate test measures this prompt
+    directly. Target class: Pi's ~1.3KB system prompt (pi-mono
+    system-prompt.ts); the ratchet cap only ever goes DOWN.
+    """
+    system_prompt = (
+        "You are an agent operating the Grounded Kernel Harness (GKH). "
+        "Write Python code blocks (enclosed in ```python ... ```) or use available function tools to execute verbs. A Kernel instance `k` is bound in your namespace. "
+        # rule_section was also inlined here until the 2026-09-02 mandate
+        # reduction pass deduped it (user-approved): one inclusion, appended
+        # below, not two.
+        f"{atheneum_section}"
+        "Your code/tool calls will be executed in-process. "
+        "When you have found and verified the fix/answer in the codebase, output the answer and then the exact word DONE on the last line.\n"
+        "If the entity, function, or answer does not exist or cannot be verified after searching, output "
+        "'UNKNOWN: <concrete reason>' on the last line, e.g. 'UNKNOWN: grep across src/ found no definition of X'. "
+        # F8: affirmative redirect instead of a bare prohibition (negation-backfire
+        # findings in the 2026-09-02 distillation).
+        "An UNKNOWN stands on concrete evidence - name the specific evidence you found; when uncertain, keep investigating until you can name it. "
+        f"UNKNOWN is only honored starting turn {min_turns_before_unknown}; before that, keep investigating.\n"
+        "Best Practices & Execution Guidelines:\n"
+        "1. Combine search, read, patch, and test commands efficiently.\n"
+        "2. Read broad line spans (e.g. `k.read(path, start=100, end=250)`) to inspect entire methods or classes in one shot.\n"
+        "3. Always verify fixes with `k.exec(...)` before outputting DONE.\n"
+    )
+    if rule_section:
+        system_prompt += rule_section
+    # Phase-scoped, same allowlist get_phase_tools() already uses for native
+    # schemas (PHASE_VERBS in tool_schemas.py) - reusing it here closes the
+    # gap where code-block mode saw the full ~60-verb core registry every
+    # episode regardless of phase relevance, while native mode was already
+    # capped at <=12. A verb missing from this text listing is still
+    # directly callable (k.<verb>(...) still works) - this only controls
+    # what gets advertised, matching the DIRECTOR/scaffold/etc. verbs that
+    # were never phase-relevant to MUTATOR-shaped port/fix episodes anyway.
+    phase_key = phase.upper().replace("-", "_")
+    scoped_verb_names = PHASE_VERBS.get(phase_key, PHASE_VERBS["MUTATOR"])
+    system_prompt += "\nAvailable verbs on `k` (scoped to this phase; see k.list_plugins() / k.status() for the full registry):\n"
+    for verb in scoped_verb_names:
+        desc = VERBS.get(verb)
+        if desc:
+            system_prompt += f"- {desc}\n"
+    if plugin_verbs:
+        system_prompt += "\nPlugin verbs on `k` (registered plugins, invoked flat like core verbs):\n"
+        for verb, desc in plugin_verbs.items():
+            system_prompt += f"- k.{desc}\n"
+    return system_prompt
 
 
 def run_agent_loop(
@@ -996,44 +1228,13 @@ def run_agent_loop(
         except Exception:
             pass
 
-    system_prompt = (
-        "You are an agent operating the Grounded Kernel Harness (GKH). "
-        "Write Python code blocks (enclosed in ```python ... ```) or use available function tools to execute verbs. A Kernel instance `k` is bound in your namespace. "
-        f"{rule_section}"
-        f"{atheneum_section}"
-        "Your code/tool calls will be executed in-process. "
-        "When you have found and verified the fix/answer in the codebase, output the answer and then the exact word DONE on the last line.\n"
-        "If the entity, function, or answer does not exist or cannot be verified after searching, output "
-        "'UNKNOWN: <concrete reason>' on the last line, e.g. 'UNKNOWN: grep across src/ found no definition of X'. "
-        "Difficulty, uncertainty, or 'not sure' alone is not a valid reason - name the specific evidence you found. "
-        f"UNKNOWN is only honored starting turn {MIN_TURNS_BEFORE_UNKNOWN}; before that, keep investigating.\n"
-        "Best Practices & Execution Guidelines:\n"
-        "1. Combine search, read, patch, and test commands efficiently.\n"
-        "2. Read broad line spans (e.g. `k.read(path, start=100, end=250)`) to inspect entire methods or classes in one shot.\n"
-        "3. Always verify fixes with `k.exec(...)` before outputting DONE.\n"
+    system_prompt = build_episode_system_prompt(
+        phase,
+        rule_section=rule_section,
+        atheneum_section=atheneum_section,
+        plugin_verbs=(k.plugins.all_verbs() if hasattr(k, "plugins") else {}),
+        min_turns_before_unknown=MIN_TURNS_BEFORE_UNKNOWN,
     )
-    if rule_section:
-        system_prompt += rule_section
-    # Phase-scoped, same allowlist get_phase_tools() already uses for native
-    # schemas (PHASE_VERBS in tool_schemas.py) - reusing it here closes the
-    # gap where code-block mode saw the full ~60-verb core registry every
-    # episode regardless of phase relevance, while native mode was already
-    # capped at <=12. A verb missing from this text listing is still
-    # directly callable (k.<verb>(...) still works) - this only controls
-    # what gets advertised, matching the DIRECTOR/scaffold/etc. verbs that
-    # were never phase-relevant to MUTATOR-shaped port/fix episodes anyway.
-    phase_key = phase.upper().replace("-", "_")
-    scoped_verb_names = PHASE_VERBS.get(phase_key, PHASE_VERBS["MUTATOR"])
-    system_prompt += "\nAvailable verbs on `k` (scoped to this phase; see k.list_plugins() / k.status() for the full registry):\n"
-    for verb in scoped_verb_names:
-        desc = VERBS.get(verb)
-        if desc:
-            system_prompt += f"- {desc}\n"
-    plugin_verbs = k.plugins.all_verbs() if hasattr(k, "plugins") else {}
-    if plugin_verbs:
-        system_prompt += "\nPlugin verbs on `k` (registered plugins, invoked flat like core verbs):\n"
-        for verb, desc in plugin_verbs.items():
-            system_prompt += f"- k.{desc}\n"
 
     if initial_messages is not None and len(initial_messages) > 0:
         messages = list(initial_messages)
@@ -1049,196 +1250,357 @@ def run_agent_loop(
     terminal_diagnostic = None
     executed_code = {}  # code block -> turn number, for repetition detection
     duplicate_code_strikes = 0
+    # F-A (live battery 2026-09-02, E1/E2): consecutive turns cut off at the
+    # max_tokens cap with nothing executed refill each doubled budget with more
+    # reasoning until the wall-clock dose dies (DOSE_EXCEEDED - the coroner,
+    # not the diagnosis). Track consecutive length-truncated, no-execution
+    # turns: strike 2 injects a forced minimal directive, strike 3 terminates
+    # with TRUNCATION_LOOP. Any successful code execution resets the counter.
+    truncation_strikes = 0
+    truncation_pending = False
+    # F4: True once a workspace-modifying verb (k.patch/k.edit/k.write) has a
+    # success receipt this episode - gates receipt-grounded auto-close.
+    workspace_modified = False
+    # F6: per-episode count of LLM responses leaking literal control tokens
+    # (degraded-server tripwire; 3 strikes terminates INFRA_ERROR).
+    control_token_strikes = 0
     read_paths_prior: set[str] = set()
     amnesia_steers = 0
     total_usage = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
     current_segment_tokens = max(1024, max_tokens or 1024)
     gcot_watcher = GCOTPostSteerWatcher(campaign_id=session_id, generation=None, event_bus=bus)
-    task_ledger = MechanicalTaskLedger(target_files=[], verify_cmd=verify_cmd)
+    # W1 (orphan wiring, spec conductor/tracks/gkh_mechanical_ledger_and_forgiveness
+    # FR1): the ledger only exists when the episode declares a target file; with
+    # no target file there is nothing to ledger and behavior is unchanged.
+    task_ledger = MechanicalTaskLedger(target_files=[target_file], verify_cmd=verify_cmd) if target_file else None
 
-    for turn in range(start_turn, max_turns):
-        # Wall-clock dose check (excluding warmup)
-        current_time = time.time()
-        active_elapsed = max(0.0, (current_time - loop_start_time) - warmup_seconds)
-        if wall_clock_budget is not None and active_elapsed > wall_clock_budget:
-            print(f"[{_ts()}] [Driver Turn {turn}] Wall-clock budget of {wall_clock_budget:.2f}s exceeded (elapsed: {active_elapsed:.2f}s). Halting loop.")
-            status = "DOSE_EXCEEDED"
-            break
-
-        paged_messages = pager.page_messages(messages, current_turn=turn)
-        bus.emit(PreStepEvent(turn=turn + 1, max_turns=max_turns, state={"paged_messages_count": len(paged_messages)}))
-        
-        current_tools = phase_tools if effective_tool_mode == "native" else None
-        tool_calls = None
-        truncation_notice = None
-
-        phase_reasoning_effort = get_phase_reasoning_effort(phase)
-        if guided:
-            has_comp = len(pager.compaction_events) > 0
-            content, err, usage, details = guided_complete(
-                paged_messages,
-                task=task_statement,
-                max_segments=4,
-                kernel=k,
-                session_id=session_id,
-                task_id=task_statement,
-                segment_tokens=current_segment_tokens,
-                temperature=temperature,
-                read_paths_prior=read_paths_prior,
-                has_compaction=has_comp,
-                tools=current_tools,
-                tool_choice="auto" if current_tools else None,
-                reasoning_effort=phase_reasoning_effort,
-            )
-            if details:
-                tool_calls = details.get("tool_calls")
-                if details.get("interventions"):
-                    for it in details["interventions"]:
-                        rid = it.get("rule_id", "detector")
-                        mt = it.get("matched_text", "")
-                        gcot_watcher.record_intervention(rid, turn=turn + 1, pattern=mt, steer=it.get("guidance", ""))
-                    amnesia_steers += sum(1 for it in details["interventions"] if it.get("rule_id") == "post-compaction-amnesia")
-        else:
-            res = complete(
-                paged_messages,
-                max_tokens=max_tokens,
-                temperature=temperature,
-                tools=current_tools,
-                tool_choice="auto" if current_tools else None,
-                reasoning_effort=phase_reasoning_effort,
-            )
-            content, err, usage = res[0], res[1], res[2]
-            tool_calls = getattr(res, "tool_calls", None)
-            # Real bug found 2026-08-28 (phase2d_verb_registry retest): the
-            # LLM API's finish_reason was never read anywhere in this
-            # codebase, so the driver had zero visibility into a response
-            # being cut off mid-<thought> by hitting max_tokens versus the
-            # model genuinely stopping - it just fed the truncated content
-            # back and the model repeated the same cut-off reasoning every
-            # retry with no growing budget (unlike the SyntaxError path,
-            # which already doubles current_segment_tokens). Now: on a real
-            # length-truncation, grow max_tokens for subsequent turns and
-            # tell the model plainly what happened as harness feedback (a
-            # separate user-role turn, not mixed into the assistant's own
-            # recorded message - it did not say this, the harness did).
-            truncation_notice = None
-            if getattr(res, "finish_reason", None) == "length":
-                max_tokens = min(8192, max(max_tokens or 2048, 1) * 2)
-                truncation_notice = (
-                    f"[HARNESS NOTE: your previous response was cut off by hitting the token "
-                    f"limit mid-thought, not because you finished. Budget increased to "
-                    f"{max_tokens} tokens for the next turn - be more concise and get to a "
-                    "concrete action sooner."
-                )
-
-        if usage:
-            total_usage["prompt_tokens"] += usage.get("prompt_tokens", 0)
-            total_usage["completion_tokens"] += usage.get("completion_tokens", 0)
-            total_usage["total_tokens"] += usage.get("total_tokens", 0)
-
-        # Harness Self-Telemetry Record (Q16)
-        if tool_calls:
-            ext_method = "native"
-        elif err:
-            ext_method = "failed"
-        else:
-            cand_code = _extract_code_block(_strip_think(content or "")) or _extract_code_block(content or "")
-            if cand_code:
-                if any(tag in (content or "") for tag in ["<tool_call>", "<function=", "<invoke>"]):
-                    ext_method = "xml"
-                else:
-                    ext_method = "codeblock"
-            else:
-                ext_method = "none"
-
-        llm_lat = getattr(res, "latency_seconds", 0.0) if not guided else 0.0
-        elapsed_loop = time.time() - loop_start_time
-        harness_emitter.record_turn(
-            phase=phase,
-            turn=turn + 1,
-            max_turns=max_turns,
-            extraction_method=ext_method,
-            usage=usage,
-            llm_latency_seconds=llm_lat,
-            gen_wall_clock_seconds=elapsed_loop,
+    # W2 (orphan wiring, docs/research/2026-09-01-pi-compaction-vs-gkh-context-pager.md
+    # section 6): register a live, read-only view of this episode's pager state so
+    # the context_manage plugin answers from real session state instead of the
+    # removed demo map. Unregistered in the finally below when the episode ends.
+    if hasattr(k, "_context_sessions"):
+        k._context_sessions[session_id] = PagerSessionView(
+            session_id=session_id, pager=pager, messages=messages, kernel=k
         )
+    try:
+        for turn in range(start_turn, max_turns):
+            # Wall-clock dose check (excluding warmup)
+            current_time = time.time()
+            active_elapsed = max(0.0, (current_time - loop_start_time) - warmup_seconds)
+            if wall_clock_budget is not None and active_elapsed > wall_clock_budget:
+                print(f"[{_ts()}] [Driver Turn {turn}] Wall-clock budget of {wall_clock_budget:.2f}s exceeded (elapsed: {active_elapsed:.2f}s). Halting loop.")
+                status = "DOSE_EXCEEDED"
+                break
 
-        if err:
-            # Fallback if endpoint rejected tools (e.g. HTTP 400)
-            if effective_tool_mode == "native" and (err.get("code") == 400 or "400" in str(err) or "tool" in str(err).lower()):
-                print(f"[{_ts()}] [Driver Turn {turn}] Endpoint rejected native tools ({err}). Falling back to code-block mode.")
-                effective_tool_mode = "fallback"
-                phase_tools = None
-                continue
-            status = "INFRA_ERROR"
-            llm_error = err
-            break
+            # Truncation-loop breaker: the previous turn hit the token cap and
+            # executed nothing. Strike 2 forces a minimal-output directive into
+            # this turn's prompt (affirmative phrasing per the negation research:
+            # say what to emit, not what to suppress); strike 3 terminates the
+            # episode instead of burning the remaining dose on the spiral.
+            if truncation_pending:
+                truncation_pending = False
+                truncation_strikes += 1
+                if truncation_strikes >= 3:
+                    print(f"[{_ts()}] [Driver Turn {turn}] Truncation loop: 3 consecutive token-cap turns with no code execution. Terminating episode.")
+                    status = "TRUNCATION_LOOP"
+                    break
+                if truncation_strikes == 2:
+                    print(f"[{_ts()}] [Driver Turn {turn}] Truncation loop strike 2/3: injecting forced minimal directive.")
+                    messages.append({"role": "user", "content":
+                        "[HARNESS DIRECTIVE: your last two responses hit the token limit before any code could run. "
+                        "Output only a single minimal ```python block that applies the fix. Code first, as short as possible.]"})
 
-        assistant_msg = {"role": "assistant", "content": content or ""}
-        if tool_calls:
-            assistant_msg["tool_calls"] = tool_calls
-        messages.append(assistant_msg)
-        if truncation_notice:
-            messages.append({"role": "user", "content": truncation_notice})
+            paged_messages = pager.page_messages(messages, current_turn=turn)
+            bus.emit(PreStepEvent(turn=turn + 1, max_turns=max_turns, state={"paged_messages_count": len(paged_messages)}))
+        
+            current_tools = phase_tools if effective_tool_mode == "native" else None
+            tool_calls = None
+            truncation_notice = None
+            auto_close_done = False
+            ledger_dirty = False
 
-        # ---------------------------------------------------------------------
-        # Native Tool Calling Execution Bridge (FR3)
-        # ---------------------------------------------------------------------
-        if tool_calls:
-            consecutive_silent_tool_turns = 0
-            for tc in tool_calls:
-                fn_name = tc.get("function", {}).get("name", "")
-                fn_args_raw = tc.get("function", {}).get("arguments", {})
-                fn_args, parse_diagnostic = _parse_tool_args(fn_args_raw)
+            phase_reasoning_effort = get_phase_reasoning_effort(phase)
+            if guided:
+                has_comp = len(pager.compaction_events) > 0
+                content, err, usage, details = guided_complete(
+                    paged_messages,
+                    task=task_statement,
+                    max_segments=4,
+                    kernel=k,
+                    session_id=session_id,
+                    task_id=task_statement,
+                    segment_tokens=current_segment_tokens,
+                    temperature=temperature,
+                    read_paths_prior=read_paths_prior,
+                    has_compaction=has_comp,
+                    tools=current_tools,
+                    tool_choice="auto" if current_tools else None,
+                    reasoning_effort=phase_reasoning_effort,
+                )
+                if details:
+                    tool_calls = details.get("tool_calls")
+                    if details.get("interventions"):
+                        for it in details["interventions"]:
+                            rid = it.get("rule_id", "detector")
+                            mt = it.get("matched_text", "")
+                            gcot_watcher.record_intervention(rid, turn=turn + 1, pattern=mt, steer=it.get("guidance", ""))
+                        amnesia_steers += sum(1 for it in details["interventions"] if it.get("rule_id") == "post-compaction-amnesia")
+            else:
+                res = complete(
+                    paged_messages,
+                    max_tokens=max_tokens,
+                    temperature=temperature,
+                    tools=current_tools,
+                    tool_choice="auto" if current_tools else None,
+                    reasoning_effort=phase_reasoning_effort,
+                )
+                content, err, usage = res[0], res[1], res[2]
+                tool_calls = getattr(res, "tool_calls", None)
+                # Real bug found 2026-08-28 (phase2d_verb_registry retest): the
+                # LLM API's finish_reason was never read anywhere in this
+                # codebase, so the driver had zero visibility into a response
+                # being cut off mid-<thought> by hitting max_tokens versus the
+                # model genuinely stopping - it just fed the truncated content
+                # back and the model repeated the same cut-off reasoning every
+                # retry with no growing budget (unlike the SyntaxError path,
+                # which already doubles current_segment_tokens). Now: on a real
+                # length-truncation, grow max_tokens for subsequent turns and
+                # tell the model plainly what happened as harness feedback (a
+                # separate user-role turn, not mixed into the assistant's own
+                # recorded message - it did not say this, the harness did).
+                truncation_notice = None
+                if getattr(res, "finish_reason", None) == "length":
+                    truncation_pending = True
+                    max_tokens = min(8192, max(max_tokens or 2048, 1) * 2)
+                    truncation_notice = (
+                        f"[HARNESS NOTE: your previous response was cut off by hitting the token "
+                        f"limit mid-thought, not because you finished. Budget increased to "
+                        f"{max_tokens} tokens for the next turn - be more concise and get to a "
+                        "concrete action sooner."
+                    )
 
-                print(f"[{_ts()}] [Driver Turn {turn}] Executing native tool call: {fn_name}({fn_args})...")
-                try:
-                    if parse_diagnostic:
-                        raise ValueError(parse_diagnostic)
-                    res_obj = execute_tool_call(k, fn_name, fn_args)
-                    if hasattr(res_obj, "provenance") and hasattr(res_obj.provenance, "commands"):
-                        all_receipts.extend(res_obj.provenance.commands)
-                        for cmd_r in res_obj.provenance.commands:
-                            task_ledger.process_receipt(cmd_r)
-                    bus.emit(PostExecuteEvent(tool_name=fn_name, response=res_obj))
+            if usage:
+                total_usage["prompt_tokens"] += usage.get("prompt_tokens", 0)
+                total_usage["completion_tokens"] += usage.get("completion_tokens", 0)
+                total_usage["total_tokens"] += usage.get("total_tokens", 0)
 
-                    if hasattr(res_obj, "to_dict"):
-                        out_str = json.dumps(res_obj.to_dict())
+            # Harness Self-Telemetry Record (Q16)
+            if tool_calls:
+                ext_method = "native"
+            elif err:
+                ext_method = "failed"
+            else:
+                cand_code = _extract_code_block(_strip_think(content or "")) or _extract_code_block(content or "")
+                if cand_code:
+                    if any(tag in (content or "") for tag in ["<tool_call>", "<function=", "<invoke>"]):
+                        ext_method = "xml"
                     else:
-                        out_str = json.dumps(str(res_obj))
+                        ext_method = "codeblock"
+                else:
+                    ext_method = "none"
 
-                    messages.append({
-                        "role": "tool",
-                        "tool_call_id": tc.get("id", f"call_{fn_name}"),
-                        "name": fn_name,
-                        "content": out_str,
-                    })
-                    gcot_watcher.advance_turn(turn=turn + 1, assistant_code=f"k.{fn_name}(**{fn_args})", assistant_text=content or "")
-                except Exception as ex:
-                    messages.append({
-                        "role": "tool",
-                        "tool_call_id": tc.get("id", f"call_{fn_name}"),
-                        "name": fn_name,
-                        "content": json.dumps({"error": f"Execution failed: {ex}"}),
-                    })
-                    gcot_watcher.advance_turn(turn=turn + 1, assistant_code=f"k.{fn_name}(**{fn_args})", assistant_text=content or "")
+            llm_lat = getattr(res, "latency_seconds", 0.0) if not guided else 0.0
+            elapsed_loop = time.time() - loop_start_time
+            harness_emitter.record_turn(
+                phase=phase,
+                turn=turn + 1,
+                max_turns=max_turns,
+                extraction_method=ext_method,
+                usage=usage,
+                llm_latency_seconds=llm_lat,
+                gen_wall_clock_seconds=elapsed_loop,
+            )
 
-            directive = gcot_watcher.check_stage3_directive(turn=turn + 1)
-            if directive:
-                messages.append({"role": "user", "content": directive})
+            if err:
+                # Fallback if endpoint rejected tools (e.g. HTTP 400)
+                if effective_tool_mode == "native" and (err.get("code") == 400 or "400" in str(err) or "tool" in str(err).lower()):
+                    print(f"[{_ts()}] [Driver Turn {turn}] Endpoint rejected native tools ({err}). Falling back to code-block mode.")
+                    effective_tool_mode = "fallback"
+                    phase_tools = None
+                    continue
+                status = "INFRA_ERROR"
+                llm_error = err
+                break
 
+            assistant_msg = {"role": "assistant", "content": content or ""}
+            if tool_calls:
+                assistant_msg["tool_calls"] = tool_calls
+            messages.append(assistant_msg)
+            if truncation_notice:
+                messages.append({"role": "user", "content": truncation_notice})
+
+            # F6: server-degradation tripwire. A degraded llama.cpp server leaks
+            # literal control tokens into completions; the response is otherwise
+            # processed normally (the detector warns, it does not block work).
+            # First occurrences get a harness note; the 3rd in one episode
+            # terminates INFRA_ERROR - fighting a broken backend burns hours.
+            leaked_token = _detect_control_token_leak(content or "")
+            if leaked_token:
+                control_token_strikes += 1
+                if control_token_strikes >= 3:
+                    print(f"[{_ts()}] [Driver Turn {turn}] Server degradation tripwire: {control_token_strikes} control-token leaks this episode. Halting.")
+                    status = "INFRA_ERROR"
+                    llm_error = {
+                        "error": f"LLM server degraded: literal control token {leaked_token!r} leaked into completions {control_token_strikes} times this episode",
+                        "token": leaked_token,
+                        "occurrences": control_token_strikes,
+                        "recommendation": "restart the llama.cpp server and re-run the episode",
+                    }
+                    break
+                messages.append({"role": "user", "content":
+                    f"[HARNESS NOTE: the server's last response contained a literal control token ({leaked_token}) - "
+                    "a backend degradation signal, not something you produced. Keep working the task as normal and "
+                    "write your code blocks plainly; the harness is tracking the degradation.]"})
+
+            # ---------------------------------------------------------------------
+            # Native Tool Calling Execution Bridge (FR3)
+            # ---------------------------------------------------------------------
+            if tool_calls:
+                consecutive_silent_tool_turns = 0
+                for tc in tool_calls:
+                    fn_name = tc.get("function", {}).get("name", "")
+                    fn_args_raw = tc.get("function", {}).get("arguments", {})
+                    fn_args, parse_diagnostic = _parse_tool_args(fn_args_raw)
+
+                    print(f"[{_ts()}] [Driver Turn {turn}] Executing native tool call: {fn_name}({fn_args})...")
+                    try:
+                        if parse_diagnostic:
+                            raise ValueError(parse_diagnostic)
+                        res_obj = execute_tool_call(k, fn_name, fn_args)
+                        truncation_strikes = 0
+                        truncation_pending = False
+                        workspace_modified, fired = _observe_verb_result(
+                            fn_name, getattr(res_obj, "payload", None), verify_cmd, workspace_modified)
+                        if fired:
+                            auto_close_done = True
+                        if hasattr(res_obj, "provenance") and hasattr(res_obj.provenance, "commands"):
+                            all_receipts.extend(res_obj.provenance.commands)
+                            if task_ledger is not None:
+                                for cmd_r in res_obj.provenance.commands:
+                                    task_ledger.process_receipt(cmd_r)
+                                    ledger_dirty = True
+                        bus.emit(PostExecuteEvent(tool_name=fn_name, response=res_obj))
+
+                        if hasattr(res_obj, "to_dict"):
+                            out_str = json.dumps(res_obj.to_dict())
+                        else:
+                            out_str = json.dumps(str(res_obj))
+
+                        messages.append({
+                            "role": "tool",
+                            "tool_call_id": tc.get("id", f"call_{fn_name}"),
+                            "name": fn_name,
+                            "content": out_str,
+                        })
+                        gcot_watcher.advance_turn(turn=turn + 1, assistant_code=f"k.{fn_name}(**{fn_args})", assistant_text=content or "")
+                    except Exception as ex:
+                        messages.append({
+                            "role": "tool",
+                            "tool_call_id": tc.get("id", f"call_{fn_name}"),
+                            "name": fn_name,
+                            "content": json.dumps({"error": f"Execution failed: {ex}"}),
+                        })
+                        gcot_watcher.advance_turn(turn=turn + 1, assistant_code=f"k.{fn_name}(**{fn_args})", assistant_text=content or "")
+
+                directive = gcot_watcher.check_stage3_directive(turn=turn + 1)
+                if directive:
+                    messages.append({"role": "user", "content": directive})
+
+                # W1: the ledger card was spec'd as a pinned status header but was
+                # never shown to the model (test-only until now). Append it to the
+                # turn's tool observation whenever receipts moved the ledger.
+                if task_ledger is not None and ledger_dirty and messages and messages[-1].get("role") == "tool":
+                    messages[-1]["content"] += "\n\n" + task_ledger.render_status_card()
+
+                if auto_close_done:
+                    print(f"[{_ts()}] [Driver Turn {turn}] Auto-close: model ran the episode verify command green after a successful workspace modification. Accepting the receipt as DONE proof.")
+                    messages.append({"role": "user", "content":
+                        "[HARNESS AUTO-CLOSE: your k.exec run matched this episode's verify command and exited with "
+                        "returncode 0 after a successful k.patch/k.edit/k.write. The episode contract - make the verify "
+                        "command pass - is met, so the episode is DONE. The receipt is the proof; no DONE claim needed.]"})
+                    status = "DONE"
+                    break
+
+                cleaned = _strip_think(content or "")
+                lines = [ln.strip() for ln in cleaned.splitlines() if ln.strip()]
+                last_line = lines[-1] if lines else ""
+                if last_line == "DONE" or "DONE" in lines:
+                    if verify_cmd:
+                        v_resp = k.exec(verify_cmd, budget=1200)
+                        all_receipts.extend(v_resp.provenance.commands)
+                        if task_ledger is not None:
+                            for cmd_r in v_resp.provenance.commands:
+                                task_ledger.process_receipt(cmd_r)
+                        rc = v_resp.payload.get("returncode", -1)
+                        if rc != 0:
+                            err_output = v_resp.payload.get("stderr") or v_resp.payload.get("stdout") or "Command failed with non-zero exit code."
+                            messages.append({"role": "user", "content": f"Cannot complete task: verification tests failed (exit code {rc}):\n{err_output}\nPlease investigate and fix the failures before marking DONE."})
+                            continue
+                    # W1 (FR1): the mechanical ledger vetoes DONE claims its
+                    # receipts don't back. A green verify_cmd run above just fed
+                    # the ledger, so this only bites when the gate genuinely never
+                    # succeeded on receipt.
+                    if task_ledger is not None and not task_ledger.is_ready_for_done():
+                        _, ledger_msg = task_ledger.check_done_validity()
+                        print(f"[{_ts()}] [Driver Turn {turn}] DONE claim rejected by task ledger: {ledger_msg}")
+                        messages.append({"role": "user", "content": f"[GCOT TASK LEDGER] {ledger_msg}"})
+                        continue
+                    status = "DONE"
+                    break
+                unknown_line = _find_unknown_line(lines)
+                if unknown_line is not None:
+                    rejection = _check_unknown_gate(unknown_line, turn, MIN_TURNS_BEFORE_UNKNOWN)
+                    if rejection:
+                        messages.append({"role": "user", "content": rejection})
+                        continue
+                    status = "UNKNOWN"
+                    break
+                continue
+
+            # ---------------------------------------------------------------------
+            # Code-Block Fallback Execution
+            # ---------------------------------------------------------------------
             cleaned = _strip_think(content or "")
             lines = [ln.strip() for ln in cleaned.splitlines() if ln.strip()]
             last_line = lines[-1] if lines else ""
-            if last_line == "DONE" or "DONE" in lines:
+            code = _extract_code_block(cleaned) or _extract_code_block(content or "")
+
+            if not code and effective_tool_mode == "native":
+                consecutive_silent_tool_turns += 1
+                if consecutive_silent_tool_turns >= 2:
+                    print(f"[{_ts()}] [Driver Turn {turn}] Model produced no tool calls for 2 turns in native mode. Falling back to code-block mode.")
+                    effective_tool_mode = "fallback"
+                    phase_tools = None
+
+
+
+            done_claimed = last_line == "DONE" or "DONE" in lines
+            # A DONE claim riding on a message that also carries an executable code
+            # block is completion without execution: reject the claim for this turn,
+            # execute the block, and let the model re-claim DONE after seeing the result.
+            done_rejected = done_claimed and bool(code)
+
+            if done_claimed and not done_rejected:
                 if verify_cmd:
                     v_resp = k.exec(verify_cmd, budget=1200)
                     all_receipts.extend(v_resp.provenance.commands)
+                    if task_ledger is not None:
+                        for cmd_r in v_resp.provenance.commands:
+                            task_ledger.process_receipt(cmd_r)
                     rc = v_resp.payload.get("returncode", -1)
                     if rc != 0:
                         err_output = v_resp.payload.get("stderr") or v_resp.payload.get("stdout") or "Command failed with non-zero exit code."
+                        print(f"[{_ts()}] [Driver Turn {turn}] Verification failed (exit code {rc}). Injecting feedback to model...")
                         messages.append({"role": "user", "content": f"Cannot complete task: verification tests failed (exit code {rc}):\n{err_output}\nPlease investigate and fix the failures before marking DONE."})
                         continue
+                # W1 (FR1): the mechanical ledger vetoes DONE claims its receipts
+                # don't back. A green verify_cmd run above just fed the ledger, so
+                # this only bites when the gate genuinely never succeeded on receipt.
+                if task_ledger is not None and not task_ledger.is_ready_for_done():
+                    _, ledger_msg = task_ledger.check_done_validity()
+                    print(f"[{_ts()}] [Driver Turn {turn}] DONE claim rejected by task ledger: {ledger_msg}")
+                    messages.append({"role": "user", "content": f"[GCOT TASK LEDGER] {ledger_msg}"})
+                    continue
                 status = "DONE"
                 break
             unknown_line = _find_unknown_line(lines)
@@ -1249,338 +1611,361 @@ def run_agent_loop(
                     continue
                 status = "UNKNOWN"
                 break
-            continue
 
-        # ---------------------------------------------------------------------
-        # Code-Block Fallback Execution
-        # ---------------------------------------------------------------------
-        cleaned = _strip_think(content or "")
-        lines = [ln.strip() for ln in cleaned.splitlines() if ln.strip()]
-        last_line = lines[-1] if lines else ""
-        code = _extract_code_block(cleaned) or _extract_code_block(content or "")
-
-        if not code and effective_tool_mode == "native":
-            consecutive_silent_tool_turns += 1
-            if consecutive_silent_tool_turns >= 2:
-                print(f"[{_ts()}] [Driver Turn {turn}] Model produced no tool calls for 2 turns in native mode. Falling back to code-block mode.")
-                effective_tool_mode = "fallback"
-                phase_tools = None
-
-
-
-        done_claimed = last_line == "DONE" or "DONE" in lines
-        # A DONE claim riding on a message that also carries an executable code
-        # block is completion without execution: reject the claim for this turn,
-        # execute the block, and let the model re-claim DONE after seeing the result.
-        done_rejected = done_claimed and bool(code)
-
-        if done_claimed and not done_rejected:
-            if verify_cmd:
-                v_resp = k.exec(verify_cmd, budget=1200)
-                all_receipts.extend(v_resp.provenance.commands)
-                rc = v_resp.payload.get("returncode", -1)
-                if rc != 0:
-                    err_output = v_resp.payload.get("stderr") or v_resp.payload.get("stdout") or "Command failed with non-zero exit code."
-                    print(f"[{_ts()}] [Driver Turn {turn}] Verification failed (exit code {rc}). Injecting feedback to model...")
-                    messages.append({"role": "user", "content": f"Cannot complete task: verification tests failed (exit code {rc}):\n{err_output}\nPlease investigate and fix the failures before marking DONE."})
-                    continue
-            status = "DONE"
-            break
-        unknown_line = _find_unknown_line(lines)
-        if unknown_line is not None:
-            rejection = _check_unknown_gate(unknown_line, turn, MIN_TURNS_BEFORE_UNKNOWN)
-            if rejection:
-                messages.append({"role": "user", "content": rejection})
-                continue
-            status = "UNKNOWN"
-            break
-
-        if not code:
-            print(f"[{_ts()}] [Driver Turn {turn}] No code block extracted. Raw content:\n{cleaned[:500]}...")
-            if truncation_notice:
-                # Q25: telemetry showed out=2048 exactly, twice in a row - the
-                # cut lands mid code-fence, extraction returns "", and this
-                # branch used to fall through to the generic "write a code
-                # block" nudge below, which never says the model's own block
-                # was the thing destroyed. The model then re-explained itself
-                # from scratch instead of re-emitting the cut-off action,
-                # burning the turn (and the just-raised budget) a second time.
-                messages.append({"role": "user", "content":
-                    "[HARNESS NOTE: the code block above was cut off by the token limit "
-                    "mid-stream, before it could be closed - nothing was extracted, nothing ran. "
-                    "Re-emit the SAME action FIRST, as a complete ```python ... ``` block, before "
-                    "any explanation. Be terse."})
-            elif "[HARNESS RULE" in cleaned:
-                # The model echoed our own injected correction back instead of acting on
-                # it (confirmed live: a defer-work correction repeated verbatim, twice,
-                # with zero code). A second generic "write code" nudge already failed
-                # once here, so escalate with an explicit anti-echo instruction rather
-                # than repeating the same reminder that just didn't work.
-                messages.append({"role": "user", "content":
-                    "You repeated the harness correction message back instead of acting on it. "
-                    "Do NOT quote or restate `[HARNESS RULE ...]` text. Write an actual "
-                    "```python ... ``` code block that performs the fix or verification "
-                    "the correction asked for."})
-            else:
-                messages.append({"role": "user", "content": "No executable Python code block found. Please write code enclosed in ```python ... ``` or output DONE / UNKNOWN if finished."})
-            continue
-
-        if code in executed_code:
-            if hasattr(k, "is_hot_cache_hit") and k.is_hot_cache_hit(code):
-                print(f"[{_ts()}] [Driver Turn {turn}] Replaying cached read (hot cache hit, free replay): {code[:120]}...")
-            else:
-                duplicate_code_strikes += 1
-                print(f"[{_ts()}] [Driver Turn {turn}] Duplicate of turn {executed_code[code]}'s code block, rejected "
-                      f"(strike {duplicate_code_strikes}/3):\n{code[:300]}...")
-                if duplicate_code_strikes >= 3:
-                    # Circuit breaker: freeze further tool/code execution, but perform
-                    # 1 forced diagnostic turn so the model produces a structured
-                    # post-mortem reflection explaining why it stalled and what hypothesis failed.
-                    status = "stalled_repetition"
-                    print(f"[{_ts()}] [Driver Turn {turn}] Circuit breaker: 3 exact-duplicate code blocks. "
-                          "Freezing execution and requesting terminal diagnostic.")
-                    reassessment_prompt = (
-                        f"CIRCUIT BREAKER TERMINAL DIAGNOSTIC (Hard Stop):\n"
-                        f"You repeated this exact code block 3 times across turns (first run on turn {executed_code[code]}):\n"
-                        f"```python\n{code[:300]}{'...' if len(code) > 300 else ''}\n```\n"
-                        "Code execution is now FROZEN to prevent wasting turns. Before this episode terminates, provide a structured diagnostic:\n"
-                        "1. ROOT CAUSE: Why did you repeat this exact code block instead of advancing the task?\n"
-                        "2. FAILED HYPOTHESIS: What assumption or expectation proved incorrect?\n"
-                        "3. NEXT GENERATION ACTION: What specific alternative strategy or tool should the next attempt use instead?"
-                    )
-                    diag_messages = list(messages) + [{"role": "user", "content": reassessment_prompt}]
-                    try:
-                        diag_res = complete(diag_messages, max_tokens=512, temperature=0.3)
-                        diag_content = diag_res[0] if diag_res else None
-                        if diag_content:
-                            terminal_diagnostic = diag_content
-                            print(f"[{_ts()}] [Driver Turn {turn}] Terminal diagnostic captured:\n{diag_content[:200]}...")
-                            messages.append({"role": "user", "content": reassessment_prompt})
-                            messages.append({"role": "assistant", "content": diag_content})
-                    except Exception as e:
-                        print(f"[{_ts()}] [Driver Turn {turn}] Failed to capture terminal diagnostic: {e}")
-                    break
-                if duplicate_code_strikes == 1:
-                    # Strike 1: short generic nudge (matches
-                    # @deepseek-ai/dsh-repeat-tool-reminder's first-threshold form).
-                    nudge = (
-                        f"You already executed this exact code block on turn {executed_code[code]} and it did not advance the task. "
-                        "Do something different, or answer DONE / UNKNOWN if the entity does not exist."
-                    )
+            if not code:
+                print(f"[{_ts()}] [Driver Turn {turn}] No code block extracted. Raw content:\n{cleaned[:500]}...")
+                if truncation_notice:
+                    # Q25: telemetry showed out=2048 exactly, twice in a row - the
+                    # cut lands mid code-fence, extraction returns "", and this
+                    # branch used to fall through to the generic "write a code
+                    # block" nudge below, which never says the model's own block
+                    # was the thing destroyed. The model then re-explained itself
+                    # from scratch instead of re-emitting the cut-off action,
+                    # burning the turn (and the just-raised budget) a second time.
+                    messages.append({"role": "user", "content":
+                        "[HARNESS NOTE: the code block above was cut off by the token limit "
+                        "mid-stream, before it could be closed - nothing was extracted, nothing ran. "
+                        "Re-emit the SAME action FIRST, as a complete ```python ... ``` block, before "
+                        "any explanation. Be terse."})
+                elif "[HARNESS RULE" in cleaned:
+                    # The model echoed our own injected correction back instead of acting on
+                    # it (confirmed live: a defer-work correction repeated verbatim, twice,
+                    # with zero code). A second generic "write code" nudge already failed
+                    # once here, so escalate with an explicit anti-echo instruction rather
+                    # than repeating the same reminder that just didn't work.
+                    messages.append({"role": "user", "content":
+                        "You repeated the harness correction message back instead of acting on it. "
+                        "Act on the correction now: write an actual "
+                        "```python ... ``` code block that performs the fix or verification "
+                        "the correction asked for."})
                 else:
-                    # Strike 2: escalate with specifics - which exact code, how many
-                    # turns wasted, and an explicit warning of the next consequence.
-                    # Matches deepseek-harness's escalating-detail pattern; unlike
-                    # theirs, GKH's episode has a hard turn budget, so strike 3
-                    # aborts rather than escalating indefinitely (see the "unattended
-                    # vs interactive" distinction - user's call, 2026-08-27).
-                    nudge = (
-                        f"STRIKE {duplicate_code_strikes}/3: this exact code block "
-                        f"(first run on turn {executed_code[code]}, {turn - executed_code[code]} turns ago) has "
-                        "STILL not advanced the task:\n"
-                        f"```python\n{code[:300]}{'...' if len(code) > 300 else ''}\n```\n"
-                        "Re-read the last real result before trying again. One more exact repeat of this "
-                        "code and the episode aborts as a stall - it will not reach DONE/UNKNOWN either way."
-                    )
-                messages.append({"role": "user", "content": nudge})
+                    messages.append({"role": "user", "content": "No executable Python code block found. Please write code enclosed in ```python ... ``` or output DONE / UNKNOWN if finished."})
                 continue
-        executed_code[code] = turn
-        print(f"[{_ts()}] [Driver Turn {turn}] Executing code block:\n{code[:180]}...")
 
-        # Shadow-mode verb routing prediction (pure logging, non-blocking)
-        try:
-            actual_verb = extract_verb(code)
-            if actual_verb:
-                current_prompt = messages[-1]["content"] if messages and "content" in messages[-1] else task_statement
-                log_shadow_prediction(k, current_prompt, actual_verb)
-        except Exception:
-            pass
-            
-        # Security scan
-        with tempfile.TemporaryDirectory() as td:
-            tp = Path(td) / "turn.py"
-            tp.write_text(code, encoding="utf-8")
-            sec_resp = k.audit_security(td)
-            all_receipts.extend(sec_resp.provenance.commands)
-            
-            if sec_resp.payload.get("verdict") == "FAIL" or sec_resp.payload.get("warnings"):
-                err_msg = "Security audit tripped on your code block. It was rejected.\n"
-                if sec_resp.payload.get("failures"):
-                    err_msg += "Failures: " + str(sec_resp.payload.get("failures")) + "\n"
-                if sec_resp.payload.get("warnings"):
-                    err_msg += "Warnings: " + str(sec_resp.payload.get("warnings"))
-                messages.append({"role": "user", "content": err_msg})
-                continue
-                
-        # Sandboxed execution
-        out = io.StringIO()
-        namespace = {
-            "k": k,
-            "print": print,
-            "len": len,
-            "range": range,
-            "str": str,
-            "int": int,
-            "float": float,
-            "bool": bool,
-            "list": list,
-            "dict": dict,
-            "set": set,
-            "tuple": tuple,
-            "max": max,
-            "min": min,
-            "sum": sum,
-            "zip": zip,
-            "enumerate": enumerate,
-            "reversed": reversed,
-            "sorted": sorted,
-            "all": all,
-            "any": any,
-            "isinstance": isinstance,
-        }
-        
-        try:
-            tree = ast.parse(code)
-            for node in ast.walk(tree):
-                if isinstance(node, ast.Attribute) and node.attr.startswith("__"):
-                    raise ValueError(f"Dunder attribute access '{node.attr}' is forbidden.")
-                if isinstance(node, ast.Name) and node.id in ("os", "subprocess", "socket", "open", "eval", "exec", "getattr", "setattr", "delattr"):
-                    raise ValueError(f"Name '{node.id}' is forbidden.")
+            if code in executed_code:
+                if hasattr(k, "is_hot_cache_hit") and k.is_hot_cache_hit(code):
+                    print(f"[{_ts()}] [Driver Turn {turn}] Replaying cached read (hot cache hit, free replay): {code[:120]}...")
+                else:
+                    duplicate_code_strikes += 1
+                    print(f"[{_ts()}] [Driver Turn {turn}] Duplicate of turn {executed_code[code]}'s code block, rejected "
+                          f"(strike {duplicate_code_strikes}/3):\n{code[:300]}...")
+                    if duplicate_code_strikes >= 3:
+                        # Circuit breaker: freeze further tool/code execution, but perform
+                        # 1 forced diagnostic turn so the model produces a structured
+                        # post-mortem reflection explaining why it stalled and what hypothesis failed.
+                        status = "stalled_repetition"
+                        print(f"[{_ts()}] [Driver Turn {turn}] Circuit breaker: 3 exact-duplicate code blocks. "
+                              "Freezing execution and requesting terminal diagnostic.")
+                        reassessment_prompt = (
+                            f"CIRCUIT BREAKER TERMINAL DIAGNOSTIC (Hard Stop):\n"
+                            f"You repeated this exact code block 3 times across turns (first run on turn {executed_code[code]}):\n"
+                            f"```python\n{code[:300]}{'...' if len(code) > 300 else ''}\n```\n"
+                            "Code execution is now FROZEN to prevent wasting turns. Before this episode terminates, provide a structured diagnostic:\n"
+                            "1. ROOT CAUSE: Why did you repeat this exact code block instead of advancing the task?\n"
+                            "2. FAILED HYPOTHESIS: What assumption or expectation proved incorrect?\n"
+                            "3. NEXT GENERATION ACTION: What specific alternative strategy or tool should the next attempt use instead?"
+                        )
+                        diag_messages = list(messages) + [{"role": "user", "content": reassessment_prompt}]
+                        try:
+                            diag_res = complete(diag_messages, max_tokens=512, temperature=0.3)
+                            diag_content = diag_res[0] if diag_res else None
+                            if diag_content:
+                                terminal_diagnostic = diag_content
+                                print(f"[{_ts()}] [Driver Turn {turn}] Terminal diagnostic captured:\n{diag_content[:200]}...")
+                                messages.append({"role": "user", "content": reassessment_prompt})
+                                messages.append({"role": "assistant", "content": diag_content})
+                        except Exception as e:
+                            print(f"[{_ts()}] [Driver Turn {turn}] Failed to capture terminal diagnostic: {e}")
+                        break
+                    if duplicate_code_strikes == 1:
+                        # Strike 1: short generic nudge (matches
+                        # @deepseek-ai/dsh-repeat-tool-reminder's first-threshold form).
+                        nudge = (
+                            f"You already executed this exact code block on turn {executed_code[code]} and it did not advance the task. "
+                            "Do something different, or answer DONE / UNKNOWN if the entity does not exist."
+                        )
+                    else:
+                        # Strike 2: escalate with specifics - which exact code, how many
+                        # turns wasted, and an explicit warning of the next consequence.
+                        # Matches deepseek-harness's escalating-detail pattern; unlike
+                        # theirs, GKH's episode has a hard turn budget, so strike 3
+                        # aborts rather than escalating indefinitely (see the "unattended
+                        # vs interactive" distinction - user's call, 2026-08-27).
+                        nudge = (
+                            f"STRIKE {duplicate_code_strikes}/3: this exact code block "
+                            f"(first run on turn {executed_code[code]}, {turn - executed_code[code]} turns ago) has "
+                            "STILL not advanced the task:\n"
+                            f"```python\n{code[:300]}{'...' if len(code) > 300 else ''}\n```\n"
+                            "Re-read the last real result before trying again. One more exact repeat of this "
+                            "code and the episode aborts as a stall - it will not reach DONE/UNKNOWN either way."
+                        )
+                    messages.append({"role": "user", "content": nudge})
+                    continue
+            executed_code[code] = turn
+            print(f"[{_ts()}] [Driver Turn {turn}] Executing code block:\n{code[:180]}...")
 
-            # Intercept raw function/class definitions without patch/write verbs
-            has_patch_verb = any(
-                isinstance(node, ast.Call)
-                and isinstance(node.func, ast.Attribute)
-                and isinstance(node.func.value, ast.Name)
-                and node.func.value.id == "k"
-                and node.func.attr in ("patch", "write", "build_tool")
-                for node in ast.walk(tree)
-            )
-            if target_file:
-                target_name = Path(target_file).name
-                for node in ast.walk(tree):
-                    if (
-                        isinstance(node, ast.Call)
-                        and isinstance(node.func, ast.Attribute)
-                        and isinstance(node.func.value, ast.Name)
-                        and node.func.value.id == "k"
-                        and node.func.attr in ("patch", "write")
-                    ):
-                        if node.args:
-                            try:
-                                arg0 = ast.literal_eval(node.args[0])
-                                if Path(arg0).name != target_name and arg0 != target_file:
-                                    raise ValueError(f"Scope violation: cannot modify '{arg0}' because target_file is restricted to '{target_file}'")
-                            except Exception as ex:
-                                if "Scope violation" in str(ex):
-                                    raise ex
-            top_level_defs = [
-                node.name for node in tree.body
-                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
-            ]
-            if top_level_defs and not has_patch_verb:
-                target_names = ", ".join(repr(n) for n in top_level_defs)
-                raise ValueError(
-                    f"You defined {target_names} locally in the Python sandbox namespace, which did NOT modify any files in the workspace repository. "
-                    f"To apply your fix to the codebase, you MUST call `k.patch(path, target='<original code>', replacement='<your fix>')` or `k.write(path, content)`."
-                )
-
-            # Auto-observe: models routinely call a verb as a bare expression
-            # and never print() it, which leaves them blind (feedback was
-            # "no output"). If the last statement is an expression, capture it
-            # and surface its payload when the block printed nothing itself.
-            auto_observe = False
-            if tree.body and isinstance(tree.body[-1], ast.Expr):
-                tree.body[-1] = ast.Assign(
-                    targets=[ast.Name(id="_gk_last", ctx=ast.Store())],
-                    value=tree.body[-1].value,
-                )
-                ast.fix_missing_locations(tree)
-                auto_observe = True
-
-            with contextlib.redirect_stdout(out):
-                exec(compile(tree, "<turn>", "exec"), {"__builtins__": {}}, namespace)
-
-            # Record read paths for amnesia detection
-            for rm in re.findall(r"k\.read\s*\(\s*['\"]([^'\"]+)['\"]", code):
-                read_paths_prior.add(rm)
-
-            res_str = out.getvalue()
-            if not res_str and auto_observe:
-                val = namespace.get("_gk_last")
-                if val is Ellipsis:
-                    # Real bug found 2026-08-28 (phase2d_verb_registry
-                    # retest): a code block ending in a bare `...` (models
-                    # routinely use it as an elision placeholder) evaluated
-                    # to the Ellipsis singleton, and json.dumps(..., default=str)
-                    # silently serialized it to the literal string "Ellipsis"
-                    # - fed back as if it were real tool output, teaching
-                    # the model nothing about what actually went wrong.
-                    res_str = (
-                        "Your code block ended with `...` and produced no other output. "
-                        "`...` is not valid as a stand-in for real code here - write the "
-                        "complete statement (e.g. the full k.patch(...)/k.write(...) call "
-                        "with real arguments), not a placeholder."
-                    )
-                elif val is not None:
-                    payload = getattr(val, "payload", val)
-                    if hasattr(val, "provenance") and hasattr(val.provenance, "commands"):
-                        all_receipts.extend(val.provenance.commands)
-                        for cmd_r in val.provenance.commands:
-                            task_ledger.process_receipt(cmd_r)
-                    res_str = payload if isinstance(payload, str) else json.dumps(payload, indent=2, default=str)
-                    if isinstance(payload, dict) and payload.get("path"):
-                        read_paths_prior.add(payload["path"])
-            if not res_str:
-                res_str = "Executed successfully, no output."
-            repeat_notice = repeat_reminder.observe(tree)
-            if repeat_notice:
-                res_str += repeat_notice
-            gate_touch_notice = gate_touch_reminder.observe(tree)
-            if gate_touch_notice:
-                res_str += gate_touch_notice
-
-            has_patched = any("k.patch(" in m.get("content", "") for m in messages if m.get("role") == "assistant")
-            commit_mandate_turn = max(5, int(max_turns * 0.6))
-            if not has_patched and turn >= commit_mandate_turn:
-                steer_txt = (
-                    f"Investigation phase is complete ({turn + 1} turns). Do NOT issue more k.read() or k.search() queries. "
-                    f"Construct and apply your fix now using `k.patch(path, target=..., replacement=...)`."
-                )
-                res_str += (
-                    f"\n\n[HARNESS COMMIT MANDATE (Turn {turn + 1}/{max_turns})]: {steer_txt}"
-                )
-                gcot_watcher.record_intervention("commit_mandate", turn=turn + 1, pattern="turn_limit", steer=steer_txt)
-
-            gcot_watcher.advance_turn(turn=turn + 1, assistant_code=code, assistant_text=content)
-            stage3_dir = gcot_watcher.check_stage3_directive(turn=turn + 1)
-            if stage3_dir:
-                res_str += stage3_dir
-
-            print(f"[{_ts()}] [Driver Turn {turn}] Sandbox result: {res_str[:160]}...")
-            messages.append({"role": "user", "content": res_str})
-        except Exception as e:
-            if isinstance(e, SyntaxError):
-                current_segment_tokens = min(4096, current_segment_tokens * 2)
-            res_str = format_surgical_error_hint(e, context=f"Python code block (turn {turn + 1})")
-            if isinstance(e, (ImportError, NameError)):
-                res_str += "\nGuidance: Do not execute raw 'import' or top-level 'def' in this block. To run scripts, use k.exec('python3 ...'). To edit files, use k.edit('path', search='...', replace='...')."
-            print(f"[{_ts()}] [Driver Turn {turn}] Sandbox exception: {res_str}")
-            messages.append({"role": "user", "content": res_str})
-
-        if done_rejected:
-            print(f"[{_ts()}] [Driver Turn {turn}] DONE claim rejected: message also contained an executable code block.")
-            messages.append({"role": "user", "content":
-                "Your DONE claim was rejected this turn because the same message contained an executable code block. "
-                "The code was executed and its result is above. Inspect the result, and claim DONE only after confirming it."})
-
-        if checkpoint_callback is not None:
+            # Shadow-mode verb routing prediction (pure logging, non-blocking)
             try:
-                checkpoint_callback(turn + 1, messages, all_receipts, max_tokens)
-            except Exception as cp_err:
-                print(f"[{_ts()}] [Checkpoint Warning] Failed to invoke checkpoint callback: {cp_err}")
+                actual_verb = extract_verb(code)
+                if actual_verb:
+                    current_prompt = messages[-1]["content"] if messages and "content" in messages[-1] else task_statement
+                    log_shadow_prediction(k, current_prompt, actual_verb)
+            except Exception:
+                pass
+            
+            # Security scan
+            with tempfile.TemporaryDirectory() as td:
+                tp = Path(td) / "turn.py"
+                tp.write_text(code, encoding="utf-8")
+                sec_resp = k.audit_security(td)
+                all_receipts.extend(sec_resp.provenance.commands)
+            
+                if sec_resp.payload.get("verdict") == "FAIL" or sec_resp.payload.get("warnings"):
+                    err_msg = "Security audit tripped on your code block. It was rejected.\n"
+                    if sec_resp.payload.get("failures"):
+                        err_msg += "Failures: " + str(sec_resp.payload.get("failures")) + "\n"
+                    if sec_resp.payload.get("warnings"):
+                        err_msg += "Warnings: " + str(sec_resp.payload.get("warnings"))
+                    messages.append({"role": "user", "content": err_msg})
+                    continue
+                
+            # Sandboxed execution
+            out = io.StringIO()
+            verb_recorder = _RecordingKernelProxy(k)
+            namespace = {
+                "k": verb_recorder,
+                "print": print,
+                "len": len,
+                "range": range,
+                "str": str,
+                "int": int,
+                "float": float,
+                "bool": bool,
+                "list": list,
+                "dict": dict,
+                "set": set,
+                "tuple": tuple,
+                "max": max,
+                "min": min,
+                "sum": sum,
+                "zip": zip,
+                "enumerate": enumerate,
+                "reversed": reversed,
+                "sorted": sorted,
+                "all": all,
+                "any": any,
+                "isinstance": isinstance,
+            }
+        
+            try:
+                tree = ast.parse(code)
+                for node in ast.walk(tree):
+                    if isinstance(node, ast.Attribute) and node.attr.startswith("__"):
+                        raise ValueError(f"Dunder attribute access '{node.attr}' is forbidden.")
+                    if isinstance(node, ast.Name) and node.id in ("os", "subprocess", "socket", "open", "eval", "exec", "getattr", "setattr", "delattr"):
+                        raise ValueError(f"Name '{node.id}' is forbidden.")
+
+                # Intercept raw function/class definitions without patch/write verbs
+                has_patch_verb = any(
+                    isinstance(node, ast.Call)
+                    and isinstance(node.func, ast.Attribute)
+                    and isinstance(node.func.value, ast.Name)
+                    and node.func.value.id == "k"
+                    and node.func.attr in ("patch", "write", "build_tool")
+                    for node in ast.walk(tree)
+                )
+                if target_file:
+                    target_name = Path(target_file).name
+                    for node in ast.walk(tree):
+                        if (
+                            isinstance(node, ast.Call)
+                            and isinstance(node.func, ast.Attribute)
+                            and isinstance(node.func.value, ast.Name)
+                            and node.func.value.id == "k"
+                            and node.func.attr in ("patch", "write")
+                        ):
+                            if node.args:
+                                try:
+                                    arg0 = ast.literal_eval(node.args[0])
+                                    if Path(arg0).name != target_name and arg0 != target_file:
+                                        raise ValueError(f"Scope violation: cannot modify '{arg0}' because target_file is restricted to '{target_file}'")
+                                except Exception as ex:
+                                    if "Scope violation" in str(ex):
+                                        raise ex
+                top_level_defs = [
+                    node.name for node in tree.body
+                    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+                ]
+                if top_level_defs and not has_patch_verb:
+                    target_names = ", ".join(repr(n) for n in top_level_defs)
+                    raise ValueError(
+                        f"You defined {target_names} locally in the Python sandbox namespace, which did NOT modify any files in the workspace repository. "
+                        f"To apply your fix to the codebase, you MUST call `k.patch(path, target='<original code>', replacement='<your fix>')` or `k.write(path, content)`."
+                    )
+
+                # Auto-observe: models routinely call a verb as a bare expression
+                # and never print() it, which leaves them blind (feedback was
+                # "no output"). If the last statement is an expression, capture it
+                # and surface its payload when the block printed nothing itself.
+                auto_observe = False
+                if tree.body and isinstance(tree.body[-1], ast.Expr):
+                    tree.body[-1] = ast.Assign(
+                        targets=[ast.Name(id="_gk_last", ctx=ast.Store())],
+                        value=tree.body[-1].value,
+                    )
+                    ast.fix_missing_locations(tree)
+                    auto_observe = True
+
+                with contextlib.redirect_stdout(out):
+                    exec(compile(tree, "<turn>", "exec"), {"__builtins__": {}}, namespace)
+
+                truncation_strikes = 0
+                truncation_pending = False
+
+                # Record read paths for amnesia detection
+                for rm in re.findall(r"k\.read\s*\(\s*['\"]([^'\"]+)['\"]", code):
+                    read_paths_prior.add(rm)
+
+                res_str = out.getvalue()
+                if not res_str and auto_observe:
+                    val = namespace.get("_gk_last")
+                    if val is Ellipsis:
+                        # Real bug found 2026-08-28 (phase2d_verb_registry
+                        # retest): a code block ending in a bare `...` (models
+                        # routinely use it as an elision placeholder) evaluated
+                        # to the Ellipsis singleton, and json.dumps(..., default=str)
+                        # silently serialized it to the literal string "Ellipsis"
+                        # - fed back as if it were real tool output, teaching
+                        # the model nothing about what actually went wrong.
+                        res_str = (
+                            "Your code block ended with `...` and produced no other output. "
+                            "`...` is not valid as a stand-in for real code here - write the "
+                            "complete statement (e.g. the full k.patch(...)/k.write(...) call "
+                            "with real arguments), not a placeholder."
+                        )
+                    elif val is not None:
+                        payload = getattr(val, "payload", val)
+                        if hasattr(val, "provenance") and hasattr(val.provenance, "commands"):
+                            all_receipts.extend(val.provenance.commands)
+                            if task_ledger is not None:
+                                for cmd_r in val.provenance.commands:
+                                    task_ledger.process_receipt(cmd_r)
+                                    ledger_dirty = True
+                        res_str = payload if isinstance(payload, str) else json.dumps(payload, indent=2, default=str)
+                        if isinstance(payload, dict) and payload.get("path"):
+                            read_paths_prior.add(payload["path"])
+                if not res_str:
+                    res_str = "Executed successfully, no output."
+                # W1: feed every recorded verb receipt into the ledger (the
+                # auto-observe path above only sees the block's last expression)
+                # and append the 4-line status card to this turn's observation so
+                # the model sees mechanical task state on every working turn. This
+                # also guarantees receipt->ledger ordering before the F4
+                # auto-close check below. Ledger transitions are idempotent, so
+                # the auto-observed receipt being processed twice is harmless.
+                if task_ledger is not None:
+                    for verb_name, verb_resp in verb_recorder.calls:
+                        for cmd_r in getattr(getattr(verb_resp, "provenance", None), "commands", []) or []:
+                            task_ledger.process_receipt(cmd_r)
+                            ledger_dirty = True
+                    if ledger_dirty:
+                        res_str += "\n\n" + task_ledger.render_status_card()
+                repeat_notice = repeat_reminder.observe(tree)
+                if repeat_notice:
+                    res_str += repeat_notice
+                gate_touch_notice = gate_touch_reminder.observe(tree)
+                if gate_touch_notice:
+                    res_str += gate_touch_notice
+
+                has_patched = any("k.patch(" in m.get("content", "") for m in messages if m.get("role") == "assistant")
+                commit_mandate_turn = max(5, int(max_turns * 0.6))
+                if not has_patched and turn >= commit_mandate_turn:
+                    steer_txt = (
+                        f"Investigation phase is complete ({turn + 1} turns). Switch fully to construction: apply your fix now using `k.patch(path, target=..., replacement=...)`."
+                    )
+                    res_str += (
+                        f"\n\n[HARNESS COMMIT MANDATE (Turn {turn + 1}/{max_turns})]: {steer_txt}"
+                    )
+                    gcot_watcher.record_intervention("commit_mandate", turn=turn + 1, pattern="turn_limit", steer=steer_txt)
+
+                gcot_watcher.advance_turn(turn=turn + 1, assistant_code=code, assistant_text=content)
+                stage3_dir = gcot_watcher.check_stage3_directive(turn=turn + 1)
+                if stage3_dir:
+                    res_str += stage3_dir
+
+                print(f"[{_ts()}] [Driver Turn {turn}] Sandbox result: {res_str[:160]}...")
+                messages.append({"role": "user", "content": res_str})
+
+                # F4: receipt-grounded auto-close. If this block ran the episode's
+                # verify_cmd green after a successful workspace modification (this
+                # turn or an earlier one), the episode contract is met - close DONE
+                # on the receipt instead of waiting for a prose DONE claim.
+                if verify_cmd:
+                    for verb_name, resp in verb_recorder.calls:
+                        workspace_modified, fired = _observe_verb_result(
+                            verb_name, getattr(resp, "payload", None), verify_cmd, workspace_modified)
+                        if fired:
+                            auto_close_done = True
+                    if auto_close_done:
+                        print(f"[{_ts()}] [Driver Turn {turn}] Auto-close: model ran the episode verify command green after a successful workspace modification. Accepting the receipt as DONE proof.")
+                        messages.append({"role": "user", "content":
+                            "[HARNESS AUTO-CLOSE: your k.exec run matched this episode's verify command and exited with "
+                            "returncode 0 after a successful k.patch/k.edit/k.write. The episode contract - make the verify "
+                            "command pass - is met, so the episode is DONE. The receipt is the proof; no DONE claim needed.]"})
+                        status = "DONE"
+                        break
+            except Exception as e:
+                if isinstance(e, SyntaxError):
+                    current_segment_tokens = min(4096, current_segment_tokens * 2)
+                res_str = format_surgical_error_hint(e, context=f"Python code block (turn {turn + 1})")
+                if isinstance(e, (ImportError, NameError)):
+                    res_str += "\nGuidance: run scripts with k.exec('python3 ...') and edit files with k.edit('path', search='...', replace='...') - those are the verbs that reach the workspace; raw 'import' and top-level 'def' stay local to this block and never touch files."
+                print(f"[{_ts()}] [Driver Turn {turn}] Sandbox exception: {res_str}")
+                messages.append({"role": "user", "content": res_str})
+
+            if done_rejected:
+                print(f"[{_ts()}] [Driver Turn {turn}] DONE claim rejected: message also contained an executable code block.")
+                messages.append({"role": "user", "content":
+                    "Your DONE claim was rejected this turn because the same message contained an executable code block. "
+                    "The code was executed and its result is above. Inspect the result, and claim DONE only after confirming it."})
+                # F-B (live battery 2026-09-02, E5): when the riding block itself
+                # failed, the model kept re-emitting it into the duplicate-strike
+                # breaker (stalled_repetition) even though the real fix had landed
+                # earlier and verify_cmd was green - the episode never reached DONE
+                # because the model never re-claimed on a clean turn. The
+                # DONE-before-execute rule exists to stop completion-WITHOUT-
+                # execution; once the block has been processed AND verify_cmd
+                # passes, the work is verified done, so accept the claim here
+                # instead of depending on the model's re-claim behavior.
+                if verify_cmd:
+                    v_resp = k.exec(verify_cmd, budget=1200)
+                    all_receipts.extend(v_resp.provenance.commands)
+                    if task_ledger is not None:
+                        for cmd_r in v_resp.provenance.commands:
+                            task_ledger.process_receipt(cmd_r)
+                    rc = v_resp.payload.get("returncode", -1)
+                    if rc == 0:
+                        print(f"[{_ts()}] [Driver Turn {turn}] Verification passed after DONE-riding block was processed. Accepting DONE.")
+                        status = "DONE"
+                        break
+                    err_output = v_resp.payload.get("stderr") or v_resp.payload.get("stdout") or "Command failed with non-zero exit code."
+                    messages.append({"role": "user", "content": f"Verification after your rejected DONE claim failed (exit code {rc}):\n{err_output}\nFix the failures, then claim DONE on a message with no code block."})
+
+            if checkpoint_callback is not None:
+                try:
+                    checkpoint_callback(turn + 1, messages, all_receipts, max_tokens)
+                except Exception as cp_err:
+                    print(f"[{_ts()}] [Checkpoint Warning] Failed to invoke checkpoint callback: {cp_err}")
+    finally:
+        if hasattr(k, "_context_sessions"):
+            k._context_sessions.pop(session_id, None)
+
 
     # Post-loop
+    # If the loop ran out of turns on a truncated, no-execution turn, the
+    # breaker never got its next-iteration evaluation - settle it here.
+    if truncation_pending and truncation_strikes >= 2 and status == "max_turns_exhausted":
+        status = "TRUNCATION_LOOP"
     gcot_interventions = gcot_watcher.finalize()
 
     if status == "DONE":
@@ -1633,6 +2018,8 @@ def run_agent_loop(
             "tool_mode": effective_tool_mode,
             "terminal_diagnostic": terminal_diagnostic,
             "max_tokens": max_tokens,
+            "task_ledger": task_ledger.render_status_card() if task_ledger is not None else None,
+            "control_token_strikes": control_token_strikes,
         }
     else:
         # Settle rule interventions as failed if loop terminated without DONE
@@ -1668,5 +2055,7 @@ def run_agent_loop(
             "tool_mode": effective_tool_mode,
             "terminal_diagnostic": terminal_diagnostic,
             "max_tokens": max_tokens,
+            "task_ledger": task_ledger.render_status_card() if task_ledger is not None else None,
+            "control_token_strikes": control_token_strikes,
         }
 

@@ -149,8 +149,8 @@ pager = ContextPager(k, max_prompt_tokens=4096)
 paged_messages = pager.page_messages(messages, current_turn=3)
 
 # Agent loop executing Python code blocks against kernel k with GCOT rule steerage
-# Temperature resolution order: explicit temperature argument -> GKH_DRIVER_TEMPERATURE -> GKH_LLM_TEMPERATURE -> 0.0 (driver.py:320-343)
-status, all_receipts, messages = run_agent_loop(
+# Temperature resolution order: explicit temperature argument -> GKH_DRIVER_TEMPERATURE -> GKH_LLM_TEMPERATURE -> 0.0 (driver.py:1166-1182)
+result = run_agent_loop(
     k,
     task_statement="Find the definition of complete in src/grounded_kernel/llm.py",
     max_turns=10,
@@ -160,12 +160,52 @@ status, all_receipts, messages = run_agent_loop(
     guided=True,
     temperature=0.0,
 )
-# status: "DONE" | "UNKNOWN" | "max_turns_exhausted" | "llm_error"
+# run_agent_loop returns a result dict (not a tuple): keys include
+# status, messages, receipts, usage, compaction_events, gcot_interventions,
+# tool_mode, terminal_diagnostic, max_tokens, task_ledger (status card or None),
+# control_token_strikes.
+# status: "DONE" | "UNKNOWN" | "max_turns_exhausted" | "DOSE_EXCEEDED" | "INFRA_ERROR" | "stalled_repetition" | "TRUNCATION_LOOP"
 
 # LLM complete() uses Server-Sent Events (SSE) streaming by default (stream: true, stream_options: {"include_usage": true})
 # Disconnects survive with partial tokens and usage["stream_interrupted"] = True (llm.py:72-168)
 # Non-streaming fallback: set GKH_LLM_STREAM=0
 content, err, usage = complete(paged_messages, max_tokens=2048)
+```
+
+## 4b. Typed Endpoint Connector & iGPU/NPU Router (`endpoint.py`)
+
+```python
+from grounded_kernel import Endpoint, Router, RouteError
+from grounded_kernel.endpoint import health, props, context_window, chat, speed_probe
+
+# Typed endpoints: route is "igpu" | "npu". No hardcoded ports - NPU endpoints
+# come from STRIX_NPU_BASE_URL or explicit construction (FastFlowLM picks ports dynamically).
+ep = Endpoint(base_url="http://strix:8080/v1", name="strix-igpu", route="igpu")
+
+# health(): tries {root}/health, then {base_url}/health, then {base_url}/models
+# as liveness fallback (FastFlowLM serves no /health; live-verified 2026-09-02);
+# never raises on connection failure -> HealthReport(available=False, reason=...).
+# props()/context_window(): /v1|/v1beta suffix stripped to root /props first
+# (llama.cpp serves /props at root), suffixed path as fallback - shared with
+# llm.py:probe_server_context_window via llm.probe_server_props.
+h = health(ep)
+n_ctx = context_window(ep)
+
+# chat(): OpenAI chat/completions; captures content, reasoning_content, usage
+# (incl. prompt_tokens_details.cached_tokens), finish_reason, measured decode tok/s.
+# reasoning_effort and chat_template_kwargs pass through verbatim.
+r = chat(ep, [{"role": "user", "content": "ping"}], max_tokens=32,
+         reasoning_effort="off", chat_template_kwargs={"enable_thinking": False})
+
+# speed_probe(): health AND serving health - a tiny timed generation measuring
+# real tok/s (a 200 /health says nothing about decode slowdowns under spill).
+probe = speed_probe(ep, max_tokens=32)
+
+# Router: explicit preference wins; "auto" picks the healthy endpoint with the
+# largest probed context window, NPU preferred on ties (power efficiency).
+# Nothing qualifies -> RouteError with per-endpoint skip reasons.
+router = Router.from_env()  # GKH_LLM_BASE_URL -> igpu, STRIX_NPU_BASE_URL -> npu
+ep = router.pick(preference="auto", min_context=32768)
 ```
 
 

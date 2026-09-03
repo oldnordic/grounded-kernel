@@ -12,6 +12,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from grounded_kernel.queue import (
     TrackMetadata,
@@ -124,7 +125,13 @@ class TestWorkOrderQueue(unittest.TestCase):
         when a track's own metadata.json declares no targets — that placeholder always
         exists as a file and previously made the symbol audit vacuously pass regardless
         of whether the track's real deliverable was ever implemented (2026-08-26 incident:
-        phase2c_read_write_patch marked DONE/PASS with zero read/write/patch code)."""
+        phase2c_read_write_patch marked DONE/PASS with zero read/write/patch code).
+
+        Superseded 2026-09-02 (F-e fail-fast validation): empty-targets
+        pass-through is replaced by a load-time validation ERROR — a spec'd
+        track declaring no targets never reaches the pipeline, enforcing the
+        same anti-fake invariant one step earlier. The track is named in the
+        plan receipt and no campaign runs."""
         empty_targets_dir = self.tracks_dir / "03_empty_targets_track"
         empty_targets_dir.mkdir(parents=True, exist_ok=True)
         (empty_targets_dir / "spec.md").write_text("# Spec 3\n", encoding="utf-8")
@@ -142,30 +149,26 @@ class TestWorkOrderQueue(unittest.TestCase):
         )
 
         import grounded_kernel.queue as gq
-        captured = {}
-        orig_run_gkh_pipeline = gq.run_gkh_pipeline
+        from grounded_kernel.pipeline import HandoffManifest
 
-        def capturing_pipeline(*args, **kwargs):
-            if "03_empty_targets_track" in kwargs.get("spec_path", ""):
-                captured["targets"] = kwargs.get("targets")
-            return orig_run_gkh_pipeline(*args, **kwargs)
-
-        gq.run_gkh_pipeline = capturing_pipeline
-        try:
-            run_work_order_queue(
+        done_manifest = HandoffManifest(
+            task_id="t", spec_path="spec.md", verify_cmd="true",
+            targets=["target.py"], status="DONE", qa_verdict="PASS",
+        )
+        with patch.object(gq, "run_gkh_pipeline", return_value=done_manifest) as mock_pipeline:
+            results, receipt = run_work_order_queue(
                 tracks_dir=self.tracks_dir,
                 skip_mutations_for_mock=True,
                 halt_on_failure=False,
             )
-        finally:
-            gq.run_gkh_pipeline = orig_run_gkh_pipeline
-
-        self.assertIn("targets", captured)
-        self.assertEqual(
-            captured["targets"], [],
-            "queue.py must pass the track's real (empty) targets through unchanged, "
-            "never fabricate a placeholder like ['src/lib.rs']",
+        ran_slugs = [c.kwargs.get("spec_path", "") for c in mock_pipeline.call_args_list]
+        self.assertFalse(
+            any("03_empty_targets_track" in s for s in ran_slugs),
+            f"the empty-targets track must never reach the pipeline: {ran_slugs}",
         )
+        self.assertFalse(receipt.all_passed)
+        self.assertEqual(receipt.per_phase_metrics["03_empty_targets_track"]["status"], "ERROR")
+        self.assertIn("targets", receipt.per_phase_metrics["03_empty_targets_track"]["verdict"])
 
     def test_format_queue_board(self):
         board = format_queue_board(self.tracks_dir)

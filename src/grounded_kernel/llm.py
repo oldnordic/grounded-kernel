@@ -44,6 +44,19 @@ _TOOL_CALLING_PROBE_CACHE: Dict[str, bool] = {}
 _SERVER_CTX_CACHE: Dict[str, Optional[int]] = {}
 
 
+def _wants_thinking_disabled(reasoning_effort: Optional[str]) -> bool:
+    """Maps reasoning_effort "off"/"none" to llama.cpp's hard no-think knob.
+
+    Live probe 2026-09-02 (llama.cpp server, Qwen3.6-35B-A3B):
+    reasoning_effort="low" is accepted but does NOT stop reasoning spirals on
+    hard prompts, while chat_template_kwargs.enable_thinking=false stops
+    reasoning entirely (3 completion tokens vs 6+ on a trivial prompt). Both
+    fields are sent together; servers that don't know chat_template_kwargs
+    ignore it. low/medium/high behavior is unchanged.
+    """
+    return (reasoning_effort or "").strip().lower() in ("off", "none")
+
+
 def is_local_endpoint(base_url: Optional[str] = None) -> bool:
     """Detects whether the configured LLM endpoint is running on local hardware or a LAN node."""
     url = (base_url or os.environ.get("GKH_LLM_BASE_URL", "")).strip().lower()
@@ -56,6 +69,35 @@ def is_local_endpoint(base_url: Optional[str] = None) -> bool:
         "172.28.", "172.29.", "172.30.", "172.31.",
         ":8080", ":11434", ":8000", ":9876",
     ))
+
+
+def probe_server_props(base_url: str, timeout: int = 5) -> Optional[dict]:
+    """GET the server's /props document, or None when unreachable/absent.
+
+    F5 (live evidence 2026-09-02): GKH_LLM_BASE_URL conventionally ends in
+    /v1, and llama.cpp serves /props at the server ROOT - probing /v1/props
+    404s and the probe silently fell back to 32768 against a server launched
+    with -c 131072. Probe the root-level /props first when the base URL
+    carries an API-version suffix, keeping the suffixed path as fallback for
+    servers that do mount it there.
+    """
+    base_url = base_url.rstrip("/")
+    probe_urls = []
+    for suffix in ("/v1beta", "/v1"):
+        if base_url.lower().endswith(suffix):
+            probe_urls.append(f"{base_url[: -len(suffix)]}/props")
+            break
+    probe_urls.append(f"{base_url}/props")
+
+    for req_url in probe_urls:
+        try:
+            req = urllib.request.Request(req_url, headers={"User-Agent": "grounded-kernel/1.0"})
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                if resp.status == 200:
+                    return json.loads(resp.read().decode("utf-8"))
+        except Exception:
+            pass
+    return None
 
 
 def probe_server_context_window(
@@ -76,19 +118,12 @@ def probe_server_context_window(
     if base_url in _SERVER_CTX_CACHE:
         return _SERVER_CTX_CACHE[base_url]
 
-    # Try probing /props endpoint (standard llama.cpp / llama-rs server)
-    req_url = f"{base_url}/props"
-    try:
-        req = urllib.request.Request(req_url, headers={"User-Agent": "grounded-kernel/1.0"})
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            if resp.status == 200:
-                data = json.loads(resp.read().decode("utf-8"))
-                n_ctx = data.get("default_generation_settings", {}).get("n_ctx") or data.get("n_ctx")
-                if n_ctx and isinstance(n_ctx, int):
-                    _SERVER_CTX_CACHE[base_url] = n_ctx
-                    return n_ctx
-    except Exception:
-        pass
+    data = probe_server_props(base_url, timeout=timeout)
+    if data:
+        n_ctx = data.get("default_generation_settings", {}).get("n_ctx") or data.get("n_ctx")
+        if n_ctx and isinstance(n_ctx, int):
+            _SERVER_CTX_CACHE[base_url] = n_ctx
+            return n_ctx
 
     # Default fallback for local servers: 32768
     if is_local_endpoint(base_url):
@@ -200,6 +235,8 @@ def complete(
         }
         if reasoning_effort is not None:
             data["reasoning_effort"] = reasoning_effort
+        if _wants_thinking_disabled(reasoning_effort):
+            data["chat_template_kwargs"] = {"enable_thinking": False}
         if tools:
             data["tools"] = tools
             data["tool_choice"] = tool_choice if tool_choice is not None else "auto"
@@ -246,6 +283,8 @@ def complete(
     }
     if reasoning_effort is not None:
         data["reasoning_effort"] = reasoning_effort
+    if _wants_thinking_disabled(reasoning_effort):
+        data["chat_template_kwargs"] = {"enable_thinking": False}
     if tools:
         data["tools"] = tools
         data["tool_choice"] = tool_choice if tool_choice is not None else "auto"

@@ -1,0 +1,97 @@
+# Implementation Plan: Kernel Correctness Divergence Gate
+
+**Track ID:** `gkh_kernel_correctness_divergence_gate`
+**Status:** `NEW`
+
+---
+
+## Phase 1: Root the Design in Real Current Code
+- [x] Task: Read `src/grounded_kernel/pipeline.py`'s full gate sequence
+      (where the anti-cheat floor / test-pass check / QA phase actually
+      run, in what order) before deciding where the new check slots in —
+      spec.md's own open question, don't guess.
+      - **Finding**: Pipeline executes in 4 explicit sequential phases via `run_gkh_pipeline()` (`src/grounded_kernel/pipeline.py:554-613`):
+        1. `DIRECTOR` (`pipeline.py:555`): validates/initializes spec.
+        2. `INVESTIGATOR` (`pipeline.py:570`): pre-flight baseline execution of `manifest.verify_cmd` (`pipeline.py:213-279`). Asserts fail-first (or green-start for feature/port, or green-before for refactor).
+        3. `MUTATOR` (`pipeline.py:585`): calls `run_mutator_phase()` (`pipeline.py:379`), which constructs `verify_fn()` (`pipeline.py:456-472`) and invokes `SupervisorMetaAgent.evolve_solution_forever()` (`pipeline.py:476-489`). Inside each generation loop (`supervisor.py:546-885`):
+           - Checks gate tampering via `diff_touches_gate_files()` (`supervisor.py:766-769`).
+           - Runs `verify_fn()` (`supervisor.py:772`), returning `(resolved, tests_passed, total_tests, test_output)`.
+           - Computes organism fitness via `org.compute_fitness()` (`supervisor.py:808` / `learning_log.py:53-59`) and parses `FITNESS=` / `TOK_S=` regex from output (`supervisor.py:810-815`).
+           - Runs `HyperloomHardwareCritic.evaluate_critic(candidate_diff)` (`supervisor.py:818`).
+           - Evaluates candidate keep/discard in `DarwinianSelectionPolicy.evaluate_candidate()` (`supervisor.py:824`) and logs to `AutoresearchContract.log_result()` (`supervisor.py:830`).
+           - Winning candidate break condition: `if resolved and not gate_violation and critic_ok:` (`supervisor.py:845`).
+           *(Note: `MultiObjectiveFitness.evaluate` in `evolution/fitness.py:25-80` computes the anti-cheat floor `anti_cheat_passed = (banned_patterns_found == 0) and passed_bool` returning `composite = 0.0` on failure; it is wired into `EvolutionGate.evaluate_candidate` in `evolution/gate.py:105,125,146,192` for skill/plugin mutations).*
+        4. `QA` (`pipeline.py:606`): executes independent post-mutation verification `run_qa_phase()` (`qa.py:291-469`). Order of checks:
+           - Stage-check refusal (results.tsv, git_head, receipts) (`qa.py:305-322`).
+           - Independent gate execution: `run_command(["sh", "-c", manifest.verify_cmd], timeout=300)` (`qa.py:328-335`).
+           - Commit-state audit: checks working tree clean for source extensions (`qa.py:339-368`).
+           - Wiring audit: checks `src/**/*.rs` reachable via `mod` from roots (`qa.py:370-399`).
+           - Banned pattern audit: scans target files for `BANNED_REGEXES` (`qa.py:401-403`).
+           - Cited symbol audit: checks declared symbols exist & compile (`qa.py:404-410`).
+           - Deliverable SHA-256 hashes (`qa.py:412-417`).
+           - Typed track stage checks: feature-mode TDD test files, port 0-skipped, improvement baseline beat (`qa.py:418-454`).
+           - Final verdict gate (`qa.py:455-469`): `gate_passed and banned_clean and symbols_ok and summary_ok and typed_check_ok and committed_clean and wiring_ok`.
+- [x] Task: Read `src/grounded_kernel/evolution/fitness.py`'s
+      `compute()` in full (already partially read for spec.md — read the
+      rest: how `anti_cheat_passed` gets set, what inputs `compute()`
+      actually receives per candidate) to know exactly where a new hard
+      gate needs to plug in.
+      - **Finding**: In `src/grounded_kernel/evolution/fitness.py:25-80`, the method is `MultiObjectiveFitness.evaluate()`:
+        - Signature (`fitness.py:25-33`): `evaluate(tasks_passed: int, total_tasks: int, banned_patterns_found: int, tests_passed: bool | int, candidate_tokens: int, baseline_tokens: int, complexity_delta: int = 0) -> FitnessScore`.
+        - `anti_cheat_passed` is set at `fitness.py:42-43`:
+          `passed_bool = bool(tests_passed)`
+          `anti_cheat_passed = (banned_patterns_found == 0) and passed_bool`
+        - If `not anti_cheat_passed`, `composite = 0.0` (`fitness.py:52-54`).
+        - Scope of inputs: `compute()` / `evaluate()` receives only raw counts/booleans (`tasks_passed`, `total_tasks`, `banned_patterns_found`, `tests_passed`, `candidate_tokens`, `baseline_tokens`, `complexity_delta`). It has NO candidate diff, NO target paths, NO track metadata, and NO file contents in scope.
+        - Therefore, track-type and kernel-divergence gating cannot be evaluated inside `MultiObjectiveFitness.evaluate()` without either expanding its signature or gating at the candidate evaluation level (`EvolutionGate.evaluate_candidate()` in `gate.py`, `verify_fn()` / `evolve_solution_forever()` in `supervisor.py`, and `run_qa_phase()` in `qa.py`).
+- [x] Task: Confirm the real, current track-type signal available at
+      gate time (is there already a way to tell "this track touches
+      kernel files" from what `pipeline.py`/`fitness.py` see per
+      candidate, or does that need to be added) — check, don't assume.
+      - **Finding**:
+        - `manifest.track_type` exists in `HandoffManifest` (`src/grounded_kernel/pipeline.py:56`) and `TrackMetadata.track_type` (`src/grounded_kernel/queue.py:33`), but its valid domain is strictly constrained to five lifecycle types: `{"feature", "port", "bug-hunt", "improvement", "refactor"}` (`queue.py:18, 56`). There is NO lifecycle track type for "kernel".
+        - Available candidate signals:
+          1. `manifest.targets`: List of target file paths (e.g. `["src/hip_kernels/flash_attn_ext.cpp"]`) in `HandoffManifest` (`pipeline.py:46`), visible to `pipeline.py`, `supervisor.py`, and `qa.py`.
+          2. `candidate_diff`: Git unified diff generated per generation (`supervisor.py:684`) or `manifest.targets` passed to QA (`qa.py:299`).
+        - Neither `pipeline.py` nor `fitness.py` currently inspects `targets` or `candidate_diff` for kernel file extensions (`.cu`, `.hip`, `.cuh`, `.cpp`) or kernel directories.
+        - Conclusion: A "touches kernel files" classifier does NOT exist yet and must be added from scratch by matching `manifest.targets` and/or modified paths in `candidate_diff` against configurable kernel path patterns / file extensions.
+
+## Phase 2: Divergence Check Mechanism
+- [ ] Task: Implement the before/after `memoria run --log-hidden-state`
+      capture + real numeric diff (cosine similarity / max-abs-diff),
+      per spec.md requirement 2 — reuse Memoria's real CLI, do not
+      reimplement hidden-state capture.
+- [ ] Task: Implement the track-type classification (kernel-path glob,
+      per-target-repo configurable) from spec.md requirement 1.
+- [ ] Task: Wire the divergence result into `fitness.py` as a hard gate
+      (requirement 3) — zero on threshold-exceeded, same enforcement
+      shape as the existing anti-cheat floor, not a soft fitness term.
+- [ ] Task: Implement the honest partial-coverage report (requirement 7)
+      for targets/architectures Memoria doesn't support.
+
+## Phase 3: Calibration & Real Verification
+- [ ] Task: Run the new gate against the REAL llama-rs incident that
+      motivated this track — the pre-fix (transposed) and post-fix
+      (correct) versions of `src/hip_kernels/flash_attn_ext.cpp` are
+      both known, real, and already independently verified by hand
+      (commit `6bd9f44` in `llama-rs`). Confirm the gate's real divergence
+      number is high for the broken version and low for the fixed one —
+      this is the calibration ground truth, use it before picking a
+      threshold from thin air.
+- [ ] Task: Run the new gate against at least one genuinely-equivalent
+      refactor (a real kernel change that should NOT trip the gate) to
+      confirm it doesn't false-positive on harmless changes.
+- [ ] Task: Pick the real threshold from these two real data points, not
+      a guess.
+- [ ] Task: Real speed-measurement discipline (spec.md requirement 4) —
+      wire the 3-run-minimum, real-wall-clock convention into whatever
+      reports the speed side of a kernel candidate's result.
+
+## Phase 4: Regression Gate
+- [ ] Task: Confirm existing non-kernel tracks' fitness scoring is
+      completely unaffected (spec.md requirement 5) — real before/after
+      comparison on a non-kernel candidate.
+- [ ] Task: Run this repo's own real test suite, paste real output.
+- [ ] Task: Final Phase Checkpoint & QA Receipt generation. Do NOT write
+      `COMPLETED` anywhere yourself — this repo's own anti-fabrication
+      discipline applies to itself too.

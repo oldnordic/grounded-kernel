@@ -1,0 +1,93 @@
+# Implementation Plan: Autonomous Target-Repo Onboarding & Self-Calibration
+
+**Track ID:** `gkh_autonomous_target_onboarding_and_self_calibration`
+**Status:** `NEW`
+
+---
+
+## Phase 1: Root the Design in Real Current Code
+- [x] Task: Read `src/grounded_kernel/plugins/repomap.py` in full to confirm
+      the exact real gap in `_detect_commands()`'s cargo branch, rather than
+      assume where the wrong-suggestion bug lives.
+      - **Finding**: `repomap.py:107-108` unconditionally returns
+        `"cargo build", "cargo test --lib", "cargo test --lib"` for any
+        Cargo-manifest repo — no `[features]` table read, no kernel-file
+        scan, no single-threaded-test-mode awareness. Confirmed by tracing
+        `k.map_repo()` (`kernel.py:1179`) → `plugin("repomap").map_repo()`
+        → `_detect_commands()` end to end.
+- [x] Task: Confirm `_scan_languages()`'s existing single-pass file walk
+      (`repomap.py:62-79`) as the real, reusable mechanism for Requirement
+      2's kernel-pattern auto-derivation, rather than proposing a second
+      walk.
+      - **Finding**: `_scan_languages` already walks every file once via
+        `os.walk`, filtering `_IGNORED_DIRS` (`repomap.py:56-59` — this set
+        already includes `target`, `node_modules`, `build`, `dist`, but
+        notably does NOT include a nested-worktree convention like `loci`'s
+        own real `.worktrees` bug found and fixed earlier today; worth a
+        follow-up check whether `_IGNORED_DIRS` needs the same fix
+        `loci`'s `SKIP_DIRS` just got, tracked separately, not blocking this
+        track). Extending this same walk to also tally kernel-extension
+        counts is the right reuse point.
+- [ ] Task: Read `src/grounded_kernel/evolution/divergence.py`'s real
+      calibration/threshold-loading path (from Phase 2/3 of
+      `gkh_kernel_correctness_divergence_gate`) to find the correct
+      insertion point for Requirement 3's candidate-pair miner — does it
+      belong as a new `repomap` verb, a `divergence.py` setup step, or a
+      separate plugin. Confirm before deciding, per spec.md's own open
+      question.
+
+## Phase 2: `verify_cmd` Feature-Flag & Test-Mode Detection
+- [ ] Task: Add a real `Cargo.toml` `[features]` parser to
+      `repomap.py`'s cargo branch (spec.md requirement 1) — a real TOML
+      read, not a regex guess; check what TOML library this project already
+      depends on (or Python's stdlib `tomllib`, already used by `loci`
+      today) before adding a new dependency.
+- [ ] Task: Cross-reference detected features against real kernel-file
+      presence (extensions + directory names) to decide whether to append
+      `--features <name>` and/or `-- --test-threads=1` to
+      `verify_cmd_suggested`.
+- [ ] Task: Real regression test: run `map_repo` against `llama-rs`'s real
+      `Cargo.toml` (which has a real `hip` feature and real kernel files)
+      and confirm the suggested command now matches what a human manually
+      derived today (`cargo test --lib --features hip -- --test-threads=1`)
+      — this is a real, already-known correct answer to check against, not
+      a fabricated expectation.
+
+## Phase 3: `kernel_patterns` Auto-Derivation
+- [ ] Task: Extend `_scan_languages()`'s walk (or add a parallel
+      single-pass counter, per Phase 1's finding) to tally kernel-extension
+      files (`.cu`/`.hip`/`.cuh`) and kernel-named directories actually
+      present, surfaced as `kernel_patterns_suggested` in `map_repo`'s
+      payload.
+- [ ] Task: Wire `gkh registry add` to default `--kernel-patterns` to this
+      suggestion when not explicitly passed (spec.md requirement 2,
+      explicit-override-wins).
+- [ ] Task: Real regression test against `llama-rs` — confirm the
+      auto-derived pattern set matches (or is a reasonable superset/subset
+      of, documented either way) the hand-typed
+      `*.cpp,*.cu,*.hip,*.cuh,hip_kernels/*` set already registered today.
+
+## Phase 4: Autonomous Calibration-Pair Discovery
+- [ ] Task: Implement the fix-commit + kernel-pattern-touching git-log miner
+      (spec.md requirement 3) at whatever insertion point Phase 1's last
+      task determines.
+- [ ] Task: Run it against `llama-rs`'s real git history and confirm it
+      surfaces the SAME real calibration pair already used in
+      `gkh_kernel_correctness_divergence_gate` Phase 3 (`c033ddf9`/
+      `6bd9f44`) as a candidate, or explain honestly why it doesn't (e.g. if
+      the commit message pattern doesn't match `fix(...)` exactly) — this
+      is real, already-known ground truth to validate against, not a
+      fabricated test.
+- [ ] Task: Honest-UNKNOWN path (spec.md requirement 4) when no confident
+      candidate pair is found — real test proving it doesn't fabricate one.
+
+## Phase 5: Real Verification
+- [ ] Task: Run this repo's own real test suite
+      (`.venv/bin/python -m unittest discover -s tests`), paste real output.
+- [ ] Task: Confirm `gkh_kernel_correctness_divergence_gate`'s existing
+      Phase 2/3/4 tests and behavior are completely unaffected — real
+      before/after comparison, this track is additive per spec.md
+      requirement 5.
+- [ ] Task: Final Phase Checkpoint & QA Receipt generation. Do NOT write
+      `COMPLETED` anywhere yourself — same anti-fabrication discipline this
+      whole track exists to extend, applies to itself too.

@@ -81,7 +81,53 @@
 - [ ] Task: Honest-UNKNOWN path (spec.md requirement 4) when no confident
       candidate pair is found — real test proving it doesn't fabricate one.
 
-## Phase 5: Real Verification
+## Phase 5: Blind External Reviewer
+- [ ] Task: Read `supervisor.py`'s generation loop (around the existing
+      divergence-gate check before line 845) AND `qa.py`'s independent
+      post-mutation phase in full to decide the real insertion point
+      (spec.md's own open question) — don't guess.
+- [ ] Task: Implement the reviewer call: a fresh `complete()`/
+      `guided_complete()` invocation (per `llm.py`'s real existing
+      primitives, no new LLM-client plumbing needed) receiving ONLY the
+      receipted diff, real test/build output, and the candidate's claimed
+      verdict as inert text — no tool access, no mutation-session context
+      (spec.md requirement 6's three isolation properties).
+- [ ] Task: Wire the reviewer's verdict as a hard gate (zero on
+      discrepancy-found), same enforcement shape as `anti_cheat_passed`/
+      `divergence_passed` — not a soft score.
+- [ ] Task: Real regression test: feed the reviewer the REAL,
+      already-known `llamars_moe_swiglu_and_down_accum_graph_fusion`
+      Phase 1 incident (the real "2 passed, 0 failed" claim text +
+      the real full-suite log showing `1956 passed; 1 failed`) and confirm
+      it actually catches the real discrepancy — this is a real, known-bad
+      case to validate against, not a fabricated test.
+- [ ] Task: Real regression test: feed the reviewer a real, genuinely
+      truthful claim+evidence pair (e.g. from this track's own Phase 2/3/4
+      real verification runs) and confirm it does NOT false-positive.
+
+## Phase 6: Campaign Data Curation & Training-Corpus Export
+- [ ] Task: Read `efficiency.py`'s real `organisms` SQLite schema and
+      `results.tsv` format in full (already partially read for spec.md —
+      confirm the complete real column set) before designing the export
+      schema.
+- [ ] Task: Design and implement the real JSONL export schema (spec.md
+      requirement 7's own open question) — one record per candidate,
+      including the deterministic gate verdicts, the new blind reviewer's
+      verdict + reasoning (Phase 5), real fitness, and kept/discarded
+      outcome. Negative/rejected examples included, not filtered out.
+- [ ] Task: Wire export to run when a campaign reaches any real terminal
+      state (resolved, abandoned, stagnation-terminated) — not just on a
+      declared "success."
+- [ ] Task: Write to a durable, explicitly-versioned location (e.g.
+      `~/.gkh/training-corpus/<schema_version>/`) — no silent in-place
+      schema changes.
+- [ ] Task: Real regression test: run export against a real, already-
+      completed campaign's existing `organisms` DB + `results.tsv` (find
+      one in this repo's own history, e.g. under `staging/` or a completed
+      conductor track's own working data) and confirm real, non-fabricated
+      records come out.
+
+## Phase 7: Real Verification
 - [ ] Task: Run this repo's own real test suite
       (`.venv/bin/python -m unittest discover -s tests`), paste real output.
 - [ ] Task: Confirm `gkh_kernel_correctness_divergence_gate`'s existing

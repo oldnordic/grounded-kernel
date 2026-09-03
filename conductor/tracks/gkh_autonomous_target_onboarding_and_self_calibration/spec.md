@@ -109,6 +109,80 @@ supplies after investigating by hand.
    replacement.** The hard-gate enforcement mechanism built in that track
    stays as-is; this track only changes WHERE its parameters come from
    (derived vs. hand-supplied).
+6. **Blind external LLM reviewer** (new capability — confirmed real gap:
+   `qa.py`'s independent-verification phase is entirely deterministic today,
+   `grep -n "llm\|LLM\|prompt" qa.py` returns zero matches; `llm.py` only
+   exposes generic `complete()`/`guided_complete()` primitives, no
+   review-specific verb exists). Add a new stage between the MUTATOR's
+   generation loop and the final QA verdict: a fresh LLM call (same base
+   model is acceptable — see the design note below on why "blind" must mean
+   structurally unable to act, not merely unaware) that receives ONLY the
+   receipted diff, the real test/build output, and the candidate's own
+   claimed verdict — NOT the mutation session's reasoning/history/context.
+   Its job, grounded directly in real incidents found the same day this
+   track was written:
+   - Does a claimed test-pass tally match what the pasted log actually
+     shows (real incident: `llamars_moe_swiglu_and_down_accum_graph_fusion`
+     Phase 1's "2 passed, 0 failed" claim was true only for 2 tests run in
+     isolation; the required full single-threaded suite showed
+     `1956 passed; 1 failed` — caught only by an external process re-running
+     the full suite itself, not by reading the claim).
+   - Does a `COMPLETED`/phase-checkpoint claim's plan.md checkbox state
+     match what the diff actually implements (real incident: the SAME
+     track was separately found marked `COMPLETED` with 0/11 real tasks
+     done — caught only by an external agent re-reading plan.md by hand).
+   - Does a tool's own auto-suggestion match the project's own documented
+     convention (real incident: `repomap.py`'s wrong `verify_cmd`
+     suggestion, this same track's Requirement 1).
+
+   **Design note — why "blind" must be structural, not informational**: a
+   model instance that KNOWS "I am reviewing GKH, which shares my own
+   weights, and I could suggest weakening a gate instead of fixing the real
+   bug" has a real, literature-documented self-modification/reward-hacking
+   incentive path even with the best intentions in its own stated reasoning
+   — and simply not telling it "this is GKH" is weak, because naming
+   conventions and code shape (`SupervisorMetaAgent`, `evolve_solution_forever`,
+   `MutatorPhase`) can leak the context anyway. The real, robust isolation
+   properties (all three required together, not any single one alone):
+   - **No write access.** The reviewer call must have zero tool access to
+     gate/fitness/QA source files — text in, verdict out, nothing else.
+   - **No shared context.** The reviewer's prompt must not include the
+     mutation session's own reasoning/conversation — only the receipted
+     artifacts (diff, command output, claim) as inert text.
+   - **No shared incentive.** The reviewer's own "job" (and any future
+     scoring of the reviewer itself) must not be tied to the mutation
+     loop's fitness score — it is graded on catching real discrepancies
+     between claim and evidence, a different objective than "help this
+     candidate's fitness go up."
+   - Its verdict is a hard gate — zero, same enforcement shape as
+     `anti_cheat_passed`/`divergence_passed` — not a soft score, matching
+     this project's own established "hard gate not soft weighted term"
+     pattern throughout `gkh_kernel_correctness_divergence_gate`.
+7. **Campaign data curation for future model training** (new capability).
+   Real, existing infrastructure to REUSE, not duplicate — confirmed by
+   direct read of `efficiency.py`'s `compute_efficiency_receipt()`: an
+   `organisms` SQLite table (local `evolution_log.db`, falling back to
+   `~/.atheneum/evolution_log.db`) already records `task_id`, `fitness`,
+   `status`, `reproduction_passed`, `tokens_used`, prompt/completion token
+   counts, and recall/mandate/GCoT-intervention telemetry per candidate,
+   joined with each campaign directory's `results.tsv` keep/discard
+   ledger. **The real gap is that none of this is exported into a stable,
+   versioned, ML-training-ready format.** When a campaign finishes
+   (resolved, abandoned, or stagnation-terminated — any real terminal
+   state, not just a "success"), export a real, clean record per
+   candidate: task description, real diff, real test/build output (or a
+   digest of it), the deterministic gate verdicts (`anti_cheat_passed`,
+   `divergence_passed` where applicable), the new blind reviewer's verdict
+   (Requirement 6) and its stated reasoning, the real fitness score, and
+   kept-vs-discarded outcome — as JSONL, one record per candidate, into a
+   durable, explicitly-versioned schema location (e.g.
+   `~/.gkh/training-corpus/<schema_version>/`). This is explicitly
+   intended as real training-data fuel for future small specialist models
+   (the user's own stated direction: a 2-bit BitReuse model, single
+   attention-head router — matches `project_5m_bitreuse_mcp_router` design
+   work already underway) — negative examples (rejected candidates, false
+   claims the reviewer caught) are exactly as valuable as positive ones for
+   that purpose and must be included, not filtered out as "failures."
 
 ## 3. Non-Goals
 
@@ -126,6 +200,22 @@ supplies after investigating by hand.
   GPU-kernel target repo this project has touched so far (`llama-rs`,
   `Memoria`, `tinypointers`). Extend to other ecosystems only once a real
   target repo needs it.
+- A formal, provable guarantee that the blind reviewer (Requirement 6)
+  cannot be gamed — that is an open research problem, not something this
+  track claims to solve. The three isolation properties (no write access,
+  no shared context, no shared incentive) are real, structural mitigations,
+  not a proof. Treat the reviewer as a strong additional signal, not an
+  infallible one — its own verdict should itself show up in the training
+  corpus (Requirement 7) so its own false-positive/false-negative rate is
+  visible and improvable over time, not assumed perfect.
+- Training a real model on the corpus (Requirement 7) — this track only
+  builds the export/curation pipeline. Actually training the 2-bit
+  BitReuse / single-attention-head router model is separate, future work,
+  gated on "enough data," per the user's own framing.
+- Automated schema-version migration for the training-corpus export format
+  — start with an explicit version directory (no silent in-place schema
+  changes), defer a real migration tool until a second schema version is
+  actually needed.
 
 ## 4. Open Questions For Implementation
 
@@ -142,3 +232,13 @@ supplies after investigating by hand.
   architectures, if any, the target repo's own reference models might
   match) — real investigation needed, not assumed in scope for this track's
   first version.
+- Exact insertion point for the blind reviewer stage (Requirement 6) —
+  `supervisor.py`'s generation loop (alongside the existing divergence-gate
+  check before line 845) vs. `qa.py`'s independent post-mutation phase, or
+  both. Read both real call sites before deciding, matching this track's
+  own established practice of grounding insertion points in real code
+  rather than guessing.
+- Real JSONL schema fields for the training corpus (Requirement 7) — start
+  from `organisms` table's real existing columns (confirmed via
+  `efficiency.py`) plus `results.tsv`'s real keep/discard format, don't
+  invent a schema disconnected from what's already captured.

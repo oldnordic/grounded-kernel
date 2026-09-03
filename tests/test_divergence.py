@@ -233,6 +233,73 @@ class TestDivergenceGate(unittest.TestCase):
             self.assertEqual(qa_res.verdict, QAVerdict.PASS)
             self.assertEqual(qa_res.divergence_status, "SKIPPED_NON_KERNEL")
 
+    def test_supervisor_evolution_loop_non_kernel_candidate(self):
+        """Confirm supervisor generation loop skips divergence check for non-kernel candidate
+        and produces identical fitness evaluation without gate intervention."""
+        from unittest.mock import MagicMock, patch
+        from grounded_kernel.evolution.learning_log import EvolutionaryLog
+        from grounded_kernel.evolution.log_store import LogStore
+        from grounded_kernel.evolution.novelty import NoveltyJudge
+        from grounded_kernel.evolution.supervisor import SupervisorMetaAgent
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp_path = Path(td)
+            evo_log = EvolutionaryLog(tmp_path / "evo.db")
+            log_store = LogStore(tmp_path / "fts.db")
+            novelty = NoveltyJudge()
+            supervisor = SupervisorMetaAgent(evo_log, log_store, novelty)
+
+            kernel = MagicMock()
+            kernel._cwd = str(tmp_path)
+            kernel.verbs = {"patch": "...", "exec": "..."}
+
+            # Worker modifies pure python / rust non-kernel file
+            worker_result = {
+                "status": "max_turns_exhausted",
+                "messages": [
+                    {
+                        "role": "assistant",
+                        "content": "```python\nk.patch('src/utils.py', target='x', replacement='y')\n```",
+                    }
+                ],
+                "receipts": [],
+                "usage": {"total_tokens": 10},
+            }
+
+            non_kernel_diff = """diff --git a/src/utils.py b/src/utils.py
+--- a/src/utils.py
++++ b/src/utils.py
+@@ -1,2 +1,2 @@
+-def foo(): pass
++def foo(): return 42
+"""
+            with patch("grounded_kernel.evolution.supervisor.run_agent_loop", return_value=worker_result), \
+                 patch("grounded_kernel.evolution.supervisor.git_diff_including_untracked", return_value=non_kernel_diff), \
+                 patch("grounded_kernel.evolution.supervisor.run_command") as mock_run_cmd, \
+                 patch("grounded_kernel.evolution.supervisor.run_divergence_check_workflow") as mock_div:
+
+                mock_receipt = MagicMock()
+                mock_receipt.returncode = 0
+                mock_receipt.stderr = ""
+                mock_run_cmd.return_value = mock_receipt
+
+                res = supervisor.evolve_solution(
+                    k=kernel,
+                    task_id="t-non-kernel-candidate",
+                    problem_statement="fix utils",
+                    max_generations=1,
+                    turns_per_generation=2,
+                    verify_fn=lambda: (True, 1, 1, "FITNESS=0.85"),
+                )
+
+                # Supervisor must recognize candidate as non-kernel and skip divergence workflow entirely
+                self.assertEqual(res["status"], "RESOLVED")
+                self.assertTrue(res["resolved"])
+                self.assertEqual(res["best_fitness"], 0.85)
+                mock_div.assert_not_called()
+
+
 
 if __name__ == "__main__":
     unittest.main()
+

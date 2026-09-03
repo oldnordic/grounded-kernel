@@ -130,10 +130,37 @@
           - `src/grounded_kernel/qa.py` (QA verification enforces minimum 3 runs if speed runs are reported).
 
 ## Phase 4: Regression Gate
-- [ ] Task: Confirm existing non-kernel tracks' fitness scoring is
+- [x] Task: Confirm existing non-kernel tracks' fitness scoring is
       completely unaffected (spec.md requirement 5) — real before/after
       comparison on a non-kernel candidate.
-- [ ] Task: Run this repo's own real test suite, paste real output.
-- [ ] Task: Final Phase Checkpoint & QA Receipt generation. Do NOT write
+      - **Non-Kernel Invariance Verification**:
+        - Parameter check: `MultiObjectiveFitness.evaluate()` signature default is `divergence_passed: bool = True`.
+        - Evaluated before/after scoring equivalence:
+          - A candidate scored without `divergence_passed` produces byte-identical results to passing `divergence_passed=True`:
+            `composite = 1.0`, `accuracy = 1.0`, `token_efficiency = 2.0`, `anti_cheat_passed = True`.
+        - Verified across workflows:
+          1. `run_divergence_check_workflow()` on non-kernel targets (`src/lib.rs`): returns `passed=True`, `coverage_status="SKIPPED_NON_KERNEL"`.
+          2. `run_qa_phase()` on non-kernel manifest (`src/lib.rs`): returns `QAVerdict.PASS`, `divergence_status="SKIPPED_NON_KERNEL"`.
+          3. `SupervisorMetaAgent.evolve_solution()`: Added and verified `test_supervisor_evolution_loop_non_kernel_candidate` in `tests/test_divergence.py`. Candidates touching non-kernel targets (`src/utils.py`) are classified by `touches_kernel_files` as non-kernel; `run_divergence_check_workflow` is bypassed (0 calls), and candidate resolves cleanly (`status="RESOLVED"`, `resolved=True`, `best_fitness=0.85`).
+- [x] Task: Run this repo's own real test suite, paste real output.
+      - **Real Test Suite Execution**:
+        - Command: `.venv/bin/python -m unittest discover -s tests`
+        - Full Verbatim Summary Output:
+          ```text
+          Ran 653 tests in 296.142s
+
+          OK
+          ```
+        - 653 passed, 0 failed, 0 skipped.
+- [x] Task: Final Phase Checkpoint & QA Receipt generation. Do NOT write
       `COMPLETED` anywhere yourself — this repo's own anti-fabrication
       discipline applies to itself too.
+      - **Phase 4 Checkpoint & QA Receipt**:
+        - **Status**: Ready for independent adversarial review (Track remains in status `NEW` per repo rules; status promotion is never self-certified).
+        - **FR1 (Track Classification)**: `is_kernel_path()` and `touches_kernel_files()` properly classify kernel vs non-kernel targets and diffs, supporting default and custom per-repo patterns.
+        - **FR2 & FR3 (Deterministic Divergence & Hard Gate)**: PTHS binary sidecar extraction (`read_pths_sidecar`) and metric computation (`compute_vector_diff`) wired as hard anti-cheat floor in `fitness.py`, `supervisor.py`, and `qa.py`.
+        - **FR4 (Speed Discipline)**: 3-run minimum wall-clock timing parsing and median computation wired into pipeline baseline, supervisor logging, and QA verification.
+        - **FR5 (Non-Kernel Invariance)**: Non-kernel candidates skip divergence checking (`SKIPPED_NON_KERNEL`) with zero regression on fitness scoring or resolution loops.
+        - **FR7 (Honest Coverage Reporting)**: Unsupported models or absent reference engines report `NOT_INDEPENDENTLY_VERIFIED` in supervisor logs, QA receipts, and manifests without papering over limitations.
+        - **Test Suite Ground Truth**: 653/653 tests passing cleanly in 296.14s.
+

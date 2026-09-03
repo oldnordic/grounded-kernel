@@ -61,6 +61,11 @@ class HandoffManifest:
     mock_run: bool = False  # mutator phase was skipped for a mock dry-run — QA summary audit is explicitly skipped, never passed on fake evidence
     llm_max_tokens: Optional[int] = None  # C5: mutator's last known-good (possibly truncation-escalated) generation budget, carried across phase checkpoints and resumes
     scope_contract: Dict[str, Any] = field(default_factory=dict)
+    kernel_patterns: Optional[List[str]] = None
+    divergence_model: Optional[str] = None
+    divergence_threshold: Optional[float] = None
+    divergence_status: Optional[str] = None  # VERIFIED, NOT_INDEPENDENTLY_VERIFIED, SKIPPED_NON_KERNEL, FAILED
+    divergence_metrics: Optional[Dict[str, Any]] = None
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -473,6 +478,10 @@ def run_mutator_phase(
     primary_target = str(target_paths[0]) if target_paths else None
     target_files_str = [str(t) for t in target_paths]
 
+    supervisor._active_kernel_patterns = getattr(manifest, "kernel_patterns", None)
+    supervisor._active_divergence_model = getattr(manifest, "divergence_model", None)
+    supervisor._active_divergence_threshold = getattr(manifest, "divergence_threshold", None)
+
     mutations = supervisor.evolve_solution_forever(
         k=k,
         task_id=manifest.task_id,
@@ -518,6 +527,9 @@ def run_gkh_pipeline(
     campaign_id: Optional[str] = None,
     resume_from: Optional[str] = None,
     checkpoint_dir: Optional[Path | str] = None,
+    kernel_patterns: Optional[List[str]] = None,
+    divergence_model: Optional[str] = None,
+    divergence_threshold: Optional[float] = None,
 ) -> HandoffManifest:
     """Executes the complete four-phase GKH pipeline with versioned, atomic episode checkpointing and resumption."""
     from grounded_kernel.qa import run_qa_phase, QAVerdict
@@ -548,6 +560,9 @@ def run_gkh_pipeline(
             baseline_metric=baseline_metric,
             target_metric=target_metric,
             metric_direction=metric_direction,
+            kernel_patterns=kernel_patterns,
+            divergence_model=divergence_model,
+            divergence_threshold=divergence_threshold,
         )
         current_phase = "DIRECTOR"
 
@@ -606,6 +621,8 @@ def run_gkh_pipeline(
     if current_phase == "QA":
         qa_res = run_qa_phase(manifest, cited_symbols=cited_symbols, templates_dir=templates_dir)
         manifest.qa_verdict = qa_res.verdict.value
+        manifest.divergence_status = qa_res.divergence_status
+        manifest.divergence_metrics = qa_res.divergence_metrics
         if qa_res.verdict == QAVerdict.PASS:
             manifest.status = "DONE"
         else:

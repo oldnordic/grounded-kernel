@@ -57,17 +57,35 @@
         - Conclusion: A "touches kernel files" classifier does NOT exist yet and must be added from scratch by matching `manifest.targets` and/or modified paths in `candidate_diff` against configurable kernel path patterns / file extensions.
 
 ## Phase 2: Divergence Check Mechanism
-- [ ] Task: Implement the before/after `memoria run --log-hidden-state`
+- [x] Task: Implement the before/after `memoria run --log-hidden-state`
       capture + real numeric diff (cosine similarity / max-abs-diff),
       per spec.md requirement 2 — reuse Memoria's real CLI, do not
       reimplement hidden-state capture.
-- [ ] Task: Implement the track-type classification (kernel-path glob,
+      - **Implementation**: Created `src/grounded_kernel/evolution/divergence.py`:
+        - `read_pths_sidecar()`: Parses the binary PTHS format (`b"PTHS"`, `n_embd` uint32 LE, per-step flag byte with `has_h32` bit0 and `has_h16` bit1, unpacking float32 LE vectors). Ported from `Memoria/crates/pathwalker/src/bin/import_corpus.rs::read_sidecar`.
+        - `compute_vector_diff()`: Computes `max_abs_diff`, `mean_abs_diff`, and `mean_cosine_similarity` across matched step positions.
+        - `run_memoria_capture()`: Invokes `/home/feanor/Projects/Memoria/target/release/memoria run --model ... --prompt ... --log-hidden-state --log-output ...` guarded by `flock /tmp/llama-rs-gpu.lock` and pre-execution `rocm-smi --showpids` checks.
+- [x] Task: Implement the track-type classification (kernel-path glob,
       per-target-repo configurable) from spec.md requirement 1.
-- [ ] Task: Wire the divergence result into `fitness.py` as a hard gate
+      - **Implementation**:
+        - `is_kernel_path()` and `touches_kernel_files()` in `src/grounded_kernel/evolution/divergence.py`.
+        - Default patterns: `["*.cpp", "*.cu", "*.hip", "*.cuh", "*hip_kernels/*"]`.
+        - Configurable per-repo in `RepoRegistry` (`src/grounded_kernel/registry.py`), `HandoffManifest` (`src/grounded_kernel/pipeline.py`), `TrackMetadata` (`src/grounded_kernel/queue.py`), and CLI `gkh registry add --kernel-patterns`.
+- [x] Task: Wire the divergence result into `fitness.py` as a hard gate
       (requirement 3) — zero on threshold-exceeded, same enforcement
       shape as the existing anti-cheat floor, not a soft fitness term.
-- [ ] Task: Implement the honest partial-coverage report (requirement 7)
+      - **Implementation**:
+        - Added `divergence_passed: bool = True` to `MultiObjectiveFitness.evaluate()` (`src/grounded_kernel/evolution/fitness.py:33`).
+        - Enforced in anti-cheat floor (`fitness.py:44`): `anti_cheat_passed = (banned_patterns_found == 0) and passed_bool and bool(divergence_passed)`.
+        - Composite score is zeroed (`composite = 0.0`) if `divergence_passed` is False.
+        - Integrated at supervisor candidate keep/discard (`src/grounded_kernel/evolution/supervisor.py:820-850`) where kernel-touching candidates must pass the divergence workflow before being marked resolved.
+        - Integrated at independent QA phase (`src/grounded_kernel/qa.py:455-505`) requiring `divergence_passed` for `QAVerdict.PASS`.
+- [x] Task: Implement the honest partial-coverage report (requirement 7)
       for targets/architectures Memoria doesn't support.
+      - **Implementation**:
+        - `is_model_supported_by_memoria()`: Verifies model is GGUF Qwen2.5 (0.5B/3B/7B).
+        - If outside support matrix or model file missing, `run_divergence_check_workflow()` sets `coverage_status="NOT_INDEPENDENTLY_VERIFIED"` with explicit reason string.
+        - Logged visibly in supervisor (`ℹ️ [SUPERVISOR] Divergence gate: ... Correctness NOT independently verified.`), QA receipt (`- **Divergence Gate**: NOT_INDEPENDENTLY_VERIFIED (...)`), and `QAResult.divergence_status`. Does not silently claim verified.
 
 ## Phase 3: Calibration & Real Verification
 - [ ] Task: Run the new gate against the REAL llama-rs incident that

@@ -37,6 +37,9 @@ class TrackMetadata:
     metric_direction: str = "higher"
     tokens_used: int = 0
     wall_time_seconds: float = 0.0
+    kernel_patterns: Optional[List[str]] = None
+    divergence_model: Optional[str] = None
+    divergence_threshold: Optional[float] = None
 
     def to_dict(self) -> Dict[str, Any]:
         d = asdict(self)
@@ -76,6 +79,9 @@ class TrackMetadata:
             metric_direction=data.get("metric_direction", "higher"),
             tokens_used=int(data.get("tokens_used", 0)),
             wall_time_seconds=float(data.get("wall_time_seconds", 0.0)),
+            kernel_patterns=data.get("kernel_patterns"),
+            divergence_model=data.get("divergence_model"),
+            divergence_threshold=data.get("divergence_threshold"),
         )
 
 
@@ -373,6 +379,10 @@ def run_work_order_queue(
                     break
                 continue
 
+        kernel_patterns = meta.kernel_patterns or (repo_info.get("kernel_patterns") if meta.repo and "repo_info" in locals() else None)
+        divergence_model = meta.divergence_model or (repo_info.get("divergence_model") if meta.repo and "repo_info" in locals() else None)
+        divergence_threshold = meta.divergence_threshold or (repo_info.get("divergence_threshold") if meta.repo and "repo_info" in locals() else None)
+
         try:
             manifest = run_gkh_pipeline(
                 spec_path=str(spec_file),
@@ -387,6 +397,9 @@ def run_work_order_queue(
                 target_metric=meta.target_metric,
                 metric_direction=meta.metric_direction,
                 turns_per_generation=turns_per_generation,
+                kernel_patterns=kernel_patterns,
+                divergence_model=divergence_model,
+                divergence_threshold=divergence_threshold,
             )
 
             phase_elapsed = time.time() - phase_start

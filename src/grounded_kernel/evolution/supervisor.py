@@ -24,6 +24,7 @@ from grounded_kernel.evolution.learning_log import CandidateEvaluation, EpisodeO
 from grounded_kernel.evolution.log_store import LogStore
 from grounded_kernel.evolution.mutator import HyperloomHardwareCritic
 from grounded_kernel.evolution.novelty import NoveltyJudge
+from grounded_kernel.evolution.divergence import touches_kernel_files, run_divergence_check_workflow
 from grounded_kernel.receipts import run_command
 
 
@@ -819,12 +820,38 @@ class SupervisorMetaAgent:
             if not critic_ok:
                 print(f"⚠️ [{_ts()}] [SUPERVISOR] Hyperloom hardware critic refusal: {critic_reason}")
 
+            # Evaluate numeric divergence gate for kernel-touching candidates
+            divergence_passed = True
+            divergence_reason = ""
+            if resolved and not gate_violation and critic_ok:
+                is_kernel = touches_kernel_files(
+                    targets=gen_paths,
+                    diff=candidate_diff,
+                    kernel_patterns=getattr(self, "_active_kernel_patterns", None),
+                )
+                if is_kernel:
+                    div_res = run_divergence_check_workflow(
+                        workspace=k._cwd,
+                        targets=gen_paths,
+                        diff=candidate_diff,
+                        kernel_patterns=getattr(self, "_active_kernel_patterns", None),
+                        model_path=getattr(self, "_active_divergence_model", None),
+                        max_abs_threshold=getattr(self, "_active_divergence_threshold", 0.05) or 0.05,
+                    )
+                    divergence_passed = div_res.passed
+                    divergence_reason = div_res.reason
+                    if div_res.coverage_status == "NOT_INDEPENDENTLY_VERIFIED":
+                        print(f"ℹ️ [{_ts()}] [SUPERVISOR] Divergence gate: {div_res.reason}")
+                    elif not divergence_passed:
+                        print(f"🚫 [{_ts()}] [SUPERVISOR] Divergence gate rejection: {div_res.reason}")
+                        test_output = f"{test_output}\nNUMERIC DIVERGENCE GATE REJECTION: {div_res.reason}".strip()
+
             # Darwinian selection and Autoresearch contract logging
             diff_sha = hashlib.sha256(candidate_diff.encode()).hexdigest()[:8] if candidate_diff else "none"
             darwinian_res = darwinian_policy.evaluate_candidate(
                 target=darwinian_policy.active_target,
                 metric=org.fitness,
-                gate_passed=resolved and not gate_violation and critic_ok,
+                gate_passed=resolved and not gate_violation and critic_ok and divergence_passed,
                 diff=candidate_diff,
             )
             autoresearch_contract.log_result(
@@ -833,7 +860,7 @@ class SupervisorMetaAgent:
                 diff_sha=diff_sha,
                 metric=org.fitness,
                 status=darwinian_res["status"],
-                verdict="PASS" if (resolved and not gate_violation and critic_ok) else "FAIL",
+                verdict="PASS" if (resolved and not gate_violation and critic_ok and divergence_passed) else "FAIL",
             )
             pareto_tracker.add_candidate(CandidateEvaluation(
                 candidate_id=org.id,
@@ -842,7 +869,7 @@ class SupervisorMetaAgent:
                 diff_sha=diff_sha,
             ))
 
-            if resolved and not gate_violation and critic_ok:
+            if resolved and not gate_violation and critic_ok and divergence_passed:
                 org.status = "resolved"
                 org.strategy_summary = f"Generation {gen + 1} succeeded"
                 org.reflection = "Tests passed! Solution verified."

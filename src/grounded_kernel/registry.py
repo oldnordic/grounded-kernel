@@ -47,6 +47,7 @@ class RepoRegistry:
         path: str | Path,
         verify_cmd: Optional[str] = None,
         env: Optional[Dict[str, str]] = None,
+        kernel_patterns: Optional[List[str]] = None,
     ) -> Dict[str, Any]:
         """Registers a new repository. Path must exist."""
         p = Path(path).resolve()
@@ -56,12 +57,14 @@ class RepoRegistry:
             raise NotADirectoryError(f"Cannot register repository '{name}': path '{p}' is not a directory.")
 
         data = self._load()
-        entry = {
+        entry: Dict[str, Any] = {
             "name": name,
             "path": str(p),
             "verify_cmd": verify_cmd or "cargo test --lib",
             "env": env or {},
         }
+        if kernel_patterns is not None:
+            entry["kernel_patterns"] = kernel_patterns
         data[name] = entry
         self._save(data)
         return entry

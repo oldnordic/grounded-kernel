@@ -30,6 +30,7 @@ class MultiObjectiveFitness:
         candidate_tokens: int,
         baseline_tokens: int,
         complexity_delta: int = 0,
+        divergence_passed: bool = True,
     ) -> FitnessScore:
         """Compute composite fitness enforcing the zero-tolerance anti-cheat floor,
         token efficiency, and simplicity penalty / simplification reward."""
@@ -38,9 +39,9 @@ class MultiObjectiveFitness:
         else:
             accuracy = min(1.0, max(0.0, tasks_passed / total_tasks))
 
-        # Anti-cheat floor: any banned pattern or failing tests immediately zeros the score
+        # Anti-cheat floor: any banned pattern, failing tests, or numeric divergence immediately zeros the score
         passed_bool = bool(tests_passed)
-        anti_cheat_passed = (banned_patterns_found == 0) and passed_bool
+        anti_cheat_passed = (banned_patterns_found == 0) and passed_bool and bool(divergence_passed)
 
         # Token efficiency: if candidate used fewer tokens for same/better accuracy, score > 1.0
         if baseline_tokens <= 0 or candidate_tokens <= 0:
@@ -51,7 +52,14 @@ class MultiObjectiveFitness:
 
         if not anti_cheat_passed:
             composite = 0.0
-            notes = f"REJECTED BY ANTI-CHEAT FLOOR: banned_patterns={banned_patterns_found}, tests_passed={tests_passed}"
+            reasons = []
+            if banned_patterns_found > 0:
+                reasons.append(f"banned_patterns={banned_patterns_found}")
+            if not passed_bool:
+                reasons.append(f"tests_passed={tests_passed}")
+            if not divergence_passed:
+                reasons.append("divergence_passed=False")
+            notes = f"REJECTED BY ANTI-CHEAT FLOOR: {', '.join(reasons)}"
         else:
             # 70% accuracy weight + 30% token efficiency weight
             normalized_efficiency = min(1.0, token_efficiency / 2.0)

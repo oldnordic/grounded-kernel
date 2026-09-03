@@ -294,6 +294,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p_reg_add.add_argument("name", help="Repository unique name/alias")
     p_reg_add.add_argument("path", help="Repository root path")
     p_reg_add.add_argument("--verify-cmd", default=None, help="Default verification command for repository")
+    p_reg_add.add_argument("--kernel-patterns", default=None, help="Comma-separated kernel file globs (e.g. '*.cpp,*.cu,*.hip')")
 
     p_reg_sub.add_parser("list", help="List all registered repositories")
 
@@ -408,7 +409,8 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 print(f"   Explicit Verify:  `{verify_cmd}`")
 
-            entry = reg.add(args.name, target_p, verify_cmd=verify_cmd)
+            kernel_pats = [p.strip() for p in args.kernel_patterns.split(",") if p.strip()] if args.kernel_patterns else None
+            entry = reg.add(args.name, target_p, verify_cmd=verify_cmd, kernel_patterns=kernel_pats)
             print(f"✅ Registered repository '{args.name}' -> {entry['path']} (verify: `{entry['verify_cmd']}`)")
             return 0
         elif action == "remove":

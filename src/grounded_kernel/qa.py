@@ -12,13 +12,14 @@ import re
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
-from typing import List, Dict, Tuple, Optional, TYPE_CHECKING
+from typing import Any, List, Dict, Tuple, Optional, TYPE_CHECKING
 
 if TYPE_CHECKING:
     from .pipeline import HandoffManifest
 
 from .pipeline import load_phase_template
 from .receipts import run_command
+from .evolution.divergence import touches_kernel_files, run_divergence_check_workflow
 
 
 class QAVerdict(Enum):
@@ -52,6 +53,8 @@ class QAResult:
     wiring_ok: bool = True
     wiring_orphans: List[str] = field(default_factory=list)
     command_receipts: List[dict] = field(default_factory=list)
+    divergence_status: str = "SKIPPED_NON_KERNEL"
+    divergence_metrics: Optional[Dict[str, Any]] = None
 
 
 BANNED_REGEXES = [
@@ -452,8 +455,35 @@ def run_qa_phase(
                 typed_check_ok = False
                 typed_violation_reason = "Improvement track gate output missing metric (FITNESS/TOK_S/METRIC/SCORE)"
 
+    # 6b. Numeric Divergence Gate for Kernel Candidates
+    divergence_passed = True
+    divergence_status = "SKIPPED_NON_KERNEL"
+    divergence_reason = "Non-kernel candidate: divergence check skipped"
+    divergence_metrics_dict = None
+
+    kernel_patterns = getattr(manifest, "kernel_patterns", None)
+    is_kernel = touches_kernel_files(targets=manifest.targets, kernel_patterns=kernel_patterns)
+    if is_kernel:
+        div_res = run_divergence_check_workflow(
+            workspace=cwd,
+            targets=manifest.targets,
+            kernel_patterns=kernel_patterns,
+            model_path=getattr(manifest, "divergence_model", None),
+            max_abs_threshold=getattr(manifest, "divergence_threshold", 0.05) or 0.05,
+        )
+        divergence_passed = div_res.passed
+        divergence_status = div_res.coverage_status
+        divergence_reason = div_res.reason
+        if div_res.metrics:
+            divergence_metrics_dict = {
+                "max_abs_diff": div_res.metrics.max_abs_diff,
+                "mean_abs_diff": div_res.metrics.mean_abs_diff,
+                "mean_cosine_similarity": div_res.metrics.mean_cosine_similarity,
+                "tokens_compared": div_res.metrics.tokens_compared,
+            }
+
     # 7. Overall Verdict (Requires gate passed, banned clean, symbols verified,
-    # typed check passed, tree committed clean, AND summary requirements)
+    # typed check passed, tree committed clean, divergence check passed, AND summary requirements)
     if getattr(manifest, "mock_run", False):
         # Mock dry-runs skip the mutator by definition; the summary audit is
         # an explicit skip, never a pass on fabricated or vacuous evidence.
@@ -462,7 +492,16 @@ def run_qa_phase(
     else:
         summary_ok = has_tsv_lines or has_git_head or has_receipts
         summary_note = "VERIFIED" if summary_ok else "FAILED (Missing results.tsv / git head / receipts)"
-    if gate_passed and banned_clean and symbols_ok and summary_ok and typed_check_ok and committed_clean and wiring_ok:
+    if (
+        gate_passed
+        and banned_clean
+        and symbols_ok
+        and summary_ok
+        and typed_check_ok
+        and committed_clean
+        and wiring_ok
+        and divergence_passed
+    ):
         verdict = QAVerdict.PASS
     else:
         verdict = QAVerdict.FAIL
@@ -479,6 +518,7 @@ def run_qa_phase(
         f"- **Summary Audit**: {summary_note}",
         f"- **Commit-State Audit**: {'VERIFIED (working tree clean)' if committed_clean else f'FAILED ({len(uncommitted_paths)} uncommitted path(s) - kept work not committed is not durable)'}",
         f"- **Wiring Audit**: {'VERIFIED (no new orphan modules)' if wiring_ok else f'FAILED ({len(wiring_orphans)} orphan module(s) - new src/**/*.rs file(s) not reachable from a production entry point)'}",
+        f"- **Divergence Gate**: {divergence_status} ({divergence_reason})",
         "",
         "## Deliverable Checksums",
     ]
@@ -528,4 +568,6 @@ def run_qa_phase(
         wiring_ok=wiring_ok,
         wiring_orphans=wiring_orphans,
         command_receipts=command_receipts,
+        divergence_status=divergence_status,
+        divergence_metrics=divergence_metrics_dict,
     )

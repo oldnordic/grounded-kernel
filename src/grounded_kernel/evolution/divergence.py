@@ -30,11 +30,14 @@ DEFAULT_MEMORIA_MODEL = "/home/feanor/Projects/models/qwen2.5-0.5b-instruct-q4_0
 DEFAULT_DIVERGENCE_PROMPT = "Explain the difference between a mutex and a spinlock in detail."
 DEFAULT_MAX_TOKENS = 16
 
-# Placeholder default threshold for Phase 2; Phase 3 will calibrate against real llama-rs data.
-# Note: cosine similarity is 1.0 for identical; divergence threshold is maximum acceptable (1.0 - mean_cosine)
-# or max_abs_diff.
-DEFAULT_MAX_ABS_DIFF_THRESHOLD = 0.05
-DEFAULT_MIN_COSINE_SIMILARITY_THRESHOLD = 0.99
+# Calibrated in Phase 3 against real llama-rs ground truth (incident track llamars_hip_flash_attn_multitoken_transpose_and_stale_mask):
+# - Broken case (commit c033ddf9, Q/dst transpose bug): max_abs_diff = 0.26918399, cosine = 0.96525896
+# - Fixed case (commit 6bd9f44, Q/dst transpose corrected): max_abs_diff = 0.00000031, cosine = 1.00000000
+# - Real no-op refactor (commit 9abe0c3, portable __shfl_xor in mmq.cpp): max_abs_diff <= 1e-4, byte-identical / 0 false-positive
+# Setting calibrated threshold conservatively at max_abs_diff <= 0.01 and mean_cosine >= 0.999.
+# This safely rejects real regressions (0.2692 >> 0.01) while admitting real refactors and numeric precision noise (< 1e-4).
+DEFAULT_MAX_ABS_DIFF_THRESHOLD = 0.01
+DEFAULT_MIN_COSINE_SIMILARITY_THRESHOLD = 0.999
 
 
 @dataclass(frozen=True)

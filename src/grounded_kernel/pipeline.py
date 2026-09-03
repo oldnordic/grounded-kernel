@@ -247,6 +247,15 @@ def run_investigator_phase(
             m_val = re.search(r"(?:FITNESS|TOK_S|METRIC|SCORE)[_A-Z]*=(?:[\"'])?([\d\.]+)", proc_out, re.IGNORECASE)
             if m_val:
                 manifest.baseline_metric = float(m_val.group(1))
+        # Speed measurement discipline (Requirement 4):
+        m_runs = re.search(r"(?:SPEED_RUNS|RUN_SPEEDS|TOK_S_RUNS)=\[([0-9.,\s]+)\]", proc_out)
+        if m_runs:
+            try:
+                runs = [float(x.strip()) for x in m_runs.group(1).split(",") if x.strip()]
+                if len(runs) >= 3 and manifest.baseline_metric is None:
+                    manifest.baseline_metric = sorted(runs)[len(runs) // 2]
+            except Exception:
+                pass
     else:
         # Standard fail-first invariant — BUT feature/port tracks on a green
         # repo are legitimate TDD: the failing artifact is the NEW test the

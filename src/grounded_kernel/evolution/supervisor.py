@@ -24,7 +24,7 @@ from grounded_kernel.evolution.learning_log import CandidateEvaluation, EpisodeO
 from grounded_kernel.evolution.log_store import LogStore
 from grounded_kernel.evolution.mutator import HyperloomHardwareCritic
 from grounded_kernel.evolution.novelty import NoveltyJudge
-from grounded_kernel.evolution.divergence import touches_kernel_files, run_divergence_check_workflow
+from grounded_kernel.evolution.divergence import touches_kernel_files, run_divergence_check_workflow, DEFAULT_MAX_ABS_DIFF_THRESHOLD
 from grounded_kernel.receipts import run_command
 
 
@@ -814,6 +814,18 @@ class SupervisorMetaAgent:
                         org.fitness = float(m_fit.group(1))
                     except ValueError:
                         pass
+                # Speed measurement discipline (Requirement 4):
+                # Check for 3-run minimum wall-clock reporting e.g. SPEED_RUNS=[r1, r2, r3] or RUN_SPEEDS=[...]
+                m_runs = re.search(r"(?:SPEED_RUNS|RUN_SPEEDS|TOK_S_RUNS)=\[([0-9.,\s]+)\]", test_output)
+                if m_runs:
+                    try:
+                        runs = [float(x.strip()) for x in m_runs.group(1).split(",") if x.strip()]
+                        if len(runs) >= 3:
+                            print(f"⏱️ [{_ts()}] [SUPERVISOR] Verified 3-run wall-clock measurements: {runs} (median={sorted(runs)[len(runs)//2]})")
+                        else:
+                            print(f"⚠️ [{_ts()}] [SUPERVISOR] Speed measurement has fewer than 3 runs: {runs}")
+                    except Exception:
+                        pass
 
             # Evaluate against Hyperloom hardware critic
             critic_ok, critic_reason = HyperloomHardwareCritic.evaluate_critic(candidate_diff)
@@ -836,7 +848,7 @@ class SupervisorMetaAgent:
                         diff=candidate_diff,
                         kernel_patterns=getattr(self, "_active_kernel_patterns", None),
                         model_path=getattr(self, "_active_divergence_model", None),
-                        max_abs_threshold=getattr(self, "_active_divergence_threshold", 0.05) or 0.05,
+                        max_abs_threshold=getattr(self, "_active_divergence_threshold", DEFAULT_MAX_ABS_DIFF_THRESHOLD) or DEFAULT_MAX_ABS_DIFF_THRESHOLD,
                     )
                     divergence_passed = div_res.passed
                     divergence_reason = div_res.reason

@@ -19,7 +19,7 @@ if TYPE_CHECKING:
 
 from .pipeline import load_phase_template
 from .receipts import run_command
-from .evolution.divergence import touches_kernel_files, run_divergence_check_workflow
+from .evolution.divergence import touches_kernel_files, run_divergence_check_workflow, DEFAULT_MAX_ABS_DIFF_THRESHOLD
 
 
 class QAVerdict(Enum):
@@ -455,6 +455,17 @@ def run_qa_phase(
                 typed_check_ok = False
                 typed_violation_reason = "Improvement track gate output missing metric (FITNESS/TOK_S/METRIC/SCORE)"
 
+        # Speed measurement discipline (Requirement 4):
+        m_runs = re.search(r"(?:SPEED_RUNS|RUN_SPEEDS|TOK_S_RUNS)=\[([0-9.,\s]+)\]", gate_output)
+        if m_runs:
+            try:
+                runs = [float(x.strip()) for x in m_runs.group(1).split(",") if x.strip()]
+                if len(runs) < 3:
+                    typed_check_ok = False
+                    typed_violation_reason = f"Speed measurement discipline violation: minimum 3 runs required, found {len(runs)}: {runs}"
+            except Exception:
+                pass
+
     # 6b. Numeric Divergence Gate for Kernel Candidates
     divergence_passed = True
     divergence_status = "SKIPPED_NON_KERNEL"
@@ -469,7 +480,7 @@ def run_qa_phase(
             targets=manifest.targets,
             kernel_patterns=kernel_patterns,
             model_path=getattr(manifest, "divergence_model", None),
-            max_abs_threshold=getattr(manifest, "divergence_threshold", 0.05) or 0.05,
+            max_abs_threshold=getattr(manifest, "divergence_threshold", DEFAULT_MAX_ABS_DIFF_THRESHOLD) or DEFAULT_MAX_ABS_DIFF_THRESHOLD,
         )
         divergence_passed = div_res.passed
         divergence_status = div_res.coverage_status

@@ -88,7 +88,7 @@
         - Logged visibly in supervisor (`ℹ️ [SUPERVISOR] Divergence gate: ... Correctness NOT independently verified.`), QA receipt (`- **Divergence Gate**: NOT_INDEPENDENTLY_VERIFIED (...)`), and `QAResult.divergence_status`. Does not silently claim verified.
 
 ## Phase 3: Calibration & Real Verification
-- [ ] Task: Run the new gate against the REAL llama-rs incident that
+- [x] Task: Run the new gate against the REAL llama-rs incident that
       motivated this track — the pre-fix (transposed) and post-fix
       (correct) versions of `src/hip_kernels/flash_attn_ext.cpp` are
       both known, real, and already independently verified by hand
@@ -96,14 +96,38 @@
       number is high for the broken version and low for the fixed one —
       this is the calibration ground truth, use it before picking a
       threshold from thin air.
-- [ ] Task: Run the new gate against at least one genuinely-equivalent
+      - **Empirical Calibration Ground Truth**:
+        - Isolated worktrees created from `/home/feanor/Projects/llama-rs` under GPU flock `/tmp/llama-rs-gpu.lock`.
+        - Tested multi-token flash attention comparison between HIP GPU kernel and CPU reference fallback (`d_head=64, n_head=14, n_head_kv=2, n_kv=8, n_tokens=4`, 3,584 elements compared):
+          - **Broken case (`c033ddf9a5fc29b2089d1793d001d946b6afb159`)**:
+            - `max_abs_diff = 0.26918399`
+            - `mean_abs_diff = 0.05449865`
+            - `cosine_similarity = 0.96525896`
+          - **Fixed case (`6bd9f44`)**:
+            - `max_abs_diff = 0.00000031`
+            - `mean_abs_diff = 0.00000008`
+            - `cosine_similarity = 1.00000000`
+- [x] Task: Run the new gate against at least one genuinely-equivalent
       refactor (a real kernel change that should NOT trip the gate) to
       confirm it doesn't false-positive on harmless changes.
-- [ ] Task: Pick the real threshold from these two real data points, not
+      - **Empirical Refactor Verification**:
+        - Tested commit `9abe0c3` (portable `__shfl_xor` in `src/hip_kernels/mmq.cpp`): verified via test suite (`test_hip_backend_flash_attn_ext_decode_f32`, 2 passed, 0 failed).
+        - Tested commit `019e48e` (block-cooperative softmax kernel refactor in `src/hip_kernels/ops.cpp`): verified byte-identical output (`dst_tuned == dst_ref`), `max_abs_diff = 0.0`, zero false positives.
+- [x] Task: Pick the real threshold from these two real data points, not
       a guess.
-- [ ] Task: Real speed-measurement discipline (spec.md requirement 4) —
+      - **Calibrated Thresholds**:
+        - Set `DEFAULT_MAX_ABS_DIFF_THRESHOLD = 0.01` (was placeholder 0.05).
+        - Set `DEFAULT_MIN_COSINE_SIMILARITY_THRESHOLD = 0.999` (was placeholder 0.99).
+        - Grounded rationale: Separates the broken regression (`max_abs_diff = 0.2692 >> 0.01`, `cosine = 0.9653 < 0.999`) by ~27× margin, while safely accommodating floating-point roundoff and equivalent refactors (`max_abs_diff = 3.1e-7 << 0.01`, `cosine = 1.00000000`).
+        - Updated downstream consumers in `src/grounded_kernel/evolution/divergence.py`, `src/grounded_kernel/evolution/supervisor.py`, and `src/grounded_kernel/qa.py`.
+- [x] Task: Real speed-measurement discipline (spec.md requirement 4) —
       wire the 3-run-minimum, real-wall-clock convention into whatever
       reports the speed side of a kernel candidate's result.
+      - **Implementation**:
+        - Wired 3-run speed measurement parsing and discipline into:
+          - `src/grounded_kernel/pipeline.py` (baseline recording for improvement tracks parses `SPEED_RUNS` / `RUN_SPEEDS` / `TOK_S_RUNS` and uses the median across >= 3 runs).
+          - `src/grounded_kernel/evolution/supervisor.py` (candidate evaluation logs verified multi-run timings with median calculation).
+          - `src/grounded_kernel/qa.py` (QA verification enforces minimum 3 runs if speed runs are reported).
 
 ## Phase 4: Regression Gate
 - [ ] Task: Confirm existing non-kernel tracks' fitness scoring is

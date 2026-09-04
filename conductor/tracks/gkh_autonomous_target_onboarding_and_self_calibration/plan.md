@@ -177,22 +177,22 @@
         - *Option B (qa.py post-mutation phase)*: Evaluates once at the end of the entire mutator phase on the final delivered candidate.
         - *Tradeoff Analysis*: If placed *only* in `qa.py`, a generation in `supervisor.py` that hallucinates test success would be marked `resolved` and committed to `results.tsv`, only for `qa.py` to reject the campaign later. If placed *only* in `supervisor.py`, standalone QA runs (`gkh qa` or `run_qa_phase`) would lack reviewer verification.
         - *Decision*: Wire the reviewer primitive `review_candidate_artifacts()` as an independent verification function, called primarily in `supervisor.py`'s resolution gate (lines 942-991) alongside `divergence_passed` as a hard gate `reviewer_passed`, AND integrated into `qa.py` (`run_qa_phase`) as an audit check in `QAResult`. This guarantees both generation-level cheat prevention and end-to-end QA receipting.
-- [ ] Task: Implement the reviewer call: a fresh `complete()`/
+- [x] Task: Implement the reviewer call: a fresh `complete()`/
       `guided_complete()` invocation (per `llm.py`'s real existing
       primitives, no new LLM-client plumbing needed) receiving ONLY the
       receipted diff, real test/build output, and the candidate's claimed
       verdict as inert text — no tool access, no mutation-session context
       (spec.md requirement 6's three isolation properties).
-- [ ] Task: Wire the reviewer's verdict as a hard gate (zero on
+- [x] Task: Wire the reviewer's verdict as a hard gate (zero on
       discrepancy-found), same enforcement shape as `anti_cheat_passed`/
       `divergence_passed` — not a soft score.
-- [ ] Task: Real regression test: feed the reviewer the REAL,
+- [x] Task: Real regression test: feed the reviewer the REAL,
       already-known `llamars_moe_swiglu_and_down_accum_graph_fusion`
       Phase 1 incident (the real "2 passed, 0 failed" claim text +
       the real full-suite log showing `1956 passed; 1 failed`) and confirm
       it actually catches the real discrepancy — this is a real, known-bad
       case to validate against, not a fabricated test.
-- [ ] Task: Real regression test: feed the reviewer a real, genuinely
+- [x] Task: Real regression test: feed the reviewer a real, genuinely
       truthful claim+evidence pair (e.g. from this track's own Phase 2/3/4
       real verification runs) and confirm it does NOT false-positive.
 

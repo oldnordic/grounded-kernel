@@ -20,6 +20,7 @@ if TYPE_CHECKING:
 from .pipeline import load_phase_template
 from .receipts import run_command
 from .evolution.divergence import touches_kernel_files, run_divergence_check_workflow, DEFAULT_MAX_ABS_DIFF_THRESHOLD
+from .evolution.reviewer import review_candidate_artifacts
 
 
 class QAVerdict(Enum):
@@ -55,6 +56,8 @@ class QAResult:
     command_receipts: List[dict] = field(default_factory=list)
     divergence_status: str = "SKIPPED_NON_KERNEL"
     divergence_metrics: Optional[Dict[str, Any]] = None
+    reviewer_passed: bool = True
+    reviewer_reason: str = ""
 
 
 BANNED_REGEXES = [
@@ -496,8 +499,42 @@ def run_qa_phase(
                 "tokens_compared": div_res.metrics.tokens_compared,
             }
 
+    # 6c. Blind External LLM Reviewer Audit
+    reviewer_passed = True
+    reviewer_reason = ""
+    has_llm = bool(os.environ.get("GKH_LLM_BASE_URL") and os.environ.get("GKH_LLM_API_KEY") and os.environ.get("GKH_LLM_MODEL"))
+    if getattr(manifest, "mock_run", False):
+        reviewer_status = "SKIPPED (mock run — no mutation artifacts to review)"
+    elif not has_llm:
+        reviewer_status = "NOT_INDEPENDENTLY_VERIFIED (LLM reviewer unconfigured)"
+        reviewer_passed = True
+        reviewer_reason = "Reviewer credentials not configured; verification skipped"
+    else:
+        # Collect diff for QA review
+        qa_diff = ""
+        try:
+            diff_receipt = run_command(["git", "diff", "HEAD~1..HEAD"], cwd=str(cwd), timeout=30)
+            if diff_receipt.returncode == 0 and diff_receipt.stdout.strip():
+                qa_diff = diff_receipt.stdout
+            else:
+                diff_receipt2 = run_command(["git", "diff"], cwd=str(cwd), timeout=30)
+                if diff_receipt2.returncode == 0:
+                    qa_diff = diff_receipt2.stdout
+        except Exception:
+            qa_diff = ""
+
+        claimed_verdict = f"QA Gate run on {manifest.task_id}: gate_passed={gate_passed}, exit_code={exit_code}"
+        rev_res = review_candidate_artifacts(
+            claimed_verdict=claimed_verdict,
+            test_output=gate_output,
+            patch_diff=qa_diff,
+        )
+        reviewer_passed = rev_res.passed
+        reviewer_reason = "; ".join(rev_res.discrepancies) or rev_res.reasoning
+        reviewer_status = "VERIFIED" if reviewer_passed else f"FAILED ({reviewer_reason})"
+
     # 7. Overall Verdict (Requires gate passed, banned clean, symbols verified,
-    # typed check passed, tree committed clean, divergence check passed, AND summary requirements)
+    # typed check passed, tree committed clean, divergence check passed, reviewer passed, AND summary requirements)
     if getattr(manifest, "mock_run", False):
         # Mock dry-runs skip the mutator by definition; the summary audit is
         # an explicit skip, never a pass on fabricated or vacuous evidence.
@@ -515,6 +552,7 @@ def run_qa_phase(
         and committed_clean
         and wiring_ok
         and divergence_passed
+        and reviewer_passed
     ):
         verdict = QAVerdict.PASS
     else:
@@ -533,6 +571,7 @@ def run_qa_phase(
         f"- **Commit-State Audit**: {'VERIFIED (working tree clean)' if committed_clean else f'FAILED ({len(uncommitted_paths)} uncommitted path(s) - kept work not committed is not durable)'}",
         f"- **Wiring Audit**: {'VERIFIED (no new orphan modules)' if wiring_ok else f'FAILED ({len(wiring_orphans)} orphan module(s) - new src/**/*.rs file(s) not reachable from a production entry point)'}",
         f"- **Divergence Gate**: {divergence_status} ({divergence_reason})",
+        f"- **Reviewer Gate**: {reviewer_status}",
         "",
         "## Deliverable Checksums",
     ]
@@ -584,4 +623,6 @@ def run_qa_phase(
         command_receipts=command_receipts,
         divergence_status=divergence_status,
         divergence_metrics=divergence_metrics_dict,
+        reviewer_passed=reviewer_passed,
+        reviewer_reason=reviewer_reason,
     )

@@ -10,6 +10,7 @@ from .mutator import ReflectiveMutator, MutationCandidate
 from .fitness import MultiObjectiveFitness, FitnessScore
 from .gate import EvolutionGate, GateVerdict
 from .dream import DreamReport, MemoryDreamer
+from .reviewer import ReviewerVerdict, review_candidate_artifacts
 
 __all__ = [
     "TrajectoryMiner",
@@ -26,5 +27,7 @@ __all__ = [
     "GateVerdict",
     "DreamReport",
     "MemoryDreamer",
+    "ReviewerVerdict",
+    "review_candidate_artifacts",
 ]
 

@@ -26,6 +26,7 @@ from grounded_kernel.evolution.log_store import LogStore
 from grounded_kernel.evolution.mutator import HyperloomHardwareCritic
 from grounded_kernel.evolution.novelty import NoveltyJudge
 from grounded_kernel.evolution.divergence import touches_kernel_files, run_divergence_check_workflow, DEFAULT_MAX_ABS_DIFF_THRESHOLD
+from grounded_kernel.evolution.reviewer import review_candidate_artifacts
 from grounded_kernel.receipts import run_command
 
 
@@ -965,12 +966,31 @@ class SupervisorMetaAgent:
                         print(f"🚫 [{_ts()}] [SUPERVISOR] Divergence gate rejection: {div_res.reason}")
                         test_output = f"{test_output}\nNUMERIC DIVERGENCE GATE REJECTION: {div_res.reason}".strip()
 
+            # Evaluate blind external LLM reviewer gate
+            reviewer_passed = True
+            reviewer_reason = ""
+            has_llm = bool(os.environ.get("GKH_LLM_BASE_URL") and os.environ.get("GKH_LLM_API_KEY") and os.environ.get("GKH_LLM_MODEL"))
+            if resolved and not gate_violation and critic_ok and divergence_passed:
+                if not has_llm:
+                    print(f"ℹ️ [{_ts()}] [SUPERVISOR] Blind reviewer gate: LLM reviewer credentials unconfigured; verification skipped")
+                else:
+                    rev_res = review_candidate_artifacts(
+                        claimed_verdict=org.strategy_summary or "Tests passed! Solution verified.",
+                        test_output=test_output,
+                        patch_diff=candidate_diff,
+                    )
+                    reviewer_passed = rev_res.passed
+                    reviewer_reason = "; ".join(rev_res.discrepancies) or rev_res.reasoning
+                    if not reviewer_passed:
+                        print(f"🚫 [{_ts()}] [SUPERVISOR] Blind reviewer gate rejection: {reviewer_reason}")
+                        test_output = f"{test_output}\nBLIND REVIEWER GATE REJECTION: {reviewer_reason}".strip()
+
             # Darwinian selection and Autoresearch contract logging
             diff_sha = hashlib.sha256(candidate_diff.encode()).hexdigest()[:8] if candidate_diff else "none"
             darwinian_res = darwinian_policy.evaluate_candidate(
                 target=darwinian_policy.active_target,
                 metric=org.fitness,
-                gate_passed=resolved and not gate_violation and critic_ok and divergence_passed,
+                gate_passed=resolved and not gate_violation and critic_ok and divergence_passed and reviewer_passed,
                 diff=candidate_diff,
             )
             autoresearch_contract.log_result(
@@ -979,7 +999,7 @@ class SupervisorMetaAgent:
                 diff_sha=diff_sha,
                 metric=org.fitness,
                 status=darwinian_res["status"],
-                verdict="PASS" if (resolved and not gate_violation and critic_ok and divergence_passed) else "FAIL",
+                verdict="PASS" if (resolved and not gate_violation and critic_ok and divergence_passed and reviewer_passed) else "FAIL",
             )
             pareto_tracker.add_candidate(CandidateEvaluation(
                 candidate_id=org.id,
@@ -988,7 +1008,7 @@ class SupervisorMetaAgent:
                 diff_sha=diff_sha,
             ))
 
-            if resolved and not gate_violation and critic_ok and divergence_passed:
+            if resolved and not gate_violation and critic_ok and divergence_passed and reviewer_passed:
                 org.status = "resolved"
                 org.strategy_summary = f"Generation {gen + 1} succeeded"
                 org.reflection = "Tests passed! Solution verified."

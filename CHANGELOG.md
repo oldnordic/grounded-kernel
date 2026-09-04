@@ -6,6 +6,16 @@ All notable changes to the Grounded Kernel Harness are documented in this file.
 
 ## [Unreleased]
 
+- **Campaign honesty and self-evaluation enforcement** (2026-09-04, commit `45b9949ae3`):
+  - Added the campaign honesty/self-evaluation spec (`docs/design/2026-09-04-gkh-campaign-honesty-and-self-evaluation-spec.md`) and runtime evaluation artifacts for driver/supervisor campaign endings: initial hypothesis, verified root cause, diagnosis match, correction, verification summary, receipts, and training export path.
+  - Hardened evolution gates so mutated plugin candidates execute real plugin verbs and mutated skill candidates verify the candidate recipe content, not a pre-existing registered skill name.
+  - Made ledger verification local-first for valid local journals, corrupt local journals fail loudly, and tightened the mechanical task ledger so generic grep/write/pytest receipts cannot satisfy target-specific inspect/patch/verify steps.
+  - Fixed gate path scoping (`bench.py` no longer mangled by prefix stripping; same-basename different-directory patches are rejected) and added local `lefthook.yml` plus a CI campaign-honesty regression gate.
+  - Closed SQLite connections in production archive/evolution/telemetry paths and fixed direct SQLite test fixtures that relied on `with sqlite3.connect(...)` without closing.
+
+### Receipt — Campaign honesty and self-evaluation
+Local gate: `uv run python -m unittest discover -s tests` -> `Ran 828 tests in 323.714s / OK (skipped=1)`; focused honesty gate: `uv run python -m unittest tests.test_evolution_gate_candidate_execution tests.test_ledger_local_first tests.test_mechanical_ledger_strict tests.test_gate_path_scope_strict tests.test_campaign_evaluation tests.test_sqlite_resource_hygiene tests.test_local_hooks_config -v` -> `Ran 17 tests / OK`; `uv run python scripts/banned_patterns_lint.py` -> `Scanned 90 production source files — 0 violations`; `git diff --check` -> clean. Remote CI: GitHub Actions `gate` run `33912856943` -> PASS in `5m1s`.
+
 - **Live-battery hardening series (2026-09-02, commits `3be53a4440`, `e1291f2f55`, `0d7fb840a4`, `06b90293d3`)** — six-episode live battery against the strix llama.cpp endpoint, 6/6 episodes DONE with independent verification PASS:
   - **Reasoning off-switch** (`src/grounded_kernel/llm.py:47-59,238-239,286-287`): `GKH_LLM_REASONING_EFFORT=off|none` now also sends `chat_template_kwargs={"enable_thinking": false}` — the hard no-think knob for llama.cpp chat-template models. Live probe: `reasoning_effort` alone did not stop reasoning spirals; `enable_thinking=false` did (3 vs 6+ completion tokens on a trivial prompt).
   - **Truncation-loop breaker** (`src/grounded_kernel/driver.py:1244-1250,1283-1299,1956-1958`): consecutive `finish_reason=="length"` turns with no code execution are counted; strike 2 injects a forced minimal directive, strike 3 terminates with the new episode status `TRUNCATION_LOOP` (mapped in `src/grounded_kernel/evolution/supervisor.py:882`). Ends the 2048→8192 budget-refill spiral that previously burned to `DOSE_EXCEEDED`.

@@ -292,26 +292,63 @@ not contradictory.
    - Incorporate `reviewer_passed` in `FitnessScore` / `MultiObjectiveFitness.evaluate()` in `fitness.py`.
 
 ## Phase 6: Campaign Data Curation & Training-Corpus Export
-- [ ] Task: Read `efficiency.py`'s real `organisms` SQLite schema and
+- [x] Task: Read `efficiency.py`'s real `organisms` SQLite schema and
       `results.tsv` format in full (already partially read for spec.md —
       confirm the complete real column set) before designing the export
       schema.
-- [ ] Task: Design and implement the real JSONL export schema (spec.md
+      - **Finding & Implementation**: Read `src/grounded_kernel/efficiency.py:145-310`
+        and `src/grounded_kernel/evolution/learning_log.py:33-75`. Confirmed the
+        complete 29-column schema of SQLite table `organisms` (`id`, `parent_id`,
+        `task_id`, `iteration`, `strategy_summary`, `target_files`, `reproduction_code`,
+        `reproduction_passed`, `patch_diff`, `test_output`, `fitness`, `status`,
+        `reflection`, `tokens_used`, `created_at`, `recall_calls`, `recall_tokens_injected`,
+        `prompt_tokens`, `completion_tokens`, `driver_recall_calls`, `model_recall_calls`,
+        `recall_empty_calls`, `mandates_injected`, `amnesia_steers`, `route_telemetry`,
+        `driver_recall_empty_calls`, `model_recall_empty_calls`, `gcot_interventions`,
+        `tool_mode`). Confirmed `results.tsv` format: `commit\tscore\tstatus\tcomplexity_delta\tdescription`.
+- [x] Task: Design and implement the real JSONL export schema (spec.md
       requirement 7's own open question) — one record per candidate,
       including the deterministic gate verdicts, the new blind reviewer's
       verdict + reasoning (Phase 5), real fitness, and kept/discarded
       outcome. Negative/rejected examples included, not filtered out.
-- [ ] Task: Wire export to run when a campaign reaches any real terminal
+      - **Finding & Implementation**: Created `src/grounded_kernel/evolution/export.py`
+        defining `SCHEMA_VERSION = "v1"`, `GateVerdicts`, `CandidateTelemetry`,
+        and `CandidateTrainingRecord` (`schema_version`, `record_id`, `campaign_id`,
+        `iteration`, `parent_id`, `task_description`, `target_files`, `reproduction_code`,
+        `patch_diff`, `test_output`, `fitness`, `status`, `outcome`, `terminal_campaign_status`,
+        `gates`, `telemetry`, `created_at`). Implemented deterministic extraction of gate verdicts
+        (`anti_cheat_passed`, `divergence_passed`/`divergence_reason`, `reviewer_passed`/`reviewer_reason`)
+        and join with `results.tsv` for `outcome` (`keep` vs `discard`). Negative and rejected candidates
+        are fully preserved as router training data. Re-exported in `evolution/__init__.py`.
+- [x] Task: Wire export to run when a campaign reaches any real terminal
       state (resolved, abandoned, stagnation-terminated) — not just on a
       declared "success."
-- [ ] Task: Write to a durable, explicitly-versioned location (e.g.
+      - **Finding & Implementation**: Wired `export_campaign_training_data(...)` into
+        `src/grounded_kernel/evolution/supervisor.py`:
+        1. In `evolve_solution()`: wired before `ELITISM_RESTORE_FAILED` exit (`supervisor.py:1184-1193`)
+           and before normal return (`supervisor.py:1218-1227`), covering `RESOLVED`, `UNRESOLVED`,
+           `INFRA_ERROR`, and `ELITISM_RESTORE_FAILED`.
+        2. In `evolve_solution_forever()`: wired before return (`supervisor.py:1465-1474`), covering
+           `RESOLVED`, `INFRA_ERROR`, `STOPPED_BY_SIGNAL`, and `ITERATION_LIMIT`.
+        Calls are wrapped in safe `try...except` logging blocks so export failures never abort supervisor flow.
+- [x] Task: Write to a durable, explicitly-versioned location (e.g.
       `~/.gkh/training-corpus/<schema_version>/`) — no silent in-place
       schema changes.
-- [ ] Task: Real regression test: run export against a real, already-
+      - **Finding & Implementation**: Export destination defaults to
+        `~/.gkh/training-corpus/<schema_version>/<campaign_id>.jsonl`
+        via `get_default_training_corpus_dir(schema_version)` (currently `v1`).
+- [x] Task: Real regression test: run export against a real, already-
       completed campaign's existing `organisms` DB + `results.tsv` (find
       one in this repo's own history, e.g. under `staging/` or a completed
       conductor track's own working data) and confirm real, non-fabricated
       records come out.
+      - **Finding & Verification**: Tested against real campaign `gkh_pipe_1788135978`
+        in `/home/feanor/.atheneum/evolution_log.db` and repo root `results.tsv`.
+        Successfully exported 3 candidate records with exact real tokens (`tokens_used > 200,000`),
+        real patch diffs (>5MB), real iteration tracking, status `failed`, outcome `discard`,
+        and deterministic gate verdicts. Added comprehensive unit and regression tests in
+        `tests/test_export.py` (7/7 passed). Verified during full suite run:
+        `Ran 800 tests in 300.963s, OK (skipped=1)`.
 
 ## Phase 7: Real Verification
 - [ ] Task: Run this repo's own real test suite

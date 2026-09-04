@@ -27,6 +27,7 @@ from grounded_kernel.evolution.mutator import HyperloomHardwareCritic
 from grounded_kernel.evolution.novelty import NoveltyJudge
 from grounded_kernel.evolution.divergence import touches_kernel_files, run_divergence_check_workflow, DEFAULT_MAX_ABS_DIFF_THRESHOLD
 from grounded_kernel.evolution.reviewer import review_candidate_artifacts
+from grounded_kernel.evolution.export import export_campaign_training_data
 from grounded_kernel.receipts import run_command
 
 
@@ -1180,6 +1181,15 @@ class SupervisorMetaAgent:
                 # files on disk. Stop loudly instead of reporting a result
                 # measured against a different workspace.
                 print(f"❌ [SUPERVISOR] Elitism restore failed, refusing to report against a mismatched workspace: {restore_error}")
+                try:
+                    export_campaign_training_data(
+                        campaign_id=task_id,
+                        db_path=getattr(self.learning_log, "db_path", None),
+                        tsv_path=tsv_file,
+                        terminal_status="ELITISM_RESTORE_FAILED",
+                    )
+                except Exception as e:
+                    print(f"⚠️ [SUPERVISOR] Campaign training-corpus export failed: {e}")
                 return {
                     "task_id": task_id,
                     "status": "ELITISM_RESTORE_FAILED",
@@ -1203,6 +1213,17 @@ class SupervisorMetaAgent:
             campaign_status = "RESOLVED"
         else:
             campaign_status = "UNRESOLVED"
+
+        # Curation & ML training corpus export (spec.md Requirement 7 / Phase 6)
+        try:
+            export_campaign_training_data(
+                campaign_id=task_id,
+                db_path=getattr(self.learning_log, "db_path", None),
+                tsv_path=tsv_file,
+                terminal_status=campaign_status,
+            )
+        except Exception as e:
+            print(f"⚠️ [SUPERVISOR] Campaign training-corpus export failed: {e}")
 
         res_dict = {
             "task_id": task_id,
@@ -1431,6 +1452,18 @@ class SupervisorMetaAgent:
             campaign_status = "STOPPED_BY_SIGNAL"
         else:
             campaign_status = "ITERATION_LIMIT"
+
+        # Curation & ML training corpus export (spec.md Requirement 7 / Phase 6)
+        try:
+            export_campaign_training_data(
+                campaign_id=task_id,
+                db_path=getattr(self.learning_log, "db_path", None),
+                tsv_path=tsv_file,
+                terminal_status=campaign_status,
+            )
+        except Exception as e:
+            print(f"⚠️ [SUPERVISOR FOREVER] Campaign training-corpus export failed: {e}")
+
         res_forever = {
             "task_id": task_id,
             "status": campaign_status,

@@ -11,6 +11,15 @@ from .fitness import MultiObjectiveFitness, FitnessScore
 from .gate import EvolutionGate, GateVerdict
 from .dream import DreamReport, MemoryDreamer
 from .reviewer import ReviewerVerdict, review_candidate_artifacts
+from .export import (
+    CandidateTrainingRecord,
+    CandidateTelemetry,
+    GateVerdicts,
+    SCHEMA_VERSION,
+    export_campaign_training_data,
+    extract_candidate_records,
+    get_default_training_corpus_dir,
+)
 
 __all__ = [
     "TrajectoryMiner",
@@ -29,5 +38,12 @@ __all__ = [
     "MemoryDreamer",
     "ReviewerVerdict",
     "review_candidate_artifacts",
+    "CandidateTrainingRecord",
+    "CandidateTelemetry",
+    "GateVerdicts",
+    "SCHEMA_VERSION",
+    "export_campaign_training_data",
+    "extract_candidate_records",
+    "get_default_training_corpus_dir",
 ]
 

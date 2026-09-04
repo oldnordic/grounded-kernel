@@ -74,6 +74,61 @@ class TestRepomapPlugin(unittest.TestCase):
         self.assertEqual(res.payload.get("verify_cmd_suggested"), "cargo test --lib")
         self.assertIn("src/lib.rs", res.payload.get("entry_points", []))
 
+    def test_cargo_features_and_kernel_presence(self):
+        """When Cargo.toml has a GPU feature (e.g. hip) AND kernel files exist, append --features <name> and -- --test-threads=1."""
+        gpu_repo = self.root / "gpu_app"
+        gpu_repo.mkdir()
+        (gpu_repo / "Cargo.toml").write_text(
+            "[package]\nname = 'gpu_app'\nversion = '0.1.0'\n\n[features]\ndefault = []\nhip = []\n",
+            encoding="utf-8",
+        )
+        src_dir = gpu_repo / "src"
+        src_dir.mkdir()
+        (src_dir / "lib.rs").write_text("pub fn run() {}\n", encoding="utf-8")
+        kernel_dir = src_dir / "hip_kernels"
+        kernel_dir.mkdir()
+        (kernel_dir / "flash_attn.cu").write_text("// kernel\n", encoding="utf-8")
+
+        res = self.k.map_repo(str(gpu_repo))
+        self.assertTrue(res.payload.get("exists"))
+        self.assertEqual(res.payload.get("test_cmd"), "cargo test --lib --features hip -- --test-threads=1")
+        self.assertEqual(res.payload.get("verify_cmd_suggested"), "cargo test --lib --features hip -- --test-threads=1")
+
+    def test_cargo_kernel_presence_without_gpu_feature(self):
+        """When kernel files exist but no GPU feature in Cargo.toml, append -- --test-threads=1 without --features."""
+        kernel_repo = self.root / "kernel_no_feat_app"
+        kernel_repo.mkdir()
+        (kernel_repo / "Cargo.toml").write_text(
+            "[package]\nname = 'kernel_no_feat'\nversion = '0.1.0'\n\n[features]\ndefault = []\nother = []\n",
+            encoding="utf-8",
+        )
+        src_dir = kernel_repo / "src"
+        src_dir.mkdir()
+        (src_dir / "lib.rs").write_text("pub fn run() {}\n", encoding="utf-8")
+        (src_dir / "matmul.hip").write_text("// hip kernel\n", encoding="utf-8")
+
+        res = self.k.map_repo(str(kernel_repo))
+        self.assertTrue(res.payload.get("exists"))
+        self.assertEqual(res.payload.get("test_cmd"), "cargo test --lib -- --test-threads=1")
+        self.assertEqual(res.payload.get("verify_cmd_suggested"), "cargo test --lib -- --test-threads=1")
+
+    def test_cargo_gpu_feature_without_kernel_files(self):
+        """When Cargo.toml declares a GPU feature but no kernel files exist, do not append feature or threads."""
+        no_kernel_repo = self.root / "no_kernel_app"
+        no_kernel_repo.mkdir()
+        (no_kernel_repo / "Cargo.toml").write_text(
+            "[package]\nname = 'no_kernel'\nversion = '0.1.0'\n\n[features]\ndefault = []\nhip = []\n",
+            encoding="utf-8",
+        )
+        src_dir = no_kernel_repo / "src"
+        src_dir.mkdir()
+        (src_dir / "lib.rs").write_text("pub fn run() {}\n", encoding="utf-8")
+
+        res = self.k.map_repo(str(no_kernel_repo))
+        self.assertTrue(res.payload.get("exists"))
+        self.assertEqual(res.payload.get("test_cmd"), "cargo test --lib")
+        self.assertEqual(res.payload.get("verify_cmd_suggested"), "cargo test --lib")
+
     def test_python_unittest_fixture(self):
         py_repo = self.root / "py_unittest_app"
         py_repo.mkdir()

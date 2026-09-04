@@ -16,6 +16,13 @@ import os
 from collections import Counter
 from pathlib import Path
 from typing import Dict, Any, List, Optional
+try:
+    import tomllib
+except ImportError:
+    try:
+        import tomli as tomllib  # type: ignore
+    except ImportError:
+        tomllib = None  # type: ignore
 
 from ..responses import Response
 
@@ -57,6 +64,24 @@ _IGNORED_DIRS = {
     ".git", ".venv", "venv", "node_modules", "target", "build", "dist",
     "__pycache__", ".mypy_cache", ".pytest_cache", ".ruff_cache", ".cache"
 }
+
+# Explicit GPU-sounding feature names and kernel indicators (spec requirement 1)
+_GPU_FEATURE_NAMES = ("hip", "cuda", "gpu", "metal", "vulkan")
+_KERNEL_EXTENSIONS = {".cu", ".hip", ".cuh"}
+_KERNEL_DIR_NAMES = {"hip_kernels", "cuda_kernels", "kernels"}
+
+
+def _detect_kernel_presence(root: Path) -> bool:
+    """Scans repo for kernel source files (.cu, .hip, .cuh) or kernel directories."""
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [d for d in dirnames if d not in _IGNORED_DIRS and not d.startswith(".")]
+        if any(d in _KERNEL_DIR_NAMES for d in dirnames):
+            return True
+        for fn in filenames:
+            ext = os.path.splitext(fn)[1].lower()
+            if ext in _KERNEL_EXTENSIONS:
+                return True
+    return False
 
 
 def _scan_languages(root: Path) -> List[Dict[str, Any]]:
@@ -105,7 +130,41 @@ def _detect_commands(root: Path, manifests: Dict[str, str]) -> tuple[str, str, s
     """Detects build, test, and suggested verify commands with honest UNKNOWN fallback."""
     # 1. Cargo (Rust)
     if "cargo" in manifests:
-        return "cargo build", "cargo test --lib", "cargo test --lib"
+        build_cmd = "cargo build"
+        test_cmd = "cargo test --lib"
+        verify_cmd = "cargo test --lib"
+
+        cargo_path = root / "Cargo.toml"
+        parsed_features: Dict[str, Any] = {}
+        if tomllib is not None and cargo_path.exists():
+            try:
+                data = tomllib.loads(cargo_path.read_text(encoding="utf-8"))
+                features = data.get("features", {})
+                if isinstance(features, dict):
+                    parsed_features = features
+            except Exception:
+                pass
+
+        has_kernels = _detect_kernel_presence(root)
+
+        # Cross-reference explicit GPU features against kernel file presence
+        matched_feature: Optional[str] = None
+        if has_kernels:
+            for feat_name in _GPU_FEATURE_NAMES:
+                if feat_name in parsed_features:
+                    matched_feature = feat_name
+                    break
+
+        if matched_feature:
+            test_cmd += f" --features {matched_feature}"
+            verify_cmd += f" --features {matched_feature}"
+
+        # If kernel files are detected at all, append -- --test-threads=1
+        if has_kernels:
+            test_cmd += " -- --test-threads=1"
+            verify_cmd += " -- --test-threads=1"
+
+        return build_cmd, test_cmd, verify_cmd
 
     # 2. Python
     if "python" in manifests:

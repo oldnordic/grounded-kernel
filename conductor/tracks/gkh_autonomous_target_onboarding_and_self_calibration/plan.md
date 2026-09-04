@@ -28,30 +28,51 @@
         `loci`'s `SKIP_DIRS` just got, tracked separately, not blocking this
         track). Extending this same walk to also tally kernel-extension
         counts is the right reuse point.
-- [ ] Task: Read `src/grounded_kernel/evolution/divergence.py`'s real
+- [x] Task: Read `src/grounded_kernel/evolution/divergence.py`'s real
       calibration/threshold-loading path (from Phase 2/3 of
       `gkh_kernel_correctness_divergence_gate`) to find the correct
       insertion point for Requirement 3's candidate-pair miner — does it
       belong as a new `repomap` verb, a `divergence.py` setup step, or a
       separate plugin. Confirm before deciding, per spec.md's own open
       question.
+      - **Finding & Decision**: In `divergence.py:320-426` (`run_divergence_check_workflow`),
+        calibration and execution happen within the active workspace using
+        `kernel_patterns` (`divergence.py:62-96`). `repomap.py` already
+        owns inspecting repository structure, files, and git receipts (`ctx.run(["git", ...])`).
+        A separate plugin would be an artificial boundary. The calibration-pair miner
+        belongs as a git-mining discovery function in `repomap.py` (e.g. `discover_calibration_pairs`
+        or `k.map_repo` / verb) that `divergence.py` / CLI setup invokes during calibration.
+        Recorded in Atheneum as Decision `calibration-pair-miner-location` (id: 1092940).
 
 ## Phase 2: `verify_cmd` Feature-Flag & Test-Mode Detection
-- [ ] Task: Add a real `Cargo.toml` `[features]` parser to
+- [x] Task: Add a real `Cargo.toml` `[features]` parser to
       `repomap.py`'s cargo branch (spec.md requirement 1) — a real TOML
       read, not a regex guess; check what TOML library this project already
       depends on (or Python's stdlib `tomllib`, already used by `loci`
       today) before adding a new dependency.
-- [ ] Task: Cross-reference detected features against real kernel-file
+      - **Finding**: Python stdlib `tomllib` is available in the environment
+        (Python 3.13) and imported in `repomap.py:16-25` with `tomli` fallback.
+        `repomap.py:130-168` parses `[features]` from `Cargo.toml` safely.
+- [x] Task: Cross-reference detected features against real kernel-file
       presence (extensions + directory names) to decide whether to append
       `--features <name>` and/or `-- --test-threads=1` to
       `verify_cmd_suggested`.
-- [ ] Task: Real regression test: run `map_repo` against `llama-rs`'s real
+      - **Finding**: Added `_detect_kernel_presence(root)` scanning for
+        kernel extensions (`.cu`, `.hip`, `.cuh`) or directories (`hip_kernels`,
+        `cuda_kernels`, `kernels`). In `_detect_commands` (`repomap.py:149-168`),
+        if kernel files exist and an explicit GPU feature (`hip`, `cuda`, `gpu`,
+        `metal`, `vulkan`) is defined in `Cargo.toml`, `--features <name>` is appended.
+        If kernel files exist at all, `-- --test-threads=1` is appended.
+- [x] Task: Real regression test: run `map_repo` against `llama-rs`'s real
       `Cargo.toml` (which has a real `hip` feature and real kernel files)
       and confirm the suggested command now matches what a human manually
       derived today (`cargo test --lib --features hip -- --test-threads=1`)
       — this is a real, already-known correct answer to check against, not
       a fabricated expectation.
+      - **Finding & Verification**: Tested against `/home/feanor/Projects/llama-rs`:
+        `map_repo` yields `verify_cmd_suggested = "cargo test --lib --features hip -- --test-threads=1"`.
+        Matches human-derived ground truth exactly. Unit tests in `tests/test_repomap.py`
+        pass (10/10 passed).
 
 ## Phase 3: `kernel_patterns` Auto-Derivation
 - [ ] Task: Extend `_scan_languages()`'s walk (or add a parallel

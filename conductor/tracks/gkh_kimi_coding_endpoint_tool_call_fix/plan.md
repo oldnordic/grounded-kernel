@@ -2,12 +2,12 @@
 
 ## Phase 1: Investigation + Fix
 
-- [ ] Task: Read `src/grounded_kernel/llm.py`'s real `complete()` request-
+- [x] Task: Read `src/grounded_kernel/llm.py`'s real `complete()` request-
       building code in full (real, exact current request body sent to
       `/chat/completions` -- headers, JSON keys, what happens when
       `tools=None`: is the `tools` key omitted entirely, or sent as
       `null`, or `[]`? Real, exact behavior, don't assume).
-- [ ] Task: Real, direct API investigation -- construct a real, minimal
+- [x] Task: Real, direct API investigation -- construct a real, minimal
       curl request (using the real, working key at
       `~/.config/gkh/kimi-k3.env`) matching exactly what `complete()`
       currently sends, reproduce the real tool-call-hallucination 400
@@ -17,12 +17,12 @@
       check Kimi's own real API docs, if reachable, for any
       coding-endpoint-specific parameter to disable built-in/platform
       tools) until a real, minimal, working request shape is found.
-- [ ] Task: Once a real, working request shape is confirmed via direct
+- [x] Task: Once a real, working request shape is confirmed via direct
       curl, apply the minimal real fix to `complete()` in llm.py to send
       that exact shape (only when hitting this specific endpoint, if the
       fix is endpoint-specific, or universally if it's a real, safe
       general improvement -- state which and why).
-- [ ] Task: Real, end-to-end verification: run the two existing real
+- [x] Task: Real, end-to-end verification: run the two existing real
       regression tests in `tests/test_reviewer.py`
       (`test_real_regression_known_bad_llama_rs_51f5f9ab`,
       `test_real_regression_known_good_phase_4_verification`) with real
@@ -33,9 +33,9 @@
       honest-fallback branch this time -- the real LLM path). This closes
       a real, standing gap from earlier tonight (the reviewer's real
       semantic judgment was never actually exercised end-to-end).
-- [ ] Task: Real, full test suite pass (this repo's own real pre-commit
+- [x] Task: Real, full test suite pass (this repo's own real pre-commit
       gate, budget ~5-6 real minutes).
-- [ ] Task: Update `conductor/tracks/gkh_per_phase_llm_routing/plan.md`
+- [x] Task: Update `conductor/tracks/gkh_per_phase_llm_routing/plan.md`
       or a new real note documenting the working Kimi K3 endpoint
       configuration for future reference (real base_url, real model
       name, the real fix applied) -- do not commit the actual API key

@@ -465,3 +465,82 @@ class TestPerPhaseLLMRouting(unittest.TestCase):
             body = json.loads(req.data.decode("utf-8"))
             self.assertEqual(body["model"], "global-model")
 
+    def test_complete_kimi_coding_temperature_adaptation(self):
+        """Kimi coding endpoint (api.kimi.com/coding/v1 or model k3) strictly requires temperature=1.0."""
+        from unittest.mock import patch, MagicMock
+        from grounded_kernel.llm import complete
+
+        with patch("urllib.request.urlopen") as mock_urlopen:
+            mock_resp = MagicMock()
+            mock_resp.headers = {"Content-Type": "application/json"}
+            mock_resp.read.return_value = json.dumps({
+                "choices": [{"message": {"content": "ok"}}],
+                "usage": {"total_tokens": 5},
+            }).encode("utf-8")
+            mock_urlopen.return_value.__enter__.return_value = mock_resp
+
+            # Case 1: base_url is kimi coding, temperature explicitly passed as 0.0 or None -> adapted to 1.0
+            complete(
+                [{"role": "user", "content": "hi"}],
+                base_url="https://api.kimi.com/coding/v1",
+                api_key="sk-test",
+                model="k3",
+                temperature=0.0,
+            )
+            req = mock_urlopen.call_args[0][0]
+            body = json.loads(req.data.decode("utf-8"))
+            self.assertEqual(body["temperature"], 1.0)
+
+            # Case 2: model is k3 with custom base_url -> adapted to 1.0
+            complete(
+                [{"role": "user", "content": "hi"}],
+                base_url="https://api.custom.com/v1",
+                api_key="sk-test",
+                model="k3",
+            )
+            req = mock_urlopen.call_args[0][0]
+            body = json.loads(req.data.decode("utf-8"))
+            self.assertEqual(body["temperature"], 1.0)
+
+            # Case 3: non-kimi model with default temperature -> remains 0.0
+            complete(
+                [{"role": "user", "content": "hi"}],
+                base_url="http://127.0.0.1:8080/v1",
+                api_key="sk-test",
+                model="qwen",
+            )
+            req = mock_urlopen.call_args[0][0]
+            body = json.loads(req.data.decode("utf-8"))
+            self.assertEqual(body["temperature"], 0.0)
+
+    def test_complete_phase_specific_temperature(self):
+        """Phase-specific temperature env vars override global temperature."""
+        from unittest.mock import patch, MagicMock
+        from grounded_kernel.llm import complete
+
+        os.environ["GKH_LLM_BASE_URL"] = "http://global:8080/v1"
+        os.environ["GKH_LLM_API_KEY"] = "global-key"
+        os.environ["GKH_LLM_MODEL"] = "global-model"
+        os.environ["GKH_LLM_TEMPERATURE"] = "0.2"
+        os.environ["GKH_LLM_REVIEWER_TEMPERATURE"] = "0.7"
+
+        with patch("urllib.request.urlopen") as mock_urlopen:
+            mock_resp = MagicMock()
+            mock_resp.headers = {"Content-Type": "application/json"}
+            mock_resp.read.return_value = json.dumps({
+                "choices": [{"message": {"content": "ok"}}],
+                "usage": {"total_tokens": 5},
+            }).encode("utf-8")
+            mock_urlopen.return_value.__enter__.return_value = mock_resp
+
+            complete([{"role": "user", "content": "hi"}], phase="REVIEWER")
+            req = mock_urlopen.call_args[0][0]
+            body = json.loads(req.data.decode("utf-8"))
+            self.assertEqual(body["temperature"], 0.7)
+
+            complete([{"role": "user", "content": "hi"}], phase="MUTATOR")
+            req = mock_urlopen.call_args[0][0]
+            body = json.loads(req.data.decode("utf-8"))
+            self.assertEqual(body["temperature"], 0.2)
+
+

@@ -44,6 +44,13 @@
       CONFIG.md-equivalent, or code comments in `llm.py` — add the new
       per-phase vars there, matching the existing documentation style).
 
+### Working Kimi K3 Endpoint Configuration (Verified Live)
+For live evaluation / reviewer gate against Kimi's coding endpoint:
+- `GKH_LLM_REVIEWER_BASE_URL="https://api.kimi.com/coding/v1"`
+- `GKH_LLM_REVIEWER_MODEL="k3"` (or `kimi-for-coding/k3`)
+- `GKH_LLM_REVIEWER_API_KEY="<api-key>"`
+- Requirement: The Kimi coding endpoint rejects requests with `temperature != 1` (`{"error":{"message":"invalid temperature: only 1 is allowed for this model"}}`). `complete()` automatically adapts temperature to 1.0 when targeting `kimi.com/coding` or model `k3`.
+
 Real verify commands: `.venv/bin/python -m pytest tests/test_llm.py
 tests/test_reviewer.py -q` for the targeted areas, then the full suite
 `.venv/bin/python -m unittest discover -s tests` before committing (budget

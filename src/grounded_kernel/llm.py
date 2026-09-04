@@ -264,10 +264,30 @@ def complete(
     if max_tokens is None:
         max_tokens = int(os.environ.get("GKH_LLM_MAX_TOKENS", "2048"))
     if temperature is None:
-        try:
-            temperature = float(os.environ.get("GKH_LLM_TEMPERATURE", "0.0"))
-        except (ValueError, TypeError):
-            temperature = 0.0
+        phase_prefix = f"GKH_LLM_{phase.upper()}_" if phase else None
+        temp_str = None
+        if phase_prefix and phase_prefix + "TEMPERATURE" in os.environ:
+            temp_str = os.environ[phase_prefix + "TEMPERATURE"]
+        elif "GKH_LLM_TEMPERATURE" in os.environ:
+            temp_str = os.environ["GKH_LLM_TEMPERATURE"]
+        if temp_str is not None:
+            try:
+                temperature = float(temp_str)
+            except (ValueError, TypeError):
+                temperature = 0.0
+
+    # Endpoint-specific adaptations:
+    # Kimi coding endpoint (https://api.kimi.com/coding/v1 or model k3) strictly requires temperature=1:
+    # {"error":{"message":"invalid temperature: only 1 is allowed for this model","type":"invalid_request_error"}}
+    is_kimi_coding = (
+        "kimi.com/coding" in (base_url or "").lower()
+        or (model or "").strip().lower() in ("k3", "kimi-for-coding/k3")
+    )
+    if is_kimi_coding:
+        if temperature is None or temperature != 1.0:
+            temperature = 1.0
+    elif temperature is None:
+        temperature = 0.0
 
     req_url = f"{base_url.rstrip('/')}/chat/completions"
     headers = {

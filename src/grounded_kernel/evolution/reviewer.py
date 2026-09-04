@@ -91,7 +91,7 @@ def review_candidate_artifacts(
 
     res = complete(
         messages=messages,
-        temperature=0.0,
+        temperature=None,
         tools=None,
         tool_choice=None,
         model=model,

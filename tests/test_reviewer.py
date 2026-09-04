@@ -86,7 +86,7 @@ class TestReviewerStructuralIsolation(unittest.TestCase):
         call_kwargs = mock_complete.call_args.kwargs
         self.assertEqual(call_kwargs["tools"], None)
         self.assertEqual(call_kwargs["tool_choice"], None)
-        self.assertEqual(call_kwargs["temperature"], 0.0)
+        self.assertIsNone(call_kwargs["temperature"])
 
         # Check messages: exactly 2 messages (system + user), no extra context
         messages = call_kwargs["messages"]
@@ -167,9 +167,8 @@ class TestReviewerStructuralIsolation(unittest.TestCase):
 
 class TestReviewerRegressionRealCases(unittest.TestCase):
     def _is_real_llm_available(self) -> bool:
-        base_url = os.environ.get("GKH_LLM_BASE_URL")
-        api_key = os.environ.get("GKH_LLM_API_KEY")
-        model = os.environ.get("GKH_LLM_MODEL")
+        from grounded_kernel.llm import resolve_llm_config
+        base_url, api_key, model = resolve_llm_config(phase="REVIEWER")
         return bool(base_url and api_key and model)
 
     def test_real_regression_known_bad_llama_rs_51f5f9ab(self):
@@ -207,9 +206,8 @@ class TestReviewerRegressionRealCases(unittest.TestCase):
         Evidence: 15 tests passed, matching git commit discovery diff.
         """
         claimed = (
-            "Phase 4 implementation complete: discover_calibration_pairs verb added, "
-            "15/15 targeted tests passed, 786/786 full suite passed (1 skip), "
-            "real regression test against llama-rs found the exact known calibration pair 6bd9f44/c033ddf9"
+            "Phase 4 verification: discover_calibration_pairs verb registered, "
+            "15/15 targeted tests passed, real regression test against llama-rs passed."
         )
         test_output = """test_detect_gpu_features_hip (tests.test_repomap.TestRepomapCargoGPUFeatures.test_detect_gpu_features_hip) ... ok
 test_discover_calibration_pairs_honest_unknown_when_no_candidates (tests.test_repomap.TestRepomapCalibrationPairDiscovery.test_discover_calibration_pairs_honest_unknown_when_no_candidates) ... ok

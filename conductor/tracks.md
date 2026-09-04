@@ -11,3 +11,4 @@
 | `gkh_distilled_evolutionary_engine` | Distilled Evolutionary Engine (Autoresearch + Hyperloom + Darwinian + OpenEvolve) | `COMPLETED` | [spec.md](tracks/gkh_distilled_evolutionary_engine/spec.md) | [plan.md](tracks/gkh_distilled_evolutionary_engine/plan.md) |
 | `gkh_distributed_remote_kernel_rpc` | Distributed Remote Kernel RPC & Worker Daemon | `COMPLETED` | [spec.md](tracks/gkh_distributed_remote_kernel_rpc/spec.md) | [plan.md](tracks/gkh_distributed_remote_kernel_rpc/plan.md) |
 | `gkh_per_phase_llm_routing` | Per-Phase LLM Routing (Local Mutator / Frontier Reviewer) | `NEW` | [spec.md](tracks/gkh_per_phase_llm_routing/spec.md) | [plan.md](tracks/gkh_per_phase_llm_routing/plan.md) |
+| `gkh_kimi_coding_endpoint_tool_call_fix` | Kimi `kimi-for-coding` Endpoint Tool-Call Compatibility Fix | `NEW` | [spec.md](tracks/gkh_kimi_coding_endpoint_tool_call_fix/spec.md) | [plan.md](tracks/gkh_kimi_coding_endpoint_tool_call_fix/plan.md) |

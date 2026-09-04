@@ -71,17 +71,32 @@ _KERNEL_EXTENSIONS = {".cu", ".hip", ".cuh"}
 _KERNEL_DIR_NAMES = {"hip_kernels", "cuda_kernels", "kernels"}
 
 
-def _detect_kernel_presence(root: Path) -> bool:
-    """Scans repo for kernel source files (.cu, .hip, .cuh) or kernel directories."""
+def _detect_kernel_presence(root: Path) -> tuple[bool, Optional[str]]:
+    """Scans repo for kernel source files (.cu, .hip, .cuh) or kernel directories.
+
+    Returns (has_kernels, kernel_patterns_suggested) where kernel_patterns_suggested
+    is a comma-separated glob pattern string (e.g. '*.cu,*.hip,hip_kernels/*') or None.
+    """
+    found_exts: set[str] = set()
+    found_dirs: set[str] = set()
+
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames[:] = [d for d in dirnames if d not in _IGNORED_DIRS and not d.startswith(".")]
-        if any(d in _KERNEL_DIR_NAMES for d in dirnames):
-            return True
+        for d in dirnames:
+            if d in _KERNEL_DIR_NAMES:
+                found_dirs.add(d)
         for fn in filenames:
             ext = os.path.splitext(fn)[1].lower()
             if ext in _KERNEL_EXTENSIONS:
-                return True
-    return False
+                found_exts.add(ext)
+
+    has_kernels = bool(found_exts or found_dirs)
+    if not has_kernels:
+        return False, None
+
+    patterns: list[str] = [f"*{ext}" for ext in sorted(found_exts)]
+    patterns.extend(f"{d}/*" for d in sorted(found_dirs))
+    return True, ",".join(patterns)
 
 
 def _scan_languages(root: Path) -> List[Dict[str, Any]]:
@@ -145,7 +160,7 @@ def _detect_commands(root: Path, manifests: Dict[str, str]) -> tuple[str, str, s
             except Exception:
                 pass
 
-        has_kernels = _detect_kernel_presence(root)
+        has_kernels, _ = _detect_kernel_presence(root)
 
         # Cross-reference explicit GPU features against kernel file presence
         matched_feature: Optional[str] = None
@@ -328,7 +343,10 @@ def map_repo(ctx, path: str = ".", budget: int = 800) -> Response:
     # 5. Code Index
     code_index = _detect_code_index(target)
 
-    # 6. Git state through receipts layer
+    # 6. Kernel Patterns Suggestion
+    _, kernel_patterns_suggested = _detect_kernel_presence(target)
+
+    # 7. Git state through receipts layer
     git_head = None
     git_branch = None
     git_dirty = False
@@ -347,7 +365,7 @@ def map_repo(ctx, path: str = ".", budget: int = 800) -> Response:
     except Exception:
         pass
 
-    # 7. Conductor Tracks
+    # 8. Conductor Tracks
     conductor = _detect_conductor_tracks(target)
 
     payload = {
@@ -358,6 +376,7 @@ def map_repo(ctx, path: str = ".", budget: int = 800) -> Response:
         "build_cmd": build_cmd,
         "test_cmd": test_cmd,
         "verify_cmd_suggested": verify_cmd_suggested,
+        "kernel_patterns_suggested": kernel_patterns_suggested,
         "src_dirs": src_dirs,
         "test_dirs": test_dirs,
         "entry_points": entry_points,

@@ -93,6 +93,7 @@ class TestRepomapPlugin(unittest.TestCase):
         self.assertTrue(res.payload.get("exists"))
         self.assertEqual(res.payload.get("test_cmd"), "cargo test --lib --features hip -- --test-threads=1")
         self.assertEqual(res.payload.get("verify_cmd_suggested"), "cargo test --lib --features hip -- --test-threads=1")
+        self.assertEqual(res.payload.get("kernel_patterns_suggested"), "*.cu,hip_kernels/*")
 
     def test_cargo_kernel_presence_without_gpu_feature(self):
         """When kernel files exist but no GPU feature in Cargo.toml, append -- --test-threads=1 without --features."""
@@ -111,6 +112,7 @@ class TestRepomapPlugin(unittest.TestCase):
         self.assertTrue(res.payload.get("exists"))
         self.assertEqual(res.payload.get("test_cmd"), "cargo test --lib -- --test-threads=1")
         self.assertEqual(res.payload.get("verify_cmd_suggested"), "cargo test --lib -- --test-threads=1")
+        self.assertEqual(res.payload.get("kernel_patterns_suggested"), "*.hip")
 
     def test_cargo_gpu_feature_without_kernel_files(self):
         """When Cargo.toml declares a GPU feature but no kernel files exist, do not append feature or threads."""
@@ -128,6 +130,7 @@ class TestRepomapPlugin(unittest.TestCase):
         self.assertTrue(res.payload.get("exists"))
         self.assertEqual(res.payload.get("test_cmd"), "cargo test --lib")
         self.assertEqual(res.payload.get("verify_cmd_suggested"), "cargo test --lib")
+        self.assertIsNone(res.payload.get("kernel_patterns_suggested"))
 
     def test_python_unittest_fixture(self):
         py_repo = self.root / "py_unittest_app"
@@ -234,6 +237,68 @@ class TestRepomapPlugin(unittest.TestCase):
         conductor_info = res.payload.get("conductor", {})
         self.assertEqual(conductor_info.get("tracks"), 2)
         self.assertEqual(conductor_info.get("ready"), 1)
+
+    def test_kernel_patterns_auto_derivation_multiple_extensions(self):
+        """Verifies collecting multiple kernel extensions and directories in sorted order."""
+        multi_repo = self.root / "multi_kernel_repo"
+        multi_repo.mkdir()
+        (multi_repo / "Cargo.toml").write_text("[package]\nname = 'multi'\n", encoding="utf-8")
+        src_dir = multi_repo / "src"
+        src_dir.mkdir()
+        (src_dir / "lib.rs").write_text("pub fn f() {}\n", encoding="utf-8")
+        (src_dir / "op.hip").write_text("// hip\n", encoding="utf-8")
+        (src_dir / "op.cuh").write_text("// cuh\n", encoding="utf-8")
+        (src_dir / "op.cu").write_text("// cu\n", encoding="utf-8")
+        k_dir = src_dir / "cuda_kernels"
+        k_dir.mkdir()
+        (k_dir / "impl.cu").write_text("// impl\n", encoding="utf-8")
+
+        res = self.k.map_repo(str(multi_repo))
+        self.assertTrue(res.payload.get("exists"))
+        self.assertEqual(
+            res.payload.get("kernel_patterns_suggested"),
+            "*.cu,*.cuh,*.hip,cuda_kernels/*",
+        )
+
+    def test_registry_add_kernel_patterns_fallback_and_override(self):
+        """Tests that registry add defaults to suggested patterns when not passed, and explicit flag overrides."""
+        import argparse
+        from grounded_kernel.cli import main as cli_main
+        from grounded_kernel.registry import RepoRegistry
+
+        reg_file = self.root / "test_reg.json"
+        target_repo = self.root / "reg_test_repo"
+        target_repo.mkdir()
+        (target_repo / "Cargo.toml").write_text("[package]\nname = 'rt'\n", encoding="utf-8")
+        src_dir = target_repo / "src"
+        src_dir.mkdir()
+        (src_dir / "lib.rs").write_text("pub fn f() {}\n", encoding="utf-8")
+        k_dir = src_dir / "hip_kernels"
+        k_dir.mkdir()
+        (k_dir / "op.hip").write_text("// hip\n", encoding="utf-8")
+
+        old_reg = os.environ.get("GKH_REGISTRY_PATH")
+        try:
+            os.environ["GKH_REGISTRY_PATH"] = str(reg_file)
+
+            # 1. Add without --kernel-patterns -> auto-selects suggested
+            ret = cli_main(["registry", "add", "auto_repo", str(target_repo)])
+            self.assertEqual(ret, 0)
+            reg = RepoRegistry(reg_file)
+            entry = reg.get("auto_repo")
+            self.assertEqual(entry.get("kernel_patterns"), ["*.hip", "hip_kernels/*"])
+
+            # 2. Add with explicit --kernel-patterns -> explicit override wins
+            ret = cli_main(["registry", "add", "override_repo", str(target_repo), "--kernel-patterns", "*.cpp,*.cu,custom/*"])
+            self.assertEqual(ret, 0)
+            reg = RepoRegistry(reg_file)
+            entry_override = reg.get("override_repo")
+            self.assertEqual(entry_override.get("kernel_patterns"), ["*.cpp", "*.cu", "custom/*"])
+        finally:
+            if old_reg is not None:
+                os.environ["GKH_REGISTRY_PATH"] = old_reg
+            else:
+                os.environ.pop("GKH_REGISTRY_PATH", None)
 
 
 if __name__ == "__main__":

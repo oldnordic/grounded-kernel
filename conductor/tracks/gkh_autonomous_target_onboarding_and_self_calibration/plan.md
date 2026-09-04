@@ -75,18 +75,41 @@
         pass (10/10 passed).
 
 ## Phase 3: `kernel_patterns` Auto-Derivation
-- [ ] Task: Extend `_scan_languages()`'s walk (or add a parallel
+- [x] Task: Extend `_scan_languages()`'s walk (or add a parallel
       single-pass counter, per Phase 1's finding) to tally kernel-extension
       files (`.cu`/`.hip`/`.cuh`) and kernel-named directories actually
       present, surfaced as `kernel_patterns_suggested` in `map_repo`'s
       payload.
-- [ ] Task: Wire `gkh registry add` to default `--kernel-patterns` to this
+      - **Finding & Implementation**: Extended `_detect_kernel_presence(root)`
+        in `src/grounded_kernel/plugins/repomap.py` (lines 74-100) to collect
+        discovered kernel extensions (`.cu`, `.hip`, `.cuh`) and kernel directories
+        (`hip_kernels`, `cuda_kernels`, `kernels`) in a single `os.walk`, returning
+        `(bool, Optional[str])`. Formats globs as `f"*{ext}"` and `f"{d}/*"`, sorted
+        and comma-joined. Surfaced in `map_repo` (`repomap.py:346-374`) as
+        `"kernel_patterns_suggested": kernel_patterns_suggested`.
+- [x] Task: Wire `gkh registry add` to default `--kernel-patterns` to this
       suggestion when not explicitly passed (spec.md requirement 2,
       explicit-override-wins).
-- [ ] Task: Real regression test against `llama-rs` — confirm the
+      - **Finding & Implementation**: Wired in `src/grounded_kernel/cli.py:409-425`.
+        If `--kernel-patterns` is not explicitly provided on the CLI, `registry add`
+        inspects `map_data.get("kernel_patterns_suggested")`, informs the user,
+        and parses the comma-separated patterns into a list. Explicit `--kernel-patterns`
+        override takes precedence when supplied.
+- [x] Task: Real regression test against `llama-rs` — confirm the
       auto-derived pattern set matches (or is a reasonable superset/subset
       of, documented either way) the hand-typed
       `*.cpp,*.cu,*.hip,*.cuh,hip_kernels/*` set already registered today.
+      - **Finding & Verification**: Tested against `/home/feanor/Projects/llama-rs`.
+        `map_repo` yielded `kernel_patterns_suggested = "hip_kernels/*"`.
+        In `llama-rs`, all HIP/CUDA kernels live in `src/hip_kernels/` as `.cpp` and
+        `.h` files (compiled via `hipcc`), while no `.cu`, `.hip`, or `.cuh` files
+        exist in the tree. Hand-typed registry had `*.cpp,*.cu,*.hip,*.cuh,hip_kernels/*`.
+        The auto-derived pattern `hip_kernels/*` is a clean, targeted subset covering
+        100% of actual GPU kernel files in `llama-rs` without capturing non-kernel
+        `.cpp` files (e.g. benchmarks/tests/docs).
+        Unit tests added to `tests/test_repomap.py:241-305` covering both pattern
+        derivation and registry add fallback/override. Full test suite passes:
+        `Ran 783 tests in 299.930s, OK (skipped=1)`.
 
 ## Phase 4: Autonomous Calibration-Pair Discovery
 - [ ] Task: Implement the fix-commit + kernel-pattern-touching git-log miner

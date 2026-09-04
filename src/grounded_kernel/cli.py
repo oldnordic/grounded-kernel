@@ -409,7 +409,19 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 print(f"   Explicit Verify:  `{verify_cmd}`")
 
-            kernel_pats = [p.strip() for p in args.kernel_patterns.split(",") if p.strip()] if args.kernel_patterns else None
+            kernel_pats_suggested_str = map_data.get("kernel_patterns_suggested")
+            if kernel_pats_suggested_str:
+                print(f"   Suggested Kernels:{kernel_pats_suggested_str}")
+
+            if args.kernel_patterns:
+                kernel_pats = [p.strip() for p in args.kernel_patterns.split(",") if p.strip()]
+                print(f"   Explicit Kernels: {','.join(kernel_pats)}")
+            elif kernel_pats_suggested_str:
+                print(f"💡 Auto-selected suggested kernel patterns: `{kernel_pats_suggested_str}`")
+                kernel_pats = [p.strip() for p in kernel_pats_suggested_str.split(",") if p.strip()]
+            else:
+                kernel_pats = None
+
             entry = reg.add(args.name, target_p, verify_cmd=verify_cmd, kernel_patterns=kernel_pats)
             print(f"✅ Registered repository '{args.name}' -> {entry['path']} (verify: `{entry['verify_cmd']}`)")
             return 0

@@ -290,6 +290,9 @@ not contradictory.
    - Update gate checks (lines 973, 982, 991) to:
      `gate_passed = resolved and not gate_violation and critic_ok and divergence_passed and reviewer_passed`
    - Incorporate `reviewer_passed` in `FitnessScore` / `MultiObjectiveFitness.evaluate()` in `fitness.py`.
+
+## Phase 6: Campaign Data Curation & Training-Corpus Export
+- [ ] Task: Read `efficiency.py`'s real `organisms` SQLite schema and
       `results.tsv` format in full (already partially read for spec.md —
       confirm the complete real column set) before designing the export
       schema.

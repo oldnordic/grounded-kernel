@@ -351,12 +351,31 @@ not contradictory.
         `Ran 800 tests in 300.963s, OK (skipped=1)`.
 
 ## Phase 7: Real Verification
-- [ ] Task: Run this repo's own real test suite
+- [x] Task: Run this repo's own real test suite
       (`.venv/bin/python -m unittest discover -s tests`), paste real output.
+      - **Result (2026-09-04, run directly, outside agy)**: `Ran 800 tests
+        in 299.132s` / `OK (skipped=1)`.
 - [ ] Task: Confirm `gkh_kernel_correctness_divergence_gate`'s existing
       Phase 2/3/4 tests and behavior are completely unaffected — real
       before/after comparison, this track is additive per spec.md
       requirement 5.
-- [ ] Task: Final Phase Checkpoint & QA Receipt generation. Do NOT write
-      `COMPLETED` anywhere yourself — same anti-fabrication discipline this
-      whole track exists to extend, applies to itself too.
+      - **REAL REGRESSION FOUND (2026-09-04, run directly, outside agy)**:
+        `.venv/bin/python -m pytest
+        tests/test_divergence.py::TestDivergenceGate::test_supervisor_evolution_loop_non_kernel_candidate
+        -q` FAILS in isolation (reproduced 3x): `🚫 [SUPERVISOR] Blind
+        reviewer gate rejection: LLM reviewer call failed: Unreachable LLM
+        endpoint` → `AssertionError: 'UNRESOLVED' != 'RESOLVED'`. Root
+        cause: `src/grounded_kernel/driver.py:228-231` (and
+        `ab_eval.py:17-20`, same pattern) call
+        `os.environ.setdefault("GKH_LLM_BASE_URL",
+        "http://127.0.0.1:8080/v1")` etc. at MODULE IMPORT TIME — the
+        moment `driver.py` is imported (it's in `supervisor.py`'s import
+        chain), Phase 5's `has_llm` check
+        (`supervisor.py`, real current line ~972) sees these as
+        "configured" and attempts a real network call to a port nothing is
+        listening on, causing a wrong rejection. This is NOT additive —
+        Phase 5 interacts with a pre-existing module-level side effect in
+        `driver.py`/`ab_eval.py` in a way that can wrongly reject a valid
+        candidate whenever no real LLM server happens to be listening on
+        the placeholder port. Real fix dispatched separately (see
+        `phase7_regression_fix` sub-section below once landed).

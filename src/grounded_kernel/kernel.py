@@ -2346,6 +2346,11 @@ def manifest():
         from .skills import verify_skill as _verify
         return _verify(self, name, budget=budget)
 
+    def verify_recipe_candidate(self, recipe_content, eval_tasks: list[dict] | None = None, budget: int = 400) -> Response:
+        """Run a proposed skill recipe directly, without consulting registered skill state."""
+        from .skills import verify_recipe_candidate as _verify
+        return _verify(self, recipe_content, eval_tasks=eval_tasks, budget=budget)
+
     def list_skills(self, budget: int = 400) -> Response:
         """List learned skills."""
         from .skills import list_skills as _list
@@ -3110,7 +3115,6 @@ def manifest():
             "dynamic_plugins": sorted(list(getattr(self.plugins, "_dynamic_registry", set()))),
         }
         return make_response("inspect_tree", payload, [], self._dbs(), self._git_head, budget)
-
 
 
 

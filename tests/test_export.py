@@ -5,6 +5,7 @@ import os
 import sqlite3
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
 
 from grounded_kernel.evolution.export import (
@@ -65,7 +66,7 @@ class TestExportUnit(unittest.TestCase):
             out_dir = tmppath / "training-corpus" / "v1"
 
             # Create SQLite DB
-            with sqlite3.connect(db_path) as conn:
+            with closing(sqlite3.connect(db_path)) as conn, conn:
                 conn.execute("""
                     CREATE TABLE organisms (
                         id TEXT PRIMARY KEY,

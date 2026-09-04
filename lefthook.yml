@@ -1,0 +1,12 @@
+pre-commit:
+  commands:
+    banned-patterns:
+      run: uv run python scripts/banned_patterns_lint.py
+    rust-wiring:
+      glob: "src/**/*.rs"
+      run: scripts/verify-wiring.sh
+
+pre-push:
+  commands:
+    unit-tests:
+      run: uv run python -m unittest discover -s tests

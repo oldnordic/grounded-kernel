@@ -15,6 +15,7 @@ import os
 import re
 import sys
 import time
+from contextlib import closing
 from pathlib import Path
 
 from grounded_kernel import connect
@@ -35,10 +36,9 @@ def get_opencode_session_ids() -> set[str]:
     try:
         db_path = Path.home() / ".local" / "share" / "opencode" / "opencode.db"
         if db_path.exists():
-            con = sqlite3.connect(str(db_path))
-            cur = con.cursor()
-            rows = cur.execute("SELECT id FROM session").fetchall()
-            con.close()
+            with closing(sqlite3.connect(str(db_path))) as con:
+                cur = con.cursor()
+                rows = cur.execute("SELECT id FROM session").fetchall()
             return {r[0] for r in rows if r[0]}
     except Exception:
         pass
@@ -50,10 +50,9 @@ def get_new_opencode_session_tokens(known_ids: set[str]) -> tuple[int, int, int]
     try:
         db_path = Path.home() / ".local" / "share" / "opencode" / "opencode.db"
         if db_path.exists():
-            con = sqlite3.connect(str(db_path))
-            cur = con.cursor()
-            rows = cur.execute("SELECT id, tokens_input, tokens_output FROM session ORDER BY time_created DESC").fetchall()
-            con.close()
+            with closing(sqlite3.connect(str(db_path))) as con:
+                cur = con.cursor()
+                rows = cur.execute("SELECT id, tokens_input, tokens_output FROM session ORDER BY time_created DESC").fetchall()
             for sid, inp, out in rows:
                 if sid not in known_ids:
                     inp_val = int(inp or 0)

@@ -9,6 +9,7 @@ from __future__ import annotations
 import csv
 import json
 import sqlite3
+from contextlib import closing
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, Optional, Union
@@ -208,7 +209,7 @@ def compute_efficiency_receipt(
 
     if db_p.exists():
         try:
-            with sqlite3.connect(db_p) as conn:
+            with closing(sqlite3.connect(db_p)) as conn:
                 cur = conn.cursor()
                 cur.execute("PRAGMA table_info(organisms)")
                 cols = [r[1] for r in cur.fetchall()]

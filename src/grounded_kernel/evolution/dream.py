@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from contextlib import closing
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -121,9 +122,8 @@ class MemoryDreamer:
         if db_path.exists():
             initial_size = db_path.stat().st_size
             try:
-                conn = sqlite3.connect(str(db_path))
-                conn.row_factory = sqlite3.Row
-                with conn:
+                with closing(sqlite3.connect(str(db_path))) as conn:
+                    conn.row_factory = sqlite3.Row
                     # Check if table exists
                     cursor = conn.execute(
                         "SELECT name FROM sqlite_master WHERE type='table' AND name='threads_archive'"
@@ -157,8 +157,8 @@ class MemoryDreamer:
                                         th.get("closed_at"),
                                     ),
                                 )
+                            conn.commit()
                             conn.execute("VACUUM")
-                conn.close()
                 if not dry_run:
                     final_size = db_path.stat().st_size
                     bytes_saved = max(0, initial_size - final_size)

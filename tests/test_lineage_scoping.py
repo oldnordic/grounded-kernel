@@ -11,6 +11,7 @@ whose track targets were src/verb_registry.rs).
 
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
 
 from grounded_kernel.evolution.learning_log import EpisodeOrganism, EvolutionaryLog, LearningLogView
@@ -182,7 +183,7 @@ class TestFailedPatchRenderSanitization(unittest.TestCase):
         import json as _json
         import sqlite3 as _sqlite3
 
-        with _sqlite3.connect(self.db_path) as conn:
+        with closing(_sqlite3.connect(self.db_path)) as conn, conn:
             cols = [
                 "id", "parent_id", "task_id", "iteration", "strategy_summary",
                 "target_files", "reproduction_code", "reproduction_passed",
@@ -271,7 +272,7 @@ class TestLivePhase2dRenderIsClean(unittest.TestCase):
         task_ids = ["track_phase2d_verb_registry"]
         # ...plus every real per-iteration task id present in the DB (the
         # live campaign recorded tasks as track_phase2d_verb_registry_iter_N).
-        with _sqlite3.connect(f"file:{_LIVE_DB}?mode=ro", uri=True) as conn:
+        with closing(_sqlite3.connect(f"file:{_LIVE_DB}?mode=ro", uri=True)) as conn:
             rows = conn.execute(
                 "SELECT DISTINCT task_id FROM organisms WHERE task_id LIKE 'track_phase2d_verb_registry%'"
             ).fetchall()

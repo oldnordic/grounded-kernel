@@ -15,6 +15,10 @@ if TYPE_CHECKING:
     from .kernel import Kernel
 
 
+class LedgerJournalCorrupt(Exception):
+    """Local ledger journal exists but cannot be parsed as a valid JSONL chain."""
+
+
 def _hash_receipt(receipt: CommandReceipt | dict) -> str:
     """Compute a deterministic hash for a command receipt."""
     if isinstance(receipt, CommandReceipt):
@@ -53,8 +57,8 @@ def _fetch_chain(
                         item.pop("payload_full", None)
                         chain.append(item)
             return chain, None
-        except Exception:
-            pass
+        except Exception as exc:
+            raise LedgerJournalCorrupt(f"local journal is corrupt: {journal_path}: {exc}") from exc
 
     if not kernel._atheneum_db.exists():
         return [], None
@@ -92,7 +96,7 @@ def _fetch_chain(
         if isinstance(chain, list):
             return chain, receipt
     except json.JSONDecodeError:
-        pass
+        return [], receipt
 
     return [], receipt
 
@@ -235,7 +239,20 @@ def ledger_verify(kernel: Kernel, session_id: str, budget: int = 400):
     """Verify the integrity of a session's hash-chained ledger."""
     out_receipts = []
 
-    if not kernel._atheneum_db.exists():
+    try:
+        chain, receipt = _fetch_chain(kernel, session_id)
+    except LedgerJournalCorrupt as exc:
+        fail_payload = {
+            "available": True,
+            "session_id": session_id,
+            "verdict": "FAIL",
+            "reason": str(exc),
+        }
+        return make_response(
+            "ledger_verify", fail_payload, out_receipts, kernel._dbs(), kernel._git_head, budget
+        )
+
+    if not chain and not kernel._atheneum_db.exists():
         err_payload = {
             "available": False,
             "reason": f"no atheneum DB at {kernel._atheneum_db}; ledger verify is unavailable.",
@@ -244,7 +261,6 @@ def ledger_verify(kernel: Kernel, session_id: str, budget: int = 400):
             "ledger_verify", err_payload, out_receipts, kernel._dbs(), kernel._git_head, budget
         )
 
-    chain, receipt = _fetch_chain(kernel, session_id)
     if receipt:
         out_receipts.append(receipt)
 
@@ -387,4 +403,3 @@ def load_session_receipt(kernel: Kernel, session_id: str, receipt_id: str) -> di
                             pass
 
     return None
-

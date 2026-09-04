@@ -179,6 +179,134 @@ def verify_skill(kernel: Kernel, name: str, budget: int = 400):
     )
 
 
+def verify_recipe_candidate(kernel: Kernel, recipe_content, eval_tasks: list[dict] | None = None, budget: int = 400):
+    """Verify a proposed skill recipe directly, without reading registered skill state."""
+    out_receipts = []
+    if isinstance(recipe_content, str):
+        try:
+            parsed = json.loads(recipe_content)
+        except json.JSONDecodeError as exc:
+            return make_response(
+                "verify_recipe_candidate",
+                {"status": "failed", "success": False, "error": f"recipe JSON parse failed: {exc}"},
+                out_receipts,
+                kernel._dbs(),
+                kernel._git_head,
+                budget,
+            )
+    else:
+        parsed = recipe_content
+
+    if isinstance(parsed, dict):
+        recipe = parsed.get("steps")
+    else:
+        recipe = parsed
+    if not isinstance(recipe, list) or not recipe:
+        return make_response(
+            "verify_recipe_candidate",
+            {"status": "failed", "success": False, "error": "recipe must be a non-empty list or dict with non-empty steps"},
+            out_receipts,
+            kernel._dbs(),
+            kernel._git_head,
+            budget,
+        )
+
+    executed = 0
+    for idx, step in enumerate(recipe):
+        if not isinstance(step, dict):
+            return make_response(
+                "verify_recipe_candidate",
+                {"status": "failed", "success": False, "error": f"recipe step {idx} must be an object"},
+                out_receipts,
+                kernel._dbs(),
+                kernel._git_head,
+                budget,
+            )
+        verb = step.get("verb")
+        args = step.get("args", {})
+        if not isinstance(verb, str) or not verb:
+            return make_response(
+                "verify_recipe_candidate",
+                {"status": "failed", "success": False, "error": f"recipe step {idx} missing verb"},
+                out_receipts,
+                kernel._dbs(),
+                kernel._git_head,
+                budget,
+            )
+        if not isinstance(args, dict):
+            return make_response(
+                "verify_recipe_candidate",
+                {"status": "failed", "success": False, "error": f"recipe step {idx} args must be an object"},
+                out_receipts,
+                kernel._dbs(),
+                kernel._git_head,
+                budget,
+            )
+        try:
+            if "." in verb:
+                plugin_name, plugin_verb = verb.split(".", 1)
+                if plugin_name not in kernel.plugins.listing():
+                    return make_response(
+                        "verify_recipe_candidate",
+                        {"status": "failed", "success": False, "error": f"unknown plugin {plugin_name!r} in verb {verb!r}"},
+                        out_receipts,
+                        kernel._dbs(),
+                        kernel._git_head,
+                        budget,
+                    )
+                plugin = kernel.plugin(plugin_name)
+                if plugin_verb not in plugin.verbs:
+                    return make_response(
+                        "verify_recipe_candidate",
+                        {"status": "failed", "success": False, "error": f"unknown plugin verb {verb!r}"},
+                        out_receipts,
+                        kernel._dbs(),
+                        kernel._git_head,
+                        budget,
+                    )
+                res = getattr(plugin, plugin_verb)(**args)
+            else:
+                if verb not in kernel.verbs:
+                    return make_response(
+                        "verify_recipe_candidate",
+                        {"status": "failed", "success": False, "error": f"unknown kernel verb {verb!r}"},
+                        out_receipts,
+                        kernel._dbs(),
+                        kernel._git_head,
+                        budget,
+                    )
+                res = getattr(kernel, verb)(**args)
+        except Exception as exc:
+            return make_response(
+                "verify_recipe_candidate",
+                {"status": "failed", "success": False, "error": f"recipe step {idx} raised {type(exc).__name__}: {exc}"},
+                out_receipts,
+                kernel._dbs(),
+                kernel._git_head,
+                budget,
+            )
+        out_receipts.extend(res.provenance.commands)
+        if "error" in res.payload or res.payload.get("status") == "error":
+            return make_response(
+                "verify_recipe_candidate",
+                {"status": "failed", "success": False, "error": f"recipe step {idx} returned error payload"},
+                out_receipts,
+                kernel._dbs(),
+                kernel._git_head,
+                budget,
+            )
+        executed += 1
+
+    return make_response(
+        "verify_recipe_candidate",
+        {"status": "passed", "success": True, "steps_executed": executed, "eval_tasks": len(eval_tasks or [])},
+        out_receipts,
+        kernel._dbs(),
+        kernel._git_head,
+        budget,
+    )
+
+
 def get_skill(kernel: Kernel, name: str, budget: int = 400):
     skill, receipt = _fetch_skill(kernel, name)
     if receipt is None:

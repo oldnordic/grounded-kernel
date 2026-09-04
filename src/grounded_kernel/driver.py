@@ -8,7 +8,7 @@ import os
 import re
 import tempfile
 import time
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -1973,6 +1973,43 @@ def run_agent_loop(
         status = "TRUNCATION_LOOP"
     gcot_interventions = gcot_watcher.finalize()
 
+    def _with_campaign_evaluation(result: dict, terminal_status: str, final_root_cause: str | None = None) -> dict:
+        try:
+            from .evaluation import build_campaign_evaluation, write_campaign_evaluation
+
+            evaluation = build_campaign_evaluation(
+                campaign_id=session_id,
+                task_statement=task_statement,
+                terminal_status=terminal_status,
+                started_at=datetime.fromtimestamp(loop_start_time, timezone.utc).isoformat(),
+                finished_at=datetime.now(timezone.utc).isoformat(),
+                initial_diagnosis=None,
+                final_root_cause=final_root_cause,
+                verification_receipts=all_receipts,
+                verify_cmd=verify_cmd,
+                guardrails={
+                    "guided": guided,
+                    "audit_on_done": audit_on_done,
+                    "task_ledger": task_ledger.render_status_card() if task_ledger is not None else None,
+                    "gcot_interventions": len(gcot_interventions),
+                    "compaction_events": len(pager.compaction_events),
+                    "control_token_strikes": control_token_strikes,
+                    "terminal_diagnostic": terminal_diagnostic,
+                },
+            )
+            path = write_campaign_evaluation(Path(getattr(k, "_cwd", ".")).resolve(), evaluation)
+            result["evaluation_path"] = str(path)
+            result["evaluation"] = {
+                "campaign_id": evaluation.campaign_id,
+                "terminal_status": evaluation.terminal_status,
+                "diagnosis_correct": evaluation.diagnosis_correct,
+                "final_root_cause": evaluation.final_root_cause,
+                "guardrails": evaluation.guardrails,
+            }
+        except Exception as exc:
+            result["evaluation_error"] = f"{type(exc).__name__}: {exc}"
+        return result
+
     if status == "DONE":
         # Accounting (verify/audit/ledger) must never destroy a completed run:
         # a failure here is recorded, not raised.
@@ -2009,7 +2046,7 @@ def run_agent_loop(
             except Exception:
                 pass
 
-        return {
+        return _with_campaign_evaluation({
             "status": "DONE",
             "verdict": verdict,
             "accounting_error": accounting_error,
@@ -2025,7 +2062,7 @@ def run_agent_loop(
             "max_tokens": max_tokens,
             "task_ledger": task_ledger.render_status_card() if task_ledger is not None else None,
             "control_token_strikes": control_token_strikes,
-        }
+        }, "DONE", "task completed and accepted by the configured verification path")
     else:
         # Settle rule interventions as failed if loop terminated without DONE
         if guided and hasattr(k, "settle_interventions"):
@@ -2038,16 +2075,18 @@ def run_agent_loop(
             except Exception:
                 pass
 
+        mined_root_cause = terminal_diagnostic
         if auto_evolve:
             try:
                 from .evolution.miner import TrajectoryMiner
                 t_sum = TrajectoryMiner.mine_from_history(task_statement, messages)
                 if t_sum.status == "failed" or t_sum.failure_point:
+                    mined_root_cause = t_sum.root_cause_hint
                     print(f"[Driver Evolution] Mined trajectory failure: {t_sum.root_cause_hint}")
             except Exception:
                 pass
 
-        return {
+        return _with_campaign_evaluation({
             "status": status,
             "error": llm_error,
             "messages": messages,
@@ -2062,5 +2101,4 @@ def run_agent_loop(
             "max_tokens": max_tokens,
             "task_ledger": task_ledger.render_status_card() if task_ledger is not None else None,
             "control_token_strikes": control_token_strikes,
-        }
-
+        }, status, mined_root_cause)

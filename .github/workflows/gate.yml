@@ -66,6 +66,18 @@ jobs:
       - name: Banned patterns structural lint
         run: uv run python scripts/banned_patterns_lint.py
 
+      - name: Run campaign honesty regression gate
+        run: >
+          uv run python -m unittest
+          tests.test_evolution_gate_candidate_execution
+          tests.test_ledger_local_first
+          tests.test_mechanical_ledger_strict
+          tests.test_gate_path_scope_strict
+          tests.test_campaign_evaluation
+          tests.test_sqlite_resource_hygiene
+          tests.test_local_hooks_config
+          -v
+
       - name: Run test gate
         # The repo's only gate (AGENTS.md): full unittest discovery.
         # Environment-dependent tests self-skip (no atheneum DB, no LLM

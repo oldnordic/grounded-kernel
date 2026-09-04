@@ -12,6 +12,7 @@ import json
 import os
 import re
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Optional
 
@@ -28,6 +29,7 @@ from grounded_kernel.evolution.novelty import NoveltyJudge
 from grounded_kernel.evolution.divergence import touches_kernel_files, run_divergence_check_workflow, DEFAULT_MAX_ABS_DIFF_THRESHOLD
 from grounded_kernel.evolution.reviewer import review_candidate_artifacts
 from grounded_kernel.evolution.export import export_campaign_training_data
+from grounded_kernel.evaluation import build_campaign_evaluation, write_campaign_evaluation
 from grounded_kernel.receipts import run_command
 
 
@@ -238,7 +240,7 @@ def diff_touches_gate_files(diff: str, verify_cmd: str) -> bool:
         if not line.startswith("diff --git "):
             continue
         for raw in line.split()[2:]:  # a/<path> b/<path>
-            p = raw.lstrip("ab/")
+            p = raw.removeprefix("a/").removeprefix("b/")
             name = p.rsplit("/", 1)[-1]
             if is_test_or_gate_path(p):
                 return True
@@ -527,6 +529,55 @@ class SupervisorMetaAgent:
         self.log_store = log_store or LogStore()
         self.novelty_judge = novelty_judge or NoveltyJudge()
         self.log_view = LearningLogView(self.learning_log)
+
+    @staticmethod
+    def _attach_campaign_evaluation(
+        *,
+        k: Kernel,
+        result: dict[str, Any],
+        task_id: str,
+        problem_statement: str,
+        terminal_status: str,
+        started_at: float,
+        verify_cmd: str | None = None,
+        final_root_cause: str | None = None,
+        guardrails: dict[str, Any] | None = None,
+        training_export_path: Path | str | None = None,
+    ) -> dict[str, Any]:
+        try:
+            training_export = None
+            if training_export_path:
+                p = Path(training_export_path)
+                if p.exists():
+                    training_export = {
+                        "path": str(p),
+                        "sha256": hashlib.sha256(p.read_bytes()).hexdigest(),
+                    }
+            evaluation = build_campaign_evaluation(
+                campaign_id=task_id,
+                task_statement=problem_statement,
+                terminal_status=terminal_status,
+                started_at=datetime.fromtimestamp(started_at, timezone.utc).isoformat(),
+                finished_at=datetime.now(timezone.utc).isoformat(),
+                initial_diagnosis=None,
+                final_root_cause=final_root_cause,
+                verification_receipts=[],
+                verify_cmd=verify_cmd,
+                guardrails=guardrails or {},
+                training_export=training_export,
+            )
+            path = write_campaign_evaluation(Path(k._cwd).resolve(), evaluation)
+            result["evaluation_path"] = str(path)
+            result["evaluation"] = {
+                "campaign_id": evaluation.campaign_id,
+                "terminal_status": evaluation.terminal_status,
+                "diagnosis_correct": evaluation.diagnosis_correct,
+                "final_root_cause": evaluation.final_root_cause,
+                "guardrails": evaluation.guardrails,
+            }
+        except Exception as exc:
+            result["evaluation_error"] = f"{type(exc).__name__}: {exc}"
+        return result
 
     @staticmethod
     def git_get_head_commit(cwd: Path | str) -> Optional[str]:
@@ -1187,8 +1238,9 @@ class SupervisorMetaAgent:
                 # files on disk. Stop loudly instead of reporting a result
                 # measured against a different workspace.
                 print(f"❌ [SUPERVISOR] Elitism restore failed, refusing to report against a mismatched workspace: {restore_error}")
+                training_export_path = None
                 try:
-                    export_campaign_training_data(
+                    training_export_path = export_campaign_training_data(
                         campaign_id=task_id,
                         db_path=getattr(self.learning_log, "db_path", None),
                         tsv_path=tsv_file,
@@ -1196,7 +1248,7 @@ class SupervisorMetaAgent:
                     )
                 except Exception as e:
                     print(f"⚠️ [SUPERVISOR] Campaign training-corpus export failed: {e}")
-                return {
+                result = {
                     "task_id": task_id,
                     "status": "ELITISM_RESTORE_FAILED",
                     "resolved": False,
@@ -1210,6 +1262,18 @@ class SupervisorMetaAgent:
                     "restore_error": restore_error,
                     "max_tokens": current_max_tokens,
                 }
+                return self._attach_campaign_evaluation(
+                    k=k,
+                    result=result,
+                    task_id=task_id,
+                    problem_statement=problem_statement,
+                    terminal_status="ELITISM_RESTORE_FAILED",
+                    started_at=start_time,
+                    verify_cmd=verify_cmd,
+                    final_root_cause=restore_error,
+                    guardrails={"elitism_restore": {"status": "failed", "reason": restore_error}},
+                    training_export_path=training_export_path,
+                )
 
         duration = time.time() - start_time
         resolved_flag = best_organism.status == "resolved" if best_organism else False
@@ -1221,8 +1285,9 @@ class SupervisorMetaAgent:
             campaign_status = "UNRESOLVED"
 
         # Curation & ML training corpus export (spec.md Requirement 7 / Phase 6)
+        training_export_path = None
         try:
-            export_campaign_training_data(
+            training_export_path = export_campaign_training_data(
                 campaign_id=task_id,
                 db_path=getattr(self.learning_log, "db_path", None),
                 tsv_path=tsv_file,
@@ -1250,7 +1315,23 @@ class SupervisorMetaAgent:
         }
         if campaign_infra_error is not None:
             res_dict["error"] = campaign_infra_error
-        return res_dict
+        return self._attach_campaign_evaluation(
+            k=k,
+            result=res_dict,
+            task_id=task_id,
+            problem_statement=problem_statement,
+            terminal_status=campaign_status,
+            started_at=start_time,
+            verify_cmd=verify_cmd,
+            final_root_cause=(best_organism.reflection if best_organism and best_organism.reflection else None),
+            guardrails={
+                "campaign_status": campaign_status,
+                "resolved": resolved_flag,
+                "infra_error": campaign_infra_error,
+                "generations_run": gen + 1,
+            },
+            training_export_path=training_export_path,
+        )
 
 
     def evolve_solution_forever(
@@ -1460,8 +1541,9 @@ class SupervisorMetaAgent:
             campaign_status = "ITERATION_LIMIT"
 
         # Curation & ML training corpus export (spec.md Requirement 7 / Phase 6)
+        training_export_path = None
         try:
-            export_campaign_training_data(
+            training_export_path = export_campaign_training_data(
                 campaign_id=task_id,
                 db_path=getattr(self.learning_log, "db_path", None),
                 tsv_path=tsv_file,
@@ -1485,7 +1567,24 @@ class SupervisorMetaAgent:
         }
         if stopped_by_infra_error and infra_error_details is not None:
             res_forever["error"] = infra_error_details
-        return res_forever
+        return self._attach_campaign_evaluation(
+            k=k,
+            result=res_forever,
+            task_id=task_id,
+            problem_statement=problem_statement,
+            terminal_status=campaign_status,
+            started_at=start_time,
+            verify_cmd=verify_cmd,
+            final_root_cause=infra_error_details if stopped_by_infra_error else None,
+            guardrails={
+                "campaign_status": campaign_status,
+                "stopped_by_signal": stopped_by_signal,
+                "stopped_by_infra_error": stopped_by_infra_error,
+                "iterations_run": gen,
+                "target_history": target_history,
+            },
+            training_export_path=training_export_path,
+        )
 
 
     def _build_generation_prompt(

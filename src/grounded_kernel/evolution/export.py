@@ -12,6 +12,7 @@ import json
 import os
 import re
 import sqlite3
+from contextlib import closing
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
@@ -170,7 +171,7 @@ def extract_candidate_records(
         return records
 
     try:
-        with sqlite3.connect(db_p) as conn:
+        with closing(sqlite3.connect(db_p)) as conn:
             cur = conn.cursor()
             cur.execute("PRAGMA table_info(organisms)")
             cols = [r[1] for r in cur.fetchall()]

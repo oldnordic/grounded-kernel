@@ -20,6 +20,7 @@ from __future__ import annotations
 import enum
 import json
 import sqlite3
+from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -56,6 +57,7 @@ class MechanicalTaskLedger:
 
     def __init__(self, target_files: Optional[List[str]] = None, verify_cmd: Optional[str] = None):
         self.target_files = list(target_files or [])
+        self._explicit_verify_cmd = bool(verify_cmd)
         self.verify_cmd = verify_cmd or "cargo test"
         targets_desc = f" ({', '.join(self.target_files)})" if self.target_files else ""
         self.steps: List[TaskLedgerStep] = [
@@ -78,15 +80,22 @@ class MechanicalTaskLedger:
         # Extract returncode / exit_code
         exit_code = getattr(receipt, "returncode", getattr(receipt, "exit_code", 0))
 
+        def norm_path(value: str) -> str:
+            return value.strip().strip("'\"").removeprefix("./")
+
+        targets = {norm_path(p) for p in self.target_files}
+        argv_paths = {norm_path(str(a)) for a in getattr(receipt, "argv", ()) if isinstance(a, (str, bytes))}
+        cmd_mentions_target = not targets or bool(targets & argv_paths) or any(t in cmd for t in targets)
+
         # 1. Inspect step
-        if any(v in cmd for v in ("read ", "k.read", "k.investigate", "k.search", "cat ", "grep ", "head ", "tail ")):
+        if cmd_mentions_target and any(v in cmd for v in ("read ", "k.read", "k.investigate", "k.search", "cat ", "grep ", "head ", "tail ")):
             if self.steps[0].status != TaskLedgerStepStatus.DONE:
                 self.steps[0].status = TaskLedgerStepStatus.DONE
                 if self.steps[1].status == TaskLedgerStepStatus.PENDING:
                     self.steps[1].status = TaskLedgerStepStatus.IN_PROGRESS
 
         # 2. Apply patch step
-        if any(v in cmd for v in ("edit ", "patch ", "k.patch", "k.edit", "k.write", "git apply")):
+        if cmd_mentions_target and any(v in cmd for v in ("edit ", "patch ", "k.patch", "k.edit", "k.write", "git apply")):
             if exit_code == 0:
                 self.steps[1].status = TaskLedgerStepStatus.DONE
                 if self.steps[2].status == TaskLedgerStepStatus.PENDING:
@@ -97,7 +106,7 @@ class MechanicalTaskLedger:
         if self.verify_cmd and self.verify_cmd in cmd:
             if exit_code == 0:
                 self.steps[2].status = TaskLedgerStepStatus.DONE
-        elif any(kw in cmd for kw in verify_keywords):
+        elif not self._explicit_verify_cmd and any(kw in cmd for kw in verify_keywords):
             if exit_code == 0:
                 self.steps[2].status = TaskLedgerStepStatus.DONE
 
@@ -237,8 +246,7 @@ class ContextGraph:
 
         # Check SQLite archive if not in memory
         if archive_db_path and Path(archive_db_path).exists():
-            conn = sqlite3.connect(archive_db_path)
-            try:
+            with closing(sqlite3.connect(archive_db_path)) as conn:
                 cur = conn.cursor()
                 cur.execute(
                     "SELECT node_id, thread_id, kind, label, payload, created_at "
@@ -266,8 +274,6 @@ class ContextGraph:
                         "thread_id": tid,
                         "created_at": created_at,
                     }
-            finally:
-                conn.close()
 
         raise ValueError(f'Node "{node_id}" not found in memory or archive')
 
@@ -460,8 +466,7 @@ class ContextGraph:
 
     def _archive_thread_to_sqlite(self, thread: Thread, db_path: str) -> None:
         Path(db_path).parent.mkdir(parents=True, exist_ok=True)
-        conn = sqlite3.connect(db_path)
-        try:
+        with closing(sqlite3.connect(db_path)) as conn:
             with conn:
                 conn.execute(
                     """
@@ -527,64 +532,60 @@ class ContextGraph:
                                 node.created_at,
                             ),
                         )
-        finally:
-            conn.close()
 
     def _load_thread_from_sqlite(self, thread_id: str, db_path: str) -> Optional[Thread]:
         if not Path(db_path).exists():
             return None
 
-        conn = sqlite3.connect(db_path)
-        try:
-            cur = conn.cursor()
-            cur.execute(
-                """
-                SELECT thread_id, title, status, summary, invariants, node_ids, created_at, closed_at
-                FROM threads_archive WHERE thread_id = ?
-                """,
-                (thread_id,),
-            )
-            row = cur.fetchone()
-            if not row:
+        with closing(sqlite3.connect(db_path)) as conn:
+            try:
+                cur = conn.cursor()
+                cur.execute(
+                    """
+                    SELECT thread_id, title, status, summary, invariants, node_ids, created_at, closed_at
+                    FROM threads_archive WHERE thread_id = ?
+                    """,
+                    (thread_id,),
+                )
+                row = cur.fetchone()
+                if not row:
+                    return None
+
+                tid, title, status, summary, inv_json, node_ids_json, created_at, closed_at = row
+                node_ids = json.loads(node_ids_json)
+
+                # Load nodes into memory graph
+                cur.execute(
+                    """
+                    SELECT node_id, kind, label, payload, created_at
+                    FROM thread_nodes_archive WHERE thread_id = ?
+                    """,
+                    (thread_id,),
+                )
+                for n_row in cur.fetchall():
+                    nid, kind, label, payload_json, n_created = n_row
+                    if nid not in self.nodes:
+                        self.nodes[nid] = ContextNode(
+                            node_id=nid,
+                            kind=kind,
+                            label=label,
+                            payload=json.loads(payload_json),
+                            thread_id=tid,
+                            created_at=n_created,
+                        )
+
+                return Thread(
+                    thread_id=tid,
+                    title=title,
+                    status=ThreadStatus(status),
+                    summary=summary,
+                    invariants=json.loads(inv_json),
+                    node_ids=node_ids,
+                    created_at=created_at,
+                    closed_at=closed_at,
+                )
+            except (sqlite3.OperationalError, sqlite3.DatabaseError):
                 return None
-
-            tid, title, status, summary, inv_json, node_ids_json, created_at, closed_at = row
-            node_ids = json.loads(node_ids_json)
-
-            # Load nodes into memory graph
-            cur.execute(
-                """
-                SELECT node_id, kind, label, payload, created_at
-                FROM thread_nodes_archive WHERE thread_id = ?
-                """,
-                (thread_id,),
-            )
-            for n_row in cur.fetchall():
-                nid, kind, label, payload_json, n_created = n_row
-                if nid not in self.nodes:
-                    self.nodes[nid] = ContextNode(
-                        node_id=nid,
-                        kind=kind,
-                        label=label,
-                        payload=json.loads(payload_json),
-                        thread_id=tid,
-                        created_at=n_created,
-                    )
-
-            return Thread(
-                thread_id=tid,
-                title=title,
-                status=ThreadStatus(status),
-                summary=summary,
-                invariants=json.loads(inv_json),
-                node_ids=node_ids,
-                created_at=created_at,
-                closed_at=closed_at,
-            )
-        except (sqlite3.OperationalError, sqlite3.DatabaseError):
-            return None
-        finally:
-            conn.close()
 
     def compile_context(self, max_tokens: int = 4096) -> str:
         # Tier 0: Invariants

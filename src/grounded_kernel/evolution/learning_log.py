@@ -12,6 +12,7 @@ import re
 import sqlite3
 import time
 import uuid
+from contextlib import closing
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -149,7 +150,7 @@ class EvolutionaryLog:
 
     def _init_db(self) -> None:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        with sqlite3.connect(self.db_path) as conn:
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS organisms (
                     id TEXT PRIMARY KEY,
@@ -242,7 +243,7 @@ class EvolutionaryLog:
         org.target_files = [t for t in org.target_files if not is_harness_artifact_path(t)]
         org.patch_diff = strip_harness_artifact_hunks(org.patch_diff)
         now_ts = time.time()
-        with sqlite3.connect(self.db_path) as conn:
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
             conn.execute("""
                 INSERT OR REPLACE INTO organisms (
                     id, parent_id, task_id, iteration, strategy_summary, target_files,
@@ -367,7 +368,7 @@ class EvolutionaryLog:
                 )
 
     def get_organism(self, org_id: str) -> Optional[EpisodeOrganism]:
-        with sqlite3.connect(self.db_path) as conn:
+        with closing(sqlite3.connect(self.db_path)) as conn:
             row = conn.execute("SELECT * FROM organisms WHERE id = ?", (org_id,)).fetchone()
             if not row:
                 return None
@@ -388,7 +389,7 @@ class EvolutionaryLog:
     def graph_walk_lineage(self, start_org_id: str, max_depth: int = 3) -> dict:
         """Performs a bounded graph walk from start_org_id collecting ancestors,
         related organisms with shared targets, reproductions, and reflections."""
-        with sqlite3.connect(self.db_path) as conn:
+        with closing(sqlite3.connect(self.db_path)) as conn:
             ancestor_orgs = self.get_lineage(start_org_id)
             ancestor_ids = {o.id for o in ancestor_orgs}
 
@@ -437,7 +438,7 @@ class EvolutionaryLog:
         the keep outright", not "the fix didn't work".
         """
         marker = "GATE VIOLATION"
-        with sqlite3.connect(self.db_path) as conn:
+        with closing(sqlite3.connect(self.db_path)) as conn:
             if task_id:
                 rows = conn.execute(
                     "SELECT * FROM organisms WHERE task_id = ? AND test_output LIKE ? "
@@ -454,7 +455,7 @@ class EvolutionaryLog:
 
     def get_task_population(self, task_id: str, limit: int = 20) -> list[EpisodeOrganism]:
         """Fetch organisms for a specific task ordered by fitness descending."""
-        with sqlite3.connect(self.db_path) as conn:
+        with closing(sqlite3.connect(self.db_path)) as conn:
             rows = conn.execute(
                 "SELECT * FROM organisms WHERE task_id = ? ORDER BY fitness DESC, iteration ASC LIMIT ?",
                 (task_id, limit),
@@ -538,7 +539,7 @@ class LearningLog(EvolutionaryLog):
         self.add_organism(org)
 
     def query_generations(self, campaign_id: str | None = None) -> list[dict[str, Any]]:
-        with sqlite3.connect(self.db_path) as conn:
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
             conn.row_factory = sqlite3.Row
             if campaign_id:
                 cursor = conn.execute("SELECT * FROM organisms WHERE task_id = ? ORDER BY iteration ASC", (campaign_id,))

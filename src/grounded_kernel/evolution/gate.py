@@ -2,10 +2,16 @@
 
 from __future__ import annotations
 
+import ast
+import importlib.util
 import re
 from dataclasses import dataclass
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, Any
 
+from ..plugins import PluginContext
+from ..responses import Response
 from .fitness import FitnessScore, MultiObjectiveFitness
 from .mutator import MutationCandidate
 
@@ -70,20 +76,91 @@ class EvolutionGate:
         """Checks if a unified git diff modifies only the specified target_file."""
         if not diff or not target_file:
             return True
-        from pathlib import Path
-        target_name = Path(target_file).name
+        target = Path(target_file).as_posix().removeprefix("./")
         for line in diff.splitlines():
             if line.startswith("--- a/") or line.startswith("+++ b/"):
-                filepath = line[6:].strip()
-                if Path(filepath).name != target_name and filepath != target_file:
+                filepath = line[6:].strip().removeprefix("./")
+                if filepath != target:
                     return False
             elif line.startswith("diff --git a/"):
                 parts = line.split(" ")
                 if len(parts) >= 3:
-                    file_a = parts[2].removeprefix("a/").strip()
-                    if Path(file_a).name != target_name and file_a != target_file:
+                    file_a = parts[2].removeprefix("a/").strip().removeprefix("./")
+                    if file_a != target:
                         return False
         return True
+
+    @staticmethod
+    def _run_plugin_candidate(kernel: Kernel, candidate: MutationCandidate, eval_tasks: list[dict[str, Any]], reasons: list[str]) -> tuple[int, bool]:
+        try:
+            ast.parse(candidate.mutated_content)
+        except SyntaxError as exc:
+            reasons.append(f"Plugin candidate failed AST parse: {exc}")
+            return 0, False
+
+        with TemporaryDirectory(prefix="gkh-plugin-candidate-") as td:
+            module_path = Path(td) / f"{candidate.target_name}.py"
+            module_path.write_text(candidate.mutated_content, encoding="utf-8")
+            spec = importlib.util.spec_from_file_location(f"gkh_candidate_{candidate.target_name}", module_path)
+            if spec is None or spec.loader is None:
+                reasons.append(f"Plugin candidate could not be loaded from {module_path}")
+                return 0, False
+            module = importlib.util.module_from_spec(spec)
+            try:
+                spec.loader.exec_module(module)
+            except Exception as exc:
+                reasons.append(f"Plugin candidate import raised {type(exc).__name__}: {exc}")
+                return 0, False
+
+        manifest_fn = getattr(module, "manifest", None)
+        if not callable(manifest_fn):
+            reasons.append("Plugin candidate has no manifest() callable")
+            return 0, False
+        try:
+            manifest = manifest_fn()
+        except Exception as exc:
+            reasons.append(f"Plugin candidate manifest() raised {type(exc).__name__}: {exc}")
+            return 0, False
+        if not isinstance(manifest, dict) or not manifest.get("name"):
+            reasons.append("Plugin candidate manifest() must return a dict with non-empty name")
+            return 0, False
+
+        verbs = getattr(module, "VERBS", None)
+        if not isinstance(verbs, dict) or not verbs:
+            reasons.append("Plugin candidate VERBS must be a non-empty dict")
+            return 0, False
+
+        missing = [name for name in verbs if not callable(getattr(module, name, None))]
+        if missing:
+            reasons.append(f"Plugin candidate VERBS names with no callable: {missing}")
+            return 0, False
+
+        tasks = eval_tasks or [{"verb": next(iter(verbs)), "args": {}}]
+        passed = 0
+        for task in tasks:
+            verb = task.get("verb") or next(iter(verbs))
+            args = task.get("args") or {}
+            if verb not in verbs:
+                reasons.append(f"Plugin candidate eval task references unknown verb {verb!r}")
+                return passed, False
+            if not isinstance(args, dict):
+                reasons.append(f"Plugin candidate eval args for {verb!r} must be a dict")
+                return passed, False
+            fn = getattr(module, verb)
+            ctx = PluginContext(kernel, f"{candidate.target_name}.{verb}", {})
+            try:
+                result = fn(ctx, **args)
+            except Exception as exc:
+                reasons.append(f"Plugin candidate verb {verb!r} raised {type(exc).__name__}: {exc}")
+                return passed, False
+            if not isinstance(result, Response):
+                reasons.append(f"Plugin candidate verb {verb!r} returned {type(result).__name__}, not Response")
+                return passed, False
+            if result.payload.get("error") or result.payload.get("status") == "error":
+                reasons.append(f"Plugin candidate verb {verb!r} returned error payload")
+                return passed, False
+            passed += 1
+        return passed, True
 
     @classmethod
     def evaluate_candidate(
@@ -165,25 +242,22 @@ class EvolutionGate:
         tasks_passed = 0
         if candidate.target_type == "skill":
             try:
-                import json
-                recipe = json.loads(candidate.mutated_content)
-                v_res = kernel.verify_skill(candidate.target_name)
+                v_res = kernel.verify_recipe_candidate(candidate.mutated_content, eval_tasks=eval_tasks)
                 # If verify returns honest result
                 if v_res.payload.get("status") in ("passed", "verified", "ok"):
                     tasks_passed = len(eval_tasks)
                 else:
+                    tests_passed = False
                     tasks_passed = max(0, len(eval_tasks) - 1)
+                    err = v_res.payload.get("error") or v_res.payload.get("reason")
+                    if err:
+                        reasons.append(str(err))
             except Exception as ex:
                 tests_passed = False
                 reasons.append(f"Skill dry-run verification error: {ex}")
 
         elif candidate.target_type == "plugin":
-            # Check plugin contract elements
-            if "def manifest" not in candidate.mutated_content or "VERBS" not in candidate.mutated_content:
-                tests_passed = False
-                reasons.append("Plugin code violates manifest() or VERBS contract")
-            else:
-                tasks_passed = len(eval_tasks)
+            tasks_passed, tests_passed = cls._run_plugin_candidate(kernel, candidate, eval_tasks, reasons)
 
         # Compute complexity delta from candidate diff
         complexity_delta = cls.compute_complexity_delta(candidate_diff)

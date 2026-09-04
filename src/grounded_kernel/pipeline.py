@@ -15,6 +15,7 @@ import shutil
 import sqlite3
 import subprocess
 import time
+from contextlib import closing
 from dataclasses import dataclass, field, asdict
 from pathlib import Path
 from typing import List, Optional, Dict, Any, Tuple
@@ -487,10 +488,9 @@ def run_mutator_phase(
             gkh_dir.mkdir(parents=True, exist_ok=True)
             db_path = gkh_dir / "kernel.db"
             if not db_path.exists() or db_path.stat().st_size == 0:
-                conn = sqlite3.connect(str(db_path))
-                conn.execute("CREATE TABLE IF NOT EXISTS meta (key TEXT, val TEXT)")
-                conn.commit()
-                conn.close()
+                with closing(sqlite3.connect(str(db_path))) as conn:
+                    conn.execute("CREATE TABLE IF NOT EXISTS meta (key TEXT, val TEXT)")
+                    conn.commit()
 
     k = connect(
         str(db_path),

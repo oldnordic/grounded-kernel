@@ -36,7 +36,7 @@ class TestMechanicalTaskLedger(unittest.TestCase):
 
         # Step 2: Patch
         patch_receipt = CommandReceipt(
-            argv=("git", "apply", "patch.diff"),
+            argv=("k.patch", "src/backend_hip.rs"),
             cwd="/tmp",
             returncode=0,
             stdout="patched",

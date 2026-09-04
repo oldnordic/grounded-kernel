@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional
@@ -38,7 +39,7 @@ class LogStore:
 
     def _init_db(self) -> None:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        with sqlite3.connect(self.db_path) as conn:
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS traces (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -79,7 +80,7 @@ class LogStore:
         stderr_sample: str = "",
         diff_sample: str = "",
     ) -> None:
-        with sqlite3.connect(self.db_path) as conn:
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
             conn.execute("""
                 INSERT INTO traces (session_id, task_id, turn, command, stdout_sample, stderr_sample, diff_sample)
                 VALUES (?, ?, ?, ?, ?, ?, ?)
@@ -100,7 +101,7 @@ class LogStore:
         if not clean_query:
             return []
 
-        with sqlite3.connect(self.db_path) as conn:
+        with closing(sqlite3.connect(self.db_path)) as conn:
             conn.row_factory = sqlite3.Row
             cursor = conn.execute("""
                 SELECT t.session_id, t.task_id, t.turn, t.command, t.stdout_sample, t.diff_sample

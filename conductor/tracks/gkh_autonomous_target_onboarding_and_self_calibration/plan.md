@@ -379,3 +379,14 @@ not contradictory.
         candidate whenever no real LLM server happens to be listening on
         the placeholder port. Real fix dispatched separately (see
         `phase7_regression_fix` sub-section below once landed).
+      - **Phase 7 Regression Fix (`phase7_regression_fix`, 2026-09-04)**:
+        - Root Cause: `driver.py:228-231` and `ab_eval.py:17-20` set placeholder environment variables at module import time, causing `supervisor.py` and `qa.py` to treat LLM reviewer credentials as configured when no server is listening on port 8080.
+        - Fix Applied:
+          1. Updated [`ReviewerVerdict`](file:///home/feanor/Projects/grounded-kernel/src/grounded_kernel/evolution/reviewer.py#L19-L25) with `unreachable: bool = False`.
+          2. In `review_candidate_artifacts()` ([`reviewer.py:97-116`](file:///home/feanor/Projects/grounded-kernel/src/grounded_kernel/evolution/reviewer.py#L97-L116)), classified network/connection/timeout failures (`Unreachable LLM endpoint`, `connection refused`, `timed out`, etc.) as `unreachable=True`.
+          3. In `SupervisorMetaAgent.evolve_solution()` ([`supervisor.py:983-993`](file:///home/feanor/Projects/grounded-kernel/src/grounded_kernel/evolution/supervisor.py#L983-L993)), handled `rev_res.unreachable` as an inconclusive skip (`reviewer_passed = True`) rather than a false-negative candidate rejection.
+          4. In `run_qa_phase()` ([`qa.py:532-536`](file:///home/feanor/Projects/grounded-kernel/src/grounded_kernel/qa.py#L532-L536)), handled `rev_res.unreachable` gracefully as `reviewer_status = NOT_INDEPENDENTLY_VERIFIED` with `reviewer_passed = True`.
+        - Verification:
+          1. `tests/test_divergence.py::TestDivergenceGate::test_supervisor_evolution_loop_non_kernel_candidate`: PASSED.
+          2. Added `TestReviewerUnreachableEndpointHandling` in [`tests/test_reviewer.py`](file:///home/feanor/Projects/grounded-kernel/tests/test_reviewer.py) confirming that unreachable endpoints flag `unreachable=True` and supervisor skips the gate without rejecting candidates.
+          3. Full suite `.venv/bin/python -m unittest discover -s tests`: Ran 802 tests in 305.903s, OK (skipped=1).

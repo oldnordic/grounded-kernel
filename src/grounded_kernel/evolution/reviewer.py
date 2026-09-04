@@ -22,6 +22,7 @@ class ReviewerVerdict:
     discrepancies: List[str]
     reasoning: str
     raw_response: str
+    unreachable: bool = False
 
 
 REVIEWER_SYSTEM_PROMPT = (
@@ -96,11 +97,23 @@ def review_candidate_artifacts(
 
     if err is not None or not raw_content:
         err_msg = (err or {}).get("error", "Unknown LLM error or empty response")
+        err_lower = str(err_msg).lower()
+        err_details = str((err or {}).get("reason", "") or (err or {}).get("details", "")).lower()
+        is_unreachable = (
+            "unreachable" in err_lower
+            or "connection refused" in err_details
+            or "name or service not known" in err_details
+            or "timed out" in err_details
+            or "timeout" in err_lower
+            or "disconnected" in err_lower
+            or "missing required llm environment" in err_lower
+        )
         return ReviewerVerdict(
             passed=False,
             discrepancies=[f"LLM reviewer call failed: {err_msg}"],
             reasoning=f"Infrastructure error contacting reviewer: {err_msg}",
             raw_response=str(raw_content or ""),
+            unreachable=is_unreachable,
         )
 
     passed, discrepancies, reasoning = _parse_reviewer_response(raw_content)

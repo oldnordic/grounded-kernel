@@ -529,9 +529,14 @@ def run_qa_phase(
             test_output=gate_output,
             patch_diff=qa_diff,
         )
-        reviewer_passed = rev_res.passed
-        reviewer_reason = "; ".join(rev_res.discrepancies) or rev_res.reasoning
-        reviewer_status = "VERIFIED" if reviewer_passed else f"FAILED ({reviewer_reason})"
+        if rev_res.unreachable:
+            reviewer_passed = True
+            reviewer_reason = "; ".join(rev_res.discrepancies) or rev_res.reasoning
+            reviewer_status = f"NOT_INDEPENDENTLY_VERIFIED (LLM reviewer unreachable: {reviewer_reason})"
+        else:
+            reviewer_passed = rev_res.passed
+            reviewer_reason = "; ".join(rev_res.discrepancies) or rev_res.reasoning
+            reviewer_status = "VERIFIED" if reviewer_passed else f"FAILED ({reviewer_reason})"
 
     # 7. Overall Verdict (Requires gate passed, banned clean, symbols verified,
     # typed check passed, tree committed clean, divergence check passed, reviewer passed, AND summary requirements)

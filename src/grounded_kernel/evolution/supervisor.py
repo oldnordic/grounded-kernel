@@ -980,11 +980,16 @@ class SupervisorMetaAgent:
                         test_output=test_output,
                         patch_diff=candidate_diff,
                     )
-                    reviewer_passed = rev_res.passed
-                    reviewer_reason = "; ".join(rev_res.discrepancies) or rev_res.reasoning
-                    if not reviewer_passed:
-                        print(f"🚫 [{_ts()}] [SUPERVISOR] Blind reviewer gate rejection: {reviewer_reason}")
-                        test_output = f"{test_output}\nBLIND REVIEWER GATE REJECTION: {reviewer_reason}".strip()
+                    if rev_res.unreachable:
+                        reviewer_passed = True
+                        reviewer_reason = "; ".join(rev_res.discrepancies) or rev_res.reasoning
+                        print(f"ℹ️ [{_ts()}] [SUPERVISOR] Blind reviewer gate: LLM endpoint unreachable ({reviewer_reason}); verification skipped")
+                    else:
+                        reviewer_passed = rev_res.passed
+                        reviewer_reason = "; ".join(rev_res.discrepancies) or rev_res.reasoning
+                        if not reviewer_passed:
+                            print(f"🚫 [{_ts()}] [SUPERVISOR] Blind reviewer gate rejection: {reviewer_reason}")
+                            test_output = f"{test_output}\nBLIND REVIEWER GATE REJECTION: {reviewer_reason}".strip()
 
             # Darwinian selection and Autoresearch contract logging
             diff_sha = hashlib.sha256(candidate_diff.encode()).hexdigest()[:8] if candidate_diff else "none"

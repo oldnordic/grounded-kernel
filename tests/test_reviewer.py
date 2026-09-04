@@ -170,5 +170,96 @@ OK
         self.assertTrue(res.passed, f"Expected reviewer acceptance for truthful claim, got rejection: {res.discrepancies} ({res.reasoning})")
 
 
+class TestReviewerUnreachableEndpointHandling(unittest.TestCase):
+    def test_unreachable_endpoint_flags_unreachable_on_verdict(self):
+        """When GKH_LLM_BASE_URL points to an unreachable endpoint, review_candidate_artifacts
+        must return passed=False with unreachable=True, not an unclassified failure."""
+        with patch.dict(os.environ, {
+            "GKH_LLM_BASE_URL": "http://127.0.0.1:59999/v1",
+            "GKH_LLM_API_KEY": "none",
+            "GKH_LLM_MODEL": "test-model",
+            "GKH_LLM_TIMEOUT": "1",
+        }):
+            res = review_candidate_artifacts(
+                claimed_verdict="All tests passed",
+                test_output="Ran 5 tests... OK",
+                patch_diff="--- a/foo\n+++ b/foo",
+            )
+            self.assertFalse(res.passed)
+            self.assertTrue(res.unreachable)
+            self.assertTrue(any("LLM reviewer call failed" in d for d in res.discrepancies))
+
+    def test_supervisor_does_not_reject_candidate_when_endpoint_unreachable(self):
+        """Confirm that when driver/ab_eval sets default env pointing to an unreachable port,
+        supervisor treats the reviewer failure as inconclusive (skip gate) and does NOT
+        wrongly reject a candidate whose test/build evidence genuinely supports its claim."""
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import MagicMock
+        from grounded_kernel.evolution.learning_log import EvolutionaryLog
+        from grounded_kernel.evolution.log_store import LogStore
+        from grounded_kernel.evolution.novelty import NoveltyJudge
+        from grounded_kernel.evolution.supervisor import SupervisorMetaAgent
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp_path = Path(td)
+            evo_log = EvolutionaryLog(tmp_path / "evo.db")
+            log_store = LogStore(tmp_path / "fts.db")
+            novelty = NoveltyJudge()
+            supervisor = SupervisorMetaAgent(evo_log, log_store, novelty)
+
+            kernel = MagicMock()
+            kernel._cwd = str(tmp_path)
+            kernel.verbs = {"patch": "...", "exec": "..."}
+
+            worker_result = {
+                "status": "max_turns_exhausted",
+                "messages": [
+                    {
+                        "role": "assistant",
+                        "content": "```python\nk.patch('src/utils.py', target='x', replacement='y')\n```",
+                    }
+                ],
+                "receipts": [],
+                "usage": {"total_tokens": 10},
+            }
+
+            diff = """diff --git a/src/utils.py b/src/utils.py
+--- a/src/utils.py
++++ b/src/utils.py
+@@ -1,2 +1,2 @@
+-def foo(): pass
++def foo(): return 42
+"""
+            with patch.dict(os.environ, {
+                "GKH_LLM_BASE_URL": "http://127.0.0.1:59999/v1",
+                "GKH_LLM_API_KEY": "none",
+                "GKH_LLM_MODEL": "test-model",
+                "GKH_LLM_TIMEOUT": "1",
+            }), \
+                 patch("grounded_kernel.evolution.supervisor.run_agent_loop", return_value=worker_result), \
+                 patch("grounded_kernel.evolution.supervisor.git_diff_including_untracked", return_value=diff), \
+                 patch("grounded_kernel.evolution.supervisor.run_command") as mock_run_cmd, \
+                 patch("grounded_kernel.evolution.supervisor.run_divergence_check_workflow"):
+
+                mock_receipt = MagicMock()
+                mock_receipt.returncode = 0
+                mock_receipt.stderr = ""
+                mock_run_cmd.return_value = mock_receipt
+
+                res = supervisor.evolve_solution(
+                    k=kernel,
+                    task_id="t-unreachable-reviewer-test",
+                    problem_statement="fix utils",
+                    max_generations=1,
+                    turns_per_generation=2,
+                    verify_fn=lambda: (True, 1, 1, "FITNESS=1.0"),
+                )
+
+                self.assertEqual(res["status"], "RESOLVED")
+                self.assertTrue(res["resolved"])
+                self.assertEqual(res["best_fitness"], 1.0)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -390,3 +390,19 @@ not contradictory.
           1. `tests/test_divergence.py::TestDivergenceGate::test_supervisor_evolution_loop_non_kernel_candidate`: PASSED.
           2. Added `TestReviewerUnreachableEndpointHandling` in [`tests/test_reviewer.py`](file:///home/feanor/Projects/grounded-kernel/tests/test_reviewer.py) confirming that unreachable endpoints flag `unreachable=True` and supervisor skips the gate without rejecting candidates.
           3. Full suite `.venv/bin/python -m unittest discover -s tests`: Ran 802 tests in 305.903s, OK (skipped=1).
+        - **Known, honest residual gap (found on independent re-verification,
+          2026-09-04, outside agy)**: fixed the specific reported bug
+          (`test_divergence.py` — 11/11 passing, re-run myself). But the
+          same root cause (driver.py's leaked env-var placeholder) still
+          trips a DIFFERENT test when run alongside others in one process:
+          `tests/test_reviewer.py::TestReviewerRegressionRealCases::test_real_regression_known_good_phase_4_verification`
+          fails with the same "Unreachable LLM endpoint" symptom, because
+          that test's own `_is_real_llm_available()` guard checks the same
+          three env vars for non-emptiness (not reachability) — same blind
+          spot, different call site. Not chased further tonight (priority
+          shifted). A durable real fix would need `_is_real_llm_available()`
+          (or the whole approach) to check reachability, not just
+          presence — or `review_candidate_artifacts()` itself to apply the
+          same `unreachable` classification test-side, not just in
+          supervisor.py/qa.py. Left as a real, open, precisely-described
+          item for whoever picks this back up.

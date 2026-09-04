@@ -196,6 +196,31 @@
       truthful claim+evidence pair (e.g. from this track's own Phase 2/3/4
       real verification runs) and confirm it does NOT false-positive.
 
+**Independent verification note (2026-09-04, outside agy)**: commit
+`5a89b5844d` confirmed at HEAD, pushed, clean tree. Re-ran
+`tests/test_reviewer.py` myself: 7/7 passed. Checked `tests/test_reviewer.py`
+directly — the structural-isolation test legitimately mocks `complete()`
+(appropriate: testing that the right parameters are passed, not testing
+LLM judgment quality), while the two real regression tests explicitly
+check for real credentials (`GKH_LLM_BASE_URL`/`GKH_LLM_API_KEY`/
+`GKH_LLM_MODEL`) first and assert an honest `passed=False` with a
+"Missing required LLM environment"/"LLM reviewer call failed" discrepancy
+when absent — NOT a faked pass. Neither agy's sandbox nor this environment
+had real LLM credentials configured (checked `env | grep GKH_LLM`, empty;
+no local ollama reachable either), so **the real semantic LLM-judgment
+path (does a live model actually distinguish the known-bad vs known-good
+case) has NOT been end-to-end verified yet** — only the wiring, isolation
+properties, and honest-failure-on-missing-credentials behavior are
+confirmed real. This is a genuine, honest, open gap, not a hidden flaw:
+whoever next has real `GKH_LLM_*` credentials configured should re-run
+`tests/test_reviewer.py -k regression` to close it. Also confirmed real
+and deliberate: `supervisor.py`'s production wiring treats "reviewer
+unconfigured" as "skip this optional gate" (`reviewer_passed = True`,
+mirrors the existing `divergence_passed` precedent of only activating
+when applicable) — this is a distinct, higher-level design choice from
+`review_candidate_artifacts()`'s own fail-closed default, and is coherent,
+not contradictory.
+
 ### Phase 5b Design Proposal (For Implementation Dispatch)
 1. **Module & Function Signature**:
    Create or place in `src/grounded_kernel/evolution/reviewer.py` (or `src/grounded_kernel/reviewer.py`):

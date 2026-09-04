@@ -50,6 +50,35 @@ def check_llm_health(base_url: str = "http://127.0.0.1:8080") -> Tuple[bool, str
                     return True, "Endpoint healthy via /v1/models (HTTP 200)"
         except Exception:
             pass
+        # Hosted OpenAI-compatible gateways (e.g. Kimi's coding endpoint) expose
+        # neither /health nor /v1/models -- only real chat completions. Probe
+        # that directly rather than refusing to start a task the endpoint can
+        # actually serve.
+        api_key = os.environ.get("GKH_LLM_API_KEY", "")
+        model = os.environ.get("GKH_LLM_MODEL", "")
+        if api_key and model:
+            try:
+                chat_url = f"{base_url.rstrip('/')}/chat/completions"
+                body = json.dumps({
+                    "model": model,
+                    "messages": [{"role": "user", "content": "ping"}],
+                    "max_tokens": 1,
+                    "temperature": 1.0,
+                }).encode("utf-8")
+                req3 = urllib.request.Request(
+                    chat_url,
+                    data=body,
+                    headers={
+                        "User-Agent": "GKH-CLI/0.2.0",
+                        "Content-Type": "application/json",
+                        "Authorization": f"Bearer {api_key}",
+                    },
+                )
+                with urllib.request.urlopen(req3, timeout=10) as resp3:
+                    if resp3.status == 200:
+                        return True, "Endpoint healthy via /chat/completions probe (HTTP 200)"
+            except Exception:
+                pass
         return False, f"LLM endpoint unreachable at {base_url} ({ex.reason if hasattr(ex, 'reason') else ex}).\nTo start: llama-server --model <path> or set GKH_LLM_BASE_URL"
     except Exception as ex:
         return False, f"LLM endpoint health check error ({ex}).\nTo start: llama-server --model <path> or set GKH_LLM_BASE_URL"

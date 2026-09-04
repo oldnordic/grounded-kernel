@@ -1185,6 +1185,18 @@ def manifest():
         """Codebase onboarding map: detects languages, manifests, build/test layout, and verify command."""
         return self.plugin("repomap").map_repo(path, budget=budget)
 
+    def discover_calibration_pairs(
+        self,
+        path: str = ".",
+        kernel_patterns: list | None = None,
+        limit: int = 50,
+        budget: int = 800,
+    ) -> Response:
+        """Mines git log for fix-commits touching kernel patterns paired with their broken parents."""
+        return self.plugin("repomap").discover_calibration_pairs(
+            path=path, kernel_patterns=kernel_patterns, limit=limit, budget=budget
+        )
+
     def scaffold(
         self,
         name: str,

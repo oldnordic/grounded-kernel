@@ -300,6 +300,80 @@ class TestRepomapPlugin(unittest.TestCase):
             else:
                 os.environ.pop("GKH_REGISTRY_PATH", None)
 
+    def test_discover_calibration_pairs_honest_unknown_when_no_candidates(self):
+        """Spec requirement 4: Assert honest UNKNOWN / empty when repo has no fix-commits touching kernel patterns."""
+        repo = self.root / "no_fix_repo"
+        repo.mkdir()
+        k_dir = repo / "hip_kernels"
+        k_dir.mkdir()
+        (k_dir / "kernel.hip").write_text("// kernel\n", encoding="utf-8")
+
+        # Initialize git repo with commits that are NOT fixes
+        subprocess.check_call(["git", "init", "-b", "main"], cwd=str(repo), stdout=subprocess.DEVNULL)
+        subprocess.check_call(["git", "add", "."], cwd=str(repo), stdout=subprocess.DEVNULL)
+        subprocess.check_call(["git", "commit", "-m", "feat: initial kernel implementation"], cwd=str(repo), stdout=subprocess.DEVNULL)
+
+        # Second commit touching non-kernel file
+        (repo / "README.md").write_text("docs\n", encoding="utf-8")
+        subprocess.check_call(["git", "add", "README.md"], cwd=str(repo), stdout=subprocess.DEVNULL)
+        subprocess.check_call(["git", "commit", "-m", "fix(docs): fix typo in readme"], cwd=str(repo), stdout=subprocess.DEVNULL)
+
+        res = self.k.discover_calibration_pairs(str(repo), limit=10)
+        self.assertEqual(res.payload.get("status"), "UNKNOWN")
+        self.assertEqual(res.payload.get("count"), 0)
+        self.assertEqual(res.payload.get("candidate_pairs"), [])
+        self.assertIn("No fix commits touching kernel patterns", res.payload.get("reason", ""))
+
+    def test_discover_calibration_pairs_synthetic_git_history(self):
+        """Tests that discover_calibration_pairs correctly pairs fix-commit touching kernel patterns with its parent."""
+        repo = self.root / "synth_kernel_repo"
+        repo.mkdir()
+        k_dir = repo / "hip_kernels"
+        k_dir.mkdir()
+        kernel_file = k_dir / "flash_attn.hip"
+        kernel_file.write_text("// broken kernel logic\n", encoding="utf-8")
+
+        subprocess.check_call(["git", "init", "-b", "main"], cwd=str(repo), stdout=subprocess.DEVNULL)
+        subprocess.check_call(["git", "add", "."], cwd=str(repo), stdout=subprocess.DEVNULL)
+        subprocess.check_call(["git", "commit", "-m", "feat: initial commit with broken kernel"], cwd=str(repo), stdout=subprocess.DEVNULL)
+        broken_hash = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=str(repo)).decode("utf-8").strip()
+
+        # Commit fix touching kernel
+        kernel_file.write_text("// fixed kernel logic\n", encoding="utf-8")
+        subprocess.check_call(["git", "add", "hip_kernels/flash_attn.hip"], cwd=str(repo), stdout=subprocess.DEVNULL)
+        subprocess.check_call(["git", "commit", "-m", "fix(hip): fix stride transpose bug in flash attention kernel"], cwd=str(repo), stdout=subprocess.DEVNULL)
+        fix_hash = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=str(repo)).decode("utf-8").strip()
+
+        res = self.k.discover_calibration_pairs(str(repo), limit=10)
+        self.assertEqual(res.payload.get("status"), "FOUND")
+        self.assertEqual(res.payload.get("count"), 1)
+        pairs = res.payload.get("candidate_pairs", [])
+        self.assertEqual(len(pairs), 1)
+        self.assertEqual(pairs[0]["known_good_commit"], fix_hash)
+        self.assertEqual(pairs[0]["known_bad_commit"], broken_hash)
+        self.assertEqual(pairs[0]["kernel_files_touched"], ["hip_kernels/flash_attn.hip"])
+
+    def test_discover_calibration_pairs_llama_rs_ground_truth(self):
+        """Real regression test against llama-rs git history: surfaces c033ddf9 / 6bd9f44 pair."""
+        llama_path = Path("/home/feanor/Projects/llama-rs")
+        if not llama_path.exists():
+            self.skipTest("/home/feanor/Projects/llama-rs not present")
+
+        res = self.k.discover_calibration_pairs(str(llama_path), limit=50)
+        self.assertEqual(res.payload.get("status"), "FOUND")
+        pairs = res.payload.get("candidate_pairs", [])
+        self.assertGreater(len(pairs), 0)
+
+        # Check for known ground-truth pair c033ddf / 6bd9f44
+        found = False
+        for p in pairs:
+            if p["known_good_commit"].startswith("6bd9f44") and p["known_bad_commit"].startswith("c033ddf"):
+                found = True
+                self.assertIn("src/hip_kernels/flash_attn_ext.cpp", p["kernel_files_touched"])
+                self.assertIn("src/hip_kernels/flash_attn_split.cpp", p["kernel_files_touched"])
+                break
+        self.assertTrue(found, f"Expected pair 6bd9f44/c033ddf not found among mined pairs: {pairs}")
+
 
 if __name__ == "__main__":
     unittest.main()

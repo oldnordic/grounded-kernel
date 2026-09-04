@@ -112,18 +112,40 @@
         `Ran 783 tests in 299.930s, OK (skipped=1)`.
 
 ## Phase 4: Autonomous Calibration-Pair Discovery
-- [ ] Task: Implement the fix-commit + kernel-pattern-touching git-log miner
+- [x] Task: Implement the fix-commit + kernel-pattern-touching git-log miner
       (spec.md requirement 3) at whatever insertion point Phase 1's last
       task determines.
-- [ ] Task: Run it against `llama-rs`'s real git history and confirm it
+      - **Finding & Implementation**: Implemented `discover_calibration_pairs`
+        in `src/grounded_kernel/plugins/repomap.py` (lines 38-39 in `VERBS`, lines 405-525),
+        registered in `src/grounded_kernel/plugins/__init__.py` (line 131), and exposed via
+        `k.discover_calibration_pairs()` in `src/grounded_kernel/kernel.py` (lines 1188-1198).
+        Walks git log with receipted runner, matches fix/bugfix commit messages (`fix(...)`,
+        `bugfix(...)`), checks touched files against active/suggested `kernel_patterns` via
+        `git diff-tree --name-only -r`, and pairs the fix commit (known-good) with its
+        primary parent (known-bad).
+- [x] Task: Run it against `llama-rs`'s real git history and confirm it
       surfaces the SAME real calibration pair already used in
       `gkh_kernel_correctness_divergence_gate` Phase 3 (`c033ddf9`/
       `6bd9f44`) as a candidate, or explain honestly why it doesn't (e.g. if
       the commit message pattern doesn't match `fix(...)` exactly) — this
       is real, already-known ground truth to validate against, not a
       fabricated test.
-- [ ] Task: Honest-UNKNOWN path (spec.md requirement 4) when no confident
+      - **Finding & Verification**: Executed against `/home/feanor/Projects/llama-rs`.
+        The miner successfully surfaces the ground-truth pair:
+        `known_good_commit = 6bd9f44652617a795ba17fcd8434ff82e393c5d2`
+        (`fix(hip): 3 real bugs in flash-attn kernel + graph-replay caching, dflash2 now works end-to-end`),
+        `known_bad_commit = c033ddf9a5fc29b2089d1793d001d946b6afb159`,
+        touching `['src/hip_kernels/flash_attn_ext.cpp', 'src/hip_kernels/flash_attn_split.cpp']`.
+        Verified via live regression test `test_discover_calibration_pairs_llama_rs_ground_truth`
+        in `tests/test_repomap.py:355-373`.
+- [x] Task: Honest-UNKNOWN path (spec.md requirement 4) when no confident
       candidate pair is found — real test proving it doesn't fabricate one.
+      - **Finding & Verification**: If no fix commits touch kernel patterns, or if
+        no kernel patterns are configured/detected, `discover_calibration_pairs` returns
+        `status = "UNKNOWN"`, `candidate_pairs = []`, `count = 0` with an explicit reason string
+        instead of fabricating or guessing. Verified in `tests/test_repomap.py:303-324`
+        (`test_discover_calibration_pairs_honest_unknown_when_no_candidates`).
+        Full test suite passes: `Ran 786 tests in 301.448s, OK (skipped=1)`.
 
 ## Phase 5: Blind External Reviewer
 - [ ] Task: Read `supervisor.py`'s generation loop (around the existing

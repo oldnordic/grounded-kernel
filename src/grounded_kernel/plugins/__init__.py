@@ -128,6 +128,7 @@ _PLUGIN_REGISTRY = {
         "purpose": "repomap codebase onboarding: detect languages, manifests, build/test layout, and verify command",
         "verbs": {
             "map_repo": "map_repo(path: str, budget: int = 800) -> structured onboarding map",
+            "discover_calibration_pairs": "discover_calibration_pairs(path: str = '.', kernel_patterns: list = None, limit: int = 50, budget: int = 800) -> candidate known-good/known-bad calibration pairs",
         },
     },
     "scaffold": {

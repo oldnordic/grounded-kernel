@@ -11,8 +11,10 @@ Provides `k.map_repo(path)` returning a structured repository map:
 
 from __future__ import annotations
 
+import fnmatch
 import json
 import os
+import re
 from collections import Counter
 from pathlib import Path
 from typing import Dict, Any, List, Optional
@@ -34,6 +36,7 @@ _MANIFEST = {
 
 VERBS = {
     "map_repo": "map_repo(path: str, budget: int = 800) -> structured onboarding map",
+    "discover_calibration_pairs": "discover_calibration_pairs(path: str = '.', kernel_patterns: list = None, limit: int = 50, budget: int = 800) -> candidate known-good/known-bad calibration pairs",
 }
 
 
@@ -389,4 +392,132 @@ def map_repo(ctx, path: str = ".", budget: int = 800) -> Response:
         "conductor": conductor,
     }
 
+    return ctx.respond(payload, receipts, budget=budget)
+
+
+def _is_kernel_path(path: str, patterns: list[str]) -> bool:
+    p_str = path.replace("\\", "/")
+    for pat in patterns:
+        if fnmatch.fnmatch(p_str, pat) or fnmatch.fnmatch(os.path.basename(p_str), pat):
+            return True
+        if pat.strip("*") in p_str:
+            return True
+    return False
+
+
+def discover_calibration_pairs(
+    ctx,
+    path: str = ".",
+    kernel_patterns: Optional[List[str]] = None,
+    limit: int = 50,
+    budget: int = 800,
+) -> Response:
+    """Mines a target repository's git history for real candidate calibration pairs.
+
+    A candidate pair is a commit whose message matches a fix convention (e.g. fix(...) or bugfix)
+    AND whose diff touches files matching the repo's kernel_patterns.
+    The fix commit represents candidate 'known-good', while its primary parent represents
+    candidate 'known-bad'.
+
+    Per Requirement 4 (Honest UNKNOWN path): if no confident candidate pair is found,
+    or the path has no git history/kernel patterns, candidate_pairs is empty and status is 'UNKNOWN'
+    (zero fabrication).
+    """
+    receipts: list = []
+    target = Path(path).expanduser().resolve()
+
+    # 1. Nonexistent path or non-directory
+    if not target.exists() or not target.is_dir():
+        payload = {
+            "path": str(target),
+            "status": "UNKNOWN",
+            "candidate_pairs": [],
+            "count": 0,
+            "reason": f"Path '{target}' does not exist or is not a directory",
+        }
+        return ctx.respond(payload, receipts, budget=budget)
+
+    # 2. Determine active kernel patterns
+    active_patterns: list[str] = []
+    if kernel_patterns:
+        active_patterns = [p.strip() for p in kernel_patterns if p.strip()]
+    else:
+        _, suggested = _detect_kernel_presence(target)
+        if suggested:
+            active_patterns = [p.strip() for p in suggested.split(",") if p.strip()]
+
+    if not active_patterns:
+        payload = {
+            "path": str(target),
+            "status": "UNKNOWN",
+            "candidate_pairs": [],
+            "count": 0,
+            "kernel_patterns": [],
+            "reason": "No kernel patterns configured or detected in repository",
+        }
+        return ctx.respond(payload, receipts, budget=budget)
+
+    # 3. Read git log history via receipted runner
+    r_log = ctx.run(
+        ["git", "-C", str(target), "log", f"-n{max(1, limit)}", "--format=%H%x09%P%x09%s"],
+        receipts,
+    )
+    if r_log.returncode != 0:
+        payload = {
+            "path": str(target),
+            "status": "UNKNOWN",
+            "candidate_pairs": [],
+            "count": 0,
+            "kernel_patterns": active_patterns,
+            "reason": f"Failed to retrieve git log: {r_log.stderr.strip() or 'git error'}",
+        }
+        return ctx.respond(payload, receipts, budget=budget)
+
+    # 4. Scan log entries for fix commits touching kernel files
+    candidate_pairs = []
+    fix_pattern = re.compile(r"^(?:fix|bugfix)(?:\([^\)]+\))?[:\s]", re.IGNORECASE)
+
+    for line in r_log.stdout.splitlines():
+        parts = line.strip().split("\t")
+        if len(parts) < 3:
+            continue
+        commit_hash, parents_str, subject = parts[0], parts[1], parts[2]
+        parents = parents_str.split()
+        if not parents:
+            continue  # Root commit has no parent to pair with
+
+        if not fix_pattern.match(subject.strip()):
+            continue
+
+        # Inspect files touched by commit using git diff-tree
+        r_diff = ctx.run(
+            ["git", "-C", str(target), "diff-tree", "--no-commit-id", "--name-only", "-r", commit_hash],
+            receipts,
+        )
+        if r_diff.returncode != 0:
+            continue
+
+        touched_files = [f.strip() for f in r_diff.stdout.splitlines() if f.strip()]
+        kernel_files = [f for f in touched_files if _is_kernel_path(f, active_patterns)]
+
+        if kernel_files:
+            candidate_pairs.append({
+                "known_good_commit": commit_hash,
+                "known_bad_commit": parents[0],
+                "message": subject.strip(),
+                "kernel_files_touched": kernel_files,
+                "all_parents": parents,
+            })
+
+    status = "FOUND" if candidate_pairs else "UNKNOWN"
+    reason = f"Found {len(candidate_pairs)} candidate calibration pair(s)" if candidate_pairs else "No fix commits touching kernel patterns found in searched git range"
+
+    payload = {
+        "path": str(target),
+        "status": status,
+        "candidate_pairs": candidate_pairs,
+        "count": len(candidate_pairs),
+        "kernel_patterns": active_patterns,
+        "reason": reason,
+    }
     return ctx.respond(payload, receipts, budget=budget)

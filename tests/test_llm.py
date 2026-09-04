@@ -347,3 +347,121 @@ class TestPropsProbe(unittest.TestCase):
         PropsFixtureHandler.mode = "none"
         n_ctx = probe_server_context_window(f"http://127.0.0.1:{self.port}/v1")
         self.assertEqual(n_ctx, 32768)
+
+
+class TestPerPhaseLLMRouting(unittest.TestCase):
+    def setUp(self):
+        self.orig_env = dict(os.environ)
+        for k in list(os.environ.keys()):
+            if k.startswith("GKH_LLM_"):
+                del os.environ[k]
+
+    def tearDown(self):
+        os.environ.clear()
+        os.environ.update(self.orig_env)
+
+    def test_resolve_llm_config_fallback_to_global(self):
+        from grounded_kernel.llm import resolve_llm_config
+        os.environ["GKH_LLM_BASE_URL"] = "http://global:8080/v1"
+        os.environ["GKH_LLM_API_KEY"] = "global-key"
+        os.environ["GKH_LLM_MODEL"] = "global-model"
+
+        # Omitting phase-specific vars falls back to existing global vars unchanged
+        url, key, model = resolve_llm_config(phase="MUTATOR")
+        self.assertEqual(url, "http://global:8080/v1")
+        self.assertEqual(key, "global-key")
+        self.assertEqual(model, "global-model")
+
+    def test_resolve_llm_config_phase_override(self):
+        from grounded_kernel.llm import resolve_llm_config
+        os.environ["GKH_LLM_BASE_URL"] = "http://global:8080/v1"
+        os.environ["GKH_LLM_API_KEY"] = "global-key"
+        os.environ["GKH_LLM_MODEL"] = "global-model"
+
+        os.environ["GKH_LLM_MUTATOR_BASE_URL"] = "http://local-mutator:8080/v1"
+        os.environ["GKH_LLM_MUTATOR_API_KEY"] = "local-key"
+        os.environ["GKH_LLM_MUTATOR_MODEL"] = "qwen-local"
+
+        url, key, model = resolve_llm_config(phase="MUTATOR")
+        self.assertEqual(url, "http://local-mutator:8080/v1")
+        self.assertEqual(key, "local-key")
+        self.assertEqual(model, "qwen-local")
+
+        # Other phases still fall back to global
+        url_rev, key_rev, model_rev = resolve_llm_config(phase="REVIEWER")
+        self.assertEqual(url_rev, "http://global:8080/v1")
+        self.assertEqual(key_rev, "global-key")
+        self.assertEqual(model_rev, "global-model")
+
+    def test_resolve_llm_config_explicit_args_win(self):
+        from grounded_kernel.llm import resolve_llm_config
+        os.environ["GKH_LLM_MUTATOR_BASE_URL"] = "http://env-mutator:8080/v1"
+        os.environ["GKH_LLM_MUTATOR_API_KEY"] = "env-key"
+        os.environ["GKH_LLM_MUTATOR_MODEL"] = "env-model"
+
+        url, key, model = resolve_llm_config(
+            phase="MUTATOR",
+            base_url="http://explicit:8080/v1",
+            api_key="explicit-key",
+            model="explicit-model",
+        )
+        self.assertEqual(url, "http://explicit:8080/v1")
+        self.assertEqual(key, "explicit-key")
+        self.assertEqual(model, "explicit-model")
+
+    def test_complete_phase_specific_override_reaches_call(self):
+        from unittest.mock import patch, MagicMock
+        from grounded_kernel.llm import complete
+
+        os.environ["GKH_LLM_BASE_URL"] = "http://global:8080/v1"
+        os.environ["GKH_LLM_API_KEY"] = "global-key"
+        os.environ["GKH_LLM_MODEL"] = "global-model"
+
+        os.environ["GKH_LLM_MUTATOR_BASE_URL"] = "http://local-mutator:8080/v1"
+        os.environ["GKH_LLM_MUTATOR_API_KEY"] = "mutator-key"
+        os.environ["GKH_LLM_MUTATOR_MODEL"] = "mutator-model"
+
+        with patch("urllib.request.urlopen") as mock_urlopen:
+            mock_resp = MagicMock()
+            mock_resp.headers = {"Content-Type": "application/json"}
+            mock_resp.read.return_value = json.dumps({
+                "choices": [{"message": {"content": "ok"}}],
+                "usage": {"total_tokens": 5},
+            }).encode("utf-8")
+            mock_urlopen.return_value.__enter__.return_value = mock_resp
+
+            res = complete([{"role": "user", "content": "hi"}], phase="MUTATOR")
+            self.assertEqual(res.content, "ok")
+            self.assertTrue(mock_urlopen.called)
+            req = mock_urlopen.call_args[0][0]
+            self.assertEqual(req.full_url, "http://local-mutator:8080/v1/chat/completions")
+            self.assertEqual(req.headers.get("Authorization"), "Bearer mutator-key")
+            body = json.loads(req.data.decode("utf-8"))
+            self.assertEqual(body["model"], "mutator-model")
+
+    def test_complete_backward_compat_fallback_to_global(self):
+        from unittest.mock import patch, MagicMock
+        from grounded_kernel.llm import complete
+
+        os.environ["GKH_LLM_BASE_URL"] = "http://global:8080/v1"
+        os.environ["GKH_LLM_API_KEY"] = "global-key"
+        os.environ["GKH_LLM_MODEL"] = "global-model"
+
+        with patch("urllib.request.urlopen") as mock_urlopen:
+            mock_resp = MagicMock()
+            mock_resp.headers = {"Content-Type": "application/json"}
+            mock_resp.read.return_value = json.dumps({
+                "choices": [{"message": {"content": "fallback-ok"}}],
+                "usage": {"total_tokens": 5},
+            }).encode("utf-8")
+            mock_urlopen.return_value.__enter__.return_value = mock_resp
+
+            # No phase passed, no phase env set
+            res = complete([{"role": "user", "content": "hi"}])
+            self.assertEqual(res.content, "fallback-ok")
+            req = mock_urlopen.call_args[0][0]
+            self.assertEqual(req.full_url, "http://global:8080/v1/chat/completions")
+            self.assertEqual(req.headers.get("Authorization"), "Bearer global-key")
+            body = json.loads(req.data.decode("utf-8"))
+            self.assertEqual(body["model"], "global-model")
+

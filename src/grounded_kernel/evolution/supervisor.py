@@ -19,7 +19,7 @@ from grounded_kernel.driver import is_test_or_gate_path, run_agent_loop
 from grounded_kernel.errors import KernelError
 from grounded_kernel.events import RecallEvent
 from grounded_kernel.kernel import Kernel
-from grounded_kernel.llm import is_local_endpoint
+from grounded_kernel.llm import is_local_endpoint, resolve_llm_config
 from grounded_kernel.evolution.fitness import AutoresearchContract, MultiObjectiveFitness
 from grounded_kernel.evolution.learning_log import CandidateEvaluation, EpisodeOrganism, EvolutionaryLog, LearningLogView, ParetoTracker, append_results_tsv, diff_file_paths, parse_test_counts, strip_harness_artifact_hunks, target_paths_match
 from grounded_kernel.evolution.log_store import LogStore
@@ -970,7 +970,8 @@ class SupervisorMetaAgent:
             # Evaluate blind external LLM reviewer gate
             reviewer_passed = True
             reviewer_reason = ""
-            has_llm = bool(os.environ.get("GKH_LLM_BASE_URL") and os.environ.get("GKH_LLM_API_KEY") and os.environ.get("GKH_LLM_MODEL"))
+            rev_url, rev_key, rev_model = resolve_llm_config(phase="REVIEWER")
+            has_llm = bool(rev_url and rev_key and rev_model)
             if resolved and not gate_violation and critic_ok and divergence_passed:
                 if not has_llm:
                     print(f"ℹ️ [{_ts()}] [SUPERVISOR] Blind reviewer gate: LLM reviewer credentials unconfigured; verification skipped")

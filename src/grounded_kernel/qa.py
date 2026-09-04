@@ -19,6 +19,7 @@ if TYPE_CHECKING:
 
 from .pipeline import load_phase_template
 from .receipts import run_command
+from .llm import resolve_llm_config
 from .evolution.divergence import touches_kernel_files, run_divergence_check_workflow, DEFAULT_MAX_ABS_DIFF_THRESHOLD
 from .evolution.reviewer import review_candidate_artifacts
 
@@ -502,7 +503,8 @@ def run_qa_phase(
     # 6c. Blind External LLM Reviewer Audit
     reviewer_passed = True
     reviewer_reason = ""
-    has_llm = bool(os.environ.get("GKH_LLM_BASE_URL") and os.environ.get("GKH_LLM_API_KEY") and os.environ.get("GKH_LLM_MODEL"))
+    rev_url, rev_key, rev_model = resolve_llm_config(phase="REVIEWER")
+    has_llm = bool(rev_url and rev_key and rev_model)
     if getattr(manifest, "mock_run", False):
         reviewer_status = "SKIPPED (mock run — no mutation artifacts to review)"
     elif not has_llm:

@@ -287,7 +287,7 @@ class TestEscalatedBudgetPersistsAcrossResume(unittest.TestCase):
         fixture behavior in tests/test_driver.py without needing an HTTP
         server, since this test only cares about the max_tokens value
         the driver sends on each call, not the transport."""
-        def _fake_complete(messages, max_tokens=None, temperature=None, tools=None, tool_choice=None, reasoning_effort=None):
+        def _fake_complete(messages, max_tokens=None, temperature=None, tools=None, tool_choice=None, reasoning_effort=None, **kwargs):
             calls_seen.append(max_tokens)
             if len(calls_seen) == 1:
                 return LLMResult("<thought>\nStill reasoning and got cut off here", None, {}, finish_reason="length")

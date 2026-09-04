@@ -16,7 +16,7 @@ from .context_graph import MechanicalTaskLedger
 from .events import EventBus, PreStepEvent, PreExecuteEvent, PostExecuteEvent, PostVerifyEvent
 from .harness_telemetry import HarnessTelemetryEmitter
 from .kernel import VERBS
-from .llm import complete, guided_complete, is_local_endpoint, probe_server_context_window
+from .llm import complete, guided_complete, is_local_endpoint, probe_server_context_window, resolve_llm_config
 from .plugins.router_shadow import extract_verb, log_shadow_prediction
 from .tool_schemas import PHASE_VERBS, get_phase_tools
 
@@ -1115,18 +1115,21 @@ def run_agent_loop(
     checkpoint_callback: Any = None,
 ):
     bus = getattr(k, "event_bus", None) or event_bus or EventBus()
+    phase_base_url, _, _ = resolve_llm_config(phase=phase)
+    is_local = is_local_endpoint(base_url=phase_base_url)
+
     # Minimum real turn number (1-indexed) before an UNKNOWN abstention is honored.
     # Matches deepseek-harness's blockedAfterConsecutiveRounds default (3): a simple
     # round-count floor, not a semantic same-condition detector (their own docs
     # disclose the semantic part is model-judgment-only and deferred - verified in
     # packages/goal/tool-goal/src/index.ts, not guessed).
-    MIN_TURNS_BEFORE_UNKNOWN = int(os.environ.get("GKH_MIN_TURNS_UNKNOWN", "8" if is_local_endpoint() else "3"))
+    MIN_TURNS_BEFORE_UNKNOWN = int(os.environ.get("GKH_MIN_TURNS_UNKNOWN", "8" if is_local else "3"))
     if max_tokens is None:
         max_tokens = int(os.environ.get("GKH_LLM_MAX_TOKENS", "2048"))
     if max_turns is None:
         # For local models, token cost is electricity, not money. Unbound turns and let
         # DONE+verify gate, wall-clock budget, and context management govern the episode.
-        if is_local_endpoint():
+        if is_local:
             max_turns = int(os.environ.get("GKH_MAX_TURNS", "50"))
         else:
             max_turns = int(os.environ.get("GKH_MAX_TURNS", "10"))
@@ -1135,8 +1138,8 @@ def run_agent_loop(
     gate_touch_reminder = GateFileTouchReminder()
     loop_start_time = time.time()
 
-    server_n_ctx = probe_server_context_window()
-    turns_source = "env" if "GKH_MAX_TURNS" in os.environ else ("local-override" if is_local_endpoint() else "default")
+    server_n_ctx = probe_server_context_window(base_url=phase_base_url)
+    turns_source = "env" if "GKH_MAX_TURNS" in os.environ else ("local-override" if is_local else "default")
     budget_source = "cli" if wall_clock_budget is not None else ("env" if "GKH_WALL_CLOCK" in os.environ else "default")
     harness_emitter = HarnessTelemetryEmitter(
         campaign_id=session_id,
@@ -1336,6 +1339,7 @@ def run_agent_loop(
                     tools=current_tools,
                     tool_choice="auto" if current_tools else None,
                     reasoning_effort=phase_reasoning_effort,
+                    phase=phase,
                 )
                 if details:
                     tool_calls = details.get("tool_calls")
@@ -1353,6 +1357,7 @@ def run_agent_loop(
                     tools=current_tools,
                     tool_choice="auto" if current_tools else None,
                     reasoning_effort=phase_reasoning_effort,
+                    phase=phase,
                 )
                 content, err, usage = res[0], res[1], res[2]
                 tool_calls = getattr(res, "tool_calls", None)
@@ -1667,7 +1672,7 @@ def run_agent_loop(
                         )
                         diag_messages = list(messages) + [{"role": "user", "content": reassessment_prompt}]
                         try:
-                            diag_res = complete(diag_messages, max_tokens=512, temperature=0.3)
+                            diag_res = complete(diag_messages, max_tokens=512, temperature=0.3, phase=phase)
                             diag_content = diag_res[0] if diag_res else None
                             if diag_content:
                                 terminal_diagnostic = diag_content

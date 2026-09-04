@@ -169,7 +169,12 @@ result = run_agent_loop(
 # LLM complete() uses Server-Sent Events (SSE) streaming by default (stream: true, stream_options: {"include_usage": true})
 # Disconnects survive with partial tokens and usage["stream_interrupted"] = True (llm.py:72-168)
 # Non-streaming fallback: set GKH_LLM_STREAM=0
-content, err, usage = complete(paged_messages, max_tokens=2048)
+# Per-phase routing: callers can pass phase="MUTATOR" / phase="REVIEWER", or explicit base_url/api_key/model overrides.
+# Env vars resolve per phase before falling back to global:
+# - GKH_LLM_MUTATOR_BASE_URL, GKH_LLM_MUTATOR_API_KEY, GKH_LLM_MUTATOR_MODEL (volume generation / local endpoint)
+# - GKH_LLM_REVIEWER_BASE_URL, GKH_LLM_REVIEWER_API_KEY, GKH_LLM_REVIEWER_MODEL (adversarial gate / frontier API)
+# Fallback: GKH_LLM_BASE_URL, GKH_LLM_API_KEY, GKH_LLM_MODEL
+content, err, usage = complete(paged_messages, max_tokens=2048, phase="MUTATOR")
 ```
 
 ## 4b. Typed Endpoint Connector & iGPU/NPU Router (`endpoint.py`)

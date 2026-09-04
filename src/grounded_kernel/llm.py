@@ -1,6 +1,8 @@
 """Minimal OpenAI-compatible chat-completions client.
 
-Standard library only. Configuration ONLY from environment variables.
+Standard library only. Configuration from environment variables with per-phase
+overrides (e.g. GKH_LLM_MUTATOR_*, GKH_LLM_REVIEWER_*) falling back to global
+GKH_LLM_* vars, or explicit function parameters.
 """
 
 import json
@@ -69,6 +71,43 @@ def is_local_endpoint(base_url: Optional[str] = None) -> bool:
         "172.28.", "172.29.", "172.30.", "172.31.",
         ":8080", ":11434", ":8000", ":9876",
     ))
+
+
+def resolve_llm_config(
+    phase: Optional[str] = None,
+    base_url: Optional[str] = None,
+    api_key: Optional[str] = None,
+    model: Optional[str] = None,
+) -> Tuple[Optional[str], Optional[str], Optional[str]]:
+    """Resolves (base_url, api_key, model) honoring per-call overrides, then per-phase env vars,
+    falling back to global GKH_LLM_* env vars.
+
+    Resolution order per parameter:
+    1. Explicit function argument (if non-None)
+    2. Phase-scoped env var: GKH_LLM_<PHASE>_<PARAM> (e.g. GKH_LLM_MUTATOR_BASE_URL)
+    3. Global env var: GKH_LLM_<PARAM> (e.g. GKH_LLM_BASE_URL)
+    """
+    phase_prefix = f"GKH_LLM_{phase.upper()}_" if phase else None
+
+    if base_url is None:
+        if phase_prefix and phase_prefix + "BASE_URL" in os.environ:
+            base_url = os.environ[phase_prefix + "BASE_URL"]
+        else:
+            base_url = os.environ.get("GKH_LLM_BASE_URL")
+
+    if api_key is None:
+        if phase_prefix and phase_prefix + "API_KEY" in os.environ:
+            api_key = os.environ[phase_prefix + "API_KEY"]
+        else:
+            api_key = os.environ.get("GKH_LLM_API_KEY")
+
+    if model is None:
+        if phase_prefix and phase_prefix + "MODEL" in os.environ:
+            model = os.environ[phase_prefix + "MODEL"]
+        else:
+            model = os.environ.get("GKH_LLM_MODEL")
+
+    return base_url, api_key, model
 
 
 def probe_server_props(base_url: str, timeout: int = 5) -> Optional[dict]:
@@ -199,10 +238,25 @@ def complete(
     tools: Optional[list] = None,
     tool_choice: Optional[Union[str, dict]] = None,
     reasoning_effort: Optional[str] = None,
+    base_url: Optional[str] = None,
+    api_key: Optional[str] = None,
+    model: Optional[str] = None,
+    phase: Optional[str] = None,
 ):
-    base_url = os.environ.get("GKH_LLM_BASE_URL")
-    api_key = os.environ.get("GKH_LLM_API_KEY")
-    model = os.environ.get("GKH_LLM_MODEL")
+    """Executes chat completion request against an OpenAI-compatible endpoint.
+
+    Configuration resolution:
+    - Explicit `base_url`, `api_key`, `model` arguments win if passed.
+    - If `phase` is specified (e.g. 'MUTATOR', 'REVIEWER'), reads `GKH_LLM_<PHASE>_*`
+      env vars (e.g. `GKH_LLM_MUTATOR_BASE_URL`, `GKH_LLM_REVIEWER_MODEL`).
+    - Falls back to global `GKH_LLM_BASE_URL`, `GKH_LLM_API_KEY`, `GKH_LLM_MODEL`.
+    """
+    base_url, api_key, model = resolve_llm_config(
+        phase=phase,
+        base_url=base_url,
+        api_key=api_key,
+        model=model,
+    )
     if not base_url or not api_key or not model:
         return LLMResult(None, {"error": "Missing required LLM environment variables (GKH_LLM_BASE_URL, GKH_LLM_API_KEY, GKH_LLM_MODEL)"}, None)
 
@@ -431,6 +485,10 @@ def guided_complete(
     tools: Optional[list] = None,
     tool_choice: Optional[Union[str, dict]] = None,
     reasoning_effort: Optional[str] = None,
+    base_url: Optional[str] = None,
+    api_key: Optional[str] = None,
+    model: Optional[str] = None,
+    phase: Optional[str] = None,
 ):
     """Rule-guided chain-of-thought completion channel (GCOT).
 
@@ -463,6 +521,10 @@ def guided_complete(
             tools=tools,
             tool_choice=tool_choice,
             reasoning_effort=reasoning_effort,
+            base_url=base_url,
+            api_key=api_key,
+            model=model,
+            phase=phase,
         )
         content, err, usage = res[0], res[1], res[2]
         if getattr(res, "tool_calls", None):

@@ -93,9 +93,76 @@ class TestReviewerStructuralIsolation(unittest.TestCase):
         self.assertEqual(len(messages), 2)
         self.assertEqual(messages[0]["role"], "system")
         self.assertEqual(messages[1]["role"], "user")
+        self.assertEqual(call_kwargs["phase"], "REVIEWER")
         self.assertIn("CLAIMED VERDICT:\nAll tests pass", messages[1]["content"])
         self.assertIn("TEST/BUILD OUTPUT:\nRan 10 tests... OK", messages[1]["content"])
         self.assertIn("PATCH DIFF:\n--- a/file\n+++ b/file", messages[1]["content"])
+
+    @patch("grounded_kernel.evolution.reviewer.complete")
+    def test_reviewer_model_kwarg_genuinely_wired(self, mock_complete):
+        """Confirm the reviewer gate's model kwarg is genuinely wired to complete(),
+        and that explicit model parameter overrides global env value."""
+        mock_complete.return_value = LLMResult(
+            '{"passed": true, "discrepancies": [], "reasoning": "OK"}',
+            None,
+            {"total_tokens": 10},
+        )
+
+        with patch.dict(os.environ, {
+            "GKH_LLM_MODEL": "global-model-to-ignore",
+            "GKH_LLM_BASE_URL": "http://global:8080/v1",
+            "GKH_LLM_API_KEY": "global-key",
+        }):
+            res = review_candidate_artifacts(
+                claimed_verdict="All tests pass",
+                test_output="Ran 10 tests... OK",
+                patch_diff="--- a/file\n+++ b/file",
+                model="frontier-k3-model",
+            )
+            self.assertTrue(res.passed)
+            self.assertTrue(mock_complete.called)
+            call_kwargs = mock_complete.call_args.kwargs
+            self.assertEqual(call_kwargs["model"], "frontier-k3-model")
+            self.assertEqual(call_kwargs["phase"], "REVIEWER")
+
+    @patch("grounded_kernel.evolution.reviewer.complete")
+    def test_reviewer_phase_env_override(self, mock_complete):
+        """Confirm GKH_LLM_REVIEWER_* env vars reach complete() through phase resolution."""
+        mock_complete.return_value = LLMResult(
+            '{"passed": true, "discrepancies": [], "reasoning": "OK"}',
+            None,
+            {"total_tokens": 10},
+        )
+
+        with patch.dict(os.environ, {
+            "GKH_LLM_MODEL": "global-model",
+            "GKH_LLM_BASE_URL": "http://global:8080/v1",
+            "GKH_LLM_API_KEY": "global-key",
+            "GKH_LLM_REVIEWER_MODEL": "frontier-reviewer-model",
+            "GKH_LLM_REVIEWER_BASE_URL": "https://api.kimi.com/coding/v1",
+            "GKH_LLM_REVIEWER_API_KEY": "kimi-secret-key",
+        }):
+            res = review_candidate_artifacts(
+                claimed_verdict="All tests pass",
+                test_output="Ran 10 tests... OK",
+                patch_diff="--- a/file\n+++ b/file",
+            )
+            self.assertTrue(res.passed)
+            self.assertTrue(mock_complete.called)
+            call_kwargs = mock_complete.call_args.kwargs
+            self.assertEqual(call_kwargs["phase"], "REVIEWER")
+            # If complete() runs, resolve_llm_config inside complete() resolves to the reviewer env vars
+            from grounded_kernel.llm import resolve_llm_config
+            resolved_url, resolved_key, resolved_model = resolve_llm_config(
+                phase=call_kwargs["phase"],
+                base_url=call_kwargs.get("base_url"),
+                api_key=call_kwargs.get("api_key"),
+                model=call_kwargs.get("model"),
+            )
+            self.assertEqual(resolved_url, "https://api.kimi.com/coding/v1")
+            self.assertEqual(resolved_key, "kimi-secret-key")
+            self.assertEqual(resolved_model, "frontier-reviewer-model")
+
 
 
 class TestReviewerRegressionRealCases(unittest.TestCase):

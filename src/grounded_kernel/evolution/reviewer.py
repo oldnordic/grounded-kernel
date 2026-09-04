@@ -80,6 +80,8 @@ def review_candidate_artifacts(
     patch_diff: str,
     model: Optional[str] = None,
     timeout: int = 60,
+    base_url: Optional[str] = None,
+    api_key: Optional[str] = None,
 ) -> ReviewerVerdict:
     """Review candidate artifacts with blind structural isolation."""
     messages = [
@@ -92,6 +94,10 @@ def review_candidate_artifacts(
         temperature=0.0,
         tools=None,
         tool_choice=None,
+        model=model,
+        base_url=base_url,
+        api_key=api_key,
+        phase="REVIEWER",
     )
     raw_content, err, usage = res[0], res[1], res[2]
 

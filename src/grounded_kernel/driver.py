@@ -6,11 +6,15 @@ import io
 import json
 import os
 import re
+import signal
 import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+
+class InProcessTimeout(Exception):
+    """Raised when in-process Python code block exceeds its execution deadline."""
 
 from .context_graph import MechanicalTaskLedger
 from .events import EventBus, PreStepEvent, PreExecuteEvent, PostExecuteEvent, PostVerifyEvent
@@ -867,8 +871,43 @@ class PagerSessionView:
 class RepeatToolReminder:
     """Advisory repeat-call detector matching @deepseek-ai/dsh-repeat-tool-reminder."""
     def __init__(self, thresholds: list[int] | None = None):
-        self.thresholds = thresholds or [2, 3, 5]
+        self.thresholds = sorted(thresholds or [2, 3, 5])
         self.counts: dict[str, int] = {}
+        self.last_block_calls: set[str] = set()
+        self.last_call_key: str | None = None
+
+    def reset(self) -> None:
+        """Reset repeat counters on external turn or user message."""
+        self.counts.clear()
+        self.last_block_calls.clear()
+        self.last_call_key = None
+
+    def _render_notice(self, call_key: str, count: int) -> str | None:
+        if count in self.thresholds:
+            if count == self.thresholds[0]:
+                return (
+                    f"\n\n[REPEAT TOOL NOTICE]: You have called `{call_key}` {count} times with identical arguments. "
+                    f"Carefully analyze previous output before calling again: if sufficient context is gathered, construct your fix with `k.patch()`."
+                )
+            else:
+                return (
+                    f"\n\n[REPEATED TOOL CALL INTERVENTION]:\n"
+                    f"- Tool: `{call_key}`\n"
+                    f"- Repeated calls: {count}\n"
+                    f"The repeated calls are not making progress. Move to a different query or construct "
+                    f"and apply your fix immediately using `k.patch(path, target=..., replacement=...)`."
+                )
+        return None
+
+    def observe_call(self, call_key: str) -> str | None:
+        """Observe a single call and return advisory notice if threshold reached."""
+        if self.last_call_key == call_key:
+            count = self.counts.get(call_key, 0) + 1
+        else:
+            self.last_call_key = call_key
+            count = 1
+        self.counts[call_key] = count
+        return self._render_notice(call_key, count)
 
     def observe(self, tree: ast.AST) -> str | None:
         calls = []
@@ -892,28 +931,43 @@ class RepeatToolReminder:
         if not calls:
             return None
 
-        # Fingerprint every k-call in the block, not just the first: a
-        # multi-call block whose repeated call sits behind a varying first
-        # call must not evade the detector.
-        for call_key in calls:
-            self.counts[call_key] = self.counts.get(call_key, 0) + 1
+        # Count frequencies within this block
+        block_counts: dict[str, int] = {}
+        for c in calls:
+            block_counts[c] = block_counts.get(c, 0) + 1
 
+        current_unique = set(calls)
         notices = []
-        for call_key in dict.fromkeys(calls):
-            count = self.counts[call_key]
-            if count == 2:
-                notices.append(
-                    f"\n\n[REPEAT TOOL NOTICE]: You have called `{call_key}` {count} times with identical arguments. "
-                    f"Carefully analyze previous output before calling again: if sufficient context is gathered, construct your fix with `k.patch()`."
-                )
-            elif count >= 3:
-                notices.append(
-                    f"\n\n[REPEATED TOOL CALL INTERVENTION]:\n"
-                    f"- Tool: `{call_key}`\n"
-                    f"- Consecutive calls: {count}\n"
-                    f"The repeated calls are not making progress. Move to a different query or construct "
-                    f"and apply your fix immediately using `k.patch(path, target=..., replacement=...)`."
-                )
+
+        # For calls present across blocks:
+        # If call was present in last block, add this block's count to its streak.
+        # If it was NOT in last block and last block was non-empty, reset its count to this block's count.
+        for c, cnt in block_counts.items():
+            if c in self.last_block_calls:
+                new_streak = self.counts.get(c, 0) + cnt
+            else:
+                new_streak = cnt
+            self.counts[c] = new_streak
+
+            # Check if any threshold crossed in [prior_streak + 1 .. new_streak]
+            prior_streak = new_streak - cnt
+            for t in self.thresholds:
+                if prior_streak < t <= new_streak:
+                    n = self._render_notice(c, t)
+                    if n and n not in notices:
+                        notices.append(n)
+
+        # For calls that were in previous blocks but absent in this block, reset their streak
+        for prev_c in list(self.counts.keys()):
+            if prev_c not in current_unique:
+                self.counts[prev_c] = 0
+
+        self.last_block_calls = current_unique
+        if len(calls) == 1:
+            self.last_call_key = calls[0]
+        else:
+            self.last_call_key = None
+
         if notices:
             return "".join(notices)
         return None
@@ -1491,6 +1545,13 @@ def run_agent_loop(
                         else:
                             out_str = json.dumps(str(res_obj))
 
+                        # Native repeat-tool check (FR-0.3)
+                        canonical_args = json.dumps(fn_args, sort_keys=True, separators=(",", ":"))
+                        call_key = f"{fn_name}({canonical_args})"
+                        repeat_notice = repeat_reminder.observe_call(call_key)
+                        if repeat_notice:
+                            out_str += repeat_notice
+
                         messages.append({
                             "role": "tool",
                             "tool_call_id": tc.get("id", f"call_{fn_name}"),
@@ -1821,8 +1882,18 @@ def run_agent_loop(
                     ast.fix_missing_locations(tree)
                     auto_observe = True
 
-                with contextlib.redirect_stdout(out):
-                    exec(compile(tree, "<turn>", "exec"), {"__builtins__": {}}, namespace)
+                # Real-time POSIX execution deadline on in-process model execution (FR-0.4)
+                def _timeout_handler(signum, frame):
+                    raise InProcessTimeout("Execution exceeded in-process turn deadline (120s)")
+
+                old_handler = signal.signal(signal.SIGALRM, _timeout_handler)
+                signal.setitimer(signal.ITIMER_REAL, 120.0)
+                try:
+                    with contextlib.redirect_stdout(out):
+                        exec(compile(tree, "<turn>", "exec"), {"__builtins__": {}}, namespace)
+                finally:
+                    signal.setitimer(signal.ITIMER_REAL, 0.0)
+                    signal.signal(signal.SIGALRM, old_handler)
 
                 truncation_strikes = 0
                 truncation_pending = False
@@ -1920,11 +1991,15 @@ def run_agent_loop(
                         status = "DONE"
                         break
             except Exception as e:
-                if isinstance(e, SyntaxError):
+                if isinstance(e, InProcessTimeout):
+                    res_str = f"[TOOL_TIMEOUT]: {e}. Code block execution was killed because it exceeded the real-time turn deadline."
+                elif isinstance(e, SyntaxError):
                     current_segment_tokens = min(4096, current_segment_tokens * 2)
-                res_str = format_surgical_error_hint(e, context=f"Python code block (turn {turn + 1})")
-                if isinstance(e, (ImportError, NameError)):
-                    res_str += "\nGuidance: run scripts with k.exec('python3 ...') and edit files with k.edit('path', search='...', replace='...') - those are the verbs that reach the workspace; raw 'import' and top-level 'def' stay local to this block and never touch files."
+                    res_str = format_surgical_error_hint(e, context=f"Python code block (turn {turn + 1})")
+                else:
+                    res_str = format_surgical_error_hint(e, context=f"Python code block (turn {turn + 1})")
+                    if isinstance(e, (ImportError, NameError)):
+                        res_str += "\nGuidance: run scripts with k.exec('python3 ...') and edit files with k.edit('path', search='...', replace='...') - those are the verbs that reach the workspace; raw 'import' and top-level 'def' stay local to this block and never touch files."
                 print(f"[{_ts()}] [Driver Turn {turn}] Sandbox exception: {res_str}")
                 messages.append({"role": "user", "content": res_str})
 

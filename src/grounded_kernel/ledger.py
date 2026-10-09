@@ -20,10 +20,14 @@ class LedgerJournalCorrupt(Exception):
 
 
 def _hash_receipt(receipt: CommandReceipt | dict) -> str:
-    """Compute a deterministic hash for a command receipt."""
+    """Compute or return the deterministic hash for a command receipt."""
     if isinstance(receipt, CommandReceipt):
+        if receipt.sha256:
+            return receipt.sha256
         d = receipt.to_dict()
     else:
+        if isinstance(receipt, dict) and receipt.get("sha256"):
+            return str(receipt["sha256"])
         d = receipt
 
     # Use sort_keys=True and compact separators to ensure a canonical JSON representation

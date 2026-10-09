@@ -359,7 +359,7 @@ class TestRepomapPlugin(unittest.TestCase):
         if not llama_path.exists():
             self.skipTest("/home/feanor/Projects/llama-rs not present")
 
-        res = self.k.discover_calibration_pairs(str(llama_path), limit=50)
+        res = self.k.discover_calibration_pairs(str(llama_path), limit=150)
         self.assertEqual(res.payload.get("status"), "FOUND")
         pairs = res.payload.get("candidate_pairs", [])
         self.assertGreater(len(pairs), 0)

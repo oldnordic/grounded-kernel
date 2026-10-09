@@ -8,7 +8,11 @@ behind it, and `Kernel.rerun` re-executes them.
 
 from __future__ import annotations
 
+import dataclasses
+import hashlib
 import json
+import os
+import signal
 import subprocess
 import time
 from dataclasses import dataclass
@@ -30,6 +34,27 @@ class CommandReceipt:
     duration_ms: int
     timed_out: bool = False
     stdin: str = ""  # exact text piped to the process's stdin ("" = nothing piped)
+    sha256: str = ""
+    prev_sha256: str = ""
+
+    def seal(self, prev_sha256: str = "") -> "CommandReceipt":
+        """Deterministically seal this receipt with a SHA-256 hash chaining to prev_sha256."""
+        body = {
+            "argv": list(self.argv),
+            "cwd": self.cwd,
+            "returncode": self.returncode,
+            "stdout": self.stdout,
+            "stderr": self.stderr,
+            "started_at": self.started_at,
+            "duration_ms": self.duration_ms,
+            "timed_out": self.timed_out,
+            "stdin": self.stdin,
+            "sha256": "",
+            "prev_sha256": prev_sha256,
+        }
+        canonical = json.dumps(body, separators=(",", ":"), sort_keys=True)
+        h = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+        return dataclasses.replace(self, sha256=h, prev_sha256=prev_sha256)
 
     def to_dict(self) -> dict:
         return {
@@ -42,6 +67,8 @@ class CommandReceipt:
             "duration_ms": self.duration_ms,
             "timed_out": self.timed_out,
             "stdin": self.stdin,
+            "sha256": self.sha256,
+            "prev_sha256": self.prev_sha256,
         }
 
 
@@ -72,34 +99,58 @@ def run_command(
     """
     started = datetime.now(timezone.utc)
     t0 = time.monotonic()
+    proc = None
     try:
-        proc = subprocess.run(
-            argv, cwd=cwd, env=env, capture_output=True, text=True, errors="replace",
-            timeout=timeout, input=input_text,
+        proc = subprocess.Popen(
+            argv,
+            cwd=cwd,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            stdin=subprocess.PIPE if input_text is not None else None,
+            text=True,
+            errors="replace",
+            start_new_session=True,
         )
-        return CommandReceipt(
+        stdout, stderr = proc.communicate(input=input_text, timeout=timeout)
+        receipt = CommandReceipt(
             argv=tuple(argv),
             cwd=str(cwd),
             returncode=proc.returncode,
-            stdout=proc.stdout,
-            stderr=proc.stderr,
+            stdout=stdout,
+            stderr=stderr,
             started_at=started.isoformat(),
             duration_ms=int((time.monotonic() - t0) * 1000),
             stdin=input_text or "",
         )
+        return receipt.seal()
     except subprocess.TimeoutExpired as exc:
-        return CommandReceipt(
+        if proc is not None:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                pass
+            try:
+                stdout, stderr = proc.communicate(timeout=1.0)
+            except Exception:
+                stdout = _as_text(exc.stdout)
+                stderr = _as_text(exc.stderr)
+        else:
+            stdout = _as_text(exc.stdout)
+            stderr = _as_text(exc.stderr)
+        receipt = CommandReceipt(
             argv=tuple(argv),
             cwd=str(cwd),
             returncode=-1,
-            stdout=_as_text(exc.stdout),
-            stderr=_as_text(exc.stderr)
+            stdout=_as_text(stdout),
+            stderr=_as_text(stderr)
             + f"\n[grounded-kernel] TIMEOUT after {timeout}s; output above is partial.",
             started_at=started.isoformat(),
             duration_ms=int((time.monotonic() - t0) * 1000),
             timed_out=True,
             stdin=input_text or "",
         )
+        return receipt.seal()
     except FileNotFoundError as exc:
         cmd_name = argv[0] if argv else ""
         hint = ""

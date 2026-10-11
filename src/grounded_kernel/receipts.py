@@ -175,6 +175,19 @@ def run_command(
             timed_out=False,
             stdin=input_text or "",
         )
+    except BaseException:
+        # Interrupted by something other than the command's own timeout (for
+        # example a guard deadline signal). Never leave the child tree running.
+        if proc is not None:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                pass
+            try:
+                proc.communicate(timeout=1.0)
+            except Exception:
+                pass
+        raise
 
 
 

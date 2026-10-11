@@ -2,6 +2,7 @@
 
 import ast
 import contextlib
+import inspect
 import io
 import json
 import os
@@ -11,13 +12,14 @@ import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 class InProcessTimeout(Exception):
     """Raised when in-process Python code block exceeds its execution deadline."""
 
 from .context_graph import MechanicalTaskLedger
 from .events import EventBus, PreStepEvent, PreExecuteEvent, PostExecuteEvent, PostVerifyEvent
+from .guards import ToolTimeout, build_interceptor_guards
 from .harness_telemetry import HarnessTelemetryEmitter
 from .hooks import Block, HookBus
 from .kernel import VERBS
@@ -139,6 +141,27 @@ class ToolBlocked(Exception):
         self.reason = reason
 
 
+def _run_through_hooks(k, verb_name: str, arguments: dict, invoke: Callable[[dict], Any]) -> Any:
+    """Route one verb invocation through ``waterfall("tools/execute")``.
+
+    ``invoke(arguments)`` performs the real call with the (possibly
+    listener-enriched) arguments. A ``Block`` veto raises ``ToolBlocked``
+    before the verb runs. Kernels without a real HookBus (test doubles)
+    invoke directly.
+    """
+    hook_bus = getattr(k, "hook_bus", None)
+    if not isinstance(hook_bus, HookBus):
+        return invoke(arguments)
+    result = hook_bus.waterfall(
+        "tools/execute",
+        {"verb": verb_name, "args": arguments},
+        lambda payload: invoke(payload["args"]),
+    )
+    if isinstance(result, Block):
+        raise ToolBlocked(verb_name, result.reason)
+    return result
+
+
 def execute_tool_call(k, verb_name: str, args: Any) -> Any:
     """Executes a single native tool call against the Kernel instance in-process.
 
@@ -153,17 +176,7 @@ def execute_tool_call(k, verb_name: str, args: Any) -> Any:
     if diagnostic:
         raise ValueError(diagnostic)
     norm_args = normalize_verb_kwargs(verb_name, parsed)
-
-    def terminal(payload: dict) -> Any:
-        return method(**payload["args"])
-
-    hook_bus = getattr(k, "hook_bus", None)
-    if not isinstance(hook_bus, HookBus):
-        return terminal({"verb": verb_name, "args": norm_args})
-    result = hook_bus.waterfall("tools/execute", {"verb": verb_name, "args": norm_args}, terminal)
-    if isinstance(result, Block):
-        raise ToolBlocked(verb_name, result.reason)
-    return result
+    return _run_through_hooks(k, verb_name, norm_args, lambda a: method(**a))
 
 
 def _ts() -> str:
@@ -219,7 +232,18 @@ class _RecordingKernelProxy:
         if not callable(attr):
             return attr
         def _recorded(*args, **kwargs):
-            resp = attr(*args, **kwargs)
+            try:
+                bound = inspect.signature(attr).bind(*args, **kwargs)
+            except (TypeError, ValueError):
+                # Unbindable call (wrong arity) or an uninspectable callable:
+                # call directly so the real TypeError reaches the model.
+                resp = attr(*args, **kwargs)
+            else:
+                def invoke(arguments: dict) -> Any:
+                    bound.arguments = arguments
+                    return attr(*bound.args, **bound.kwargs)
+
+                resp = _run_through_hooks(self._kernel, name, dict(bound.arguments), invoke)
             self.calls.append((name, resp))
             return resp
         return _recorded
@@ -1364,8 +1388,20 @@ def run_agent_loop(
         k._context_sessions[session_id] = PagerSessionView(
             session_id=session_id, pager=pager, messages=messages, kernel=k
         )
+    kernel_cwd = getattr(k, "_cwd", None)
+    guards = build_interceptor_guards(
+        k.hook_bus if isinstance(getattr(k, "hook_bus", None), HookBus) else HookBus(),
+        workspace=str(kernel_cwd) if isinstance(kernel_cwd, (str, os.PathLike)) else None,
+        verify_cmd=verify_cmd,
+        phase=phase,
+        is_protected_path=is_test_or_gate_path,
+    )
     try:
         for turn in range(start_turn, max_turns):
+            if guards.abort_reason:
+                print(f"[{_ts()}] [Driver Turn {turn}] RepeatToolGuard hard abort: {guards.abort_reason}")
+                status = "stalled_repetition"
+                break
             # Wall-clock dose check (excluding warmup)
             current_time = time.time()
             active_elapsed = max(0.0, (current_time - loop_start_time) - warmup_seconds)
@@ -1582,6 +1618,19 @@ def run_agent_loop(
                             "tool_call_id": tc.get("id", f"call_{fn_name}"),
                             "name": fn_name,
                             "content": out_str,
+                        })
+                        gcot_watcher.advance_turn(turn=turn + 1, assistant_code=f"k.{fn_name}(**{fn_args})", assistant_text=content or "")
+                    except ToolTimeout as timed_out:
+                        messages.append({
+                            "role": "tool",
+                            "tool_call_id": tc.get("id", f"call_{fn_name}"),
+                            "name": fn_name,
+                            "content": json.dumps({
+                                "error": "TOOL_TIMEOUT",
+                                "verb": timed_out.verb,
+                                "timeout_s": timed_out.timeout_s,
+                                "guidance": "The verb was interrupted at its deadline; narrow the request or use a cheaper verb.",
+                            }),
                         })
                         gcot_watcher.advance_turn(turn=turn + 1, assistant_code=f"k.{fn_name}(**{fn_args})", assistant_text=content or "")
                     except ToolBlocked as blocked:
@@ -2026,6 +2075,10 @@ def run_agent_loop(
             except Exception as e:
                 if isinstance(e, InProcessTimeout):
                     res_str = f"[TOOL_TIMEOUT]: {e}. Code block execution was killed because it exceeded the real-time turn deadline."
+                elif isinstance(e, ToolTimeout):
+                    res_str = f"[TOOL_TIMEOUT]: {e}. The verb was interrupted; narrow the request or use a cheaper verb."
+                elif isinstance(e, ToolBlocked):
+                    res_str = f"[TOOL_BLOCKED]: {e.reason}"
                 elif isinstance(e, SyntaxError):
                     current_segment_tokens = min(4096, current_segment_tokens * 2)
                     res_str = format_surgical_error_hint(e, context=f"Python code block (turn {turn + 1})")
@@ -2070,6 +2123,7 @@ def run_agent_loop(
                 except Exception as cp_err:
                     print(f"[{_ts()}] [Checkpoint Warning] Failed to invoke checkpoint callback: {cp_err}")
     finally:
+        guards.dispose()
         if hasattr(k, "_context_sessions"):
             k._context_sessions.pop(session_id, None)
 

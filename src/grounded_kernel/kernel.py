@@ -37,6 +37,7 @@ from .errors import KernelError, UnknownVerbError
 from .ledger import ledger_append, load_session_receipt
 from .plugins import PluginManager
 from .events import EventBus, PostExecuteEvent, RecallEvent
+from .hooks import HookBus
 from .receipts import CommandReceipt, parse_tool_json, run_command
 from .responses import Response, make_response
 
@@ -352,6 +353,7 @@ class Kernel:
         self.context_graph = ContextGraph(session_id=self._session_id)
         self.plugins = PluginManager(self)
         self.event_bus = EventBus()
+        self.hook_bus = HookBus()
         self._read_counts: dict[str, int] = {}
         self._search_counts: dict[str, int] = {}
         self._read_cache: dict[str, dict] = {}

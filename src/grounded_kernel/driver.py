@@ -19,6 +19,7 @@ class InProcessTimeout(Exception):
 from .context_graph import MechanicalTaskLedger
 from .events import EventBus, PreStepEvent, PreExecuteEvent, PostExecuteEvent, PostVerifyEvent
 from .harness_telemetry import HarnessTelemetryEmitter
+from .hooks import Block, HookBus
 from .kernel import VERBS
 from .llm import complete, guided_complete, is_local_endpoint, probe_server_context_window, resolve_llm_config
 from .plugins.router_shadow import extract_verb, log_shadow_prediction
@@ -129,8 +130,22 @@ def format_surgical_error_hint(exc: Exception, context: str = "") -> str:
     return f"[Surgical Hint] Execution error{ctx_str}: {exc_type}: {exc_msg}"
 
 
+class ToolBlocked(Exception):
+    """Raised when a ``tools/execute`` hook vetoes a tool call before it runs."""
+
+    def __init__(self, verb_name: str, reason: str) -> None:
+        super().__init__(f"Tool '{verb_name}' blocked: {reason}")
+        self.verb_name = verb_name
+        self.reason = reason
+
+
 def execute_tool_call(k, verb_name: str, args: Any) -> Any:
-    """Executes a single native tool call against the Kernel instance in-process."""
+    """Executes a single native tool call against the Kernel instance in-process.
+
+    The call is routed through ``waterfall("tools/execute")`` on the kernel's
+    HookBus: listeners receive ``{"verb", "args"}`` and may enrich the args or
+    veto with ``Block`` (raised here as ``ToolBlocked``).
+    """
     if not hasattr(k, verb_name):
         raise ValueError(f"Unknown kernel verb: '{verb_name}'")
     method = getattr(k, verb_name)
@@ -138,7 +153,17 @@ def execute_tool_call(k, verb_name: str, args: Any) -> Any:
     if diagnostic:
         raise ValueError(diagnostic)
     norm_args = normalize_verb_kwargs(verb_name, parsed)
-    return method(**norm_args)
+
+    def terminal(payload: dict) -> Any:
+        return method(**payload["args"])
+
+    hook_bus = getattr(k, "hook_bus", None)
+    if not isinstance(hook_bus, HookBus):
+        return terminal({"verb": verb_name, "args": norm_args})
+    result = hook_bus.waterfall("tools/execute", {"verb": verb_name, "args": norm_args}, terminal)
+    if isinstance(result, Block):
+        raise ToolBlocked(verb_name, result.reason)
+    return result
 
 
 def _ts() -> str:
@@ -1557,6 +1582,14 @@ def run_agent_loop(
                             "tool_call_id": tc.get("id", f"call_{fn_name}"),
                             "name": fn_name,
                             "content": out_str,
+                        })
+                        gcot_watcher.advance_turn(turn=turn + 1, assistant_code=f"k.{fn_name}(**{fn_args})", assistant_text=content or "")
+                    except ToolBlocked as blocked:
+                        messages.append({
+                            "role": "tool",
+                            "tool_call_id": tc.get("id", f"call_{fn_name}"),
+                            "name": fn_name,
+                            "content": json.dumps({"error": "TOOL_BLOCKED", "reason": blocked.reason}),
                         })
                         gcot_watcher.advance_turn(turn=turn + 1, assistant_code=f"k.{fn_name}(**{fn_args})", assistant_text=content or "")
                     except Exception as ex:

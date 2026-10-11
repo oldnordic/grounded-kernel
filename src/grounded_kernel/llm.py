@@ -12,6 +12,15 @@ import urllib.request
 import urllib.error
 from typing import Any, Dict, List, Optional, Tuple, Union
 
+
+def _http_error_body(exc: urllib.error.HTTPError, limit: int = 500) -> str:
+    """Best-effort snippet of an HTTP error response body (servers put the real reason there)."""
+    try:
+        return exc.read().decode("utf-8", errors="replace")[:limit]
+    except Exception:
+        return ""
+
+
 class LLMError(Exception):
     """Honest error payloads."""
     pass
@@ -340,7 +349,7 @@ def complete(
                 except (json.JSONDecodeError, KeyError, IndexError) as e:
                     return LLMResult(None, {"error": "Malformed JSON response from LLM endpoint", "details": str(e), "body_snippet": body[:200]}, None)
         except urllib.error.HTTPError as e:
-            return LLMResult(None, {"error": "HTTP error from LLM endpoint", "code": e.code, "reason": e.reason}, None)
+            return LLMResult(None, {"error": "HTTP error from LLM endpoint", "code": e.code, "reason": e.reason, "body_snippet": _http_error_body(e)}, None)
         except urllib.error.URLError as e:
             return LLMResult(None, {"error": "Unreachable LLM endpoint", "reason": str(e.reason)}, None)
         except Exception as e:
@@ -449,7 +458,7 @@ def complete(
                                 entry["function"]["arguments"] += f_delta["arguments"]
     except urllib.error.HTTPError as e:
         if not accumulated_content and not accumulated_reasoning and not accumulated_tool_calls:
-            return LLMResult(None, {"error": "HTTP error from LLM endpoint", "code": e.code, "reason": e.reason}, None)
+            return LLMResult(None, {"error": "HTTP error from LLM endpoint", "code": e.code, "reason": e.reason, "body_snippet": _http_error_body(e)}, None)
         stream_interrupted = True
     except urllib.error.URLError as e:
         if not accumulated_content and not accumulated_reasoning and not accumulated_tool_calls:

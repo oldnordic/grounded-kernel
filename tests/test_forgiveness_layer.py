@@ -40,6 +40,17 @@ class TestForgivenessLayer(unittest.TestCase):
         self.assertEqual(norm.get("start"), 10)
         self.assertEqual(norm.get("end"), 20)
 
+    def test_patch_schema_kwargs_survive_normalization(self):
+        advertised = {"path": "a.py", "target": "x", "replacement": "y"}
+        self.assertEqual(normalize_verb_kwargs("patch", advertised), advertised)
+        self.assertEqual(
+            normalize_verb_kwargs("patch", {"path": "a.py", "search": "x", "replace": "y"}), advertised
+        )
+        self.assertEqual(
+            normalize_verb_kwargs("edit", {"path": "a.py", "target": "x", "replacement": "y"}),
+            {"path": "a.py", "search": "x", "replace": "y"},
+        )
+
     def test_surgical_error_hint_format(self):
         try:
             raise KeyError("missing_key_in_dict")

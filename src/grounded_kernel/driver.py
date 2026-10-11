@@ -17,7 +17,9 @@ from typing import Any, Callable
 class InProcessTimeout(Exception):
     """Raised when in-process Python code block exceeds its execution deadline."""
 
+from .compaction import build_compaction_engine, is_context_overflow
 from .context_graph import MechanicalTaskLedger
+from .delta import WorkingTreeDeltaTracker
 from .events import EventBus, PreStepEvent, PreExecuteEvent, PostExecuteEvent, PostVerifyEvent
 from .guards import ToolTimeout, build_interceptor_guards
 from .harness_telemetry import HarnessTelemetryEmitter
@@ -112,6 +114,8 @@ def normalize_verb_kwargs(verb_name: str, kwargs: dict) -> dict:
         if verb_name == "patch" and k in ("search", "replace"):
             target_key = "target" if k == "search" else "replacement"
             normalized[target_key] = v
+        elif verb_name == "patch" and k in ("target", "replacement"):
+            normalized[k] = v
         elif verb_name == "edit" and k in ("target", "replacement"):
             target_key = "search" if k == "target" else "replace"
             normalized[target_key] = v
@@ -1396,6 +1400,22 @@ def run_agent_loop(
         phase=phase,
         is_protected_path=is_test_or_gate_path,
     )
+    kernel_workspace = str(kernel_cwd) if isinstance(kernel_cwd, (str, os.PathLike)) else None
+    compaction = build_compaction_engine(kernel_workspace)
+    delta_tracker = None
+    if kernel_workspace is not None:
+        # Registered after the guards, so it is innermost on tools/execute and
+        # only snapshots calls that were actually allowed to run.
+        delta_tracker = WorkingTreeDeltaTracker(kernel_workspace)
+        delta_tracker.install(guards.scope)
+
+    def _page_for_prompt(turn_index: int) -> list[dict]:
+        paged = pager.page_messages(messages, current_turn=turn_index)
+        receipt = delta_tracker.render_receipt() if delta_tracker is not None else None
+        if receipt:
+            paged = [*paged, {"role": "user", "content": receipt}]
+        return paged
+
     try:
         for turn in range(start_turn, max_turns):
             if guards.abort_reason:
@@ -1428,7 +1448,7 @@ def run_agent_loop(
                         "[HARNESS DIRECTIVE: your last two responses hit the token limit before any code could run. "
                         "Output only a single minimal ```python block that applies the fix. Code first, as short as possible.]"})
 
-            paged_messages = pager.page_messages(messages, current_turn=turn)
+            paged_messages = _page_for_prompt(turn)
             bus.emit(PreStepEvent(turn=turn + 1, max_turns=max_turns, state={"paged_messages_count": len(paged_messages)}))
         
             current_tools = phase_tools if effective_tool_mode == "native" else None
@@ -1437,67 +1457,83 @@ def run_agent_loop(
             auto_close_done = False
             ledger_dirty = False
 
-            phase_reasoning_effort = get_phase_reasoning_effort(phase)
-            if guided:
-                has_comp = len(pager.compaction_events) > 0
-                content, err, usage, details = guided_complete(
-                    paged_messages,
-                    task=task_statement,
-                    max_segments=4,
-                    kernel=k,
-                    session_id=session_id,
-                    task_id=task_statement,
-                    segment_tokens=current_segment_tokens,
-                    temperature=temperature,
-                    read_paths_prior=read_paths_prior,
-                    has_compaction=has_comp,
-                    tools=current_tools,
-                    tool_choice="auto" if current_tools else None,
-                    reasoning_effort=phase_reasoning_effort,
-                    phase=phase,
-                )
-                if details:
-                    tool_calls = details.get("tool_calls")
-                    if details.get("interventions"):
-                        for it in details["interventions"]:
-                            rid = it.get("rule_id", "detector")
-                            mt = it.get("matched_text", "")
-                            gcot_watcher.record_intervention(rid, turn=turn + 1, pattern=mt, steer=it.get("guidance", ""))
-                        amnesia_steers += sum(1 for it in details["interventions"] if it.get("rule_id") == "post-compaction-amnesia")
-            else:
-                res = complete(
-                    paged_messages,
-                    max_tokens=max_tokens,
-                    temperature=temperature,
-                    tools=current_tools,
-                    tool_choice="auto" if current_tools else None,
-                    reasoning_effort=phase_reasoning_effort,
-                    phase=phase,
-                )
-                content, err, usage = res[0], res[1], res[2]
-                tool_calls = getattr(res, "tool_calls", None)
-                # Real bug found 2026-08-28 (phase2d_verb_registry retest): the
-                # LLM API's finish_reason was never read anywhere in this
-                # codebase, so the driver had zero visibility into a response
-                # being cut off mid-<thought> by hitting max_tokens versus the
-                # model genuinely stopping - it just fed the truncated content
-                # back and the model repeated the same cut-off reasoning every
-                # retry with no growing budget (unlike the SyntaxError path,
-                # which already doubles current_segment_tokens). Now: on a real
-                # length-truncation, grow max_tokens for subsequent turns and
-                # tell the model plainly what happened as harness feedback (a
-                # separate user-role turn, not mixed into the assistant's own
-                # recorded message - it did not say this, the harness did).
-                truncation_notice = None
-                if getattr(res, "finish_reason", None) == "length":
-                    truncation_pending = True
-                    max_tokens = min(8192, max(max_tokens or 2048, 1) * 2)
-                    truncation_notice = (
-                        f"[HARNESS NOTE: your previous response was cut off by hitting the token "
-                        f"limit mid-thought, not because you finished. Budget increased to "
-                        f"{max_tokens} tokens for the next turn - be more concise and get to a "
-                        "concrete action sooner."
+            overflow_retried = False
+            while True:
+                phase_reasoning_effort = get_phase_reasoning_effort(phase)
+                if guided:
+                    has_comp = len(pager.compaction_events) > 0
+                    content, err, usage, details = guided_complete(
+                        paged_messages,
+                        task=task_statement,
+                        max_segments=4,
+                        kernel=k,
+                        session_id=session_id,
+                        task_id=task_statement,
+                        segment_tokens=current_segment_tokens,
+                        temperature=temperature,
+                        read_paths_prior=read_paths_prior,
+                        has_compaction=has_comp,
+                        tools=current_tools,
+                        tool_choice="auto" if current_tools else None,
+                        reasoning_effort=phase_reasoning_effort,
+                        phase=phase,
                     )
+                    if details:
+                        tool_calls = details.get("tool_calls")
+                        if details.get("interventions"):
+                            for it in details["interventions"]:
+                                rid = it.get("rule_id", "detector")
+                                mt = it.get("matched_text", "")
+                                gcot_watcher.record_intervention(rid, turn=turn + 1, pattern=mt, steer=it.get("guidance", ""))
+                            amnesia_steers += sum(1 for it in details["interventions"] if it.get("rule_id") == "post-compaction-amnesia")
+                else:
+                    res = complete(
+                        paged_messages,
+                        max_tokens=max_tokens,
+                        temperature=temperature,
+                        tools=current_tools,
+                        tool_choice="auto" if current_tools else None,
+                        reasoning_effort=phase_reasoning_effort,
+                        phase=phase,
+                    )
+                    content, err, usage = res[0], res[1], res[2]
+                    tool_calls = getattr(res, "tool_calls", None)
+                    # Real bug found 2026-08-28 (phase2d_verb_registry retest): the
+                    # LLM API's finish_reason was never read anywhere in this
+                    # codebase, so the driver had zero visibility into a response
+                    # being cut off mid-<thought> by hitting max_tokens versus the
+                    # model genuinely stopping - it just fed the truncated content
+                    # back and the model repeated the same cut-off reasoning every
+                    # retry with no growing budget (unlike the SyntaxError path,
+                    # which already doubles current_segment_tokens). Now: on a real
+                    # length-truncation, grow max_tokens for subsequent turns and
+                    # tell the model plainly what happened as harness feedback (a
+                    # separate user-role turn, not mixed into the assistant's own
+                    # recorded message - it did not say this, the harness did).
+                    truncation_notice = None
+                    if getattr(res, "finish_reason", None) == "length":
+                        truncation_pending = True
+                        max_tokens = min(8192, max(max_tokens or 2048, 1) * 2)
+                        truncation_notice = (
+                            f"[HARNESS NOTE: your previous response was cut off by hitting the token "
+                            f"limit mid-thought, not because you finished. Budget increased to "
+                            f"{max_tokens} tokens for the next turn - be more concise and get to a "
+                            "concrete action sooner."
+                        )
+
+                if not (err and compaction is not None and not overflow_retried and is_context_overflow(err)):
+                    break
+                overflow_retried = True
+                result = compaction.compact_messages(
+                    messages, emergency=True, target_tokens=int(pager.max_prompt_tokens * 0.5)
+                )
+                messages[:] = result.messages
+                paged_messages = _page_for_prompt(turn)
+                print(
+                    f"[{_ts()}] [Driver Turn {turn}] Context overflow ({err.get('code')}): emergency compaction "
+                    f"{result.tokens_before}->{result.tokens_after} tokens, dropped {result.dropped_groups} "
+                    f"turn group(s); retrying once."
+                )
 
             if usage:
                 total_usage["prompt_tokens"] += usage.get("prompt_tokens", 0)
@@ -1532,6 +1568,11 @@ def run_agent_loop(
             )
 
             if err:
+                if is_context_overflow(err):
+                    print(f"[{_ts()}] [Driver Turn {turn}] Context overflow persisted after emergency compaction ({err}).")
+                    status = "INFRA_ERROR"
+                    llm_error = {**err, "recommendation": "context overflow persisted after emergency compaction"}
+                    break
                 # Fallback if endpoint rejected tools (e.g. HTTP 400)
                 if effective_tool_mode == "native" and (err.get("code") == 400 or "400" in str(err) or "tool" in str(err).lower()):
                     print(f"[{_ts()}] [Driver Turn {turn}] Endpoint rejected native tools ({err}). Falling back to code-block mode.")
@@ -1605,6 +1646,8 @@ def run_agent_loop(
                             out_str = json.dumps(res_obj.to_dict())
                         else:
                             out_str = json.dumps(str(res_obj))
+                        if compaction is not None:
+                            out_str = compaction.prune_observation(out_str)
 
                         # Native repeat-tool check (FR-0.3)
                         canonical_args = json.dumps(fn_args, sort_keys=True, separators=(",", ":"))
@@ -2014,6 +2057,8 @@ def run_agent_loop(
                             read_paths_prior.add(payload["path"])
                 if not res_str:
                     res_str = "Executed successfully, no output."
+                if compaction is not None:
+                    res_str = compaction.prune_observation(res_str)
                 # W1: feed every recorded verb receipt into the ledger (the
                 # auto-observe path above only sees the block's last expression)
                 # and append the 4-line status card to this turn's observation so
